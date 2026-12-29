@@ -7,7 +7,7 @@ import { createReadStream, mkdtempSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
-import { parseRange } from "../browser/server.mjs";
+import { parseRange } from "../sdk/range.mjs";
 
 export const CHROME = process.env.FULLGPU_CHROME;
 const SOFTWARE = "--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist";

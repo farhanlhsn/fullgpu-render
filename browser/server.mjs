@@ -7,25 +7,14 @@ import { createReadStream, createWriteStream, statSync, mkdirSync, writeFileSync
 import { spawn } from "node:child_process";
 import { resolve, sep, extname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseRange } from "../sdk/range.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const MEDIA = resolve(process.env.MEDIA_DIR ?? resolve(ROOT, "media"));
 const CHROME = process.env.CHROME_PATH ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const TYPES = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".wgsl": "text/plain", ".mp4": "video/mp4" };
 
-export function parseRange(header, size) {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(header ?? "");
-  if (!m || (m[1] === "" && m[2] === "")) return null;
-  let start, end;
-  if (m[1] === "") {
-    start = Math.max(0, size - Number(m[2]));
-    end = size - 1;
-  } else {
-    start = Number(m[1]);
-    end = m[2] === "" ? size - 1 : Math.min(Number(m[2]), size - 1);
-  }
-  return start <= end && start < size ? { start, end } : null;
-}
+export { parseRange };
 
 export function resolvePath(urlPath) {
   let p = decodeURIComponent(urlPath.split("?")[0]);

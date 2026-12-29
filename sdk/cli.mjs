@@ -23,6 +23,7 @@ export const USAGE = `Usage:
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
                                                            features, missing media, draw limits
   fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
+  fullgpu serve --entry <id>=<file>                        render on request over HTTP, for other machines (serve --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -161,7 +162,7 @@ export function checkLayout(layout, { exists, mediaRoot }) {
 
 const version = () => JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
 
-async function findBinary({ download = true } = {}) {
+export async function findBinary({ download = true } = {}) {
   const cache = cacheDir({ platform: process.platform, env: process.env, home: homedir(), version: version() });
   const candidates = binaryCandidates({ env: process.env, root: ROOT, cache, platform: process.platform, arch: process.arch });
   const found = candidates.find((p) => existsSync(p));
@@ -200,7 +201,7 @@ export async function loadEntry(entry) {
 export const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
-async function textMeasurer({ download, warnings }) {
+export async function textMeasurer({ download, warnings }) {
   let exe = null;
   try {
     exe = await findBinary({ download: true });
@@ -217,7 +218,7 @@ async function textMeasurer({ download, warnings }) {
  * Prepara la composición a compilar. Si falta el motor se descarga; si no se puede, `download: false` (check) sigue
  * con los textos estimados en lugar de fallar.
  */
-async function prepare(args, { download }) {
+export async function prepare(args, { download }) {
   const { kind, comps } = await loadEntry(args.entry);
   const info = pickComposition(comps, args.compositionId);
   const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
@@ -367,7 +368,7 @@ async function doctor() {
 const HANDLERS = { render, still, compositions, check, doctor };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs" };
+const OWN = { bundle: "./bundle.mjs", serve: "./serve.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {

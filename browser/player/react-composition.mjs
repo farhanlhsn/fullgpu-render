@@ -2,7 +2,8 @@
 import { reactComposition } from "../../sdk/react/composition.mjs";
 import { environment } from "../../sdk/react/runtime.mjs";
 
-Object.assign(environment, { isRendering: false, isPlayer: true });
+// El player.js de un paquete también se puede renderizar en un servidor (sdk/job.mjs): ahí no hay página.
+if (globalThis.document) Object.assign(environment, { isRendering: false, isPlayer: true });
 
 /** Entrada para una composición como las que da getCompositions(): { id, component, width, height, fps, durationInFrames... }. */
 export const reactEntry = (info) => ({
