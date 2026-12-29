@@ -1932,9 +1932,13 @@ ii", 32.0) };
 
     /// Registra como del proyecto una fuente instalada, con otros nombres, y devuelve su familia de verdad.
     fn borrowed(faces: &[(&str, u16, Option<&str>)], family: &str) -> String {
+        borrowed_face(faces, family, Weight::NORMAL, Style::Normal)
+    }
+
+    fn borrowed_face(faces: &[(&str, u16, Option<&str>)], family: &str, weight: Weight, style: Style) -> String {
         let t = TextRasterizer::new();
         let family = t.stand_in(family).map_or(family.to_string(), |f| match f { Fam::Name(n) => n, _ => unreachable!() });
-        let query = fontdb::Query { families: &[Family::Name(&family)], ..Default::default() };
+        let query = fontdb::Query { families: &[Family::Name(&family)], weight, style, ..Default::default() };
         let id = t.fonts.db().query(&query).expect("falta la fuente de la prueba");
         let bytes = t.fonts.db().with_face_data(id, |d, _| d.to_vec()).unwrap();
         let dir = std::env::temp_dir().join("fullgpu-fonts-test");
@@ -1985,6 +1989,25 @@ ii", 32.0) };
         let (thin, thick) = (ink(&mut t, 400), ink(&mut t, 700));
         assert!(thick > thin * 1.1 && thick < thin * 1.6, "{thin} {thick}");
         assert_eq!(ink(&mut t, 500), thin);
+    }
+
+    #[test]
+    fn una_fuente_que_ya_es_negrita_o_cursiva_no_se_finge_otra_vez() {
+        // Declaradas sin decir lo que son: Chrome mira también el archivo.
+        borrowed_face(&[("Ya Negrita", 400, None)], "Arial", Weight::BOLD, Style::Normal);
+        borrowed_face(&[("Ya Cursiva", 400, None)], "Arial", Weight::NORMAL, Style::Italic);
+        let mut t = TextRasterizer::new();
+        // Con espaciado todos van por el mismo camino; la imagen de una cursiva lleva más margen a los lados.
+        let mut ink = |font: &str, weight, italic| {
+            let img = t.raster_spec(&TextSpec { italic, letter_spacing: 1.0, ..with_font("HHII", font, weight) });
+            img.rgba.chunks(4 * img.w as usize).map(|row| row.chunks(4).map(|p| p[3]).skip_while(|a| *a == 0).collect::<Vec<_>>()).map(|mut row| {
+                row.truncate(row.iter().rposition(|a| *a > 0).map_or(0, |last| last + 1));
+                row
+            }).collect::<Vec<_>>()
+        };
+        assert!(ink("Ya Negrita", 700, false) == ink("Ya Negrita", 400, false), "negrita");
+        assert!(ink("Ya Cursiva", 400, true) == ink("Ya Cursiva", 400, false), "cursiva");
+        assert!(ink("Ya Negrita", 400, true) != ink("Ya Negrita", 400, false), "la que no es cursiva sí se inclina");
     }
 
     #[test]
