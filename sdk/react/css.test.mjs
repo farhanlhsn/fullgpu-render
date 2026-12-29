@@ -45,13 +45,11 @@ test("transform: compone translate (px y %), scale y rotate en orden", () => {
   assert.deepEqual(transform("translate(10px, 20px) scale(2)", 0, 0), { tx: 10, ty: 20, scale: 2, rotate: 0 });
   assert.deepEqual(transform("scale(2) translateX(10px)", 0, 0), { tx: 20, ty: 0, scale: 2, rotate: 0 });
   assert.deepEqual(transform("scale(0.5, 0.5) translate3d(4px, 0, 0)", 0, 0), { tx: 2, ty: 0, scale: 0.5, rotate: 0 });
-  assert.throws(() => transform("scale(1, 2)", 0, 0), /scale/);
   assert.deepEqual(transform(undefined, 0, 0), { tx: 0, ty: 0, scale: 1, rotate: 0 });
   assert.equal(transform("rotate(10deg) rotateZ(-30deg)", 0, 0).rotate, -20);
   // Tras girar 90°, el eje x del elemento apunta hacia abajo.
   const t = transform("translateX(5px) rotate(90deg) scale(2) translateX(10px)", 0, 0);
   assert.deepEqual([t.tx, t.ty, t.scale, t.rotate].map((v) => Math.round(v * 1e6) / 1e6), [5, 20, 2, 90]);
-  assert.throws(() => transform("rotateX(10deg)", 0, 0), /rotateX/);
 });
 
 test("angle: deg, rad, turn y grad -> grados", () => {

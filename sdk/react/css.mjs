@@ -2,6 +2,7 @@
 // pintar (rotaciones, sombras interiores, calc()...) lanza un error con el nombre de la propiedad: el layout lo convierte
 // en un aviso y sigue sin ese efecto.
 import { parseColor } from "../animation.mjs";
+import * as mat from "../matrix.mjs";
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis. */
 export function splitTop(s, sep = ",") {
@@ -27,10 +28,10 @@ export function length(v, { fontSize = 16 } = {}) {
   if (typeof v === "number") return v;
   const s = String(v).trim();
   if (s === "auto") return "auto";
-  const m = s.match(/^(-?[\d.]+)(px|%|em|rem)?$/);
+  const m = s.match(/^([-+]?[\d.]+(?:e[-+]?\d+)?)(px|%|em|rem)?$/i);
   if (!m) throw new Error(`length "${s}" is not supported (use px, %, em or rem)`);
   const n = Number(m[1]);
-  switch (m[2]) {
+  switch (m[2]?.toLowerCase()) {
     case "%":
       return { percent: n };
     case "em":
@@ -256,12 +257,6 @@ export function textDecoration(style, opts) {
   return out;
 }
 
-const num = (s, size) => {
-  const t = s.trim();
-  if (t.endsWith("%")) return (parseFloat(t) / 100) * size;
-  return parseFloat(t);
-};
-
 const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
 
 /** Ángulo CSS -> grados. */
@@ -283,50 +278,121 @@ export function filter(v) {
   return out;
 }
 
-/**
- * transform -> { tx, ty, scale, rotate }: p' = t + scale * R(rotate) * p (alrededor del transform-origin, que aplica el
- * layout), con rotate en grados. Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los
- * porcentajes.
- */
-export function transform(v, w, h) {
-  const out = { tx: 0, ty: 0, scale: 1, rotate: 0 };
-  if (v == null || String(v).trim() === "none") return out;
-  for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(([^)]*)\)/g)) {
-    const [, name, raw] = fn;
-    const args = raw.split(",").map((a) => a.trim());
-    const translate = (x, y) => {
-      const a = (out.rotate * Math.PI) / 180;
-      out.tx += out.scale * (Math.cos(a) * x - Math.sin(a) * y);
-      out.ty += out.scale * (Math.sin(a) * x + Math.cos(a) * y);
-    };
-    switch (name) {
-      case "translate":
-      case "translate3d":
-        translate(num(args[0], w), args[1] ? num(args[1], h) : 0);
-        break;
-      case "translateX":
-        translate(num(args[0], w), 0);
-        break;
-      case "translateY":
-        translate(0, num(args[0], h));
-        break;
-      case "scale":
-      case "scale3d": {
-        const sx = parseFloat(args[0]);
-        const sy = args[1] ? parseFloat(args[1]) : sx;
-        if (Math.abs(sx - sy) > 1e-6) throw new Error(`transform scale(${raw}) with different x and y is not supported`);
-        out.scale *= sx;
-        break;
-      }
-      case "rotate":
-      case "rotateZ":
-        out.rotate += angle(args[0]);
-        break;
-      default:
-        throw new Error(`transform ${name}() is not supported`);
-    }
+/** Funciones de un valor CSS ("a(1) b(2, c(3))") -> [[nombre, argumentos], ...]. */
+export function functions(v) {
+  const out = [];
+  let rest = String(v).trim();
+  while (rest) {
+    const open = rest.indexOf("(");
+    let [depth, end] = [0, open];
+    do {
+      if (rest[end] === "(") depth++;
+      else if (rest[end] === ")") depth--;
+      end++;
+    } while (depth > 0 && end < rest.length);
+    const name = rest.slice(0, open).trim();
+    if (open < 0 || depth > 0 || !/^[\w-]+$/.test(name)) throw new Error(`"${String(v).slice(0, 60)}" is not a list of functions`);
+    out.push([name, rest.slice(open + 1, end - 1).trim()]);
+    rest = rest.slice(end).trim();
   }
   return out;
+}
+
+/** Número o porcentaje ("50%" es 0.5). */
+const ratio = (v) => {
+  const n = /^[-+]?[\d.]+(e[-+]?\d+)?%?$/i.test(v) ? parseFloat(v) / (v.endsWith("%") ? 100 : 1) : NaN;
+  if (Number.isNaN(n)) throw new Error(`"${v}" is not a number`);
+  return n;
+};
+
+/**
+ * transform -> { tx, ty, scale, rotate }: p' = t + scale * R(rotate) * p (alrededor del transform-origin, que aplica el
+ * layout), con rotate en grados. Si hace algo más (escala desigual o negativa, skew, 3D...), { matrix }: 16 números como los de
+ * matrix3d(). Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los porcentajes.
+ */
+export function transform(v, w, h, opts) {
+  const out = { tx: 0, ty: 0, scale: 1, rotate: 0 };
+  if (v == null || String(v).trim() === "none") return out;
+  const steps = functions(v).map(([name, raw]) => {
+    try {
+      return transformStep(name, splitTop(raw), w, h, opts);
+    } catch (e) {
+      throw new Error(`transform ${name}(${raw}): ${e.message}`);
+    }
+  });
+  if (!steps.every((s) => s.move || s.scale || s.turn != null)) return { matrix: mat.multiply(mat.IDENTITY, ...steps.map(stepMatrix)) };
+  for (const { move, scale, turn } of steps) {
+    if (move) {
+      const a = (out.rotate * Math.PI) / 180;
+      out.tx += out.scale * (Math.cos(a) * move[0] - Math.sin(a) * move[1]);
+      out.ty += out.scale * (Math.sin(a) * move[0] + Math.cos(a) * move[1]);
+    } else if (scale) out.scale *= scale;
+    else out.rotate += turn;
+  }
+  return out;
+}
+
+const stepMatrix = ({ move, scale, turn, matrix }) => matrix ?? (move ? mat.translation(...move) : scale ? mat.scaling(scale) : mat.rotation(turn));
+
+/** Una función de transform: { move: [x, y] }, { scale }, { turn: grados } o, si no es ninguna de esas, { matrix }. */
+function transformStep(name, args, w, h, opts) {
+  const move = (x, y = "0", z = "0") => {
+    const [dx, dy, dz] = [along(x, w, opts), along(y, h, opts), px(z, opts)];
+    return dz ? { matrix: mat.translation(dx, dy, dz) } : { move: [dx, dy] };
+  };
+  const size = (x, y = x, z = "1") => {
+    const [sx, sy, sz] = [x, y, z].map(ratio);
+    return sx > 0 && Math.abs(sx - sy) <= 1e-6 && (sz === 1 || sz === sx) ? { scale: sx } : { matrix: mat.scaling(sx, sy, sz) };
+  };
+  const numbers = (count) => {
+    if (args.length !== count) throw new Error(`it takes ${count} numbers`);
+    return { matrix: mat.matrix4(args.map(ratio)) };
+  };
+  switch (name) {
+    case "translate":
+    case "translate3d":
+      return move(...args);
+    case "translateX":
+      return move(args[0]);
+    case "translateY":
+      return move("0", args[0]);
+    case "translateZ":
+      return move("0", "0", args[0]);
+    case "scale":
+    case "scale3d":
+      return size(...args);
+    case "scaleX":
+      return size(args[0], "1");
+    case "scaleY":
+      return size("1", args[0]);
+    case "scaleZ":
+      return { matrix: mat.scaling(1, 1, ratio(args[0])) };
+    case "rotate":
+    case "rotateZ":
+      return { turn: angle(args[0]) };
+    case "rotateX":
+      return { matrix: mat.rotation(angle(args[0]), 1, 0, 0) };
+    case "rotateY":
+      return { matrix: mat.rotation(angle(args[0]), 0, 1, 0) };
+    case "rotate3d": {
+      const [x, y, z] = args.slice(0, 3).map(ratio);
+      return { matrix: mat.rotation(angle(args[3]), x, y, z) };
+    }
+    case "skew":
+      return { matrix: mat.skewing(angle(args[0]), angle(args[1] ?? "0")) };
+    case "skewX":
+      return { matrix: mat.skewing(angle(args[0])) };
+    case "skewY":
+      return { matrix: mat.skewing(0, angle(args[0])) };
+    case "matrix":
+      return numbers(6);
+    case "matrix3d":
+      return numbers(16);
+    case "perspective":
+      return { matrix: args[0] === "none" ? mat.IDENTITY : mat.perspective(px(args[0], opts)) };
+    default:
+      throw new Error("it is not supported");
+  }
 }
 
 const WEIGHTS = { normal: 400, bold: 700, lighter: 300, bolder: 700 };

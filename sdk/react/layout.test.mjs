@@ -431,11 +431,10 @@ test("filter: blur difumina el elemento con sus hijos en su propia escala", asyn
   assert.deepEqual(warnings, []);
 });
 
-test("lo que filter y transform no soportan se avisa y el elemento se pinta igual", async () => {
+test("lo que filter no soporta se avisa y el elemento se pinta igual", async () => {
   const warnings = [];
-  const [r] = await draw(h("div", { style: { width: 10, height: 10, background: "red", transform: "rotateY(45deg)", filter: "grayscale(1)" } }), { warnings });
+  const [r] = await draw(h("div", { style: { width: 10, height: 10, background: "red", filter: "grayscale(1)" } }), { warnings });
   assert.equal(r.type, "rect");
-  assert.match(warnings.join("\n"), /rotateY/);
   assert.match(warnings.join("\n"), /filter grayscale\(\) is not supported/);
   const more = [];
   await draw(h("div", { style: { zIndex: 2, width: 1, height: 1 } }), { warnings: more });

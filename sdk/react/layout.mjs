@@ -6,6 +6,7 @@ import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, 
 import * as css from "./css.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
+import { EFFECT_PROPS, placement, TRANSFORMS, viewOf } from "./effects.mjs";
 
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
@@ -40,7 +41,7 @@ const LAYOUT_PROPS = new Set([
 const DECORATION = ["textDecoration", "textDecorationLine", "textDecorationColor", "textDecorationStyle", "textDecorationThickness"];
 const PAINT_PROPS = new Set([
   "background", "backgroundColor", "backgroundImage", "borderRadius", "boxShadow", "border", "borderWidth", "borderColor", "borderStyle",
-  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", ...DECORATION, ...INHERITED,
+  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", ...DECORATION, ...INHERITED, ...EFFECT_PROPS,
 ]);
 
 // Lo que se aplica a un trozo dentro de una línea de texto, y lo que ahí no cambia nada.
@@ -48,8 +49,6 @@ const INLINE_PROPS = new Set(["font", "opacity", "display", "position", "textAli
 // Lo que da una caja a un elemento en línea: su fondo y su borde van detrás de sus letras, y sus huecos las separan de las demás.
 const INLINE_BOX = [/^(margin|padding)(Top|Right|Bottom|Left|Inline|Block)?$/, /^background(Color|Image)?$/, /^border(Radius|Width|Color|Style)?$/, /^boxShadow$/];
 const isBoxProp = (k) => INLINE_BOX.some((r) => r.test(k));
-
-const TRANSFORMS = new Set(["transform", "transformOrigin", "rotate"]);
 
 /** Propiedades de `style` que el layout lee; el resto se avisa como no soportado. */
 export const SUPPORTED_STYLE = [...LAYOUT_PROPS, ...PAINT_PROPS];
@@ -595,15 +594,6 @@ function yogaTree(b, texts, warn) {
 
 const hex = (c) => "#" + c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
 
-function origin(v, w, h) {
-  const words = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
-  const parts = (v == null ? "50% 50%" : String(v)).trim().split(/\s+/).map((p) => words[p] ?? p);
-  if (parts.length === 1) parts.push("50%");
-  if (["top", "bottom"].includes(String(v).split(/\s+/)[0])) parts.reverse();
-  const at = (p, size) => (p.endsWith("%") ? (parseFloat(p) / 100) * size : parseFloat(p));
-  return [at(parts[0], w), at(parts[1], h)];
-}
-
 function radiusOf(style, w, h, warn) {
   if (style.borderRadius == null) return 0;
   try {
@@ -625,7 +615,7 @@ function filled(b, { x, y, width, height, radius }) {
     const [n, s] = [c.node, c.style];
     const near = [[n.getComputedLeft(), x], [n.getComputedTop(), y], [n.getComputedWidth(), width], [n.getComputedHeight(), height]].every(([a, b]) => Math.abs(a - b) < 0.5);
     const own = s.borderRadius == null || radiusOf(s, width, height, () => {}) >= radius;
-    const still = ["transform", "rotate", "boxShadow", "filter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
+    const still = ["transform", "rotate", "scale", "translate", "boxShadow", "filter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
     return near && own && still && filled(c, { x: 0, y: 0, width, height, radius });
   });
 }
@@ -664,14 +654,8 @@ function emit(b, corners, texts, opts) {
   if (b.kind === "text") return textNode(b, 0, 0, W, H, texts, opts, { L, T });
 
   const s = b.style;
-  let t = { tx: 0, ty: 0, scale: 1, rotate: 0 };
+  const units = { fontSize: b.ts.fontSize };
   let blur = 0;
-  try {
-    // La propiedad rotate se aplica por fuera de transform.
-    t = css.transform(s.rotate == null || s.rotate === "none" ? s.transform : `rotate(${s.rotate}) ${s.transform ?? ""}`, W, H);
-  } catch (e) {
-    warn(e.message);
-  }
   try {
     const f = css.filter(s.filter);
     blur = f.blur;
@@ -679,13 +663,10 @@ function emit(b, corners, texts, opts) {
   } catch (e) {
     warn(`filter: ${e.message}`);
   }
-  // El grupo gira en torno a su propio origen, la esquina de la caja: se desplaza para que lo fijo sea el transform-origin.
-  const [ox, oy] = origin(s.transformOrigin, W, H);
-  const a = (t.rotate * Math.PI) / 180;
-  const [fx, fy] = [Math.cos(a) * ox - Math.sin(a) * oy, Math.sin(a) * ox + Math.cos(a) * oy];
-  const group = { type: "group", x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate, blur, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
+  const { moved, ...place } = placement(s, { L, T, W, H }, b.view, units, warn);
+  const group = { type: "group", ...place, blur, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
-  b.here = t.tx || t.ty || t.rotate || t.scale !== 1 ? [0, 0] : [at[0] + L, at[1] + T];
+  b.here = moved ? [0, 0] : [at[0] + L, at[1] + T];
 
   const kids = masked(group, s, W, H, b.ts, warn);
 
@@ -708,8 +689,9 @@ function emit(b, corners, texts, opts) {
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
   const inherits = hides ? filled(b, pad) : corners > 0;
   const inner = [];
+  b.looks = viewOf(s, W, H, units, warn);
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
-  for (const c of b.children) c.at = b.here;
+  for (const c of b.children) Object.assign(c, { at: b.here, view: b.looks });
   for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts));
   if (hides && !inherits && inner.length) kids.push({ type: "group", clip: pad, children: inner });
   else kids.push(...inner);
@@ -787,6 +769,7 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
     const [bx, by] = m.boxes[boxes.length] ?? [0, 0];
     const [hx, hy] = [x0 + bx, Math.round(y0 + by)];
     r.box.at = [b.here[0] + hx, b.here[1] + hy];
+    r.box.view = b.looks && { ...b.looks, x: b.looks.x - hx, y: b.looks.y - hy };
     boxes.push({ type: "group", x: hx, y: hy, opacity: r.opacity, children: emit(r.box, 0, texts, opts) });
   }
   boxes.unshift(...inlineBoxes(b, m.parts, x0, y0, opts.warn));

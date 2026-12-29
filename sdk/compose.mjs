@@ -7,6 +7,7 @@
 //   ]);
 import { execFileSync } from "node:child_process";
 import { parseColor } from "./animation.mjs";
+import * as mat from "./matrix.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
@@ -241,6 +242,70 @@ async function splitText(node, measure) {
   return group({ x, y, scale, opacity }, [{ ...line, x: 0, y: 0 }, ...drawn]);
 }
 
+// ---------- Transformaciones de un group ----------
+
+/** Opciones de un group que hacen algo más que desplazar, escalar por igual y girar. */
+const WARPS = ["skew", "rotateX", "rotateY", "z", "perspective", "matrix"];
+const isPlain = (n) => !WARPS.some((k) => n[k] != null) && !Array.isArray(n.scale) && !(n.scale < 0);
+
+/** Lo que hace de un group una sola capa, que en CSS aplana lo que lleve dentro en 3D. */
+const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || n.clip != null || n.mask != null;
+
+/** Matriz 4x4 de un group: translate(x, y) perspective translateZ(z) rotateX rotateY rotate skew scale matrix, en ese orden. */
+function matrixOf(n) {
+  const all = [mat.translation(n.x ?? 0, n.y ?? 0)];
+  if (n.perspective != null) all.push(mat.perspective(n.perspective));
+  if (n.z) all.push(mat.translation(0, 0, n.z));
+  if (n.rotateX) all.push(mat.rotation(n.rotateX, 1, 0, 0));
+  if (n.rotateY) all.push(mat.rotation(n.rotateY, 0, 1, 0));
+  if (n.rotate) all.push(mat.rotation(n.rotate));
+  if (n.skew != null) all.push(mat.skewing(...listOf(n.skew)));
+  if (n.scale != null) all.push(mat.scaling(...listOf(n.scale)));
+  if (n.matrix) all.push(mat.matrix4(n.matrix));
+  return mat.multiply(...all);
+}
+
+/** Un nodo suelto con efectos -> un group con el nodo dentro, en torno a su centro (text, en torno a su punto). */
+const LEAF_FX = ["rotate", "blur", ...WARPS, "backface"];
+function asGroup(node) {
+  const array = node.type === "text" ? Array.isArray(node.scale) || node.scale < 0 : node.scale != null && node.scale !== 1;
+  if (!["rect", "text", "image", "svg", "video"].includes(node.type) || !(array || LEAF_FX.some((k) => node[k]))) return node;
+  const fx = Object.fromEntries([...LEAF_FX, ...(array ? ["scale"] : [])].filter((k) => node[k] != null).map((k) => [k, node[k]]));
+  const leaf = Object.fromEntries(Object.entries(node).filter(([k]) => !(k in fx) && k !== "opacity"));
+  const { x = 0, y = 0, opacity } = node;
+  const [w, h] = [node.width ?? 0, node.height ?? 0];
+  return group({ x: x + w / 2, y: y + h / 2, ...fx, opacity, ...(w && h && { box: [-w / 2, -h / 2, w, h] }) }, { ...leaf, x: -w / 2, y: -h / 2 });
+}
+
+const union = (a, b) => (a && b ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : (a ?? b));
+
+/** Caja aproximada [x0, y0, x1, y1] de unos dibujos ya compilados (un texto, a ojo); `find(id)`: su texto o su SVG. */
+function extentOf(draws, find) {
+  const sides = ([x, y, w, h]) => [x, y, x + w, y + h];
+  return draws.reduce((all, d) => {
+    if (d.quad) return union(all, sides(d.rect ?? d.quad));
+    if (d.kind === "svg") return union(all, sides([d.x, d.y, find(d.id).width * d.scale, find(d.id).height * d.scale]));
+    if (d.kind === "text") {
+      const { text, fontSize, maxWidth = Infinity, lineHeight = fontSize * 1.3 } = find(d.id);
+      const long = Math.max(...text.split("\n").map((l) => l.length)) * fontSize * 0.55;
+      const w = Math.min(long, maxWidth) * d.scale;
+      const h = lineHeight * Math.max(text.split("\n").length, Math.ceil(long / maxWidth)) * d.scale;
+      return union(all, sides([d.align === "left" ? d.cx : d.cx - w / 2, d.anchorBottom ? d.cy - h : d.cy - h / 2, w, h]));
+    }
+    let box = extentOf(d.draws, find);
+    if (box && d.clip) box = [Math.max(box[0], d.clip.rect[0]), Math.max(box[1], d.clip.rect[1]), Math.min(box[2], d.clip.rect[0] + d.clip.rect[2]), Math.min(box[3], d.clip.rect[1] + d.clip.rect[3])];
+    if (!box) return all;
+    const [x0, y0, x1, y1] = box;
+    let m = d.matrix ? mat.homography(d.matrix) : mat.FLAT;
+    if (d.rotate) m = mat.compose(m, turnAbout(...d.rotate));
+    const at = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => [0, 3, 6].map((i) => m[i] * x + m[i + 1] * y + m[i + 2])).filter((p) => p[2] > 1e-3);
+    return at.reduce((a, [x, y, w]) => union(a, [x / w, y / w, x / w, y / w]), all);
+  }, null);
+}
+
+/** Homografía de un giro de `a` radianes en torno a (x, y). */
+const turnAbout = (a, x, y) => [Math.cos(a), -Math.sin(a), x - Math.cos(a) * x + Math.sin(a) * y, Math.sin(a), Math.cos(a), y - Math.sin(a) * x - Math.cos(a) * y, 0, 0, 1];
+
 const round5 = (v) => Math.round(v * 1e5) / 1e5;
 
 /** Quita de una curva [[t, v], ...] los puntos que sobran: uniendo los demás con rectas, ninguno se aleja más de `eps`. */
@@ -443,7 +508,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   if (sink) await sink({ scene });
   for (let f = Math.max(0, first); f < Math.min(last, durationInFrames); f++) {
     const draws = [];
-    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1 };
+    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1, m: mat.FLAT };
     const tree = await render({ frame: f, fps, width, height, durationInFrames });
     await walk(tree, ctx, draws);
     frames.push(sink ? { draws, used } : { draws });
@@ -466,31 +531,11 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "group": {
-        const [tx, ty] = pt(node.x ?? 0, node.y ?? 0);
-        const s = ctx.s * (node.scale ?? 1);
-        const angle = (((node.rotate ?? 0) % 360) * Math.PI) / 180;
-        const blur = opacity > 0 ? (node.blur ?? 0) * s : 0;
-        const { clip, mask } = node;
-        const layer = blur > 0 || (mask != null && opacity > 0);
-        if (!angle && !layer && !clip) return walk(node.children, { ...ctx, tx, ty, s, o: opacity }, draws);
-        // Los hijos se describen sin girar; el motor gira el grupo entero en torno a (tx, ty). Difuminado, la opacidad se
-        // aplica a la capa ya compuesta y no a cada hijo.
-        const inner = [];
-        await walk(node.children, { ...ctx, tx, ty, s, o: layer ? 1 : opacity }, inner);
-        if (!inner.length) return;
-        const g = { kind: "group", draws: inner };
-        if (angle) g.rotate = [angle, tx, ty];
-        if (blur > 0) g.blur = blur;
-        if (layer) g.opacity = opacity;
-        // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
-        const own = { ...ctx, tx, ty, s };
-        if (clip) {
-          const rect = [tx + (clip.x ?? 0) * s, ty + (clip.y ?? 0) * s, (clip.width ?? 0) * s, (clip.height ?? 0) * s];
-          g.clip = { rect, radius: Math.min((clip.radius ?? 0) * s, rect[2] / 2, rect[3] / 2) };
-        }
-        if (layer && mask) g.mask = placeMask(mask, own);
-        draws.push(g);
-        return;
+        if (node.preserve3d && !flattens(node)) return space(node, ctx, draws);
+        if (isPlain(node) && !node.backface) return plain(node, node, ctx, draws);
+        const m = matrixOf(node);
+        if (node.backface === "hidden" && mat.facesAway(m)) return unseen(node.children, ctx);
+        return warped(node, mat.flatten(m), ctx, draws);
       }
       case "sequence": {
         const local = ctx.frame - node.from;
@@ -504,11 +549,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     // Lo que no se ve se sigue oyendo, como en un navegador.
     const heard = node.type === "audio" || (node.type === "video" && node.volume != null);
     if (opacity <= 0 && !heard) return;
-    if (node.rotate || node.blur) {
-      const { rotate, blur, opacity: o, x = 0, y = 0, ...leaf } = node;
-      const [dx, dy] = [(node.width ?? 0) / 2, (node.height ?? 0) / 2];
-      return walk(group({ x: x + dx, y: y + dy, rotate, blur, opacity: o }, { ...leaf, x: -dx, y: -dy }), ctx, draws);
-    }
+    const fx = asGroup(node);
+    if (fx !== node) return walk(fx, ctx, draws);
 
     switch (node.type) {
       case "rect": {
@@ -621,6 +663,120 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       default:
         throw new Error(`nodo desconocido: ${node.type}`);
     }
+  }
+
+  /** Lo que no se ve se sigue oyendo. */
+  function unseen(node, ctx) {
+    return walk(node, { ...ctx, o: 0 }, []);
+  }
+
+  /** Un group que solo desplaza, escala y gira ({ x, y, scale, rotate } de `place`). */
+  function plain(node, place, ctx, draws) {
+    const [tx, ty] = [ctx.tx + (place.x ?? 0) * ctx.s, ctx.ty + (place.y ?? 0) * ctx.s];
+    const angle = (((place.rotate ?? 0) % 360) * Math.PI) / 180;
+    // Los hijos se describen sin girar; el motor gira el grupo entero en torno a (tx, ty).
+    const turn = angle ? { rotate: [angle, tx, ty] } : null;
+    return grouped(node, { ...ctx, tx, ty, s: ctx.s * (place.scale ?? 1), m: turn ? mat.compose(ctx.m, turnAbout(...turn.rotate)) : ctx.m }, turn, ctx, draws);
+  }
+
+  /** Pinta los hijos de un group en las coordenadas `own` y con su efecto; `turn`: lo que el motor hace luego con ellas. */
+  async function grouped(node, own, turn, ctx, draws) {
+    const { tx, ty, s } = own;
+    const opacity = ctx.o * (node.opacity ?? 1);
+    const blur = opacity > 0 ? (node.blur ?? 0) * s : 0;
+    const { clip, mask } = node;
+    const layer = blur > 0 || (mask != null && opacity > 0);
+    if (!turn && !layer && !clip) return walk(node.children, { ...own, o: opacity }, draws);
+    // Difuminado, la opacidad se aplica a la capa ya compuesta y no a cada hijo.
+    const inner = [];
+    await walk(node.children, { ...own, o: layer ? 1 : opacity }, inner);
+    if (!inner.length) return;
+    const g = { kind: "group", draws: inner, ...turn };
+    if (blur > 0) g.blur = blur;
+    if (layer) g.opacity = opacity;
+    // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
+    if (clip) {
+      const rect = [tx + (clip.x ?? 0) * s, ty + (clip.y ?? 0) * s, (clip.width ?? 0) * s, (clip.height ?? 0) * s];
+      g.clip = { rect, radius: Math.min((clip.radius ?? 0) * s, rect[2] / 2, rect[3] / 2) };
+    }
+    if (layer && mask) g.mask = placeMask(mask, own);
+    draws.push(g);
+  }
+
+  /** Caja [x, y, w, h] de lo que hay en un nodo, en sus coordenadas; null si no pinta nada. */
+  async function boxOf(node, ctx) {
+    if (node.box) return node.box;
+    const list = [];
+    await walk(node.children, { ...ctx, tx: 0, ty: 0, s: 1, o: 1, m: mat.FLAT }, list);
+    const find = (id) => texts[/^t(\d+)$/.exec(id)?.[1]] ?? svgs[/^svg(\d+)$/.exec(id)?.[1]];
+    const b = extentOf(list, find);
+    return b && b[2] > b[0] && b[3] > b[1] ? [b[0], b[1], b[2] - b[0], b[3] - b[1]] : null;
+  }
+
+  /**
+   * Un group que ve sus hijos a través de una homografía `h` (de sus coordenadas a las de fuera). Los hijos se describen al
+   * tamaño con que se ven, que es del que depende la nitidez de textos, SVG y vídeos, y el motor los deforma al pintarlos.
+   */
+  async function warped(node, h, ctx, draws) {
+    const same = mat.similarity(h);
+    if (same) return plain(node, same, ctx, draws);
+    const frame = mat.compose([ctx.s, 0, ctx.tx, 0, ctx.s, ctx.ty, 0, 0, 1], h);
+    const total = mat.compose(ctx.m, frame);
+    let s = 0;
+    if (Math.abs(mat.determinant(h)) > 1e-9) {
+      if (total[6] === 0 && total[7] === 0) s = mat.stretch(total);
+      else {
+        const box = await boxOf(node, ctx);
+        if (box) s = mat.seenScale(total, box, width, height);
+      }
+    }
+    if (!(s > 1e-4)) return unseen(node.children, ctx); // de canto o detrás de la cámara
+    s = Math.min(s, 64);
+    const own = [1 / s, 0, 0, 0, 1 / s, 0, 0, 0, 1];
+    const m = mat.compose(frame, own);
+    const matrix = m[6] === 0 && m[7] === 0 ? [m[0], m[3], m[1], m[4], m[2], m[5]].map((v) => v / m[8]) : m;
+    return grouped(node, { ...ctx, tx: 0, ty: 0, s, m: mat.compose(total, own) }, { matrix }, ctx, draws);
+  }
+
+  /** Un group con `preserve3d`: sus hijos están en el mismo espacio y se pintan de atrás adelante. */
+  async function space(node, ctx, draws) {
+    const planes = [];
+    await gather(node.children, matrixOf(node), ctx, node.backface, planes);
+    const seen = [];
+    for (const p of planes) {
+      const box = p.backface === "hidden" && mat.facesAway(p.m) ? null : await boxOf(p.node, p.ctx);
+      if (box) seen.push({ ...p, node: { ...p.node, box }, points: mat.corners(p.m, box) });
+      else await unseen(p.node.children, p.ctx);
+    }
+    for (const i of mat.paintOrder(seen.map((p) => p.points))) {
+      const p = seen[i];
+      await warped(p.node, mat.flatten(p.m), p.ctx, draws);
+    }
+  }
+
+  /** Planos de un espacio 3D: { m: su matriz, node: el group que lo pinta }. Lo que no es un group está en el plano del padre. */
+  async function gather(node, m, ctx, backface, planes) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const n of node) await gather(n, m, ctx, backface, planes);
+      return;
+    }
+    if (node.type === "sequence") {
+      const local = ctx.frame - node.from;
+      if (local < 0 || local >= node.durationInFrames) return;
+      const start = ctx.start + node.from;
+      return gather(node.render(local), m, { ...ctx, frame: local, start, end: Math.min(ctx.end, start + node.durationInFrames) }, backface, planes);
+    }
+    const n = asGroup(node);
+    if (n.type === "group") {
+      const own = mat.multiply(m, matrixOf(n));
+      if (n.preserve3d && !flattens(n)) return gather(n.children, own, ctx, n.backface, planes);
+      planes.push({ m: own, node: n, ctx, backface: n.backface });
+      return;
+    }
+    const last = planes.at(-1);
+    if (last?.shared && last.m === m && last.ctx === ctx) last.node.children.push(n);
+    else planes.push({ m, node: group({}, [n]), ctx, backface, shared: true });
   }
 
   const sounds = [...clips.values()].map((c) => soundClip(c, { first, fps })).filter(Boolean);
