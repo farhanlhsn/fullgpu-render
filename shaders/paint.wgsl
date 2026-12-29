@@ -9,7 +9,7 @@ struct Paint {
   hole: vec4f,     // borde: el interior; sombra: la caja que la tapa; sombra interior: la caja en la que se ve
   hole_x: vec4f,
   hole_y: vec4f,
-  mode: vec4f,     // 0 relleno, 1 borde, 2 sombra o 3 sombra interior; clase de relleno (0 liso, 1 lineal, 2 radial, 3 cónico); paradas; 1 si se repite
+  mode: vec4f,     // 0 relleno, 1 borde, 2 sombra, 3 sombra interior o 4 relleno que lleva encima el borde descrito; clase de relleno (0 liso, 1 lineal, 2 radial, 3 cónico); paradas; 1 si se repite
   geo: vec4f,      // en la baldosa: extremos del lineal, centro y radios del radial, o centro y ángulo (en vueltas) del cónico
   tile: vec4f,     // primera baldosa del fondo: x, y, w, h
   step: vec4f,     // cada cuánto se repite en x y en y (0: no se repite); sigma de la sombra
@@ -168,7 +168,11 @@ fn picture(px: vec2f) -> vec4f {
 }
 
 fn box_coverage(px: vec2f) -> f32 {
-  return soft(sd_box(px, d.rect, p.radii_x, p.radii_y));
+  let outer = soft(sd_box(px, d.rect, p.radii_x, p.radii_y));
+  if (p.mode.x < 3.5 || outer <= 0.0 || outer >= 1.0) {
+    return outer;
+  }
+  return under_border(outer, border(px).a);
 }
 
 // Parte de un trazo a rayas (o a puntos) de ancho w que cubre el punto a `s` px de su principio y a `n` de su eje.

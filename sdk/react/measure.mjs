@@ -21,7 +21,7 @@ export function startMeasurer(exe) {
       waiting.push({ resolve, reject });
       child.stdin.write(JSON.stringify(spec) + "\n");
     }).then((r) => {
-      if (r.error) throw new Error(`measuring "${spec.text.slice(0, 30)}": ${r.error}`);
+      if (r.error) throw new Error(spec.text == null ? r.error : `measuring "${spec.text.slice(0, 30)}": ${r.error}`);
       return r;
     });
 
@@ -29,6 +29,7 @@ export function startMeasurer(exe) {
     measure: (specs) => Promise.all(specs.map(one)),
     close: () =>
       new Promise((resolve) => {
+        if (failure) return resolve(); // ya se ha cerrado solo
         child.removeAllListeners("exit");
         child.on("exit", resolve);
         child.stdin.end();

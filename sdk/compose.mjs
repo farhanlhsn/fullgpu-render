@@ -7,8 +7,9 @@
 //   ]);
 import { execFileSync } from "node:child_process";
 import { parseColor } from "./color.mjs";
+import { FontBook } from "./fonts.mjs";
 import { sizeReader } from "./media-size.mjs";
-import { borderDraw, borderOf, cornersOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
+import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
@@ -63,8 +64,8 @@ export const audio = (props) => ({ type: "audio", ...props });
  * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
-/** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
-export const sequence = ({ from = 0, durationInFrames = Infinity }, render) => ({ type: "sequence", from, durationInFrames, render });
+/** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. `name`: cómo sale en el Studio. */
+export const sequence = ({ from = 0, durationInFrames = Infinity, name }, render) => ({ type: "sequence", from, durationInFrames, render, ...(name && { name }) });
 
 const byte = (v) => Math.round(v).toString(16).padStart(2, "0");
 const hex = (css) => "#" + parseColor(css).slice(0, 3).map(byte).join("");
@@ -159,6 +160,7 @@ export function textSpec(node) {
   if (node.features) spec.features = tagsOf(node.features);
   for (const k of ["wordSpacing", "indent", "maxLines", "ellipsis", "balance"]) if (node[k]) spec[k] = node[k];
   if (node.wrap) spec.wrap = node.wrap;
+  if (node.snap != null) spec.snap = node.snap; // interno: ver onPixel en react/layout.mjs
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
@@ -319,16 +321,17 @@ function simplify(points, eps = 5e-4) {
 
 /**
  * Tramo de audio del motor (con su `src`) a partir de un sonido y del volumen que tuvo en cada fotograma; null si no se oye.
- * `first` es el fotograma que será el 0 de la salida.
+ * `first` es el fotograma que será el 0 de la salida, `step`, de cuántos en cuántos se han mirado, y `limit`, los segundos que
+ * se oyen como mucho desde `first`.
  */
-function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels }, { first, fps }) {
+function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels }, { first, fps, step = 1, limit = Infinity }) {
   let [fromSec, srcStartSec, durationSec] = [from / fps, startFrom, seconds];
   const shown = [...levels.keys()];
   if (whileShown) {
     const late = shown[0] / fps - fromSec;
     // Menos de un fotograma no es tarde: el tramo empieza entre dos (las vueltas de un loop).
-    if (late > (1 - 1e-6) / fps) [fromSec, srcStartSec, durationSec] = [fromSec + late, round5(srcStartSec + late * rate), durationSec - late];
-    const cut = (shown.at(-1) + 1) / fps - fromSec;
+    if (late > (step - 1e-6) / fps) [fromSec, srcStartSec, durationSec] = [fromSec + late, round5(srcStartSec + late * rate), durationSec - late];
+    const cut = (shown.at(-1) + step) / fps - fromSec;
     if (cut < durationSec - 1e-9) durationSec = round5(cut);
   }
   fromSec -= first / fps;
@@ -337,15 +340,16 @@ function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileSh
     durationSec += fromSec;
     fromSec = 0;
   }
+  if (fromSec + durationSec > limit) durationSec = round5(limit - fromSec);
   if (durationSec <= 0) return null;
 
   // Volumen por fotograma. Uno en el que no salió el nodo es silencio con whileShown; si no, sigue como estaba.
   const start = Math.round((fromSec + first / fps) * fps * 1e6) / 1e6;
   const points = [];
   let level = levels.get(shown[0]);
-  for (let f = shown[0]; f <= shown.at(-1); f++) {
+  for (let f = shown[0]; f <= shown.at(-1); f += step) {
     level = levels.get(f) ?? (whileShown ? 0 : level);
-    if (f > start - 1 && f < start + durationSec * fps) points.push([round5((f - start) / fps), round5(level)]);
+    if (f > start - step && f < start + durationSec * fps) points.push([round5((f - start) / fps), round5(level)]);
   }
   const fixed = points.every(([, v]) => v === points[0][1]);
   if (fixed && level === 0) return null;
@@ -401,7 +405,8 @@ function rectDraws(node, r, s, opacity) {
   const { gradient } = node;
   const border = borderOf(node.border, s);
   if (!node.border || node.color || gradient) {
-    if (!plain || node.tile || (gradient && !isPlainGradient(gradient))) draws.push(fillDraw(node, r, corners, s, opacity));
+    const above = coverOf(node, corners, s);
+    if (!plain || node.tile || (gradient && !isPlainGradient(gradient)) || above?.sides) draws.push(fillDraw(node, r, corners, s, opacity, above));
     else {
       const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(gradient?.from ?? node.color ?? "#ffffff"), opacity };
       if (gradient) {
@@ -409,6 +414,7 @@ function rectDraws(node, r, s, opacity) {
         const a = ((gradient.angle ?? 180) * Math.PI) / 180;
         d.gradient = { to: rgba(gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
       }
+      if (above) d.under = [above.plain.width, above.plain.color[3]];
       draws.push(d);
     }
   }
@@ -451,11 +457,23 @@ function oneClip(a, b) {
  * de un vídeo (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
+ * `frames: [[inicio, fin], ...]` (con el fin incluido) compila varios tramos, uno detrás de otro, y `every: n`, uno de cada n
+ * fotogramas: el vídeo dura lo mismo, a 1/n de los fps. `scale` amplía el lienzo y lo que se pinta en él (los textos y los SVG se
+ * rasterizan a ese tamaño), con el tamaño de salida en `size` si no es el redondeo hacia abajo. `alpha: true` conserva un fondo
+ * transparente. `signal` (AbortSignal) lo deja a medias.
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), sizeOf = sizeReader(mediaRoot, (src) => probeSize(`${mediaRoot}/${src}`)), range, measure, sink } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), sizeOf = sizeReader(mediaRoot, (src) => probeSize(`${mediaRoot}/${src}`)), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn, loadFonts = true } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
+  // Una composición React trae ya las suyas, y mide con ellas.
+  const book = comp.fonts instanceof FontBook ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
+  if (book === comp.fonts) measure ??= comp.measure;
+  else {
+    for (const f of comp.fonts ?? []) book.add(f);
+    if (measure) measure = book.wrap(measure);
+  }
+  const fonts = new Set();
   const texts = [];
   const textIds = new Map();
   const images = [];
@@ -509,15 +527,16 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     // Donde cae dentro de su caja, si no la llena estirada.
     const natural = fit === "fill" || node.tile ? null : sizeOf(node.src);
     const tile = node.tile ?? (natural && fitted(fit, node.position, w, h, natural));
+    const above = coverOf(node, corners, s);
     const whole = !tile || (tile.x === 0 && tile.y === 0 && tile.width === w && tile.height === h && !tile.stepX && !tile.stepY);
     if (!source) {
-      if (whole && !corners.radii) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
-      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity)];
+      if (whole && !corners.radii && !above) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
+      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity, above)];
     }
     const [width, height] = tile ? [tile.width, tile.height] : [w, h];
     if (!(width > 0 && height > 0)) return [];
     const id = svgId({ ...source, width, height, ...(node.overflow && { overflow: true }) });
-    if (corners.radii || tile?.stepX || tile?.stepY) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity)];
+    if (corners.radii || tile?.stepX || tile?.stepY || above) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity, above)];
     const d = { kind: "svg", id, x: q[0] + (tile?.x ?? 0) * s, y: q[1] + (tile?.y ?? 0) * s, scale: s, opacity };
     const sticksOut = tile && (tile.x < 0 || tile.y < 0 || tile.x + width > w + 1e-6 || tile.y + height > h + 1e-6);
     return [node.radius > 0 || sticksOut ? { kind: "group", clip: { rect: q, radius: corners.radius }, draws: [d] } : d];
@@ -529,7 +548,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (!Number.isFinite(volume)) throw new Error(`the volume of ${node.src} must be a number (got ${volume} in frame ${ctx.start + ctx.frame})`);
     if (!clips.has(key)) {
       const { src, preservePitch = true, whileShown = false } = node;
-      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, levels: new Map(), ...props });
+      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, levels: new Map(), span, ...props });
     }
     clips.get(key).levels.set(ctx.start + ctx.frame, Math.max(0, volume));
   };
@@ -542,30 +561,43 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     return measured.get(key);
   };
 
-  const [first, last] = range ?? [0, durationInFrames];
-  const scene = { width, height, fps, background: hex(background) };
+  // Tramos de la composición que salen: [first, last), y en qué fotograma de la salida empieza cada uno.
+  const parts = [];
+  for (const [first, last] of spans ? spans.map(([a, b]) => [a, b + 1]) : [range ?? [0, durationInFrames]]) {
+    const at = parts.length ? parts.at(-1).at + Math.ceil((parts.at(-1).last - parts.at(-1).first) / every) : 0;
+    parts.push({ first, last, at });
+  }
+  let span = parts[0]; // el que se está compilando
+  const paint = alpha ? hexa : hex;
+  const out = size ?? { width: Math.floor(width * scale + 1e-6), height: Math.floor(height * scale + 1e-6) };
+  const scene = { width: out.width, height: out.height, fps: fps / every, background: paint(background), ...(scale !== 1 && { scale }) };
   let used = new Set(); // planos del fotograma que se está compilando
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
-  const placed = ({ srcW, srcH, ...s }) => {
-    const start = Math.max(first, Math.ceil(s.from));
-    const end = Math.ceil(s.from + s.frames - 1e-6);
+  const placed = ({ srcW, srcH, span: { first, last, at }, ...s }) => {
+    const skipped = Math.ceil((Math.max(first, Math.ceil(s.from)) - first) / every);
+    const start = first + skipped * every;
+    const end = Math.min(Math.ceil(s.from + s.frames - 1e-6), parts.length > 1 ? last : Infinity);
     const srcStartSec = start > s.from ? s.srcStartSec + ((start - s.from) / fps) * s.rate : s.srcStartSec;
-    return { ...s, srcStartSec, from: start - first, frames: end - start };
+    return { ...s, srcStartSec, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
   };
 
   const frames = [];
   let frameCount = 0;
   const sent = { texts: 0, images: 0, svgs: 0, streams: new Set() };
+  /** Las fuentes del proyecto que piden unos textos y que no habían salido antes. */
+  const newFonts = async (specs) => (await book.need(specs)).filter((f) => !fonts.has(f) && fonts.add(f));
   /** Entrega lo que ya no va a cambiar después del fotograma `f`; un fotograma espera a que se sepan sus planos. */
   const deliver = async (f) => {
     const part = {};
+    const fresh = await newFonts([...texts.slice(sent.texts), ...svgs.slice(sent.svgs)]);
+    if (fresh.length) part.fonts = fresh;
     for (const [k, all] of [["texts", texts], ["images", images], ["svgs", svgs]]) {
       if (all.length > sent[k]) part[k] = all.slice(sent[k]);
       sent[k] = all.length;
     }
     // Un plano está decidido cuando ya se decodifica a su tamaño completo o ha pasado su último fotograma.
-    const ready = [...streams.values()].filter((s) => !sent.streams.has(s.id) && (s.w === even(s.srcW) || f + 1 >= s.from + s.frames - 1e-6));
+    const ready = [...streams.values()].filter((s) => !sent.streams.has(s.id) && (s.w === even(s.srcW) || s.span !== span || f + every >= s.from + s.frames - 1e-6));
     ready.forEach((s) => sent.streams.add(s.id));
     if (ready.length) part.streams = ready.map(placed);
     const held = frames.findIndex((fr) => [...fr.used].some((id) => !sent.streams.has(id)));
@@ -575,9 +607,22 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   };
 
   if (sink) await sink({ scene });
-  for (let f = Math.max(0, first); f < Math.min(last, durationInFrames); f++) {
+  let breath = performance.now();
+  for (let f = Math.max(0, span.first), i = 0; ; f += every) {
+    // Al acabar un tramo se sigue con el siguiente.
+    while (span && f >= Math.min(span.last, durationInFrames)) {
+      span = parts[++i];
+      f = Math.max(0, span?.first ?? 0);
+    }
+    if (!span) break;
+    // Quien puede cancelar (un Ctrl-C, un botón) y el progreso del motor necesitan un hueco de vez en cuando.
+    if (signal && performance.now() - breath > 20) {
+      await new Promise(setImmediate);
+      breath = performance.now();
+    }
+    signal?.throwIfAborted();
     const draws = [];
-    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1 };
+    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: scale, o: 1 };
     const tree = await render({ frame: f, fps, width, height, durationInFrames });
     await walk(tree, ctx, draws);
     frames.push(sink ? { draws, used } : { draws });
@@ -682,7 +727,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
       case "audio": {
         const from = ctx.start + (node.from ?? 0);
-        hear(`audio|${node.src}|${from}|${node.startFrom ?? 0}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
+        hear(`${span.at}|audio|${node.src}|${from}|${node.startFrom ?? 0}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
         return;
       }
       case "svg":
@@ -701,8 +746,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (absFrame < from || absFrame >= from + frames - 1e-6) return;
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
-        const key = node.id ?? `${node.src}|${from}|${startFrom}|${rate}`;
-        if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, last, durationInFrames) - from) / fps });
+        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}`}`;
+        if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
         if (!sizes.has(node.src)) sizes.set(node.src, await probe(node.src));
         const src = sizes.get(node.src);
@@ -730,7 +775,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
         if (!streams.has(key)) {
-          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, srcW: src.w, srcH: src.h });
+          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, srcW: src.w, srcH: src.h, span });
         }
         const s = streams.get(key);
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.
@@ -750,13 +795,19 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     }
   }
 
-  const sounds = [...clips.values()].map((c) => soundClip(c, { first, fps })).filter(Boolean);
+  const sounds = [...clips.values()].flatMap(({ span: { first, last, at }, ...c }) => {
+    const clip = soundClip(c, { first, fps, step: every, limit: spans ? (Math.min(last, durationInFrames) - first) / fps : Infinity });
+    if (clip && at) clip.fromSec = round5(clip.fromSec + (at * every) / fps);
+    return clip ?? [];
+  });
   const file = sounds[0]?.src;
   const audio = file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null;
+  await book.report([...texts, ...svgs], measure);
   if (sink) {
     await deliver(Infinity);
     await sink({ audio, end: true });
     return { scene, frameCount };
   }
-  return { scene: { ...scene, texts }, streams: [...streams.values()].map(placed), audio, images, ...(svgs.length && { svgs }), frames };
+  await newFonts([...texts, ...svgs]);
+  return { scene: { ...scene, texts }, ...(fonts.size && { fonts: [...fonts] }), streams: [...streams.values()].map(placed), audio, images, ...(svgs.length && { svgs }), frames };
 }

@@ -275,6 +275,22 @@ test("rect: el radio no pasa de la mitad del lado corto (como CSS)", async () =>
   assert.equal(r.radius, 10);
 });
 
+test("un relleno redondo sabe qué borde lleva encima, para no asomar por fuera de él", async () => {
+  const box = { x: 0, y: 0, width: 50, height: 30, radius: 8 };
+  const under = async (node) => (await draws(() => node))[0].under;
+  assert.deepEqual(await under(rect({ ...box, color: "red", border: { width: 2, color: "rgba(0,0,0,0.5)" } })), [2, 0.5]);
+  const sides = { widths: [0, 0, 3, 0], colors: Array(4).fill([1, 0, 0, 1]), styles: Array(4).fill("solid") };
+  assert.deepEqual(await under(rect({ ...box, color: "blue", border: { width: [0, 0, 3, 0], color: "red" } })), sides);
+  assert.deepEqual((await under(rect({ ...box, gradient: { type: "radial", stops: ["red", "blue"] }, border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  assert.deepEqual((await under(rect({ ...box, radius: [8, 0, 0, 0], color: "blue", border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  // En una caja cuadrada Chrome los pinta uno detrás de otro, como hasta ahora.
+  assert.equal(await under(rect({ ...box, radius: 0, color: "red", border: { width: 2 } })), undefined);
+  assert.equal(await under(rect({ ...box, radius: [0, 0, 0, 0], color: "red", border: { width: [1, 2, 1, 2] } })), undefined);
+  // Uno que se pinta aparte (varios fondos en React).
+  assert.deepEqual(await under(rect({ ...box, color: "red", under: { width: 2, color: "#000" } })), [2, 1]);
+  assert.deepEqual((await under(image({ ...box, src: "a.png", under: { width: 2, color: "#000" } }))).widths, [2, 2, 2, 2]);
+});
+
 test("rect: border dibuja un trazo encima del relleno; sin color ni degradado solo el trazo", async () => {
   const [fill, ring] = await draws(() => rect({ x: 0, y: 0, width: 50, height: 30, radius: 8, color: "rgba(255,255,255,0.1)", border: { width: 2, color: "#ffffff" } }));
   assert.deepEqual([fill.stroke, fill.color[3]], [undefined, 0.1]);
@@ -588,6 +604,73 @@ test("una imagen .svg o data:image/svg+xml es un svg, y con radius se recorta", 
 test("un svg sin tamaño no pinta nada, y sin SVG no hay lista de svgs", async () => {
   const out = await compile(composition({ width: 100, height: 100, durationInFrames: 1 }, () => svg({ svg: "<svg/>", width: 0, height: 10 })));
   assert.deepEqual([out.frames[0].draws, "svgs" in out], [[], false]);
+});
+
+const clipAt = (t) => [
+  audio({ src: "a.mp3", from: 0, volume: 1 }),
+  video({ src: "v.mp4", x: 0, y: 0, width: 100, height: 100, startFrom: 1 }),
+  text({ text: `f${t.frame}`, x: 0, y: 0, size: 20 }),
+];
+const small = { width: 100, height: 100, fps: 30, durationInFrames: 90 };
+const probe100 = async () => ({ w: 100, h: 100 });
+
+test("compile con frames: un tramo con el fin incluido; vídeo y sonido se cortan a lo que dura", async () => {
+  const l = await compile(composition(small, clipAt), { probe: probe100, frames: [[30, 44]] });
+  assert.equal(l.frames.length, 15);
+  assert.equal(l.scene.texts[0].text, "f30");
+  const [s] = l.streams;
+  assert.deepEqual([s.from, s.srcStartSec], [0, 2]);
+  assert.deepEqual(l.audio.clips.map((c) => [c.fromSec, c.srcStartSec, c.durationSec]), [[0, 1, 0.5]]);
+});
+
+test("compile con varios tramos: cada uno lleva su plano y su trozo de sonido, uno detrás de otro", async () => {
+  const l = await compile(composition(small, clipAt), { probe: probe100, frames: [[0, 14], [60, 89]] });
+  assert.equal(l.frames.length, 45);
+  assert.deepEqual(l.scene.texts.map((t) => t.text).slice(14, 16), ["f14", "f60"]);
+  assert.deepEqual(l.streams.map((s) => [s.from, s.frames, s.srcStartSec]), [[0, 15, 1], [15, 30, 3]]);
+  assert.deepEqual(l.audio.clips.map((c) => [c.fromSec, c.srcStartSec, c.durationSec]), [[0, 0, 0.5], [0.5, 2, 1]]);
+});
+
+test("compile con every: uno de cada n fotogramas, a 1/n de los fps, y el sonido dura lo mismo", async () => {
+  const l = await compile(composition(small, clipAt), { probe: probe100, every: 4 });
+  assert.equal(l.scene.fps, 7.5);
+  assert.equal(l.frames.length, 23);
+  assert.deepEqual(l.scene.texts.map((t) => t.text).slice(0, 3), ["f0", "f4", "f8"]);
+  assert.deepEqual([l.streams[0].from, l.streams[0].frames, l.streams[0].rate], [0, 23, 1]);
+  assert.equal(l.audio.clips[0].durationSec, 3);
+  // Un plano que entra entre dos de los que salen empieza en el siguiente, con la fuente ya avanzada.
+  const late = await compile(composition(small, () => video({ src: "v.mp4", from: 5, x: 0, y: 0, width: 100, height: 100 })), { probe: probe100, every: 4 });
+  assert.equal(late.streams[0].from, 2);
+  close(late.streams[0].srcStartSec, 3 / 30);
+});
+
+test("compile con every: el volumen de un sonido que está mientras se ve no cae a cero entre medias", async () => {
+  const l = await compile(composition(small, ({ frame }) => ({ ...audio({ src: "a.mp3", volume: 1 + frame / 90 }), whileShown: true })), { every: 3 });
+  const [c] = l.audio.clips;
+  assert.ok(c.volume.every(([, v]) => v >= 1), JSON.stringify(c.volume));
+  assert.equal(c.durationSec, 3);
+});
+
+test("compile con scale: amplía el lienzo y todo lo que hay en él; los bordes siguen nítidos", async () => {
+  const comp = composition({ ...small, width: 101 }, () => [rect({ x: 10, y: 0, width: 20, height: 20, radius: 4, border: { width: 2 } }), text({ text: "a", x: 5, y: 5, size: 20 })]);
+  const l = await compile(comp, { scale: 1.5, frames: [[0, 0]] });
+  assert.deepEqual([l.scene.width, l.scene.height], [151, 150]);
+  const [r, t] = l.frames[0].draws;
+  assert.deepEqual([r.rect, r.radius, r.stroke, r.softness, t.scale, t.cx], [[15, 0, 30, 30], 6, 3, 1, 1.5, 7.5]);
+  assert.deepEqual((({ width, height }) => [width, height])((await compile(comp, { scale: 1.5, size: { width: 150, height: 150 }, frames: [[0, 0]] })).scene), [150, 150]);
+});
+
+test("compile con alpha: el fondo conserva su transparencia; sin él sale opaco, como siempre", async () => {
+  const of = async (background, alpha) => (await compile(composition({ ...small, background }, () => []), { alpha, frames: [[0, 0]] })).scene.background;
+  assert.deepEqual([await of("transparent", true), await of("transparent", false), await of("#ff000080", true), await of("#123456", true)], ["#00000000", "#000000", "#ff000080", "#123456"]);
+});
+
+test("compile con signal: se para aunque la composición no espere a nada", async () => {
+  const c = new AbortController();
+  let n = 0;
+  setTimeout(() => c.abort(new Error("ya basta")), 5);
+  await assert.rejects(compile(composition({ ...small, durationInFrames: 1e9 }, () => (n++, [])), { signal: c.signal, sink: async () => {} }), /ya basta/);
+  assert.ok(n < 1e7);
 });
 
 // ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------

@@ -79,8 +79,17 @@ export function borderOf(border, s) {
   return { sides: { widths, colors: colors.map(rgba), styles } };
 }
 
-/** Cuerpo de un dibujo "paint" para una caja con esos radios. */
-const shape = (rect, corners, opacity) => ({ kind: "paint", rect, ...((corners.radii || corners.radius > 0) && { radii: allCorners(corners) }), opacity });
+/**
+ * El borde (ver borderOf) que lleva encima el relleno de una caja redonda, o null: el suyo, o el de `under` si se pinta aparte. El
+ * motor los recorta juntos, como Chrome, y el relleno no asoma por fuera. En una caja cuadrada Chrome pinta uno detrás de otro.
+ */
+export const coverOf = (node, corners, s) => (corners.radii || corners.radius > 0 ? borderOf(node.under ?? node.border, s) : null);
+
+/** Un borde de borderOf como lo lee el motor en un dibujo "paint". */
+const paintBorder = ({ plain, sides }) => sides ?? { widths: Array(4).fill(plain.width), colors: Array(4).fill(plain.color) };
+
+/** Cuerpo de un dibujo "paint" para una caja con esos radios; `above`: ver coverOf. */
+const shape = (rect, corners, opacity, above) => ({ kind: "paint", rect, ...((corners.radii || corners.radius > 0) && { radii: allCorners(corners) }), opacity, ...(above && { under: paintBorder(above) }) });
 
 /** Sombra exterior con `spread` o de una caja con esquinas distintas. `box`: la caja que la da. */
 export function outerShadow({ x = 0, y = 0, blur = 0, spread = 0, color, clip }, box, corners, s, opacity) {
@@ -105,11 +114,11 @@ export function innerShadow({ x = 0, y = 0, blur = 0, spread = 0, color }, box, 
 }
 
 /** Relleno de una caja con un color o un degradado. `tile`: { x, y, width, height, stepX, stepY } desde la esquina de la caja. */
-export function fillDraw({ color, gradient, tile }, rect, corners, s, opacity) {
-  return { ...shape(rect, corners, opacity), ...(gradient ? { gradient: gradientOf(gradient, s) } : { color: rgba(color ?? "#ffffff") }), ...tiled(tile, rect, s) };
+export function fillDraw({ color, gradient, tile }, rect, corners, s, opacity, above) {
+  return { ...shape(rect, corners, opacity, above), ...(gradient ? { gradient: gradientOf(gradient, s) } : { color: rgba(color ?? "#ffffff") }), ...tiled(tile, rect, s) };
 }
 
-export const borderDraw = (border, rect, corners, opacity) => ({ ...shape(rect, corners, opacity), border: border.sides ?? { widths: Array(4).fill(border.plain.width), colors: Array(4).fill(border.plain.color) } });
+export const borderDraw = (border, rect, corners, opacity) => ({ ...shape(rect, corners, opacity), border: paintBorder(border) });
 
 function tiled(tile, [x, y], s) {
   if (!tile) return null;
@@ -118,7 +127,7 @@ function tiled(tile, [x, y], s) {
 }
 
 /** Una imagen (`art`: { image: id } o { svg: { id, scale } }) dentro de una caja, en una baldosa. */
-export const pictureDraw = (art, tile, rect, corners, s, opacity) => ({ ...shape(rect, corners, opacity), ...art, ...tiled(tile, rect, s) });
+export const pictureDraw = (art, tile, rect, corners, s, opacity, above) => ({ ...shape(rect, corners, opacity, above), ...art, ...tiled(tile, rect, s) });
 
 /** Desplazamiento de algo a lo largo de un hueco de `free` px: un número de px, "50%" o left, center, right... */
 const WORDS = { left: 0, top: 0, center: 0.5, right: 1, bottom: 1 };
