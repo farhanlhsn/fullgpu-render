@@ -31,7 +31,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `<Img>` accept `.svg` files and `data:image/svg+xml` URLs. It is drawn with resvg at the size it is shown, so it is sharp at any scale.
 - `@remotion/paths` and `@remotion/shapes` work, and packages that import `react-dom` no longer fail to bundle.
 - More packages: `@remotion/transitions`, `motion-blur`, `layout-utils`, `gif`, `lottie`, `media-utils`, `preload`, `noise`, `captions`, `animation-utils`,
-  `rounded-text-box`, `starburst` and others. Every export of `remotion` exists.
+  `rounded-text-box`, `starburst`, `light-leaks`, `gsap`, `rough-notation`, `media-parser`, `animated-emoji` and others. Every export of `remotion` exists.
+- Shader transitions: `transition()` in the SDK, and `dissolve`, `linearBlur`, `zoomBlur`, `ripple`, `crosswarp`, `crossZoom`, `dreamyZoom`, `swap`, `bookFlip` and
+  `filmBurn` of `@remotion/transitions`. Most are versions of [GL Transitions](https://github.com/gl-transitions/gl-transitions) (MIT).
+- Videos and sounds whose speed changes: `at` in the SDK, and `playbackRate` as a function in React components, also backwards, with one decoder.
 - `<canvas>` (2D and WebGPU), `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects` and the `effects` prop, with optional packages that the project
   installs. They use the fonts of the project, and are sharp with `--scale` through `devicePixelRatio`. SDK: `bitmap()` draws pixels made in JavaScript.
 - React components: effects run, state lasts between frames, and `delayRender` waits, so data can be loaded with `useEffect`.
@@ -61,6 +64,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - CSS grid.
 - 2D and 3D transforms (`skew`, `rotateX`, `rotateY`, `perspective`, `preserve-3d`, `backfaceVisibility`, `matrix3d`), all the `filter` functions, `backdropFilter`, blend
   modes and `isolation`, in React components and on SDK groups and nodes.
+- Layout JSON: optional `times` on streams and audio clips, and the `transition` draw.
 - Layout JSON: optional `output`, `fonts`, `scene.scale`, the `paint` draw, `matrix`, `filters`, `backdrop`, `blend` and `isolate` on groups, and more text fields. Engine
   modes `--serve` and `--audio`.
 - Engine: `--stream` reads the layout from stdin while it is being compiled. Layout JSON: optional `svgs`, the `svg` draw, `clip` and
@@ -96,6 +100,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- A crash of the engine in the middle of a render (a lost GPU, a shader that does not compile) left the command waiting for ever. It ends with exit code 1 and the reason,
+  and leaves no temporary files.
+- A video shows the last picture of its file that has already started, like a browser. It used to be the nearest one, so some frames were one picture ahead.
 - Videos in Three.js textures, in canvases, with `effects` and inside `<Freeze>` look like the ones that the engine draws: BT.601, full range, HDR, rotated and
   mirrored files, pixels that are not square, transparency, and the same frame at any frame rate or speed. Damaged and cut-short files give the same warnings.
 - Videos in compositions that are not 30 fps played at the wrong speed.

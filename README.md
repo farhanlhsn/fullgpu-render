@@ -82,6 +82,7 @@ them value by value against Remotion's own output. The implementation is written
 | `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC |
 | `group` | Move, scale, rotate, skew and tilt in 3D, fade, filter, blend, clip and mask a subtree |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
+| `transition` | From one scene to another with a shader: dissolve, ripple, zoom blur, page flip... |
 
 ## Bring your Remotion components
 
@@ -114,7 +115,7 @@ family in the list (Microsoft YaHei) while the engine uses its own fallback.
 - `remotion`: every export. `Sequence`, `Series`, `Loop`, `Freeze`, `Img`, `Video`, `Audio` (several at once, with volume curves, speed and loops),
   `calculateMetadata`, `delayRender`...
 - Packages: `@remotion/transitions`, `media`, `media-utils`, `motion-blur`, `layout-utils`, `google-fonts`, `fonts`, `gif`, `lottie`, `noise`, `paths`, `shapes`, `captions`,
-  `three`, `skia`, `rive`, `effects` and more, and icon and chart packages such as lucide-react or d3.
+  `light-leaks`, `gsap`, `rough-notation`, `three`, `skia`, `rive`, `effects` and more, and icon and chart packages such as lucide-react or d3.
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox and grid, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
 - `<svg>`, `<canvas>` (2D and WebGPU), web fonts, media from URLs.
@@ -334,3 +335,6 @@ Security reports go through [SECURITY.md](SECURITY.md).
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Most shader transitions are WGSL versions of [GL Transitions](https://github.com/gl-transitions/gl-transitions) (MIT). Their authors and notice are in
+[`shaders/transitions.wgsl`](shaders/transitions.wgsl).
