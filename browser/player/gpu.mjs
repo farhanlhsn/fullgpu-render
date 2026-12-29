@@ -33,6 +33,8 @@ const hexColor = (hex) => {
   return [r * a, g * a, b * a, a];
 };
 
+/** El motor deja medir pendientes (dpdx) dentro de un `if` que depende del píxel; el navegador, solo si se le pide. */
+const LOOSE = "diagnostic(off, derivative_uniformity);";
 /** Las funciones que van de una textura entera a otra del mismo tamaño (o a su nivel siguiente). */
 const COPIES = new Set(["fs_mip", "fs_premultiply", "fs_p3"]);
 
@@ -56,7 +58,7 @@ export class Renderer {
   module(fs) {
     const { files } = MODULES.find((m) => m.test.test(fs));
     const key = files.join();
-    if (!this.modules.has(key)) this.modules.set(key, files.every((f) => shaders[f]) ? this.device.createShaderModule({ label: key, code: files.map((f) => shaders[f]).join("\n") }) : null);
+    if (!this.modules.has(key)) this.modules.set(key, files.every((f) => shaders[f]) ? this.device.createShaderModule({ label: key, code: [LOOSE, ...files.map((f) => shaders[f])].join("\n") }) : null);
     return this.modules.get(key);
   }
 
