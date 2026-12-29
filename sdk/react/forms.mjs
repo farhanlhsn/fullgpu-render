@@ -146,9 +146,11 @@ function columns(ts, count, extra, warn, tag) {
   const names = familiesOf(ts);
   if (!WIDTHS[names[0]]) warn(`<${tag}> without a width in the font ${names[0]}: its default width is an estimate, give it one`);
   const [avg, max] = WIDTHS[names[0]] ?? WIDTHS[names.find((f) => WIDTHS[f])] ?? WIDTHS.sans;
-  const size = Math.round(ts.fontSize * 64) / 64;
+  // Redondea en píxeles de la salida: con --scale 2 no sale lo mismo.
+  const ratio = css.pixelRatio();
+  const size = Math.round(ts.fontSize * ratio * 64) / 64;
   const one = Math.max(avg * size, Math.round(avg * size));
-  return Math.ceil(one * count + (extra ?? Math.max(0, Math.round(max * size) - one)));
+  return Math.ceil(one * count + (extra != null ? extra * ratio : Math.max(0, Math.round(max * size) - one))) / ratio;
 }
 const whole = (v, spare) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : spare);
 
@@ -297,11 +299,12 @@ function range(c) {
   const [rail, thumb] = [c.part("-webkit-slider-runnable-track"), c.part("-webkit-slider-thumb")];
   c.base = "end";
   const own = isBare(thumb);
-  const knob = (x, y) => rect(x + 0.5, y + 0.5, 15, 15, { radius: 7.5, color: look.accent });
+  const px = 1 / css.pixelRatio();
+  const knob = (x, y) => rect(x + px / 2, y + px / 2, 16 - px, 16 - px, { radius: 8 - px / 2, color: look.accent });
   if (!none) c.art = (w, h) => {
     const high = Math.min(8, h);
     const x = 8 + css.toPixel(at * (w - 16)); // el tirador salta de píxel en píxel
-    const bar = rail ? [] : track(1, (h - high) / 2, w - 2, high, w > 2 ? (x - 1) / (w - 2) : 0, look.accent, look);
+    const bar = rail ? [] : track(px, (h - high) / 2, w - 2 * px, high, w > 2 ? (x - px) / (w - 2 * px) : 0, look.accent, look);
     return own || rail ? bar : [...bar, knob(x - 8, h / 2 - 8)];
   };
   const inside = [];
@@ -411,7 +414,8 @@ function select(c) {
   if (arrow) c.over = (w, h) => {
     const ink = css.color(c.ink ?? ts.color);
     const [x, y] = [w - (c.edges[0] ?? 0) - 14, css.toPixel(h / 2 - 0.5) - 6];
-    return [drawing(x, y, 12, 12, "12 12", `<path d="M2 4.05 6 8.05 10 4.05" fill="none" stroke="rgb(${ink.slice(0, 3).join(",")})" stroke-opacity="${ink[3]}" stroke-width="2"/>`)];
+    const thin = 1 / css.pixelRatio(); // el trazo es de 2 px de la salida
+    return [drawing(x, y, 12, 12, "12 12", `<path d="M2 4.05 6 8.05 10 4.05" transform="translate(0 ${0.9 * (1 - thin)})" fill="none" stroke="rgb(${ink.slice(0, 3).join(",")})" stroke-opacity="${ink[3]}" stroke-width="${2 * thin}"/>`)];
   };
   const shown = [say(picked[0]?.label || EMPTY)];
   const sizes = c.hugs || c.sized ? [] : options.filter((o) => o.label).map((o) => [say(o.label)]);
@@ -559,7 +563,7 @@ function summary(c) {
   if (/^none/.test(display) || /^(""|''|none)$/.test(c.part("marker")?.content)) return n.children;
   const path = way === "open" ? "M0 0.75H10.5L5.25 9.75z" : "M0 0 9 5.25 0 10.5z";
   const shape = { type: "path", props: { d: path, fill: "currentColor" }, children: [] };
-  return [{ type: "svg", props: { viewBox: "0 0 16.8 10.5", style: { width: "1.05em", height: "0.656em", verticalAlign: "0.02em", ...(c.part("marker")?.color && { color: c.part("marker").color }), ...mark } }, children: [shape], owner: n.owner }, ...n.children];
+  return [{ type: "svg", props: { viewBox: "0 0 10.5 10.5", style: { width: "0.656em", height: "0.656em", marginRight: `${0.394 / css.pixelRatio()}em`, verticalAlign: "0.02em", ...(c.part("marker")?.color && { color: c.part("marker").color }), ...mark } }, children: [shape], owner: n.owner }, ...n.children];
 }
 
 const MAKE = {
