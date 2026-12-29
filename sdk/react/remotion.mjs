@@ -239,11 +239,6 @@ export function Freeze({ frame, active = true, children }) {
 
 // ---------- Imágenes, vídeo y sonido ----------
 
-/** Avisa de los efectos de Remotion (`effects`) donde aún no se pintan. */
-const noEffects = (effects, tag) => {
-  if (effects?.length) warn(`effects on <${tag}> are not supported yet: it is drawn without them`);
-};
-
 export const Img = (props) =>
   timed(props, ({ src, effects, effectsOutputSize, onError, onImageError, onImageFrame, maxRetries, delayRenderRetries, delayRenderTimeoutInMilliseconds, crossOrigin, style, ...rest }, crop) => {
     if (src == null) throw new Error("<Img> needs a src");
@@ -411,15 +406,16 @@ export const Internals = {
   Log: { trace() {}, verbose() {}, info() {}, warn: (_options, ...args) => warn(args.join(" ")), error: (_options, ...args) => warn(args.join(" ")) },
 };
 
-/** Los efectos de Remotion no están: el contenido sale sin ellos, y el layout avisa de `effects` como de cualquier estilo. */
-export const HtmlInCanvas = (props) => {
-  if (props.effects && isValidElement(props.children)) return cloneElement(props.children, { style: { ...props.children.props.style, ...props.style, effects: true } });
-  return timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
-    noEffects(effects, "HtmlInCanvas");
-    if (onPaint) warn("onPaint on <HtmlInCanvas> is not supported yet: its content is drawn as it is");
+// Pinta HTML en un <canvas> para pasarle efectos o lo que haga su onPaint, con una API que Chrome solo tiene detrás de una opción.
+// Aquí el HTML va directo al motor y no hay píxeles que darles: sale como fuera de él.
+const NOT_IN_CANVAS = "paints HTML into a <canvas> so that shaders can read it, which is not supported: its content is drawn as normal HTML";
+export const HtmlInCanvas = (props) =>
+  timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
+    const names = (effects ?? []).filter((e) => e && !e.params?.disabled).map((e) => e.definition?.label ?? `${e.effect ?? "?"}()`);
+    if (names.length) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, without its effects (${[...new Set(names)].join(", ")}). Images, videos and solids do support effects: <CanvasImage>, <Img>, <Video> and <Solid>`);
+    if (onPaint) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, and its onPaint is not called`);
     return h("div", { ...rest, style: { position: "relative", width, height, overflow: "hidden", ...style, ...crop?.(style) } }, children);
   });
-};
 export const isHtmlInCanvasSupported = () => false;
 export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = "HTML in canvas is not supported by fullgpu-render.";
 export const getHtmlInCanvasUnsupportedMessage = () => HTML_IN_CANVAS_UNSUPPORTED_MESSAGE;
