@@ -11,7 +11,7 @@ const TIMEOUT = 60_000; // con las descargas de las fuentes que falten
  * Medidor para measureText() y compañía, que tienen que responder sin esperar: otro motor en un hilo aparte, y este hilo
  * parado hasta que contesta. Arranca con la primera medida. Las fuentes del proyecto las busca ese hilo, con su propio FontBook.
  */
-function syncMeasurer(exe) {
+export function syncMeasurer(exe) {
   let worker = null;
   const signal = new Int32Array(new SharedArrayBuffer(4));
   const { port1: port, port2 } = new MessageChannel();
@@ -91,6 +91,7 @@ export function startMeasurer(exe) {
     close: async () => {
       await sync.close();
       if (failure) return; // ya se ha cerrado solo
+      failure = new Error("the text measurer is closed");
       await new Promise((resolve) => {
         child.removeAllListeners("exit");
         child.on("exit", resolve);

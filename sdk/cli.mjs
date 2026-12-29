@@ -12,7 +12,7 @@ import { bitmapStore } from "./bitmap.mjs";
 import { drawCount } from "./compose.mjs";
 import { mediaPath } from "./media-cache.mjs";
 import * as api from "./api.mjs";
-import { compileWith, defaultMediaRoot, findBinary, getCompositions, prepare, version } from "./api.mjs";
+import { compileWith, findBinary, getCompositions, mediaRootFor, prepare, version } from "./api.mjs";
 
 export { assetName, binaryCandidates, releaseUrl, cacheDir, defaultMediaRoot, stillPath, engineMissingMessage, pickComposition } from "./api.mjs";
 
@@ -305,8 +305,7 @@ async function doctor() {
 async function studio(args) {
   if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
   const { runStudio } = await import("./studio/run.mjs");
-  const mediaRoot = (kind) => defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
-  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot });
+  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot: (kind) => mediaRootFor(args.mediaRoot, kind === "react") });
 }
 
 const CANCELLABLE = new Set(["render", "still"]);

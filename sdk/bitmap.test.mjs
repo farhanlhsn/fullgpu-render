@@ -1,11 +1,11 @@
 // Tests de los mapas de bits que calcula JS: el almacén de archivos y su paso por compile().
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { bitmapStore } from "./bitmap.mjs";
+import { bitmapFolder, bitmapStore } from "./bitmap.mjs";
 import { bitmap, compile, composition, group, video } from "./compose.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fullgpu-bitmap-test-"));
@@ -110,6 +110,55 @@ test("discard calcula los píxeles pero no escribe nada", async () => {
   const out = await compile(comp(({ frame }) => bitmap({ ...box, data: px(frame) })), { bitmaps });
   assert.equal(out.images.length, 4);
   assert.equal(bitmaps.dir, null);
+});
+
+test("con la misma clave en muchos fotogramas seguidos se calcula una sola vez", async () => {
+  const bitmaps = store();
+  let asked = 0;
+  const out = await compile(comp(() => bitmap({ ...box, key: "k", data: () => (asked++ ? assert.fail("ya se sabe") : px(1)) }), 6), { bitmaps });
+  assert.deepEqual([out.images.length, asked], [1, 1]);
+  bitmaps.dispose();
+});
+
+test("para el Studio los archivos los guarda el almacén: no son temporales, y se van los usados hace más tiempo", async () => {
+  const keep = { dir: join(dir, "studio"), bytes: 6 * 16 };
+  const bitmaps = store({ keep });
+  const frame = async (f, v = f) => {
+    const out = await compile(comp(() => bitmap({ ...box, data: px(v) }), 100), { range: [f, f + 1], bitmaps: { ...bitmaps, begin: () => bitmaps.begin(f) } });
+    assert.equal(out.images[0].temp, undefined);
+    return bitmaps.used();
+  };
+  const all = [];
+  for (let f = 0; f < 6; f++) all.push(await frame(f));
+  assert.equal(readdirSync(keep.dir).length, 6);
+  assert.ok(bitmaps.reuse(all[0]), "sigue ahí, y ahora es el más reciente");
+  all.push(await frame(20), await frame(21));
+  assert.deepEqual(all.map(([e]) => existsSync(e.file)), [true, false, false, true, true, true, true, true]);
+  assert.deepEqual([bitmaps.reuse(all[1]), bitmaps.reuse([...all[3], ...all[4]])], [false, true]);
+  // Dos fotogramas seguidos iguales comparten archivo, si no se ha borrado.
+  assert.equal((await frame(22, 21))[0], all[7][0]);
+  bitmaps.dispose();
+  assert.ok(existsSync(keep.dir), "la carpeta es de quien la hizo");
+});
+
+test("un fotograma mayor que todo el sitio que hay no se borra a sí mismo ni a los que el motor puede estar leyendo", async () => {
+  const bitmaps = store({ keep: { dir: join(dir, "big"), bytes: 10 } });
+  const files = [];
+  for (let f = 0; f < 8; f++) {
+    await compile(comp(() => [bitmap({ ...box, data: px(f) }), bitmap({ ...box, data: px(100 + f) })], 100), { range: [f, f + 1], bitmaps });
+    files.push(bitmaps.used().map((e) => existsSync(e.file)));
+  }
+  assert.ok(files.flat().every(Boolean));
+  assert.equal(readdirSync(join(dir, "big")).length, 2 * 5);
+});
+
+test("bitmapFolder hace una carpeta nueva cada vez, que solo puede leer su dueño", () => {
+  const [a, b] = [bitmapFolder(10, dir), bitmapFolder(10, dir)];
+  assert.notEqual(a.path, b.path);
+  if (process.platform !== "win32") assert.equal(statSync(a.path).mode & 0o777, 0o700);
+  a.remove();
+  b.remove();
+  assert.deepEqual([existsSync(a.path), existsSync(b.path)], [false, false]);
 });
 
 test("al acabar el proceso no quedan archivos, tampoco con una señal ni los de un proceso muerto", { skip: process.platform === "win32" && "necesita señales" }, () => {

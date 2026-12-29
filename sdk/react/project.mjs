@@ -180,11 +180,11 @@ async function localize(nodes) {
   }
 }
 
-const bookOf = (info, { warn, signal, loadFonts = true }) => new FontBook({ mediaRoot: info.mediaRoot, warn, signal, off: !loadFonts }).follow(declaredFonts);
+const bookOf = (info, { warn, signal, timeout, loadFonts = true }) => new FontBook({ mediaRoot: info.mediaRoot, warn, signal, timeout, off: !loadFonts }).follow(declaredFonts);
 
 /**
  * Las fuentes que carga un proyecto, con los @font-face de sus hojas ya apuntados: calculateMetadata y el primer fotograma
- * pueden medir textos. `loadFonts: false`: ninguna, para sacar solo el sonido.
+ * pueden medir textos. `loadFonts: false`: ninguna, para sacar solo el sonido. `timeout`: ms para cada descarga.
  */
 export async function projectFonts(info, options) {
   const fonts = bookOf(info, options);

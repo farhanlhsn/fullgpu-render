@@ -66,7 +66,7 @@ export function defaultMediaRoot({ mediaRoot, react, cwd, exists }) {
 }
 
 // Con enlaces simbólicos, "../" desde la carpeta de los medios no llegaría a la caché: se usa su ruta real.
-function mediaRootFor(mediaRoot, react) {
+export function mediaRootFor(mediaRoot, react) {
   const dir = defaultMediaRoot({ mediaRoot, react, cwd: process.cwd(), exists: existsSync });
   return existsSync(dir) ? realpathSync(dir) : dir;
 }

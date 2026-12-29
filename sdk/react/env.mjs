@@ -77,6 +77,8 @@ export const pending = () => state.handles.size > 0 || state.jobs.size > 0;
 export function throwIfCancelled() {
   if (state.failure) throw state.failure;
 }
+/** Sigue después de un error, con los demás fotogramas (en el Studio). */
+export const forgetFailure = () => void (state.failure = null);
 const tick = () => new Promise((r) => setImmediate(r));
 
 /** Un efecto ha fallado (casi siempre porque aquí no hay DOM). */
@@ -102,6 +104,7 @@ export async function settle({ woken, subscribe }) {
     }
     const late = [...state.handles.values()].find((h) => waited >= h.timeout);
     if (late) {
+      state.handles.clear(); // por si se sigue con otro fotograma: no hay que volver a esperarlos
       const what = late.label ? `"${late.label}"` : "without a label";
       const why = lastRejection ? ` An unhandled error happened meanwhile: ${lastRejection}` : "";
       throw new Error(`A delayRender() ${what} was not cleared with continueRender() after ${late.timeout / 1000} s.${why}`);

@@ -2,7 +2,7 @@
 // en una carpeta temporal en memoria, y por el layout solo pasan su ruta y su tamaño. El motor borra cada archivo al
 // leerlo, y así se sabe cuánto falta por leer: con `limit` bytes pendientes, quien escribe espera.
 import { crc32 } from "node:zlib";
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, rmSync, statfsSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statfsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,11 +40,11 @@ function sweep(base) {
 
 const open = new Set();
 let hooked = false;
-/** Si el proceso acaba (también con Ctrl+C) no quedan archivos. */
+/** Si el proceso acaba (también con Ctrl+C) no quedan carpetas. */
 function hook() {
   if (hooked) return;
   hooked = true;
-  const clean = () => open.forEach((s) => s.dispose());
+  const clean = () => open.forEach((f) => f.remove());
   process.on("exit", clean);
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.once(signal, () => {
@@ -55,7 +55,22 @@ function hook() {
   }
 }
 
-let stores = 0;
+/** Carpeta nueva para `bytes` de píxeles: { path, remove() }. Se borra al acabar el proceso, si no antes. `base`: dónde hacerla. */
+export function bitmapFolder(bytes = LIMIT, base = null) {
+  const at = base ?? baseDir(bytes);
+  if (!base) sweep(at);
+  const path = mkdtempSync(join(at, `${PREFIX}${process.pid}-`));
+  const folder = {
+    path,
+    remove() {
+      rmSync(path, { recursive: true, force: true, maxRetries: 3 });
+      open.delete(folder);
+    },
+  };
+  open.add(folder);
+  hook();
+  return folder;
+}
 
 /** Píxeles en cualquiera de sus formas -> Uint8Array sin copiar. */
 function bytesOf(data) {
@@ -66,9 +81,12 @@ function bytesOf(data) {
 
 /**
  * Almacén de los mapas de bits de un render. `put` devuelve la entrada `images` del layout (nueva o la del fotograma
- * anterior si el contenido es el mismo); `discard: true` no escribe nada (para revisar sin pintar).
+ * anterior si el contenido es el mismo); `discard: true` no escribe nada (para revisar sin pintar). `keep`: { dir, bytes } para el
+ * Studio, que vuelve a pedir los mismos fotogramas: el motor no borra los archivos, y aquí se guardan en `dir` (que es de quien
+ * llama) los usados más recientemente hasta llegar a `bytes`.
  */
-export function bitmapStore({ limit = LIMIT, discard = false, dir: base } = {}) {
+export function bitmapStore({ limit = LIMIT, discard = false, dir: base, keep: kept } = {}) {
+  let folder = null;
   let dir = null;
   let count = 0;
   let written = 0;
@@ -77,36 +95,56 @@ export function bitmapStore({ limit = LIMIT, discard = false, dir: base } = {}) 
   let frame = -1;
   let now = new Map();
 
-  const folder = () => {
+  const place = () => {
     if (dir) return dir;
-    const at = base ?? baseDir(limit);
-    if (!base) sweep(at);
-    dir = join(at, `${PREFIX}${process.pid}-${stores++}`);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    open.add(store);
-    hook();
-    return dir;
+    if (kept) {
+      if (!existsSync(kept.dir)) mkdirSync(kept.dir); // sin la de arriba, nada: quien la ha borrado ya se va
+      return (dir = kept.dir);
+    }
+    folder = bitmapFolder(limit, base);
+    return (dir = folder.path);
   };
+  // Con `keep`: los archivos que hay, del usado hace más tiempo al más reciente, y los de los últimos fotogramas, que el motor puede
+  // no haber leído aún.
+  const alive = new Set();
+  let recent = [];
+  const use = (entry) => (alive.delete(entry), alive.add(entry), entry);
+  const trim = () => {
+    for (const e of alive) {
+      if (written <= kept.bytes) break;
+      if (now.has(e.content) || recent.some((all) => all.has(e))) continue;
+      alive.delete(e);
+      written -= e.bytes;
+      rmSync(e.file, { force: true });
+    }
+  };
+  const valid = (entry) => (!entry || !kept || alive.has(entry) ? entry : undefined);
   const backlog = () => {
     files = files.filter((f) => existsSync(f.path));
     return files.reduce((n, f) => n + f.bytes, 0);
   };
 
+  const hold = (entry, ...names) => (names.forEach((n) => now.set(n, entry)), entry);
+
   const store = {
-    /** Entrada ya hecha con esta clave en este fotograma o en el anterior. */
-    find: (key) => (key == null ? undefined : (now.get(`key:${key}`) ?? last.get(`key:${key}`))),
-    /** Empieza el fotograma `f`: de lo de antes solo vale lo del anterior, que es lo que el motor conserva. */
+    /** Entrada ya hecha con esta clave en este fotograma o en el anterior; pasa a ser también de este. */
+    find(key) {
+      const name = `key:${key}`;
+      const entry = key == null ? undefined : valid(now.get(name) ?? last.get(name));
+      return entry && hold(entry, name, entry.content);
+    },
+    /** Empieza el fotograma `f`: de lo de antes solo vale lo del anterior, que es lo que el motor conserva. Con NaN, no vale nada. */
     begin(f) {
+      if (kept) recent = [new Set(now.values()), ...recent].slice(0, 4);
       last = f === frame + 1 ? now : new Map();
       now = new Map();
       frame = f;
     },
     /** `spec`: { data, width, height, stride, premultiplied, p3, key }. `idle()` se llama mientras se espera al motor. */
     async put({ data, width, height, stride, premultiplied = false, p3 = false, key }, idle) {
-      const keep = (entry, ...names) => (names.forEach((n) => now.set(n, entry)), entry);
       const byKey = key == null ? [] : [`key:${key}`];
       const found = store.find(key);
-      if (found) return keep(found, ...byKey, found.content);
+      if (found) return found;
       if (!(Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0)) throw new RangeError(`a bitmap needs a whole number of pixels per side (got ${width}x${height})`);
       const bytes = bytesOf(data);
       const need = (stride ?? width * 4) * (height - 1) + width * 4;
@@ -114,13 +152,19 @@ export function bitmapStore({ limit = LIMIT, discard = false, dir: base } = {}) 
       // Dos sumas de 32 bits, una por mitad: solo se comparan con lo del fotograma anterior.
       const half = bytes.length >> 1;
       const content = [width, height, stride ?? 0, premultiplied, p3, crc32(bytes.subarray(0, half)), crc32(bytes.subarray(half))].join("|");
-      const same = now.get(content) ?? last.get(content);
-      if (same) return keep(same, ...byKey, content);
+      const same = valid(now.get(content) ?? last.get(content));
+      if (same) return hold(same, ...byKey, content);
 
       const raw = { width, height, ...(stride && stride !== width * 4 && { stride }), ...(premultiplied && { premultiplied: true }), ...(p3 && { p3: true }) };
-      const entry = { content, id: `bmp${count++}`, raw };
-      if (!discard) {
-        entry.file = join(folder(), entry.id);
+      const entry = { content, id: `bmp${count++}`, raw, bytes: bytes.length };
+      if (kept) {
+        entry.file = join(place(), entry.id);
+        await writeFile(entry.file, bytes);
+        written += bytes.length;
+        hold(use(entry), content);
+        trim();
+      } else if (!discard) {
+        entry.file = join(place(), entry.id);
         // Los de este mismo fotograma no se leen hasta que esté entero: por ellos no se espera.
         for (let turn = 0; written + bytes.length > limit; turn++) {
           written = backlog();
@@ -132,14 +176,22 @@ export function bitmapStore({ limit = LIMIT, discard = false, dir: base } = {}) 
         files.push({ path: entry.file, bytes: bytes.length, frame });
         await writeFile(entry.file, bytes);
       }
-      return keep(entry, ...byKey, content);
+      return hold(entry, ...byKey, content);
     },
     /** Lo que va en `images`. */
-    spec: ({ id, file = "", raw }) => ({ id, file, raw, temp: true }),
+    spec: ({ id, file = "", raw }) => ({ id, file, raw, ...(!kept && { temp: true }) }),
+    /** Los del fotograma empezado. */
+    used: () => [...new Set(now.values())],
+    /** Con `keep`: si siguen ahí todos estos, que así cuentan como recién usados. */
+    reuse(entries) {
+      if (!entries.every((e) => alive.has(e))) return false;
+      entries.forEach(use);
+      recent = [new Set(entries), ...recent].slice(0, 4);
+      return true;
+    },
     dispose() {
-      if (dir) rmSync(dir, { recursive: true, force: true });
-      dir = null;
-      open.delete(store);
+      folder?.remove();
+      folder = dir = null;
     },
     get dir() {
       return dir;

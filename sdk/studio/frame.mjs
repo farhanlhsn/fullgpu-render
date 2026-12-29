@@ -26,6 +26,12 @@ export function packFrame(layout, { frame, stamp }) {
   };
   const named = (list) =>
     list.map(({ id, ...spec }) => {
+      if (spec.raw) {
+        // Los píxeles de un lienzo: cada archivo se escribe una sola vez, así que su ruta basta, y no es del proyecto.
+        const own = hash("p", spec.file);
+        ids.set(id, own);
+        return { id: own, ...spec };
+      }
       if (spec.file) files.add(spec.file);
       const own = hash(spec, spec.file ? stamp(spec.file) : null, ...facesOf(spec));
       ids.set(id, own);
