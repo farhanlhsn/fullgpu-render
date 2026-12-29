@@ -1,6 +1,7 @@
 """Runpod serverless handler: passes each job to a `fullgpu serve` that runs in the same container.
 
-Input:  {"composition": "Promo", "props": {...}, "frameRange": [0, 299], "part": "all" | "video" | "audio"}, all optional.
+Input:  what `POST /renders` of `fullgpu serve` takes, except the project, all optional: {"composition": "Promo", "props": {...},
+        "container": "mp4", "codec": "h264", "frames": [0, 299], "part": "video" | "audio"...}, or a still: {"frame": 30}.
 Output: {"url": ...} with a bucket set up, or {"base64": ...} for small files, plus "result" (size, fps, frames, warnings).
 
 Environment: BUCKET_ENDPOINT_URL, BUCKET_ACCESS_KEY_ID, BUCKET_SECRET_ACCESS_KEY and BUCKET_NAME (an S3-compatible bucket).
@@ -22,7 +23,6 @@ PORT = int(os.environ.get("FULLGPU_PORT", "7788"))
 BASE = f"http://127.0.0.1:{PORT}"
 CLI = os.environ.get("FULLGPU_CLI", "/app/sdk/cli.mjs")
 BUNDLE = os.environ.get("FULLGPU_BUNDLE", "/bundle")
-FIELDS = ("composition", "props", "frameRange", "part")
 # Runpod takes answers of up to 10 MB, and base64 makes a file a third larger.
 MAX_INLINE = 7_000_000
 
@@ -71,12 +71,9 @@ def deliver(job_id, path, name):
 
 def handler(job):
     given = job.get("input") or {}
-    unknown = set(given) - set(FIELDS)
-    if unknown:
-        return {"error": f"unknown input: {', '.join(sorted(unknown))}"}
     render = None
     try:
-        render = call("POST", "/renders", {"entry": "project", **given})["id"]
+        render = call("POST", "/renders", {**given, "entry": "project"})["id"]  # the server checks it
         last = -1
         while True:
             state = call("GET", f"/renders/{render}")
@@ -92,7 +89,8 @@ def handler(job):
         if not state["file"]:
             return {"result": state["result"]}  # the sound of a silent video
         with tempfile.TemporaryDirectory() as folder:
-            name = "audio.m4a" if given.get("part") == "audio" else "video.mp4"
+            container = state["result"].get("container") or given.get("container") or ("png" if "frame" in given else "mp4")
+            name = f"render.{container}"
             path = os.path.join(folder, name)
             urllib.request.urlretrieve(BASE + state["file"], path)
             return {**deliver(job["id"], path, name), "result": state["result"]}

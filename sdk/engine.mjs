@@ -58,10 +58,5 @@ export function startEngine(exe, { mode = "--stream", attended = false, onFrames
       }
       await closed;
     },
-    /** Lo cierra ya, sin esperar a que pinte lo que tiene pendiente. Sus temporales los borra quien lo llama. */
-    kill() {
-      child.kill("SIGKILL");
-      return closed;
-    },
   };
 }

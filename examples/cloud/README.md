@@ -21,15 +21,20 @@ await renderOnServer({
   bundle: "out/web",
   composition: "Promo",
   props: { title: "Hello" },
-  out: "promo.mp4",
+  out: "promo.mp4", // or .mov, .mkv, .webm, .gif, .mp3...
+  codec: "h265", crf: 22, // the output options of render(), except those that name files
   onProgress: ({ progress }) => console.log(progress),
 });
 ```
 
+- `stillOnServer({ ..., frame: 30, out: "poster.png" })` does the same for one frame.
 - With several servers the video is cut at keyframes, each server renders a part, the sound is mixed once, and ffmpeg joins it all here
-  without encoding again. Splitting only helps with more than one GPU: on a single one it is slower than one render.
+  without encoding again. That works with h264, h265 and av1; one server renders the other formats whole. Splitting only helps with more than one GPU: on a single one it is slower than one render.
 - `--allow-bundles` runs the code that clients upload, so give the token only to people you would give a shell on that machine. To render
   only your own projects use `--entry promo=src/index.tsx` and `entry: "promo"` instead of `bundle`.
+- Media that comes as a URL in `props` is refused, because it would let a client reach whatever the server can reach. With
+  `--allow-remote-media` it is downloaded, but only from public internet addresses. URLs written in the code of an `--entry` project
+  always work. This covers images, videos and sounds, not code of yours that calls `fetch()` with something from the props.
 - The server speaks plain HTTP. Across the internet put it behind HTTPS (a reverse proxy) or in a VPN; otherwise the token travels in the
   clear.
 - Texts use the fonts installed on each server. Install the same ones everywhere, or lines may break differently from one part to the next.
@@ -50,6 +55,6 @@ To split a video over several workers, send one job per part and join the result
 import { gopSize, joinParts, splitFrames } from "fullgpu-render/remote";
 
 const parts = splitFrames([0, durationInFrames], 4, gopSize(fps));
-// One job per part: { part: "video", frameRange: [first, last - 1] }, and one more: { part: "audio" }. Download their files, and then:
+// One job per part: { part: "video", frames: [first, last - 1] }, and one more: { part: "audio" }. Download their files, and then:
 await joinParts({ parts: files.map((file, i) => ({ file, frames: parts[i][1] - parts[i][0] })), fps, audio, out: "promo.mp4" });
 ```
