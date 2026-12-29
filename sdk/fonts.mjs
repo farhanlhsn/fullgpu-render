@@ -214,7 +214,7 @@ export class FontBook {
         const picks = this.#pick(family, run.weight, run.italic);
         for (const f of picks) if (!f.ranges || points.some((p) => f.ranges.some(([a, b]) => p >= a && p <= b))) wanted.add(f);
         // Una que vale para todo puede no tener letras de otras escrituras: entonces cuenta también la siguiente.
-        if (picks.some((f) => !f.ranges) && points.every((p) => p < 0x250)) break;
+        if (picks.some((f) => !f.ranges && !f.lost) && points.every((p) => p < 0x250)) break;
       }
     }
     return [...wanted];
@@ -222,7 +222,20 @@ export class FontBook {
 
   /** Fuentes del motor ({ family, file o local, weight, style, unicodeRange... }) que hacen falta para unos textos y SVG. */
   async need(specs) {
-    return (await Promise.all(this.#wanted(specs).map((f) => (f.entry ??= this.#locate(f))))).filter(Boolean);
+    for (;;) {
+      const faces = this.#wanted(specs);
+      const found = await Promise.all(faces.map((f) => (f.entry ??= this.#locate(f))));
+      const gone = faces.filter((f, i) => !found[i] && !f.lost);
+      if (!gone.length) return found.filter(Boolean);
+      for (const f of gone) f.lost = true; // en su lugar hace falta la siguiente de la lista
+    }
+  }
+
+  /** Quien las carga dice cuáles de need() no ha podido: desde ahora cuenta la siguiente de la lista. Da false si ya lo sabía. */
+  lose(fonts) {
+    const gone = this.#faces.filter((f) => !f.lost && f.found && fonts.includes(f.found));
+    for (const f of gone) f.lost = true;
+    return gone.length > 0;
   }
 
   /** Lo mismo sin esperar, donde no hay nada que buscar antes (un navegador). */
@@ -249,10 +262,13 @@ export class FontBook {
     this.measure = measure;
     const sent = new Set();
     return async (specs) => {
-      const fresh = (await this.need(specs)).filter((f) => !sent.has(f) && this.#files.has(f));
-      if (!fresh.length) return measure(specs);
-      fresh.forEach((f) => sent.add(f));
-      return (await measure([{ fonts: fresh, root: this.mediaRoot }, ...specs])).slice(1);
+      for (;;) {
+        const fresh = (await this.need(specs)).filter((f) => !sent.has(f) && this.#files.has(f));
+        if (!fresh.length) return measure(specs);
+        fresh.forEach((f) => sent.add(f));
+        const [told, ...sizes] = await measure([{ fonts: fresh, root: this.mediaRoot }, ...specs]);
+        if (!this.lose(told?.lost ?? [])) return sizes;
+      }
     };
   }
 

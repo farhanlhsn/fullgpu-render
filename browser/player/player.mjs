@@ -121,8 +121,7 @@ export class Player extends EventTarget {
     }
     this.closeComposition();
     if (this.drawnFonts !== fonts) this.drawnFonts?.close();
-    // Lo que se mira por adelantado va en una copia: en la misma, los componentes se montarían y desmontarían una y otra vez.
-    Object.assign(this, { comp, scouted: comp.again?.() ?? comp, drawnFonts: fonts, measure: comp.measure ?? measure, sizeOf: sourceSize });
+    Object.assign(this, { comp, drawnFonts: fonts, measure: comp.measure ?? measure, sizeOf: sourceSize });
     this.frame = clamp(this.frame, this.first, this.last);
     const { width, height, fps, durationInFrames } = comp;
     this.emit("loadedmetadata", { width, height, fps, durationInFrames });
@@ -133,7 +132,12 @@ export class Player extends EventTarget {
 
   closeComposition() {
     this.comp?.close?.();
-    this.scouted?.close?.();
+    this.closeScouted();
+  }
+
+  closeScouted() {
+    if (this.scouted !== this.comp) this.scouted?.close?.();
+    this.scouted = null;
   }
 
   /** Otras props para la misma composición, sin mover el fotograma. */
@@ -402,18 +406,29 @@ export class Player extends EventTarget {
     }
   }
 
-  /** Va trayendo lo que hace falta para un fotograma que aún está lejos. `wanted()`: si sigue interesando. */
-  async scout(at, wanted) {
-    if (!at) return;
+  /** Va trayendo lo que hace falta para un fotograma que aún está lejos, uno detrás de otro. `wanted()`: si sigue interesando. */
+  scout(at, wanted) {
+    this.scouting = this.scouting.then(() => at && wanted() && this.look(at, wanted)).catch(() => {}); // cuando le toque se verá qué pasa
+  }
+
+  scouting = Promise.resolve();
+
+  async look(at, wanted) {
+    // Con lienzos propios (Three.js...) no se adelanta nada: la copia abriría los suyos, y hay cosas que no pueden estar en dos escenas.
+    if (this.comp.paints?.()) return this.closeScouted();
+    const { renderer, textures } = await this.openGpu();
+    const size = this.size(renderer.maxSide);
+    // Va en una copia: en la misma, los componentes se montarían y desmontarían una y otra vez.
+    const { comp } = this;
+    const copy = (this.scouted ??= comp.again?.() ?? comp);
     try {
-      const { renderer, textures } = await this.openGpu();
-      const size = this.size(renderer.maxSide);
-      const layout = await this.compile(at.frame, size, null, this.scouted);
+      const layout = await this.compile(at.frame, size, null, copy);
       if (!wanted()) return;
       const sounds = this.mixer.context ? (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })) : [];
       await Promise.all([textures.prepare(layout, size.scale, this.drawnFonts), this.mixer.prepare(sounds, this.playbackRate), ...layout.streams.map((s) => this.media.info(s.file))]);
-    } catch {
-      // cuando le toque a ese fotograma se verá qué pasa
+    } finally {
+      if (comp.paints?.()) this.closeScouted();
+      if (this.scouted !== copy && copy !== comp) copy.close?.(); // se ha cambiado de composición mientras tanto
     }
   }
 

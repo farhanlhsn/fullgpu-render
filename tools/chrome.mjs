@@ -11,7 +11,7 @@ import { parseRange } from "../sdk/range.mjs";
 
 export const CHROME = process.env.FULLGPU_CHROME;
 const SOFTWARE = "--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist";
-const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".mp4": "video/mp4", ".png": "image/png", ".svg": "image/svg+xml", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".webm": "video/webm" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".mp4": "video/mp4", ".png": "image/png", ".svg": "image/svg+xml", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".webm": "video/webm", ".wasm": "application/wasm" };
 
 /** Sirve carpetas: { "/ruta/": carpeta }. Admite Range, que los vídeos necesitan. */
 export async function serveFolders(folders) {

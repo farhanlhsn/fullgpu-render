@@ -119,14 +119,23 @@ export class PageFonts {
   measure = async (specs) => {
     await this.load(specs.flatMap((s) => s.fonts ?? []));
     const texts = await this.text.measure(specs.filter((s) => s.text != null).map((s) => this.own(s)));
-    return specs.map((s) => (s.text != null ? texts.shift() : s.families ? { families: s.families.map((l) => (this.isHere(l) ? null : "another font")) } : {}));
+    return specs.map((s) => (s.text != null ? texts.shift() : s.fonts ? { lost: this.lostOf(s.fonts) } : s.families ? { families: s.families.map((l) => (this.isHere(l) ? null : "another font")) } : {}));
   };
+
+  /** Las que no han podido cargarse. */
+  lostOf(fonts) {
+    return fonts.filter((f) => {
+      const own = this.faces.get(JSON.stringify(f));
+      return own?.done && !own.face;
+    });
+  }
 
   /** Sin promesas y con las fuentes de `book` (un FontBook). Con `wait`, si falta alguna fuente lanza la espera, como Suspense. */
   measureNow = (specs, book, { wait = false } = {}) => {
     const missing = book ? book.needNow(specs).filter((f) => !this.faces.get(JSON.stringify(f))?.done) : [];
     if (missing.length && wait) throw this.load(missing);
     this.loadNow(missing);
+    if (book?.lose(this.lostOf(book.needNow(specs)))) return this.measureNow(specs, book, { wait });
     return this.text.measureNow(specs.map((s) => this.own(s)), { wait });
   };
 
@@ -137,7 +146,8 @@ export class PageFonts {
   fontsNow = (specs, book) => {
     const fonts = book.needNow(specs).filter(Boolean);
     this.loadNow(fonts.filter((f) => !this.faces.get(JSON.stringify(f))?.done));
-    return fonts.map(({ src, ...f }) => ({ ...f, file: fontSources(src).find((s) => !s.local), name: this.faces.get(JSON.stringify({ ...f, src }))?.name })).filter((f) => f.file);
+    const own = (font) => this.faces.get(JSON.stringify(font))?.name;
+    return fonts.map((font) => ({ ...font, file: fontSources(font.src).find((s) => !s.local), name: own(font) })).filter((f) => f.file && f.name);
   };
 
   /** Si la primera familia de una lista está instalada o la tiene la página. */

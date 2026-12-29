@@ -104,6 +104,7 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
   if (measure) measure = fonts.wrap(measure);
   const styled = frameStyles({ css: info.css, width, height, warn, fonts, unstyled });
   const own = { warn, mediaRoot, ...measurers({ measureNow, fontsNow }, fonts) };
+  let painted = false;
   const again = ({ track } = {}) => {
     const root = new Root({ around });
     const evaluate = async (frame, scale) => {
@@ -112,7 +113,10 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
       try {
         const page = await styled(await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }));
         await localize(page.host, sourceSize);
-        for (const h of canvasesIn(page.host)) h.media = { ...h.media, paint: entered(h.media.paint, own) };
+        for (const h of canvasesIn(page.host)) {
+          painted = true;
+          h.media = { ...h.media, paint: entered(h.media.paint, own) };
+        }
         return page;
       } catch (e) {
         clearPending();
@@ -125,7 +129,8 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
       return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale });
     });
     // Al desmontar se limpian los efectos, que podrían dejar temporizadores en marcha.
-    return { ...comp, close: () => root.unmount(), again };
+    // paints(): si hasta ahora ha salido algún lienzo (de Three.js, 2D...), en esta copia o en otra.
+    return { ...comp, close: () => root.unmount(), again, paints: () => painted };
   };
   return again({ track });
 }
