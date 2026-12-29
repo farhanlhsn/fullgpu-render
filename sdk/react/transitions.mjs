@@ -1,11 +1,11 @@
 // Sustituto de `@remotion/transitions` y de todas sus rutas (`/fade`, `/slide`...). Los tiempos y los estilos son los que se ven en
-// Remotion 4.0.552. Las presentaciones que allí son un shader sobre una captura de las escenas aquí no lo tienen: funden una con
-// otra (o deslizan, o amplían) y avisan.
+// Remotion 4.0.552. Las presentaciones que allí son un shader sobre una captura de las escenas las hace el motor (ver
+// ../transitions.mjs), con shaders propios.
 import { interpolate, measureSpring, spring } from "../animation.mjs";
 import { warn } from "./env.mjs";
 import { AbsoluteFill, Sequence, seriesChildren, timeline } from "./remotion.mjs";
 import { average, centered, checkShutter } from "./motion-blur.mjs";
-import { createContext, createElement as h, Fragment, useContext } from "./runtime.mjs";
+import { createContext, createElement as h, Fragment, useContext, useId } from "./runtime.mjs";
 
 // ---------- Tiempos ----------
 
@@ -69,19 +69,28 @@ function plan(children, fps) {
     const { durationInFrames, offset = 0, children: content, ...rest } = item.props;
     const length = durationInFrames / (typeof rest.playbackRate === "number" ? rest.playbackRate : 1);
     const [entering, exiting] = [transitionAt(i - 1), transitionAt(i + 1)];
+    const pairs = [i - 1, i + 1];
     for (const [t, side] of [[entering, "previous"], [exiting, "next"]]) {
       if (t && t.length > length) throw new Error(`a <TransitionSeries.Sequence> of ${length} frames is shorter than its ${side} transition, of ${t.length} frames`);
     }
     const from = end - (entering && i > 1 ? entering.length : 0) + integer(offset, "offset of <TransitionSeries.Sequence>");
     end = from + length;
-    scenes.push({ key: item.key, from, durationInFrames, length, rest, content, entering, exiting });
+    scenes.push({ key: item.key, from, durationInFrames, length, rest, content, entering, exiting, pairs });
   });
   return { scenes, overlays };
 }
 
-/** Los hijos dentro de una presentación, y el avance de la escena a su alcance. */
-function present(content, { presentation, length }, direction, progress, both) {
+/**
+ * Los hijos dentro de una presentación, y el avance de la escena a su alcance. `pair`: lo mismo para las dos escenas de la
+ * transición, y null fuera de ella (la presentación envuelve a la escena siempre, para que no pierda su estado).
+ */
+function present(content, { presentation, length }, direction, progress, both, pair) {
   const { component, props } = presentation;
+  if (presentation.effect) {
+    // Sin transformar ni fundir: es el motor quien compone las dos escenas.
+    const transition = pair && { ...props, effect: presentation.effect, progress, pair, side: direction === "entering" ? "after" : "before" };
+    return h("div", { style: { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column", zIndex: 0 }, transition }, content);
+  }
   return h(
     component,
     { passedProps: props, presentationDirection: direction, presentationProgress: progress, presentationDurationInFrames: length, bothEnteringAndExiting: both, onElementImage: () => {}, onUnmount: () => {} },
@@ -96,7 +105,8 @@ function Scenes({ children }) {
   // El desenfoque es solo del movimiento de la transición: en todas las copias las escenas están en el mismo fotograma.
   const blur = scenes.map(({ from, entering }) => (entering && frame >= from && frame < from + entering.length ? entering.blur : null)).find(Boolean) ??
     scenes.map(({ from, length, exiting }) => (exiting && frame >= from + length - exiting.length && frame < from + length ? exiting.blur : null)).find(Boolean);
-  const layer = (shift) => scenes.map((s) => h(Shown, { key: `s${s.key}`, scene: s, frame, shift, fps }));
+  const id = useId();
+  const layer = (shift) => scenes.map((s) => h(Shown, { key: `s${s.key}`, scene: s, frame, shift, fps, id }));
   return [
     blur ? h(Fragment, { key: "blur" }, average(blur.samples, (i) => layer(centered(i, blur.samples, blur.shutterAngle)))) : h(Fragment, { key: "scenes" }, layer(0)),
     // Encima de las escenas entre las que están.
@@ -105,15 +115,15 @@ function Scenes({ children }) {
 }
 
 /** Una escena con sus presentaciones, `shift` fotogramas antes o después. */
-function Shown({ scene: { from, durationInFrames, length, rest, content, entering, exiting }, frame, shift, fps }) {
+function Shown({ scene: { from, durationInFrames, length, rest, content, entering, exiting, pairs }, frame, shift, fps, id }) {
   const at = frame - from;
   if (at < 0 || at >= length) return h(Sequence, { ...rest, from, durationInFrames });
   const progress = (t, f) => (f <= 0 ? 0 : t.timing.getProgress({ frame: f, fps }));
   const both = !!(entering && exiting);
   const [enter, exit] = [entering ? progress(entering, at + shift) : 1, exiting ? progress(exiting, at + shift - (length - exiting.length)) : 0];
   let el = content;
-  if (entering) el = present(el, entering, "entering", enter, both);
-  if (exiting) el = present(el, exiting, "exiting", exit, both);
+  if (entering) el = present(el, entering, "entering", enter, both, at < entering.length ? `${id}-${pairs[0]}` : null);
+  if (exiting) el = present(el, exiting, "exiting", exit, both, at >= length - exiting.length ? `${id}-${pairs[1]}` : null);
   if (entering || exiting) el = h(Progress.Provider, { value: { entering: enter, exiting: exit, isInTransitionSeries: true } }, el);
   return h(Sequence, { ...rest, from, durationInFrames }, el);
 }
@@ -239,13 +249,16 @@ export const pushCut = presentation(({ children, presentationDirection: dir, pre
 
 // ---------- Las que en Remotion son un shader ----------
 
-/** Fundido entre las dos escenas en lugar de la presentación `name`. */
-const crossFade = (name) => (props) => {
-  warn(`the ${name} transition is not supported yet: the scenes cross-fade instead`);
+/** Una de las transiciones del motor (ver ../transitions.mjs). `component` funde las escenas, por si alguien la usa por su cuenta. */
+const shader = (effect) => ({ effects, effectsOutputSize, ...props } = {}) => {
+  if (effects?.length) warn(`${effect}({ effects }) is not supported yet: the transition is rendered without them`);
+  return { component: fade().component, props, effect };
+};
+export const [bookFlip, crosswarp, crossZoom, dissolve, dreamyZoom, filmBurn, linearBlur, ripple, swap, zoomBlur] = ["bookFlip", "crosswarp", "crossZoom", "dissolve", "dreamyZoom", "filmBurn", "linearBlur", "ripple", "swap", "zoomBlur"].map(shader);
+export const makeHtmlInCanvasPresentation = () => (props) => {
+  warn("a custom HTML-in-canvas transition is not supported yet: the scenes cross-fade instead");
   return fade({ ...props });
 };
-export const [bookFlip, crosswarp, crossZoom, dissolve, dreamyZoom, filmBurn, linearBlur, ripple, swap, zoomBlur] = ["bookFlip", "crosswarp", "crossZoom", "dissolve", "dreamyZoom", "filmBurn", "linearBlur", "ripple", "swap", "zoomBlur"].map(crossFade);
-export const makeHtmlInCanvasPresentation = () => crossFade("custom HTML-in-canvas");
 
 const smooth = (v) => v * v * (3 - 2 * v);
 const smoother = (v) => v * v * v * (v * (6 * v - 15) + 10);

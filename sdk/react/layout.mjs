@@ -1281,6 +1281,11 @@ function emitBox(b, corners, texts, opts, stack) {
   if (clips && inner.length) kids.push({ type: "group", clip: pad, children: inner });
   else kids.push(...inner);
   kids.push(...front);
+  if (b.host?.props.transition) {
+    // Una de las dos escenas de una transición: compile las junta por su `pair`.
+    const { side, ...rest } = b.host.props.transition;
+    group.children = [{ type: "transition", ...rest, width: W, height: H, [side]: group.children }];
+  }
   return [group];
 }
 

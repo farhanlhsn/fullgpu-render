@@ -1,8 +1,8 @@
 // Paquetes que en Remotion pintan con WebGL o mueven el DOM. Lo que no se puede dibujar avisa y se deja como está; el proyecto
-// se carga igual. `<Starburst>` sí se dibuja: son sectores, que caben en un <svg>.
+// se carga igual. `<Starburst>` sí se dibuja: son sectores, que caben en un <svg>; `<LightLeak>`, con un shader del motor.
 import { warn } from "./env.mjs";
 import { createElement as h } from "./react.mjs";
-import { interpolateColors, Sequence, useVideoConfig } from "./remotion.mjs";
+import { interpolateColors, Sequence, timeline, useVideoConfig } from "./remotion.mjs";
 
 const descriptor = (name) => () => ({ effect: name });
 /** Módulo con cualquier nombre que se le pida: los efectos son muchos, y quien los recibe en `effects` ya avisa. */
@@ -11,9 +11,16 @@ globalThis[Symbol.for("fullgpu.effects")] = new Proxy({}, { get: (_, name) => (t
 export const [starburst, lightLeak] = [descriptor("starburst"), descriptor("lightLeak")];
 export const [starburstEffectSchema, lightLeakEffectSchema] = [{}, {}];
 
-export function LightLeak() {
-  warn("<LightLeak> is not supported by fullgpu-render: it is left out");
-  return null;
+function Leak({ seed, hueShift, style }) {
+  const { frame, duration } = timeline();
+  const box = { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", ...style };
+  return h("div", { style: box, transition: { effect: "lightLeak", progress: Math.min(1, frame / Math.max(1, duration)), seed, hueShift, side: "before" } });
+}
+
+/** Con el tiempo y los colores de Remotion, pero con otra forma: la suya sale de su shader. */
+export function LightLeak({ seed = 0, hueShift = 0, style, className, children, ...sequence }) {
+  warn("<LightLeak> is drawn with fullgpu-render's own pattern: a seed gives another shape than in Remotion");
+  return h(Sequence, sequence, h(Leak, { seed, hueShift, style }));
 }
 
 /** GSAP mueve elementos del DOM, que aquí no existe. */

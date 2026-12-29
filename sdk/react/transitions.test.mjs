@@ -7,8 +7,10 @@ import { renderFrame } from "./runtime.mjs";
 import { useCurrentFrame, useVideoConfig } from "./remotion.mjs";
 import { resetEnv, setWarn } from "./env.mjs";
 import {
-  TransitionSeries as T, linearTiming, springTiming, useTransitionProgress, fade, slide, wipe, flip, cube, clockWipe, iris, none, pushCut, zoomInOut, blurSlide, dissolve,
+  TransitionSeries as T, linearTiming, springTiming, useTransitionProgress, fade, slide, wipe, flip, cube, clockWipe, iris, none, pushCut, zoomInOut, blurSlide, dissolve, ripple, makeHtmlInCanvasPresentation,
 } from "./transitions.mjs";
+import { layoutFrame } from "./layout.mjs";
+import { compile, composition } from "../compose.mjs";
 
 const at = (el, frame) => renderFrame(el, { width: 200, height: 100, fps: 30, durationInFrames: 60, frame });
 const round = (v) => Math.round(v * 1e4) / 1e4;
@@ -133,11 +135,39 @@ test("clockWipe, iris, pushCut y zoomInOut", () => {
   assert.equal(scaleOf(styles(zoomInOut({}), "exiting", 0.2)[0]), 1.5432);
 });
 
-test("las presentaciones que son un shader funden las escenas y avisan", () => {
+test("las presentaciones que no se pueden hacer funden o deslizan las escenas y avisan", () => {
   resetEnv();
   const warnings = [];
   setWarn((m) => warnings.push(m));
-  assert.deepEqual(styles(dissolve({}), "entering", 0.4), [{ opacity: 0.4 }]);
+  assert.deepEqual(styles(makeHtmlInCanvasPresentation(() => {})({}), "entering", 0.4), [{ opacity: 0.4 }]);
+  dissolve({ effects: [{}] });
   assert.equal(styles(blurSlide(), "entering", 0.5)[0].transform, "translateX(50%)");
-  assert.deepEqual(warnings, ["the dissolve transition is not supported yet: the scenes cross-fade instead", "blurSlide() slides without its motion blur, which is not supported yet"]);
+  assert.deepEqual(warnings, [
+    "a custom HTML-in-canvas transition is not supported yet: the scenes cross-fade instead",
+    "dissolve({ effects }) is not supported yet: the transition is rendered without them",
+    "blurSlide() slides without its motion blur, which is not supported yet",
+  ]);
+});
+
+test("las presentaciones que son un shader juntan las dos escenas en un solo dibujo, también encadenadas", async () => {
+  const size = { width: 200, height: 100, fps: 30, durationInFrames: 60 };
+  const scene = (color, seconds) => h(T.Sequence, { key: color, durationInFrames: seconds }, h("div", { style: { width: 50, height: 50, backgroundColor: color } }));
+  const go = (presentation, n) => h(T.Transition, { key: n, presentation, timing: linearTiming({ durationInFrames: 10 }) });
+  const el = h("div", { style: { position: "absolute", left: 20, top: 0, width: 200, height: 100, opacity: 0.5 } }, h(T, null, scene("#ff0000", 20), go(ripple({ speed: 3 }), "a"), scene("#00ff00", 15), go(dissolve(), "b"), scene("#0000ff", 20)));
+  const frame = async (f) => {
+    const nodes = await layoutFrame(renderFrame(el, { ...size, frame: f }), { ...size, measure: async () => [] });
+    return (await compile(composition(size, () => nodes), { range: [f, f + 1] })).frames[0].draws;
+  };
+  const all = (draws) => draws.flatMap((d) => [d, ...["draws", "before", "after"].flatMap((k) => all(d[k] ?? []))]);
+  const colors = (draws) => all(draws).filter((d) => d.color).map((d) => d.color.slice(0, 3).join(""));
+  const only = async (f) => {
+    const found = all(await frame(f)).filter((d) => d.kind === "transition");
+    return found.map((d) => [d.effect, d.progress, d.params, colors(d.before), colors(d.after)]);
+  };
+  assert.deepEqual(await only(5), []);
+  assert.deepEqual(await only(12), [["ripple", 0.2, [100, 3, 0, 0], ["100"], ["010"]]]);
+  assert.deepEqual((await only(18)).map(([effect, progress, , before, after]) => [effect, progress, before, after]), [["dissolve", 0.3, ["100", "010"], ["001"]], ["ripple", 0.8, ["100"], ["010"]]]);
+  assert.deepEqual((await only(22)).map(([effect, , , before, after]) => [effect, before, after]), [["dissolve", ["010"], ["001"]]]);
+  const [d] = all(await frame(12)).filter((x) => x.kind === "transition");
+  assert.deepEqual([d.rect, d.before.length > 0], [[20, 0, 200, 100], true]);
 });

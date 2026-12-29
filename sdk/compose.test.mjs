@@ -1,7 +1,7 @@
 // Tests del SDK de composición: nodos (rect, text, image, video, group, sequence) -> formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composition, rect, text, image, svg, video, audio, group, sequence, compile, drawCount, measureSpec } from "./compose.mjs";
+import { composition, rect, text, image, svg, video, audio, group, sequence, transition, compile, drawCount, measureSpec } from "./compose.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
 const comp = (render, opts = {}) => composition({ width: 200, height: 100, fps: 30, durationInFrames: 10, background: "#101010", ...opts }, render);
@@ -611,6 +611,30 @@ test("un vídeo que se empieza a ver tarde se decodifica desde lo primero que se
   const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: 90 }, ({ frame: f }) => video({ src: "a.mp4", width: 1000, height: 500, startFrom: 1, playbackRate: 2, opacity: f < 60 ? 0 : 1 }));
   const { streams } = await compile(comp, PROBE);
   assert.deepEqual(streams.map((s) => [s.from, s.frames, s.srcStartSec, s.rate]), [[60, 30, 5, 2]]);
+});
+
+// ---------- transiciones ----------
+
+test("transition junta los dibujos de las dos escenas, con las opciones del efecto", async () => {
+  const run = async (props, before, after, opacity = 1) =>
+    (await compile(composition({ width: 100, height: 50, durationInFrames: 1 }, () => group({ x: 5, scale: 2, opacity }, transition({ width: 40, height: 20, progress: 0.25, ...props }, before, after))))).frames[0].draws;
+  const [d] = await run({ effect: "swap", depth: 2 }, rect({ width: 40, height: 20, color: "#ff0000" }), [image({ src: "a.png", width: 10, height: 10 }), false], 0.5);
+  assert.deepEqual({ ...d, before: d.before.length, after: d.after.map((x) => [x.kind, x.quad, x.opacity]) }, {
+    kind: "transition", effect: "swap", rect: [5, 0, 80, 40], progress: 0.25, params: [0.4, 0.2, 2, 0], opacity: 0.5, before: 1, after: [["image", [5, 0, 20, 20], 1]],
+  });
+  const [burn] = await run({ effect: "dissolve", hotColor: "#00ff00" });
+  assert.deepEqual([burn.params, burn.colors, burn.before, burn.after], [[0.1, 5, 1, 0], [[1, 0, 0, 1], [0, 1, 0, 1]], [], []]);
+  assert.deepEqual((await run({ effect: "bookFlip", direction: "from-top", progress: 7 }))[0].progress, 1);
+  assert.equal(drawCount([d]), 3);
+  await assert.rejects(run({ effect: "melt" }), /"melt" is not a transition effect: use bookFlip, crosswarp/);
+  await assert.rejects(run({ effect: "bookFlip", direction: "up" }), /"up" is not a direction of the bookFlip transition/);
+  await assert.rejects(run({ effect: "ripple", speed: "fast" }), /options of the ripple transition must be numbers/);
+  await assert.rejects(run({ effect: "ripple", progress: NaN }), /progress of a transition must be a number/);
+});
+
+test("lo que se oye en una transición se oye aunque no se vea", async () => {
+  const out = await compile(composition({ width: 100, height: 50, fps: 10, durationInFrames: 10 }, () => transition({ effect: "ripple", progress: 0.5, width: 100, height: 50, opacity: 0 }, audio({ src: "a.mp3" }))));
+  assert.deepEqual([out.audio.clips.length, out.frames[0].draws.length], [1, 0]);
 });
 
 // ---------- SVG ----------

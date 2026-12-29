@@ -420,8 +420,62 @@ pub enum Draw {
         #[serde(default)]
         isolate: bool,
     },
+    /// El paso de una escena (`before`) a otra (`after`) con un shader de transitions.wgsl, dentro de `rect`.
+    Transition {
+        effect: Effect,
+        rect: [f32; 4],
+        /// De 0 a 1.
+        progress: f32,
+        /// Los del efecto: ver transitions.wgsl.
+        #[serde(default)]
+        params: [f32; 4],
+        #[serde(default)]
+        colors: [[f32; 4]; 2],
+        #[serde(default = "one")]
+        opacity: f32,
+        #[serde(default)]
+        before: Vec<Draw>,
+        #[serde(default)]
+        after: Vec<Draw>,
+    },
     /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
     Paint(Box<Paint>),
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Effect {
+    BookFlip,
+    Crosswarp,
+    CrossZoom,
+    Dissolve,
+    DreamyZoom,
+    FilmBurn,
+    /// Una luz sobre lo que haya debajo, sin escenas.
+    LightLeak,
+    LinearBlur,
+    Ripple,
+    Swap,
+    ZoomBlur,
+}
+
+impl Effect {
+    /// Su función en transitions.wgsl.
+    pub fn shader(self) -> &'static str {
+        match self {
+            Self::BookFlip => "tr_book_flip",
+            Self::Crosswarp => "tr_crosswarp",
+            Self::CrossZoom => "tr_cross_zoom",
+            Self::Dissolve => "tr_dissolve",
+            Self::DreamyZoom => "tr_dreamy_zoom",
+            Self::FilmBurn => "tr_film_burn",
+            Self::LightLeak => "tr_light_leak",
+            Self::LinearBlur => "tr_linear_blur",
+            Self::Ripple => "tr_ripple",
+            Self::Swap => "tr_swap",
+            Self::ZoomBlur => "tr_zoom_blur",
+        }
+    }
 }
 
 /// Un paso de `filter`. Las medidas, en las coordenadas de los dibujos del grupo.

@@ -12,6 +12,7 @@ import { extentOf, overlaps, turnAbout } from "./extent.mjs";
 import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
 import * as mat from "./matrix.mjs";
 import { sizeReader } from "./media-size.mjs";
+import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
@@ -57,6 +58,12 @@ export const svg = (props) => ({ type: "svg", ...props });
  * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
  */
 export const video = (props) => ({ type: "video", ...props });
+/**
+ * Paso de una escena a otra: { effect, progress: 0 a 1, x, y, width, height, opacity } y las opciones del efecto (ver transitions.mjs):
+ * "dissolve", "linearBlur", "zoomBlur", "ripple", "crosswarp", "crossZoom", "dreamyZoom", "swap", "bookFlip" o "filmBurn". `before` y
+ * `after` son los nodos de cada escena, en las mismas coordenadas que la transición; se pintan los dos y se ve lo que cae en su caja.
+ */
+export const transition = (props, before, after) => ({ type: "transition", ...props, before: [before], after: [after] });
 /**
  * Audio: { src, from, startFrom (s), durationInSeconds, volume, playbackRate, preservePitch }. volume (1 = el del archivo) se lee
  * en cada fotograma: interpolate(frame, ...) hace un fundido. preservePitch: false cambia el tono con la velocidad, como una cinta.
@@ -567,6 +574,7 @@ const passes = (filters) => {
 export const drawCount = (draws, outer = null) =>
   draws.reduce((n, d) => {
     if (d.kind === "text") return n + (d.bg ? 2 : 1);
+    if (d.kind === "transition") return n + 1 + drawCount(d.before) + drawCount(d.after);
     if (d.kind !== "group") return n + 1;
     const steps = [...(d.blur ? [{ kind: "blur", sigma: d.blur }] : []), ...(d.filters ?? [])];
     const layer = steps.length || (d.opacity ?? 1) < 1 || d.mask || d.blend || d.isolate;
@@ -698,6 +706,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const [first, last] = range ?? [0, durationInFrames];
   const scene = { width, height, fps, background: hex(background) };
   let shown = new Map(); // vídeos del fotograma que se está compilando
+  const pairs = new Map(); // transiciones de las que ya ha salido una escena
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
   const placed = ({ id, file, srcStartSec, rate, from, frames, w, h, times, began }) => {
@@ -743,6 +752,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     const used = assign(f);
     frames.push(sink ? { draws, used } : { draws });
     shown = new Map();
+    pairs.clear();
     if (sink) await deliver(f);
   }
 
@@ -808,6 +818,26 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const m = matrixOf(node);
         if (node.backface === "hidden" && mat.facesAway(m)) return unseen(node.children, ctx);
         return warped(node, mat.flatten(m), ctx, draws);
+      }
+      case "transition": {
+        const { before, after, pair, ...props } = node;
+        const scene = async (nodes) => {
+          const list = [];
+          if (nodes) await walk(nodes, { ...ctx, o: 1 }, list);
+          return list;
+        };
+        const d = { ...transitionDraw(props, box(node), opacity), before: await scene(before), after: await scene(after) };
+        // Las dos escenas pueden venir en nodos distintos, con la misma `pair`: se pintan donde está la segunda, y donde estaba la
+        // primera (que ya puede ir dentro de otro dibujo) no queda nada.
+        const first = after && pairs.get(pair);
+        if (first) {
+          d.before = first.before;
+          for (const k in first) delete first[k];
+          Object.assign(first, { kind: "group", draws: [] });
+          pairs.delete(pair);
+        } else if (pair != null) pairs.set(pair, d);
+        if (opacity > 0 && d.rect[2] > 0 && d.rect[3] > 0) draws.push(d);
+        return;
       }
       case "sequence": {
         const local = ctx.frame - node.from;

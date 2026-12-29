@@ -224,5 +224,5 @@ test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el pro
   );
   const { scene, warnings } = await compiled(await project({ "index.jsx": index }));
   assert.equal(scene.texts[0].text, "hola");
-  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is not supported", "effects on <Solid> are not s", "useGsapTimeline() is not sup"]);
+  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is drawn with fu", "effects on <Solid> are not s", "useGsapTimeline() is not sup"]);
 });

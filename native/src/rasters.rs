@@ -39,6 +39,11 @@ pub fn needs(draws: &[Draw]) -> Vec<Key> {
                     walk(draws, out);
                     continue;
                 }
+                Draw::Transition { before, after, .. } => {
+                    walk(before, out);
+                    walk(after, out);
+                    continue;
+                }
                 Draw::Paint(p) => match (&p.image, &p.svg) {
                     (Some(id), _) => Key::Image(id.clone()),
                     (_, Some(s)) => Key::Svg(s.id.clone(), svg::step(s.scale)),
