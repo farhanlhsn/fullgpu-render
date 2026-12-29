@@ -2,6 +2,7 @@
 // sin él, o sin una GPU que lo mueva, estas pruebas se saltan.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -285,6 +286,7 @@ test("los contextos se sueltan: el de un <canvas> al quitarlo, y de los sueltos 
   assert.equal(liveContexts().filter((c) => !c.el.owned).length, 32);
   assert.equal(new Set(told).size, 1);
   assert.match(told[0], /too many WebGL contexts/);
+  for (const c of liveContexts()) if (!c.el.owned) c.dispose();
 });
 
 test("sin el paquete, getContext() da null y dice qué instalar", needs(), async () => {
@@ -298,4 +300,101 @@ test("sin el paquete, getContext() da null y dice qué instalar", needs(), async
     setProjectDir(HOME);
   }
   assert.match(told[0], /^getContext\("webgl"\) needs the npm package "@kmamal\/gl": npm install @kmamal\/gl@next$/);
+});
+
+const THREE = ["react", "three", "@react-three/fiber", "@remotion/three"];
+const three = `import * as THREE from "three"; import { ThreeCanvas, useOffthreadVideoTexture, useVideoTexture } from "@remotion/three"; import { useFrame, useThree } from "@react-three/fiber";
+const Canvas = ({ children, ...rest }) => <ThreeCanvas width={60} height={20} orthographic camera={{ zoom: 1, position: [0, 0, 10] }} {...rest}>{children}</ThreeCanvas>;
+const Tile = ({ x, children, ...rest }) => <mesh position={[x, 0, 0]} {...rest}><planeGeometry args={[20, 20]} />{children}</mesh>;`;
+
+test("<ThreeCanvas> pinta ShaderMaterial, RawShaderMaterial y onBeforeCompile, y sus uniformes cambian en cada fotograma", needs(...THREE), async () => {
+  const { frames, told } = await project(
+    `const [uniforms] = useState(() => ({ t: { value: 0 } })); uniforms.t.value = frame / 2;
+     const [patched] = useState(() => { const m = new THREE.MeshBasicMaterial({ color: "white" }); m.onBeforeCompile = (s) => { s.uniforms.t = uniforms.t; s.fragmentShader = "uniform float t;" + s.fragmentShader.replace("#include <dithering_fragment>", "gl_FragColor = vec4(0., t, 1., 1.);"); }; return m; });
+     return <Canvas>
+       <Tile x={-20}><shaderMaterial uniforms={{ t: { value: frame / 2 } }} vertexShader="varying vec2 v; void main() { v = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }" fragmentShader="varying vec2 v; uniform float t; void main() { gl_FragColor = vec4(step(.5, v.y), t, 0., 1.); }" /></Tile>
+       <Tile x={0}><rawShaderMaterial glslVersion={THREE.GLSL3} uniforms={{ t: { value: frame / 2 } }} transparent vertexShader="in vec3 position; uniform mat4 modelViewMatrix, projectionMatrix; void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }" fragmentShader="precision highp float; uniform float t; out vec4 o; void main() { o = vec4(1., t, 1., .5); }" /></Tile>
+       <Tile x={20} material={patched} />
+     </Canvas>;`,
+    { imports: three },
+  );
+  assert.deepEqual(told, []);
+  frames.forEach(([c], f) => {
+    const g = f * 127.5;
+    near(c.at(10, 3), [255, g, 0, 255]);
+    near(c.at(10, 16), [0, g, 0, 255]);
+    near(c.at(30, 10), [128, g / 2, 128, 128], 4);
+    near(c.at(50, 10), [0, g, 255, 255]);
+  });
+});
+
+test("el renderer que hace el proyecto es el que pinta: en su <canvas>, o en la opción gl", needs(...THREE), async () => {
+  const { frames, told } = await project(
+    `const ref = useRef(null); const own = useRef(null);
+     useEffect(() => {
+       own.current ??= (() => { const r = new THREE.WebGLRenderer({ canvas: ref.current, alpha: true }); r.setSize(20, 20, false); const scene = new THREE.Scene(); scene.background = new THREE.Color("#00ff00"); return { r, scene, camera: new THREE.PerspectiveCamera() }; })();
+       own.current.scene.background.setRGB(0, frame / 2, 0, THREE.SRGBColorSpace); own.current.r.render(own.current.scene, own.current.camera);
+     }, [frame]);
+     const made = useMemo(() => new THREE.WebGLRenderer({ canvas: document.createElement("canvas") }), []);
+     return <AbsoluteFill>
+       <canvas ref={ref} width={20} height={20} style={{ position: "absolute" }} />
+       <Canvas gl={(props) => { const r = new THREE.WebGLRenderer(props); r.setClearColor("#ff0000", 1); return r; }} />
+       <Canvas gl={made}><color attach="background" args={["#0000ff"]} /></Canvas>
+     </AbsoluteFill>;`,
+    { imports: three },
+  );
+  assert.deepEqual(told, []);
+  frames.forEach((all, f) => {
+    const by = (w, i = 0) => all.filter((c) => c.width === w)[i];
+    near(by(20).at(5, 5), [0, f * 127.5, 0, 255]);
+    assert.deepEqual([by(60).at(5, 5), by(60, 1).at(5, 5)].sort(), [[0, 0, 255, 255], [255, 0, 0, 255]]);
+  });
+});
+
+test("una escena con materiales de nodos (TSL) se pinta con WebGPU aunque haya WebGL", needs(...THREE, "webgpu"), async () => {
+  const { frames, told } = await project(
+    `const [node] = useState(() => { const m = new MeshBasicNodeMaterial({ toneMapped: false }); m.colorNode = vec3(0, 1, 0); return m; });
+     const seen = useRef(0);
+     return <Canvas><Tile x={0} material={node} onUpdate={() => seen.current++} /></Canvas>;`,
+    { imports: `${three} import { MeshBasicNodeMaterial } from "three/webgpu"; import { vec3 } from "three/tsl";` },
+  );
+  assert.deepEqual(told, []);
+  for (const [c] of frames) near(c.at(30, 10), [0, 255, 0, 255]);
+});
+
+test("los efectos de @react-three/postprocessing y postprocessing pintan sobre la escena", needs(...THREE, "postprocessing", "@react-three/postprocessing"), async () => {
+  const { frames, told } = await project(
+    `const [invert] = useState(() => new Invert());
+     return <Canvas><color attach="background" args={["#000000"]} /><Tile x={0}><meshBasicMaterial color="#ff0000" toneMapped={false} /></Tile>
+       <EffectComposer multisampling={0}>{frame === 1 ? <HueSaturation saturation={-1} /> : <primitive object={invert} />}</EffectComposer></Canvas>;`,
+    { imports: `${three} import { EffectComposer, HueSaturation } from "@react-three/postprocessing"; import { Effect } from "postprocessing";
+      class Invert extends Effect { constructor() { super("Invert", "void mainImage(const in vec4 c, const in vec2 uv, out vec4 o) { o = vec4(1. - c.rgb, c.a); }"); } }` },
+  );
+  assert.deepEqual(told, []);
+  near(frames[0][0].at(30, 10), [0, 255, 255, 255]);
+  near(frames[0][0].at(5, 10), [255, 255, 255, 255]);
+  const [r, g, b] = frames[1][0].at(30, 10);
+  assert.ok(r === g && g === b && r > 20, `${[r, g, b]} es gris`);
+  near(frames[2][0].at(30, 10), [0, 255, 255, 255]);
+});
+
+test("las texturas de vídeo en un shader tienen los valores del vídeo, y en `map`, sus colores", needs(...THREE), async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "fullgpu-test-")), "v.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=16x8:r=30:d=0.3,format=gray,geq=lum='N*40+if(lt(Y,4),40,0)'", "-c:v", "ffv1", file]);
+  const { frames, told } = await project(
+    `const video = useRef(null);
+     return <><Html5Video ref={video} src={staticFile("v.mkv")} style={{ position: "absolute", opacity: 0, width: 16, height: 8 }} /><Canvas><Off /><Tag video={video} /></Canvas></>;`,
+    { files: { "public/v.mkv": readFileSync(file) }, imports: `${three} import { Html5Video } from "remotion";
+      const shader = (map) => <shaderMaterial key={map.uuid} uniforms={{ map: { value: map } }} vertexShader="varying vec2 v; void main() { v = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }" fragmentShader="uniform sampler2D map; varying vec2 v; void main() { gl_FragColor = texture2D(map, v); }" />;
+      const Off = () => { const map = useOffthreadVideoTexture({ src: staticFile("v.mkv") }); return map && <><Tile x={-20}>{shader(map)}</Tile></>; };
+      const Tag = ({ video }) => { const map = useVideoTexture(video); return map && <Tile x={20}><meshBasicMaterial map={map} toneMapped={false} /></Tile>; };` },
+  );
+  assert.deepEqual(told, []);
+  frames.forEach((all, f) => {
+    const c = all.find((d) => d.width === 60);
+    for (const x of [10, 50]) {
+      near(c.at(x, 3), [40 * (f + 1), 40 * (f + 1), 40 * (f + 1), 255]);
+      near(c.at(x, 16), [40 * f, 40 * f, 40 * f, 255]);
+    }
+  });
 });

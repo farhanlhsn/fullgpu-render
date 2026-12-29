@@ -10,6 +10,7 @@ import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
 import { createCurveSampler } from "./effect-chain.mjs";
 import { resetEnv, setWarn, warn } from "./env.mjs";
+import { hasGl } from "./gl.mjs";
 import { useLayoutEffect, useProjectReact, useState } from "./hooks.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { findPackage, setProjectDir } from "./optional.mjs";
@@ -22,6 +23,7 @@ const needs = (...names) => {
   const missing = names.filter((n) => !findPackage(n) && !existsSync(join(HOME, "node_modules", n))); // los que solo son de ESM no se resuelven
   return { skip: missing.length ? `falta ${missing.join(", ")}` : false };
 };
+setProjectDir(HOME);
 const measure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
 const video = { width: 400, height: 300, fps: 30, durationInFrames: 3 };
 
@@ -326,7 +328,7 @@ test("un error dentro de <ThreeCanvas> anula el render", needs(...THREE), async 
   await assert.rejects(project(code), /algo falla/);
 });
 
-test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
+test("sin WebGL, lo que está en GLSL avisa y no se pinta", hasGl() ? { skip: "con @kmamal/gl sí se pinta: gl.test.mjs" } : needs(...THREE), async () => {
   const { warnings } = await project(
     entry(
       `return <ThreeCanvas width={64} height={32}><mesh><boxGeometry /><shaderMaterial /></mesh><EffectComposer><Bloom /></EffectComposer></ThreeCanvas>;`,
@@ -334,8 +336,8 @@ test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
     ),
   );
   assert.equal(new Set(warnings).size, 2);
-  assert.match(warnings.join("\n"), /ShaderMaterial \(GLSL shaders\) cannot be drawn/);
-  assert.match(warnings.join("\n"), /@react-three\/postprocessing is not supported/);
+  assert.match(warnings.join("\n"), /ShaderMaterial \(GLSL shaders\) needs WebGL, from the npm package "@kmamal\/gl"/);
+  assert.match(warnings.join("\n"), /the effects of @react-three\/postprocessing are not drawn: .* npm install @kmamal\/gl@next/);
 });
 
 const skia = (body, imports = "") => entry(body, `import { SkiaCanvas } from "@remotion/skia"; import { Canvas, Circle, Fill, Group, Image, Rect, Skia, useImage } from "@shopify/react-native-skia"; ${imports}`);
