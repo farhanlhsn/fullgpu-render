@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ffmpeg, gopSize, joinParts, renderPart, splitFrames } from "./chunks.mjs";
@@ -24,6 +24,25 @@ test("los cortes caen en los fotogramas clave que tendría el vídeo entero", ()
 
 test("un tramo fuera de la composición se rechaza antes de abrir el motor", async () => {
   await assert.rejects(renderPart({ durationInFrames: 10 }, { exe: "/no/existe", out: "x.mp4", range: [5, 11] }), /frames 5-10 are outside the composition \(0-9\)/);
+});
+
+test("cancelar cierra un motor que no hace caso y no deja archivos", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-chunks-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Un motor de mentira que empieza el vídeo y no acaba nunca.
+  const exe = join(dir, "motor.cjs");
+  writeFileSync(exe, `#!${process.execPath}
+    require("readline").createInterface({ input: process.stdin }).once("line", (l) => { const { out } = JSON.parse(l); for (const f of ["", ".video.mp4"]) require("fs").writeFileSync(out + f, "x"); });
+    setInterval(() => {}, 1000);`);
+  chmodSync(exe, 0o755);
+  const stop = new AbortController();
+  const comp = { width: 64, height: 36, fps: 30, durationInFrames: 5, background: "#000000", render: () => [] };
+  let frames = 0;
+  const work = renderPart(comp, { exe, out: join(dir, "v.mp4"), signal: stop.signal, onProgress: (n) => (frames = n) });
+  setTimeout(() => stop.abort(new Error("basta")), 300);
+  await assert.rejects(work, /basta/);
+  assert.equal(frames, 5);
+  assert.deepEqual(readdirSync(dir), ["motor.cjs"]);
 });
 
 test("une trozos sin recodificar y sin perder ni repetir fotogramas", { skip: NO_FFMPEG }, async (t) => {

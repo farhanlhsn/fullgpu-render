@@ -36,5 +36,10 @@ export function startEngine(exe) {
       }
       await closed;
     },
+    /** Lo cierra ya, sin esperar a que pinte lo que tiene pendiente. Sus temporales los borra quien lo llama. */
+    kill() {
+      child.kill("SIGKILL");
+      return closed;
+    },
   };
 }

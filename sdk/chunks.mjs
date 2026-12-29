@@ -48,8 +48,7 @@ export async function renderPart(comp, { exe, out, mediaRoot = ".", measure, pro
   }
 
   let [sent, heard] = [0, false];
-  const engine = startEngine(exe);
-  try {
+  return withEngine({ exe, out, signal }, async (engine) => {
     const { scene } = await compile(comp, { ...options, sink: async (p) => {
       signal?.throwIfAborted();
       if (p.scene) p = { ...p, root: resolve(mediaRoot), out: resolve(out) };
@@ -60,29 +59,47 @@ export async function renderPart(comp, { exe, out, mediaRoot = ".", measure, pro
     } });
     const stats = await engine.finish();
     return summary(scene, { audio: heard, renderFps: Math.round(stats.fps ?? 0) });
-  } catch (e) {
-    await engine.abort();
-    rmSync(out, { force: true });
-    throw signal?.aborted ? signal.reason : e;
-  }
+  });
 }
 
 /** Mezcla un sonido (el `audio` de un layout) de `total` fotogramas en un .m4a. */
 async function mixAudio({ exe, out, mediaRoot, fps, total, audio, signal }) {
   const video = `${out}.mp4`;
-  const engine = startEngine(exe);
-  try {
+  await withEngine({ exe, out: video, signal }, async (engine) => {
     await engine.write({ scene: { ...SILENT_SCENE, fps, background: "#000000" }, root: resolve(mediaRoot), out: resolve(video) });
     await engine.write({ frames: Array.from({ length: total }, () => ({ draws: [] })) });
-    signal?.throwIfAborted();
     await engine.write({ audio, end: true });
     await engine.finish();
+  });
+  try {
     await ffmpeg(["-i", video, "-vn", "-c", "copy", "-movflags", "+faststart", resolve(out)], signal);
-  } catch (e) {
-    await engine.abort();
-    throw signal?.aborted ? signal.reason : e;
   } finally {
     rmSync(video, { force: true });
+  }
+}
+
+/**
+ * Abre el motor para `use(motor)`. Si algo falla no queda ni el vídeo ni sus temporales. Al cancelar, el motor tiene medio segundo
+ * para dejarlo por su cuenta: con muchos fotogramas pendientes seguiría hasta pintarlos.
+ */
+async function withEngine({ exe, out, signal }, use) {
+  signal?.throwIfAborted();
+  const engine = startEngine(exe);
+  let killer;
+  const stop = () => {
+    killer = setTimeout(() => engine.kill(), 500);
+    engine.abort();
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    return await use(engine);
+  } catch (e) {
+    await engine.abort();
+    for (const file of [out, `${out}.video.mp4`, `${out}.voice.m4a`]) rmSync(file, { force: true });
+    throw signal?.aborted ? signal.reason : e;
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    clearTimeout(killer);
   }
 }
 
