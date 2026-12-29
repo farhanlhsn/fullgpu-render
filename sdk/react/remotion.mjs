@@ -276,16 +276,29 @@ export function media(tag, props) {
   const { fps } = t.config;
   const name = tag === "video" ? "Video" : "Audio";
   if (src == null) throw new Error(`<${name}> needs a src`);
-  if (typeof own === "function" || t.ramp) warn(`a speed that changes over time (playbackRate as a function) is not supported yet on <${name}>: it plays at a fixed speed`);
   const file = localMedia(src);
   const before = trimBefore ?? startFrom ?? 0;
   const after = trimAfter ?? endAt;
-  const outer = t.ramp ? 1 : (t.rate ?? 1);
-  const playbackRate = (typeof own === "function" ? own(0) : own) * outer;
-  const began = t.ramp ? t.first : t.start;
+  const outer = t.rate ?? 1;
   // Con loop, cada vuelta es un tramo propio, como con <Loop>; su duración puede no ser un número entero de fotogramas.
   const source = loop ? (after ?? (t.sourceDuration?.(file) ?? NaN) * fps) : after;
-  const length = source == null || Number.isNaN(source) ? Infinity : (source - before) / playbackRate;
+  const sourceLength = source == null || Number.isNaN(source) ? Infinity : source - before;
+  if (typeof own === "function" || t.ramp) {
+    // La velocidad cambia: cada fotograma dice qué momento de la fuente le toca (ver `times` en compose.mjs).
+    const v = span(t, { durationInFrames: sourceLength, playbackRate: own, loop: loop && sourceLength < Infinity, loopBehavior: rest.loopBehavior });
+    if (!v) return null;
+    delete rest.loopBehavior;
+    const at = (before + v.frame) / fps;
+    if (t.frozen) return tag === "video" ? frozen(file, at, rest) : null;
+    const since = v.loop && loopVolumeCurveBehavior === "repeat" ? t.frame - v.loop.iteration * lasting(own, sourceLength) : t.frame;
+    const __media = { start: t.now, end: t.now + 1, startFromSec: at, at, rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
+    if (loop && sourceLength === Infinity) __media.unknownLoop = true;
+    return h(tag, { ...rest, src: file, __media });
+  }
+  delete rest.loopBehavior;
+  const playbackRate = own * outer;
+  const began = t.start;
+  const length = sourceLength / playbackRate;
   if (t.frozen) return tag === "video" ? frozen(file, (before + (length < Infinity ? t.frame % (length * playbackRate) : t.frame * (playbackRate / outer))) / fps, rest) : null;
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor((t.now - began) / length + 1e-9) : 0;
   let start = began + (turn ? turn * length : 0);

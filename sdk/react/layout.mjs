@@ -1498,7 +1498,7 @@ function fitOf(b, fallback, warn) {
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...(media.at != null && { at: media.at }), ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
@@ -1538,5 +1538,5 @@ function audioNode(b, { fps, warn }) {
   const { media, props } = b.host;
   const heard = sound(b, warn);
   if (!heard) return [];
-  return [{ type: "audio", src: props.src, from: media.start, startFrom: media.startFromSec, durationInSeconds: (media.end - media.start) / fps, playbackRate: media.rate, ...heard }];
+  return [{ type: "audio", src: props.src, from: media.start, startFrom: media.startFromSec, durationInSeconds: (media.end - media.start) / fps, playbackRate: media.rate, ...(media.at != null && { at: media.at }), ...heard }];
 }

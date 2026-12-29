@@ -534,7 +534,7 @@ test("compile con sink entrega lo mismo por partes, y nada antes de lo que neces
     f > 9 && svg({ svg: `<svg id="${f % 4}"/>`, width: 10, height: 10 }),
     // Crece mientras se ve: hasta su último fotograma no se sabe a qué tamaño hay que decodificarlo.
     sequence({ from: 5, durationInFrames: 20 }, (g) => video({ src: "a.mp4", width: 100 + 5 * g, height: 100, volume: 1 })),
-    // A tamaño completo se sabe desde el primero.
+    // A tamaño completo se sabe en el segundo: hasta entonces puede ser un vídeo que cambia de velocidad.
     sequence({ from: 30, durationInFrames: 25 }, () => video({ src: "b.mp4", width: 1000, height: 500 })),
   ]);
   const whole = await compile(comp, PROBE);
@@ -546,7 +546,7 @@ test("compile con sink entrega lo mismo por partes, y nada antes de lo que neces
   assert.deepEqual([parts[0].scene.fps, parts[0].frames], [30, undefined], "la escena va la primera");
   assert.deepEqual([parts.at(-1).end, parts.slice(0, -1).some((p) => p.end || p.audio)], [true, false], "y el sonido, al final");
   assert.ok(seen.includes(5) && !seen.includes(6) && seen.includes(25), "los fotogramas esperan a su plano");
-  assert.ok(seen.includes(31) && seen.includes(32), "pero solo si su tamaño aún puede cambiar");
+  assert.ok(!seen.includes(31) && seen.includes(32) && seen.includes(33), "pero solo si su tamaño aún puede cambiar");
 });
 
 test("compile con sink y range: los planos cuentan desde el primer fotograma de la salida", async () => {
@@ -554,6 +554,49 @@ test("compile con sink y range: los planos cuentan desde el primer fotograma de 
   const parts = [];
   await compile(comp, { ...PROBE, range: [20, 30], sink: async (p) => void parts.push(p) });
   assert.deepEqual(byId(join(parts)), byId(await compile(comp, { ...PROBE, range: [20, 30] })));
+});
+
+test("un vídeo que cambia de velocidad en cada fotograma es un solo plano con el momento de cada uno", async () => {
+  const run = async (frames, props) => {
+    const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: frames }, ({ frame: f }) => video({ src: "a.mp4", width: 100 + f, height: 100, ...props(f) }));
+    const whole = await compile(comp, PROBE);
+    const parts = [];
+    await compile(comp, { ...PROBE, sink: async (p) => void parts.push(structuredClone(p)) });
+    assert.deepEqual(byId(join(parts)), byId(whole));
+    return whole;
+  };
+  const near = (times, want) => times.forEach((t, i) => assert.ok(Math.abs(t - want(i)) < 1e-9, `${i}: ${t}`));
+  // La receta de Remotion: una <Sequence> que empieza en cada fotograma, con su punto de inicio y su velocidad.
+  const ramp = await run(40, (f) => ({ from: f, startFrom: (f * f) / 100, playbackRate: 1 + f / 10 }));
+  assert.deepEqual(ramp.streams.map(({ id, from, frames, rate, srcStartSec, w }) => [id, from, frames, rate, srcStartSec, w >= 139]), [["v0", 0, 40, 1, 0, true]]);
+  near(ramp.streams[0].times, (f) => (f * f) / 100);
+  assert.ok(ramp.frames.every((fr) => fr.draws[0].source === "v0"));
+  // Sin <Sequence>, la velocidad vale desde el principio: puede ir hacia atrás. Un tramo así es corto, porque se guarda entero.
+  const back = await run(40, (f) => ({ playbackRate: f < 10 ? 1 + f / 10 : 3 - f / 10 }));
+  assert.deepEqual(back.streams.map((s) => [s.from, s.frames]), [[0, 16], [16, 16], [32, 8]]);
+  near(back.streams[1].times, (i) => ((i + 16) / 30) * (3 - (i + 16) / 10));
+  // Con el momento ya dicho (`at`), y con un salto largo, que es otro plano.
+  const at = await run(30, (f) => ({ at: f < 10 ? f / 10 : 50 + f }));
+  assert.deepEqual(at.streams.map((s) => [s.from, s.frames, s.srcStartSec]), [[0, 10, 0], [10, 20, 60]]);
+  const long = await run(700, (f) => ({ at: f / 60 }));
+  assert.deepEqual(long.streams.map((s) => s.frames), [300, 300, 100]);
+});
+
+test("dos vídeos de la misma fuente que cambian de velocidad no se mezclan con uno que va normal", async () => {
+  const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: 20 }, ({ frame: f }) => [
+    video({ src: "a.mp4", width: 10, height: 10, from: f, startFrom: 5 + f / 10 }),
+    f > 3 && video({ src: "a.mp4", width: 10, height: 10 }),
+    video({ src: "a.mp4", width: 10, height: 10, from: f, startFrom: 8 + f / 5 }),
+  ]);
+  const { streams, frames } = await compile(comp, PROBE);
+  assert.deepEqual(streams.map((s) => [s.from, s.frames, s.srcStartSec, s.times?.length]), [[0, 20, 5, 20], [0, 20, 8, 20], [4, 16, 4 / 30, undefined]]);
+  assert.ok(frames.slice(4).every((fr) => fr.draws.map((d) => d.source).join() === "v0,v2,v1"));
+});
+
+test("un vídeo que se empieza a ver tarde se decodifica desde lo primero que se ve", async () => {
+  const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: 90 }, ({ frame: f }) => video({ src: "a.mp4", width: 1000, height: 500, startFrom: 1, playbackRate: 2, opacity: f < 60 ? 0 : 1 }));
+  const { streams } = await compile(comp, PROBE);
+  assert.deepEqual(streams.map((s) => [s.from, s.frames, s.srcStartSec, s.rate]), [[60, 30, 5, 2]]);
 });
 
 // ---------- SVG ----------

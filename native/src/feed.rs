@@ -21,6 +21,8 @@ use crate::rasters::{needs, Gpu, Job, Key, Rasters};
 
 /// Fotogramas de antelación con que se lanza el ffmpeg de un plano (oculta su arranque, ~0,3 s).
 const LOOKAHEAD: usize = 150;
+/// Los planos hacia atrás son cortos y guardan todos sus fotogramas: con menos antelación hay menos a la vez.
+const LOOKAHEAD_BACKWARD: usize = 40;
 /// Fotogramas de antelación con que se prevén las texturas.
 const WINDOW: usize = 48;
 
@@ -190,7 +192,7 @@ impl Feed {
     /// Planos que hay que lanzar ya en el fotograma `f`, por orden de entrada: los que empiezan pronto.
     pub fn starting(&mut self, f: usize) -> Vec<Stream> {
         self.waiting.extend(self.streams.try_iter());
-        let (mut now, later): (Vec<_>, _) = std::mem::take(&mut self.waiting).into_iter().partition(|s| s.from <= f + LOOKAHEAD);
+        let (mut now, later): (Vec<_>, _) = std::mem::take(&mut self.waiting).into_iter().partition(|s| s.from <= f + if s.is_backward() { LOOKAHEAD_BACKWARD } else { LOOKAHEAD });
         self.waiting = later;
         now.sort_by_key(|s| s.from);
         self.shots += now.len();

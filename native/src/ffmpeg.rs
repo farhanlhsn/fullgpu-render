@@ -4,6 +4,8 @@
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use crate::layout::Stream;
+
 pub fn nv12_size(w: u32, h: u32) -> usize {
     (w * h * 3 / 2) as usize
 }
@@ -20,11 +22,78 @@ pub fn strip_rows(src: &[u8], row: usize, padded: usize, rows: usize, dst: &mut 
     }
 }
 
-/// Decodifica un plano: `frames` fotogramas a 30 fps desde `start` a velocidad `rate` (setpts + fps), escalado
+/// Lo que hay que decodificar de un plano (los argumentos de `decode_args`) y cuál de esos fotogramas va en cada uno de la salida.
+pub struct Cut {
+    pub start: f64,
+    pub dur: f64,
+    pub rate: f64,
+    pub fps: String,
+    pub frames: usize,
+    pub picks: Vec<usize>,
+}
+
+impl Cut {
+    /// `fps` es el filtro con que se muestrea un plano de velocidad fija.
+    pub fn new(s: &Stream, path: &str, src_dur: f64, fps: &str) -> anyhow::Result<Self> {
+        let Some(times) = &s.times else {
+            return Ok(Self { start: s.src_start_sec, dur: src_dur, rate: s.rate, fps: fps.into(), frames: s.frames, picks: (0..s.frames).collect() });
+        };
+        // Se sacan todos los fotogramas de la fuente, y de cada momento se ve el último que ya ha empezado.
+        let (n, d) = probe_fps(path)?;
+        let rate = n / d;
+        let at: Vec<_> = times.iter().map(|t| (t.max(0.0) * rate + 1e-4).floor() as usize).collect();
+        let (first, last) = (*at.iter().min().unwrap_or(&0), *at.iter().max().unwrap_or(&0));
+        Ok(Self {
+            // Medio fotograma antes: el primero que sale es el que toca, aunque su tiempo esté redondeado.
+            start: ((first as f64 - 0.5) / rate).max(0.0),
+            dur: (last - first + 1) as f64 / rate,
+            rate: 1.0,
+            fps: format!("fps={n}/{d}"),
+            frames: last - first + 1,
+            picks: at.iter().map(|k| k - first).collect(),
+        })
+    }
+
+    pub fn args(&self, path: &str, w: u32, h: u32) -> Vec<String> {
+        decode_args(path, self.start, self.dur, self.rate, &self.fps, self.frames, w, h)
+    }
+}
+
+/// Reparte lo que da `next` entre los fotogramas de la salida según `picks`; None es el mismo que el anterior. Acaba cuando `send`
+/// da false o no queda nada: desde ahí vale el último.
+pub fn deal(picks: &[usize], mut next: impl FnMut() -> Option<Vec<u8>>, mut send: impl FnMut(Option<Vec<u8>>) -> bool) {
+    if picks.last() < picks.first() {
+        let mut kept: Vec<Option<Vec<u8>>> = std::iter::from_fn(&mut next).take(picks[0] + 1).map(Some).collect();
+        let Some(last) = kept.len().checked_sub(1) else { return };
+        let mut shown = None;
+        for pick in picks.iter().map(|&k| k.min(last)) {
+            let same = shown.replace(pick) == Some(pick);
+            if !send(if same { None } else { kept[pick].take() }) {
+                return;
+            }
+        }
+        return;
+    }
+    let mut out = 0;
+    for &pick in picks {
+        let mut frame = None;
+        while out <= pick {
+            let Some(f) = next() else { break };
+            frame = Some(f);
+            out += 1;
+        }
+        if (frame.is_none() && out <= pick) || !send(frame) {
+            return;
+        }
+    }
+}
+
+/// Decodifica un plano: `frames` fotogramas a `fps` (un filtro) desde `start` a velocidad `rate` (setpts + fps), escalado
 /// en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
-pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usize, w: u32, h: u32) -> Vec<String> {
+#[allow(clippy::too_many_arguments)]
+pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, frames: usize, w: u32, h: u32) -> Vec<String> {
     let vf = format!(
-        "setpts=(PTS-STARTPTS)/{rate},fps=30,scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
+        "setpts=(PTS-STARTPTS)/{rate},{fps},scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
     );
     [
         "-v", "error", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
@@ -121,6 +190,20 @@ pub fn probe_full_range(path: &str) -> anyhow::Result<bool> {
     anyhow::ensure!(out.status.success(), "ffprobe falló con {path}");
     let s = String::from_utf8_lossy(&out.stdout);
     Ok(s.contains("pc") || s.contains("yuvj"))
+}
+
+/// Fotogramas por segundo de un vídeo, como fracción.
+fn probe_fps(path: &str) -> anyhow::Result<(f64, f64)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,avg_frame_rate", "-of", "default=nw=1:nk=1", path])
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // r_frame_rate es el de la base de tiempos en algunos archivos: si no es creíble, vale la media.
+    text.lines()
+        .filter_map(|l| l.split_once('/'))
+        .filter_map(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
+        .find(|(n, d)| *n > 0.0 && *d > 0.0 && n / d <= 480.0)
+        .ok_or_else(|| anyhow::anyhow!("could not read the frame rate of {path}"))
 }
 
 pub struct Decoder {
@@ -233,12 +316,45 @@ mod tests {
 
     #[test]
     fn decodifica_un_plano_a_su_velocidad_y_escala_en_la_gpu_nvidia() {
-        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, 162, 360, 796).join(" ");
+        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, "fps=30", 162, 360, 796).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda"));
         assert!(a.contains("-ss 2 -t 7.55 -i in.mp4"));
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
         assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30,scale_cuda=w=360:h=796:interp_algo=bicubic"));
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
+    }
+
+    #[test]
+    fn reparte_los_fotogramas_de_un_plano_que_cambia_de_velocidad() {
+        let deal = |picks: &[usize], n: u8| {
+            let (mut k, mut out) = (0..n, Vec::new());
+            super::deal(picks, || k.next().map(|v| vec![v]), |f| {
+                out.push(f.map(|v| v[0]));
+                true
+            });
+            out
+        };
+        assert_eq!(deal(&[0, 1, 2], 9), [Some(0), Some(1), Some(2)]);
+        assert_eq!(deal(&[0, 0, 3, 3, 4], 9), [Some(0), None, Some(3), None, Some(4)], "repite y salta");
+        assert_eq!(deal(&[0, 3, 6, 9], 5), [Some(0), Some(3), Some(4)], "al acabarse la fuente queda el último");
+        assert_eq!(deal(&[4, 4, 2, 0], 9), [Some(4), None, Some(2), Some(0)], "hacia atrás");
+        assert_eq!(deal(&[6, 5, 1], 3), [Some(2), None, Some(1)], "hacia atrás desde después del final");
+        assert_eq!(deal(&[2, 0], 0), []);
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_plano_con_momentos_saca_la_fuente_a_su_ritmo() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-ritmo.mp4");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x36:r=25:d=4", path]).status().unwrap().success());
+        let stream = |times: &str| serde_json::from_str::<Stream>(&format!(r#"{{"id":"a","file":"x","srcStartSec":1,"rate":1,"from":0,"frames":4,"w":64,"h":36{times}}}"#)).unwrap();
+        // 25 fps: 1,0 s es el fotograma 25; 1,05, el 26; 1,3, el 32.
+        let c = Cut::new(&stream(r#","times":[1,1.05,1.07,1.3]"#), path, 0.0, "fps=30").unwrap();
+        assert_eq!((c.picks.as_slice(), c.frames, c.fps.as_str(), c.start, c.dur), ([0, 1, 1, 7].as_slice(), 8, "fps=25/1", 0.98, 0.32));
+        let c = Cut::new(&stream(r#","times":[1.3,1.05,1]"#), path, 0.0, "fps=30").unwrap();
+        assert_eq!((c.picks.as_slice(), c.frames), ([7, 1, 0].as_slice(), 8));
+        let c = Cut::new(&stream(""), path, 5.0, "fps=30").unwrap();
+        assert_eq!((c.picks.as_slice(), c.start, c.dur, c.fps.as_str()), ([0, 1, 2, 3].as_slice(), 1.0, 5.0, "fps=30"));
     }
 
     #[test]

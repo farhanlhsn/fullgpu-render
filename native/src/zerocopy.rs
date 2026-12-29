@@ -29,7 +29,7 @@ extern "C" {
     fn fg_enc_frame(enc: *mut c_void, src: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
     fn fg_enc_finish(enc: *mut c_void, err: *mut c_char, len: c_int) -> c_int;
     fn fg_enc_free(enc: *mut c_void);
-    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, fps: *const c_char, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
     fn fg_dec_next(dec: *mut c_void, dst: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
     fn fg_dec_free(dec: *mut c_void);
     fn close(fd: c_int) -> c_int;
@@ -194,9 +194,10 @@ pub struct Decoder(*mut c_void);
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, w: u32, h: u32) -> anyhow::Result<Self> {
-        let path = CString::new(path)?;
-        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, w as c_int, h as c_int, e, n) });
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, w: u32, h: u32) -> anyhow::Result<Self> {
+        let (path, fps) = (CString::new(path)?, CString::new(fps)?);
+        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, fps.as_ptr(), w as c_int, h as c_int, e, n) });
         ensure!(!p.is_null(), "{err}");
         Ok(Self(p))
     }
@@ -231,6 +232,8 @@ fn nv12_buffers(device: &wgpu::Device, cuda: &Arc<Cuda>, w: u32, h: u32, n: usiz
 enum Decoded {
     Shared(usize),
     Bytes(Vec<u8>),
+    /// El mismo que en el fotograma anterior.
+    Same,
 }
 
 struct Source {
@@ -248,30 +251,66 @@ struct Job {
 }
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: u32, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
-    let (row, dur) = (padded_row(s.w), s.src_duration(fps));
-    let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, s.w, s.h) {
+    let row = padded_row(s.w);
+    let cut = match ffmpeg::Cut::new(&s, &path, s.src_duration(fps), "fps=30") {
+        Ok(c) => c,
+        Err(e) => return eprintln!("{path}: {e:#}"),
+    };
+    let mut dec = match Decoder::open(&cuda, &path, cut.start, cut.dur, cut.rate, &cut.fps, s.w, s.h) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{path}: decoding through a pipe: {e:#}");
-            let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, s.frames, s.w, s.h);
-            let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h).expect("lanzar ffmpeg (NVDEC)");
-            while let Ok(Some(frame)) = dec.next_frame() {
-                if tx.send(Decoded::Bytes(frame)).is_err() {
-                    break;
-                }
-            }
+            let mut dec = ffmpeg::Decoder::spawn(&cut.args(&path, s.w, s.h), s.w, s.h).expect("lanzar ffmpeg (NVDEC)");
+            ffmpeg::deal(&cut.picks, || dec.next_frame().ok().flatten(), |f| tx.send(f.map_or(Decoded::Same, Decoded::Bytes)).is_ok());
             return;
         }
     };
-    for _ in 0..s.frames {
-        let Ok(slot) = free.recv() else { return };
-        match dec.next(&bufs[slot], row) {
-            Ok(true) if tx.send(Decoded::Shared(slot)).is_ok() => {}
-            Ok(_) => return,
-            Err(e) => {
-                eprintln!("{path}: {e:#}");
+    // Escribe en `slot` hasta el fotograma `pick` de la fuente, contando los que ya han salido; false si no quedaba ninguno.
+    let mut out = 0;
+    let mut advance = |slot: usize, pick: usize| {
+        let before = out;
+        while out <= pick {
+            match dec.next(&bufs[slot], row) {
+                Ok(true) => out += 1,
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("{path}: {e:#}");
+                    break;
+                }
+            }
+        }
+        out > before
+    };
+    if s.is_backward() {
+        // Se guardan los que hacen falta, del primero de la fuente al último, y se muestran al revés.
+        let mut wanted = cut.picks.clone();
+        wanted.dedup();
+        let n = wanted.len();
+        let kept = (0..n).take_while(|&slot| advance(slot, wanted[n - 1 - slot])).count();
+        let mut shown = None;
+        for pick in &cut.picks {
+            if kept == 0 {
                 return;
             }
+            let slot = (n - 1 - wanted.iter().position(|w| w == pick).unwrap()).min(kept - 1);
+            let same = shown.replace(slot) == Some(slot);
+            if tx.send(if same { Decoded::Same } else { Decoded::Shared(slot) }).is_err() {
+                return;
+            }
+        }
+        return;
+    }
+    let mut last = None;
+    for &pick in &cut.picks {
+        if last.replace(pick) == Some(pick) {
+            if tx.send(Decoded::Same).is_err() {
+                return;
+            }
+            continue;
+        }
+        let Ok(slot) = free.recv() else { return };
+        if !advance(slot, pick) || tx.send(Decoded::Shared(slot)).is_err() {
+            return;
         }
     }
 }
@@ -320,7 +359,7 @@ impl Session {
                 let f = feed.frames - 1;
                 for s in feed.starting(f) {
                     comp.add_source(&s.id, s.w, s.h, s.full_range);
-                    let bufs = nv12_buffers(comp.device(), &cuda, s.w, s.h, DEC_SLOTS)?;
+                    let bufs = nv12_buffers(comp.device(), &cuda, s.w, s.h, if s.is_backward() { s.frames } else { DEC_SLOTS })?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
@@ -350,7 +389,7 @@ impl Session {
                             release.push((a.free.clone(), slot));
                         }
                         Ok(Decoded::Bytes(nv12)) => comp.upload(id, &nv12),
-                        Err(_) => {}
+                        Ok(Decoded::Same) | Err(_) => {}
                     }
                 }
                 decode_wait += t.elapsed();
@@ -417,8 +456,8 @@ mod tests {
         ] {
             let path = media(file);
             let dur = frames as f64 / 30.0 * rate + 0.5;
-            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, frames, w, h), w, h).unwrap();
-            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, w, h).unwrap();
+            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, "fps=30", frames, w, h), w, h).unwrap();
+            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, "fps=30", w, h).unwrap();
             let row = padded_row(w);
             let shared = SharedBuffer::new(c.device(), &cuda, (row * h * 3 / 2) as u64).unwrap();
             for f in 0..frames {
@@ -503,7 +542,7 @@ mod tests {
     fn un_archivo_que_no_existe_da_un_error_legible() {
         let c = Compositor::new(64, 32, "#000000").unwrap();
         let cuda = Cuda::open(c.device()).unwrap();
-        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, 64, 32).err().unwrap().to_string();
+        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, "fps=30", 64, 32).err().unwrap().to_string();
         assert!(e.contains("No such file"), "{e}");
     }
 }

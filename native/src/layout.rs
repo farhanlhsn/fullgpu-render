@@ -252,6 +252,9 @@ pub struct Stream {
     pub frames: usize,
     pub w: u32,
     pub h: u32,
+    /// El segundo de la fuente que muestra cada fotograma, si la velocidad cambia: entonces `rate` no cuenta. No cambia de sentido.
+    #[serde(default)]
+    pub times: Option<Vec<f64>>,
     /// Si la fuente es de rango completo; lo averigua el motor.
     #[serde(skip)]
     pub full_range: bool,
@@ -261,6 +264,11 @@ impl Stream {
     /// Segundos de fuente que hay que decodificar (con un fotograma de margen).
     pub fn src_duration(&self, fps: u32) -> f64 {
         (self.frames + 1) as f64 * self.rate / fps as f64
+    }
+
+    /// ¿Va hacia atrás? Entonces se decodifica entero antes de mostrar el primer fotograma.
+    pub fn is_backward(&self) -> bool {
+        self.times.as_ref().is_some_and(|t| t.last() < t.first())
     }
 }
 

@@ -159,7 +159,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyho
         }
         enc.finish()
     });
-    let mut active: Vec<(Stream, Receiver<Vec<u8>>)> = Vec::new();
+    let mut active: Vec<(Stream, Receiver<Option<Vec<u8>>>)> = Vec::new();
     let mut max_active = 0;
 
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
@@ -176,16 +176,13 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyho
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, s.full_range);
-                let dargs = ffmpeg::decode_args(&ffmpeg::media_path(&feed.root, &s.file), s.src_start_sec, s.src_duration(fps), s.rate, s.frames, s.w, s.h);
+                let path = ffmpeg::media_path(&feed.root, &s.file);
+                let cut = ffmpeg::Cut::new(&s, &path, s.src_duration(fps), "fps=30")?;
                 let (w, h) = (s.w, s.h);
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || {
-                    let mut dec = ffmpeg::Decoder::spawn(&dargs, w, h).expect("lanzar ffmpeg (NVDEC)");
-                    while let Ok(Some(frame)) = dec.next_frame() {
-                        if tx.send(frame).is_err() {
-                            break;
-                        }
-                    }
+                    let mut dec = ffmpeg::Decoder::spawn(&cut.args(&path, w, h), w, h).expect("lanzar ffmpeg (NVDEC)");
+                    ffmpeg::deal(&cut.picks, || dec.next_frame().ok().flatten(), |frame| tx.send(frame).is_ok());
                 });
                 active.push((s, rx));
             }
@@ -202,7 +199,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyho
             for (s, rx) in active.iter().filter(|(s, _)| f >= s.from) {
                 let t = Instant::now();
                 // Si un plano da menos fotogramas de los previstos, se queda en el último.
-                if let Ok(frame) = rx.recv() {
+                if let Ok(Some(frame)) = rx.recv() {
                     comp.upload(&s.id, &frame);
                 }
                 decode_wait += t.elapsed();
