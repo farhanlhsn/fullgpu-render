@@ -160,7 +160,7 @@ export function length(v, opts = {}) {
   if (m) {
     if (m[2] === "%") return { percent: Number(m[1]) };
     const px = m[2] ? unitPx(m[2].toLowerCase(), fontSize, ch) : 1;
-    if (px != null) return Number(m[1]) * px;
+    if (px != null && Number.isFinite(Number(m[1]) * px)) return Number(m[1]) * px;
   }
   if (!isMath(s)) throw new Error(`length "${s}" is not supported`);
   if (!s.includes("%")) return calculate(s, opts);
@@ -321,13 +321,22 @@ const px = (v, opts) => {
 export const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || isMath(t);
 
 /** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
+/** opacity: un número o un porcentaje, entre 0 y 1. */
+export function opacity(v) {
+  const n = typeof v === "string" && /^[-+.\d]+%$/.test(v.trim()) ? parseFloat(v) / 100 : Number(v);
+  if (Number.isNaN(n)) throw new Error(`${v} is not a number`);
+  return Math.min(1, Math.max(0, n));
+}
+
 export function textShadow(v, opts) {
   if (v == null || String(v).trim() === "none") return [];
   return splitTop(String(v)).map((one) => {
     const tokens = splitTop(one, " ");
     const [x = 0, y = 0, blur = 0] = tokens.filter(isLength).map((t) => px(t, opts));
     const color = tokens.find((t) => !isLength(t));
-    return color && !/^currentcolor$/i.test(color) ? { x, y, blur, color } : { x, y, blur };
+    if (!color || /^currentcolor$/i.test(color)) return { x, y, blur };
+    const c = parseColor(color, opts?.color); // si no se entiende, que se diga ya
+    return { x, y, blur, color: /currentcolor/i.test(color) ? `rgba(${c.join(", ")})` : color };
   });
 }
 

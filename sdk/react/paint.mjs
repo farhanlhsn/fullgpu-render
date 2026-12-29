@@ -406,12 +406,14 @@ export function backgroundOf(style) {
     if (v == null) continue;
     if (k === "background") {
       const layers = splitTop(String(v)).map(layerOf);
+      if (!layers.length) continue;
       bg = { color: layers.at(-1)?.color ?? null, layers };
       for (const name of Object.keys(lists)) delete lists[name];
     } else if (k === "backgroundColor") at().color = v;
     else if (/^(background|WebkitBackground)(Image|Position|Size|Repeat|Origin|Clip|PositionX|PositionY|Attachment)$/.test(k)) {
       at();
-      lists[k.replace(/^(background|WebkitBackground)/, "").toLowerCase()] = splitTop(String(v));
+      const list = splitTop(String(v));
+      if (list.length) lists[k.replace(/^(background|WebkitBackground)/, "").toLowerCase()] = list;
     }
   }
   if (!bg) return null;
