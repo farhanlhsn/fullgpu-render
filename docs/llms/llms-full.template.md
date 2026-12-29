@@ -273,6 +273,8 @@ What the project paints by itself needs packages that fullgpu-render does not in
 | `@remotion/effects`, and `effects` on `<Img>`, `<CanvasImage>`, `<Video>` and `<Solid>` | `npm install @remotion/effects webgpu @napi-rs/canvas` | Without them the content is drawn without effects, with a warning. Your own `createEffect()` can use `2d` or `webgpu`, not WebGL |
 
 - Each canvas is copied through the CPU on every frame: use CSS and `<svg>` for what they can draw.
+- To paint a video in a 2D or WebGPU canvas, use `onVideoFrame` of `<Video>` or `<OffthreadVideo>`, or `drawImage()` with the `ref` of an `<Html5Video>`. Its colors
+  (HDR too), rotation, transparency and timing are the same as in a video that is not in a canvas.
 - `window.devicePixelRatio` is the `--scale` of the render, and 1 in the Studio. Three.js and Skia use it by themselves; for a sharp 2D canvas, multiply its
   `width` and `height` by it and keep the size in `style`.
 - The fonts of the project (see Fonts) also work in the texts of 2D and Skia canvases. `local()` fonts, `size-adjust` and `ascent-override`, `descent-override` and
