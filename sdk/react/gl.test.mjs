@@ -446,3 +446,15 @@ test("las texturas de vídeo en un shader tienen los valores del vídeo, y en `m
     }
   });
 });
+
+test("al empaquetar para la web, un contexto de WebGL que no pinta dice que todo ha ido bien", async () => {
+  const { createCanvas: dry } = await import("./dry-canvas.mjs");
+  const canvas = dry(40, 20);
+  const gl = canvas.getContext("webgl2");
+  assert.equal(canvas.getContext("webgl2"), gl);
+  assert.equal(canvas.getContext("bitmaprenderer"), null);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  assert.ok(gl.getShaderParameter(gl.createShader(gl.VERTEX_SHADER), gl.COMPILE_STATUS) && gl.getExtension("EXT_color_buffer_float"));
+  assert.deepEqual([gl.getError() === gl.NO_ERROR, gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE, gl.getProgramInfoLog({}), gl.drawingBufferWidth, gl.canvas === canvas], [true, true, "", 40, true]);
+  assert.ok(gl.getParameter(gl.VERSION).startsWith("WebGL") && gl.createBuffer().size * 2 === 2 && gl.createBuffer().name);
+});

@@ -2,6 +2,7 @@
 // getContext("webgl"), el WebGLRenderer de Three.js y los efectos en GLSL. Lo pintado se lee de la GPU y va al motor como un mapa de
 // bits (sdk/bitmap.mjs): leer un fotograma de 1080p cuesta alrededor de 1,5 ms.
 import { createRequire } from "node:module";
+import { onDraw, wipe, wrap } from "./drawing-buffer.mjs";
 import { elementTextures } from "./element-image.mjs";
 import { currentAuthor, warn } from "./env.mjs";
 import { createCanvas, straight } from "./image.mjs";
@@ -101,9 +102,7 @@ export function openGl(el, kind, attributes) {
 }
 
 const EMPTY = { data: new Uint8Array(4), width: 1, height: 1 };
-const DRAWS = ["clear", "drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements", "clearBufferfv", "clearBufferiv", "clearBufferuiv", "clearBufferfi", "blitFramebuffer"];
 const UPLOADS = ["texImage2D", "texSubImage2D", "texImage3D", "texSubImage3D"];
-const DRAWING_EXTENSIONS = /^(ANGLE_instanced_arrays|WEBGL_multi_draw)$/i;
 
 /** Lo que pinta en un <canvas> con WebGL: su contexto, `read()` y `show()` dan sus píxeles y `dispose()` lo suelta. */
 export class GlCanvas {
@@ -113,26 +112,15 @@ export class GlCanvas {
       Object.defineProperty(el, side, { configurable: true, enumerable: true, get: () => canvas[side], set: (v) => void ((canvas[side] = Math.max(0, Math.trunc(v)) || 0), (this.stale = false)) });
     }
     Object.defineProperty(gl, "canvas", { value: el, configurable: true });
-    for (const name of UPLOADS) if (gl[name]) this.wrap(gl, name, (native, args) => native(...args.map(asSource)));
+    for (const name of UPLOADS) if (gl[name]) wrap(gl, name, (native, args) => native(...args.map(asSource)));
     elementTextures(gl, resampled);
     this.blit = gl.blitFramebuffer?.bind(gl);
-    const draw = (native, args) => (this.stale && this.fresh(), native(...args));
-    for (const name of DRAWS) if (gl[name]) this.wrap(gl, name, draw);
-    const seen = new Set();
-    this.wrap(gl, "getExtension", (native, [name]) => {
-      if (this.closed && /^WEBGL_lose_context$/i.test(name)) return { loseContext() {}, restoreContext() {} }; // Three.js se queja si no está
-      const ext = native(name);
-      if (ext && DRAWING_EXTENSIONS.test(name) && !seen.has(ext)) for (const k in seen.add(ext) && ext) if (typeof ext[k] === "function" && /draw/i.test(k)) this.wrap(ext, k, draw);
-      return ext;
-    });
+    onDraw(gl, () => this.stale && wipe(gl) && (this.stale = false));
+    // Al soltarlo, Three.js se queja si no está.
+    wrap(gl, "getExtension", (native, [name]) => (this.closed && /^WEBGL_lose_context$/i.test(name) ? { loseContext() {}, restoreContext() {} } : native(name)));
     live.add((this.ref = new WeakRef(this)));
     this.tidy();
   }
-  wrap(on, name, call) {
-    const native = on[name].bind(on);
-    on[name] = (...args) => call(native, args);
-  }
-
   getContext(kind) {
     if (!GL_KIND.test(kind)) return null;
     return this.canvas.getContext(kind);
@@ -140,40 +128,9 @@ export class GlCanvas {
 
   /** Lo deja sin nada pintado. */
   empty() {
-    this.stale = true;
-    this.fresh(true);
-  }
-  /** Con preserveDrawingBuffer: false, un navegador da el lienzo vacío después de enseñarlo. Aquí se vacía al ir a pintar en él otra vez: si nadie pinta, se sigue viendo lo de antes. */
-  fresh(now) {
-    const { gl } = this;
-    const bound = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-    if (bound && !now) return; // pinta en una textura
     this.stale = false;
-    if (bound) gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, null);
-    const scissor = gl.isEnabled(gl.SCISSOR_TEST);
-    const [color, mask, depth, depthMask, stencil, front, back] = ["COLOR_CLEAR_VALUE", "COLOR_WRITEMASK", "DEPTH_CLEAR_VALUE", "DEPTH_WRITEMASK", "STENCIL_CLEAR_VALUE", "STENCIL_WRITEMASK", "STENCIL_BACK_WRITEMASK"].map((k) => gl.getParameter(gl[k]));
-    const discard = gl.RASTERIZER_DISCARD && gl.isEnabled(gl.RASTERIZER_DISCARD);
-    if (scissor) gl.disable(gl.SCISSOR_TEST);
-    if (discard) gl.disable(gl.RASTERIZER_DISCARD);
-    gl.clearColor(0, 0, 0, 0);
-    gl.colorMask(true, true, true, true);
-    gl.clearDepth(1);
-    gl.depthMask(true);
-    gl.clearStencil(0);
-    gl.stencilMask(0xffffffff);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
-    gl.clearColor(...color);
-    gl.colorMask(...mask);
-    gl.clearDepth(depth);
-    gl.depthMask(depthMask);
-    gl.clearStencil(stencil);
-    gl.stencilMaskSeparate(gl.FRONT, front);
-    gl.stencilMaskSeparate(gl.BACK, back);
-    if (scissor) gl.enable(gl.SCISSOR_TEST);
-    if (discard) gl.enable(gl.RASTERIZER_DISCARD);
-    if (bound) gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, bound);
+    wipe(this.gl, true);
   }
-
   /** Sus píxeles, de arriba abajo: { data, width, height, premultiplied, release }. */
   read() {
     if (this.blank()) return { ...EMPTY };

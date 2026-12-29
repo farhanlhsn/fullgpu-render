@@ -1,21 +1,41 @@
 // Los lienzos de canvas.mjs cuando solo importa qué archivos abre un proyecto y nadie va a ver lo que pinta (`fullgpu bundle`): se puede
 // llamar a todo, pero no pinta nada, así que no hacen falta la GPU ni los paquetes de lienzos.
 import { toFile } from "./env.mjs";
+import { GL_KIND } from "./gl.mjs";
 import { documentStub, provide } from "./image.mjs";
 
 const VALUES = { getImageData: (_x, _y, width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }), createImageData: (width, height) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }), measureText: (text) => ({ width: String(text).length * 8 }) };
 
-/** Un objeto que lo admite todo: cualquier propiedad es otro igual, y llamarlo no hace nada. */
-const inert = (own = {}) =>
-  new Proxy(Object.assign(() => {}, own), {
-    get: (target, key) => (Object.hasOwn(target, key) && key !== "name" && key !== "length" ? target[key] : typeof key === "symbol" || key === "then" ? undefined : (target[key] = inert())),
+/** Un objeto que lo admite todo: cualquier propiedad es otro igual, llamarlo no hace nada, y como número es un 1. */
+const inert = (own = {}) => {
+  const known = new Map(Object.entries(own)); // aparte: el `name` de una función no se puede cambiar
+  return new Proxy(() => {}, {
+    get(_target, key) {
+      if (key === Symbol.toPrimitive) return () => 1;
+      if (typeof key === "symbol" || key === "then") return undefined;
+      if (!known.has(key)) known.set(key, inert());
+      return known.get(key);
+    },
+    set: (_target, key, value) => !!known.set(key, value),
     apply: () => inert(),
   });
+};
+
+/** Un contexto de WebGL que dice que todo ha ido bien: sus constantes valen todas 1, que es lo que contesta a si hay errores. */
+const inertGl = (canvas) =>
+  new Proxy(
+    inert({
+      canvas, drawingBufferWidth: canvas.width, drawingBufferHeight: canvas.height, getError: () => 1, checkFramebufferStatus: () => 1, isContextLost: () => false, getAttribLocation: () => 0, getShaderInfoLog: () => "", getProgramInfoLog: () => "",
+      getParameter: () => new String("WebGL 2.0"), getContextAttributes: () => ({}), getSupportedExtensions: () => [], getShaderPrecisionFormat: () => ({ rangeMin: 127, rangeMax: 127, precision: 23 }),
+    }),
+    { get: (target, key) => (typeof key === "string" && /^[A-Z][A-Z0-9_]*$/.test(key) ? 1 : target[key]) },
+  );
 
 export function createCanvas(width = 300, height = 150) {
   const el = documentStub(createCanvas).createElement("i");
-  let context = null;
-  return Object.assign(el, { nodeName: "CANVAS", tagName: "CANVAS", width, height, getContext: (kind) => (kind === "2d" ? (context ??= inert({ ...VALUES, canvas: el })) : null), toDataURL: () => "data:,", transferToImageBitmap: () => ({ width, height, close() {} }) });
+  const contexts = {};
+  const context = (kind) => (kind === "2d" ? inert({ ...VALUES, canvas: el }) : GL_KIND.test(kind) ? inertGl(el) : null);
+  return Object.assign(el, { nodeName: "CANVAS", tagName: "CANVAS", width, height, getContext: (kind) => (contexts[kind] ??= context(kind)), toDataURL: () => "data:,", transferToImageBitmap: () => ({ width, height, close() {} }) });
 }
 
 /** `new Image()`: apunta el archivo, que es lo que se quiere saber, y dice que ya ha cargado. */

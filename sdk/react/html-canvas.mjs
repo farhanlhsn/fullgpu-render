@@ -3,7 +3,7 @@
 // píxeles se llama al código del proyecto, que pinta los que se ven.
 import { canvasReady, Chain, createCanvas, elementImage, glReady, openCanvas, readCanvas } from "#canvas";
 import { blurSlideApart } from "#platform";
-import { blurSlideFrame, blurSlideShader } from "./blur-slide.mjs";
+import { blurSlideShader } from "./blur-slide.mjs";
 import { activeEffects } from "./effect-chain.mjs";
 import { HOST } from "./element-image.mjs";
 import { authored, currentAuthor, outputScale, warn } from "./env.mjs";
@@ -122,10 +122,10 @@ export function paintedTransition({ shader, whip, effect, effects, effectsOutput
   if (whip) {
     const how = { progress, direction: props.direction ?? "from-left" };
     const sweep = async (own, [before, after]) => {
-      if (!glReady()) return { pixels: (blurSlideApart ?? blurSlideFrame)(before, after, how) };
       const { width, height } = before ?? after;
-      const canvas = await own.sheet(width, height);
-      own.made ??= blurSlideShader(canvas);
+      const canvas = glReady() && !own.refused ? await own.sheet(width, height) : null;
+      own.made ??= canvas && blurSlideShader(canvas);
+      if (!own.made) return { pixels: blurSlideApart ? blurSlideApart(before, after, how) : faded(before, after, progress) }; // una página sin WebGL2
       own.made.draw(...[before, after].map((pixels) => pixels && elementImage(pixels)), how);
       return { pixels: readCanvas(canvas) };
     };
