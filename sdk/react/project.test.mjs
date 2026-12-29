@@ -268,20 +268,6 @@ test("loadProject empaqueta @remotion/paths y @remotion/shapes del proyecto, con
   assert.deepEqual([9, 10, 14, 15].map((f) => frames[f].draws.length), [1, 2, 2, 1]);
 });
 
-test("<HtmlInCanvas> dice qué es y qué sale en su lugar, y su contenido se pinta como HTML", async () => {
-  const index = root(
-    `const off = { ...wave({}), params: { disabled: true } };
-     return <><HtmlInCanvas width={40} height={20} effects={[wave({}), off]}><p>uno</p></HtmlInCanvas><HtmlInCanvas width={40} height={20} onPaint={() => {}}><p>dos</p></HtmlInCanvas><HtmlInCanvas width={40} height={20} effects={[off]}><p>tres</p></HtmlInCanvas></>;`,
-    `import { createEffect, HtmlInCanvas } from "remotion"; const wave = createEffect({ type: "x/wave", label: "wave()", backend: "2d" });`,
-  );
-  const { scene, warnings: all } = await compiled(await project({ "index.jsx": index }));
-  assert.deepEqual(scene.texts.map((t) => t.text), ["uno", "dos", "tres"]);
-  const warnings = [...new Set(all)]; // uno por fotograma: la CLI los junta
-  assert.equal(warnings.length, 2);
-  assert.match(warnings[0], /^<HtmlInCanvas> paints HTML into a <canvas> so that shaders can read it, which is not supported: its content is drawn as normal HTML, without its effects \(wave\(\)\)\. /);
-  assert.match(warnings[1], /^<HtmlInCanvas> .* drawn as normal HTML, and its onPaint is not called$/);
-});
-
 test("@remotion/lottie usa el lottie-web del proyecto, y sin él dice cómo instalarlo", async () => {
   const index = root(`return <Lottie animationData={{ fr: 30, ip: 0, op: 3, w: 10, h: 10 }} style={{ width: 20, height: 20 }} />;`, `import { Lottie } from "@remotion/lottie";`);
   const player = `

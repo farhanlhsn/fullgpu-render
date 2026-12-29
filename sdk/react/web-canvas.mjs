@@ -3,6 +3,7 @@
 import { Media } from "../../browser/player/media.mjs";
 import { findPicture } from "../../browser/player/pictures.mjs";
 import { withFonts } from "./canvas-fonts.mjs";
+import { drawElement, elementTextures } from "./element-image.mjs";
 import { currentAuthor, fetch as ownFetch, toFile, track, warn } from "./env.mjs";
 
 /** Los píxeles de un lienzo en el que no se ha pintado nada. */
@@ -62,6 +63,7 @@ function contextOf(el, native, kind, options) {
   }
   const ctx = native.call(el, kind, /^(experimental-)?webgl/.test(kind) ? { ...options, preserveDrawingBuffer: true } : options);
   if (ctx) contexts.set(el, ctx);
+  if (ctx && kind !== "2d" && ctx.texImage2D) return elementTextures(ctx, resampled);
   if (kind !== "2d" || !ctx || Object.hasOwn(ctx, "drawImage")) return ctx;
   const { drawImage } = ctx;
   ctx.drawImage = function (image, ...rest) {
@@ -69,7 +71,17 @@ function contextOf(el, native, kind, options) {
     drawImage.call(this, painted?.source ?? image?.picture ?? image, ...rest); // picture: la de un <video> (elements.mjs)
     painted?.release();
   };
+  const { drawElementImage } = ctx; // la de Chrome, para lo que no sea de aquí
+  ctx.drawElementImage = (image, ...args) => (image?.elementImage || image instanceof HTMLCanvasElement ? drawElement(ctx, image, args) : drawElementImage.call(ctx, image, ...args));
   return withFonts(ctx, null, el);
+}
+/** Lo que ha pintado el reproductor de un HTML, para los shaders del proyecto (html-canvas.mjs). */
+export const elementImage = ({ source }) => Object.assign(source, { close() {} });
+export const canvasReady = () => null;
+function resampled(image, crop, width, height) {
+  const canvas = createCanvas(width, height);
+  canvas.getContext("2d").drawImage(image, ...crop, 0, 0, width, height);
+  return canvas;
 }
 /** Un <canvas>. */
 export function createCanvas(width = 300, height = 150) {

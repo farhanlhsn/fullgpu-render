@@ -5,7 +5,7 @@
 //     rect({ x: 0, y: 0, width: 1920, height: 1080, gradient: { from: "#0b1020", to: "#1d3a8a", angle: 135 } }),
 //     text({ text: "Hola", x: 960, y: 540, size: 120, opacity: interpolate(frame, [0, 20], [0, 1]) }),
 //   ]);
-import { bitmapStore, dataFile, decodeBase64, download, fromRoot, isData, isRemote, mediaPath, probeFile, probeLater, sizeReader, tick } from "#platform";
+import { bitmapStore, dataFile, decodeBase64, download, fromRoot, isData, isRemote, mediaPath, probeFile, probeLater, sizeReader, snapshot as platformSnapshot, tick } from "#platform";
 import { parseColor } from "./color.mjs";
 import { extentOf, overlaps, turnAbout } from "./extent.mjs";
 import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
@@ -636,8 +636,8 @@ function oneClip(a, b) {
 const IN_FLIGHT = 3;
 
 /** Píxeles de un nodo bitmap: lo que da `data`, con el tamaño y el formato del nodo si no dice los suyos. */
-async function pixelsOf(node) {
-  const got = await (typeof node.data === "function" ? node.data() : node.data);
+async function pixelsOf(node, ...args) {
+  const got = await (typeof node.data === "function" ? node.data(...args) : node.data);
   const own = got != null && !ArrayBuffer.isView(got) && !(got instanceof ArrayBuffer) ? got : { data: got };
   return { width: node.pixelWidth ?? Math.round(node.width), height: node.pixelHeight ?? Math.round(node.height), stride: node.stride, premultiplied: node.premultiplied, p3: node.p3, ...own };
 }
@@ -655,9 +655,9 @@ async function pixelsOf(node) {
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  * `bitmaps` (bitmapStore en bitmap.mjs) guarda los mapas de bits en archivos hasta que el motor los lee; quien lo pasa lo
  * cierra con dispose() cuando el motor acaba. Sin él, los archivos duran lo que el proceso; con null ni se calculan (solo se
- * quiere el sonido).
+ * quiere el sonido). `snapshot` da los píxeles de un layout de un fotograma, para lo que pasa por un shader del proyecto (ver develop()).
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSizeLater(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore() } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSizeLater(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore(), snapshot = platformSnapshot } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   // Una composición React trae ya las suyas, y mide con ellas. En una página su FontBook puede ser de otra copia del SDK.
   const book = comp.fonts?.wrap ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
@@ -793,6 +793,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   let shown = new Map(); // vídeos del fotograma que se está compilando
   let maps = []; // y sus mapas de bits
   const pairs = new Map(); // transiciones de las que ya ha salido una escena
+  let painted = []; // lo que se pinta aparte (nodos "painted")
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
   const placed = ({ id, file, w, h, look, near, times, began, srcW, srcH, ...s }) => {
@@ -903,6 +904,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       const tree = await render({ frame: f, fps, width, height, durationInFrames, scale });
       drawn = { tree, frame: f };
       await walk(tree, ctx, draws);
+      for (const p of painted.splice(0)) await develop(p, f);
       const n = frameCount++;
       const used = assign(f);
       const [frame, own] = [sink ? { draws, used } : { draws }, maps];
@@ -959,6 +961,35 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     return used;
   }
 
+  /**
+   * Pinta aparte lo que hay dentro de un nodo "painted" y se lo da a su `paint([píxeles de cada escena])`, que da los que se ven. Las
+   * escenas se compilan aquí, antes de que el proyecto pase al fotograma siguiente: después, sus lienzos ya tendrían otra cosa.
+   */
+  async function develop({ node, scenes, map }, f) {
+    const { width, height, density = scale, shots = ({ after }) => [after] } = node;
+    const px = { width: Math.max(1, Math.round(width * density)), height: Math.max(1, Math.round(height * density)) };
+    const still = { width, height, fps, durationInFrames, background: "transparent", softEdges: comp.softEdges, fonts: book };
+    const pictures = [];
+    for (const nodes of shots(scenes, { x: 0, y: 0, width, height })) {
+      if (!nodes) {
+        pictures.push(null);
+        continue;
+      }
+      const own = await snapshot.store();
+      const options = { mediaRoot, probe, sizeOf, range: [f, f + 1], scale: density, size: { width: even(px.width), height: even(px.height) }, alpha: true, measure, signal, warn, bitmaps: own, snapshot };
+      const layout = await compile({ ...still, render: () => nodes }, options).catch((e) => {
+        own.dispose?.();
+        throw e;
+      });
+      const picture = snapshot.take(layout, { ...px, frame: f, mediaRoot, bitmaps: own });
+      picture.catch(() => {}); // sale al usarla
+      pictures.push(picture);
+    }
+    map.pixels = pixelsOf(map.node, pictures);
+    map.pixels.catch(() => {});
+    if (node.now) await map.pixels;
+  }
+
   async function walk(node, ctx, draws) {
     if (!node) return; // como React: "", 0, false, null y undefined no pintan nada
     // Una URL se descarga (una vez) y una data: URL se escribe: el motor lee archivos.
@@ -986,7 +1017,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const { before, after, pair, ...props } = node;
         const scene = async (nodes) => {
           const list = [];
-          if (nodes) await walk(nodes, { ...ctx, o: 1 }, list);
+          if (nodes) await walk(nodes, { ...ctx, o: opacity > 0 ? 1 : 0 }, list);
           return list;
         };
         const d = { ...transitionDraw(props, box(node), opacity), before: await scene(before), after: await scene(after) };
@@ -1000,6 +1031,30 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           pairs.delete(pair);
         } else if (pair != null) pairs.set(pair, d);
         if (opacity > 0 && d.rect[2] > 0 && d.rect[3] > 0) draws.push(d);
+        return;
+      }
+      case "painted": {
+        // Interno, de React: ver develop(). Dos escenas con la misma `pair` van juntas, como en "transition".
+        const { children, pair = node, side = "after", paint } = node;
+        if (!snapshot || !bitmaps) return walk(children, ctx, draws);
+        await unseen(children, ctx);
+        const q = box(node);
+        if (opacity <= 0 || !(q[2] > 0 && q[3] > 0)) return;
+        const known = pairs.get(pair);
+        // La misma otra vez, si se ha vuelto a pasar por aquí, o la otra escena. Con desenfoque de movimiento hay varias copias de las dos.
+        const first = known && (known.seen.has(node) || !known.scenes[side]) ? known : null;
+        if (first) {
+          for (const k in first.map.draw) delete first.map.draw[k];
+          Object.assign(first.map.draw, { kind: "group", draws: [] });
+          painted.splice(painted.indexOf(first), 1);
+          maps.splice(maps.indexOf(first.map), 1);
+        }
+        const draw = { kind: "image", id: null, quad: q, radius: 0, opacity };
+        const own = { node, scenes: { ...first?.scenes, [side]: children }, seen: new Set([...(first?.seen ?? []), node]), map: { node: { ...node, data: paint }, draw, pixels: null } };
+        painted.push(own);
+        maps.push(own.map);
+        pairs.set(pair, own);
+        draws.push(draw);
         return;
       }
       case "sequence": {

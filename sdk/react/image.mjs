@@ -2,10 +2,11 @@
 // OffscreenCanvas, createImageBitmap()... Solo se carga si algo lo usa.
 import { execFile } from "node:child_process";
 import { withFonts } from "./canvas-fonts.mjs";
+import { drawElement } from "./element-image.mjs";
 import { currentAuthor, fetch, outputScale, track, warn } from "./env.mjs";
-import { GL_KIND, GlCanvas, openGl } from "./gl.mjs";
+import { GL_KIND, GlCanvas, glMissing, hasGl, openGl } from "./gl.mjs";
 import { GpuCanvas, webgpuOnDemand } from "./gpu.mjs";
-import { loadPackage } from "./optional.mjs";
+import { findPackage, loadPackage } from "./optional.mjs";
 
 /** Los píxeles de un lienzo en el que no se ha pintado nada. */
 export const BLANK = { data: new Uint8Array(4), width: 1, height: 1 };
@@ -108,6 +109,7 @@ function guarded(ctx, el) {
   ctx.createPattern = function (image, repeat) {
     return createPattern.call(this, paintedOf(image?.picture ?? image), repeat);
   };
+  ctx.drawElementImage = (image, ...args) => drawElement(ctx, image, args);
   return withFonts(ctx, napi, el);
 }
 
@@ -127,7 +129,7 @@ const elements = new WeakSet();
 /** Un <canvas>: el lienzo 2D nativo con lo que le falta para pasar por un elemento. `any`: sin el paquete, uno que solo vale para WebGL. */
 export function createCanvas(width = 300, height = 150, any = false) {
   if (!napi && !any) throw new Error("the 2D canvas is not loaded");
-  const el = napi ? napi.createCanvas(width, height) : { width, height, getContext: () => null };
+  const el = napi ? napi.createCanvas(width, height) : { width, height, getContext: () => void warn(`getContext("2d") needs the npm package "@napi-rs/canvas": npm install @napi-rs/canvas`) ?? null };
   const native = el.getContext;
   let flat = false; // ya tiene un contexto 2D
   elements.add(el);
@@ -174,6 +176,18 @@ class OffscreenCanvas {
     return elements.has(v);
   }
 }
+
+/** Unos píxeles que hacen de OffscreenCanvas ajeno: una textura los toma como están, y para pintarlos en un lienzo 2D se copian una vez. */
+export function elementImage(pixels) {
+  const { width, height } = pixels;
+  let picture = null;
+  const el = { width, height, pixels, close() {}, getContext: () => null };
+  Object.defineProperty(el, "picture", { get: () => (picture ??= canvasFrom(pixels)) });
+  elements.add(el);
+  return el;
+}
+/** Por qué no se puede pintar en un lienzo, o null si se puede: con 2D o, al menos, con WebGL. */
+export const canvasReady = () => (napi || findPackage("@napi-rs/canvas") || (hasGl() && !glMissing()) ? null : `needs the npm package "@napi-rs/canvas": npm install @napi-rs/canvas`);
 
 /** Copia de una imagen o de un lienzo que se puede pintar y que no cambia si cambia el original. */
 export function bitmapOf(source, x = 0, y = 0, width = source.width, height = source.height, options = {}) {

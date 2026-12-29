@@ -63,6 +63,22 @@ export function packFrame(layout, { frame, stamp }) {
   return { json: JSON.stringify({ ...out, audio: null, frames }).slice(1, -1), streams: own, files: [...files] };
 }
 
+/** Los tamaños a los que se decodifican los vídeos según van saliendo: `grow(plano)` lo apunta y `largest(plano)` lo da con el mayor que ha tenido. */
+export function growing() {
+  const sizes = new Map();
+  // Por debajo de la mitad (`shrink`) se decodifica a más tamaño del que se ve: manda cuánto encoge.
+  const rank = ({ w, shrink }) => (shrink ? -shrink : w);
+  const own = {
+    grow(s) {
+      const { id, w, h, halve, shrink } = s;
+      if (!sizes.has(id) || rank(s) > rank(sizes.get(id))) sizes.set(id, { w, h, halve, shrink });
+      return own.largest(s);
+    },
+    largest: (s) => ({ ...s, ...sizes.get(s.id) }),
+  };
+  return own;
+}
+
 /**
  * Archivos que de un fotograma al siguiente (o al revés) no siguen a su velocidad, pero casi: un vídeo que la cambia en cada uno. De un
  * solo fotograma no se sabe, y parecería otro vídeo cada vez.

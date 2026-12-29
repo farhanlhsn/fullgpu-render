@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { createElement as h, Fragment } from "./react.mjs";
 import { renderFrame } from "./runtime.mjs";
 import { useCurrentFrame, useVideoConfig } from "./remotion.mjs";
-import { resetEnv, setWarn } from "./env.mjs";
 import {
   TransitionSeries as T, linearTiming, springTiming, useTransitionProgress, fade, slide, wipe, flip, cube, clockWipe, iris, none, pushCut, zoomInOut, blurSlide, dissolve, ripple, makeHtmlInCanvasPresentation,
 } from "./transitions.mjs";
@@ -135,18 +134,8 @@ test("clockWipe, iris, pushCut y zoomInOut", () => {
   assert.equal(scaleOf(styles(zoomInOut({}), "exiting", 0.2)[0]), 1.5432);
 });
 
-test("las presentaciones que no se pueden hacer funden o deslizan las escenas y avisan", () => {
-  resetEnv();
-  const warnings = [];
-  setWarn((m) => warnings.push(m));
-  assert.deepEqual(styles(makeHtmlInCanvasPresentation(() => {})({}), "entering", 0.4), [{ opacity: 0.4 }]);
-  dissolve({ effects: [{}] });
-  assert.equal(styles(blurSlide(), "entering", 0.5)[0].transform, "translateX(50%)");
-  assert.deepEqual(warnings, [
-    "a custom HTML-in-canvas transition is not supported yet: the scenes cross-fade instead",
-    "dissolve({ effects }) is not supported yet: the transition is rendered without them",
-    "blurSlide() slides without its motion blur, which is not supported yet",
-  ]);
+test("las presentaciones que pasan por un lienzo son un fundido para quien las envuelve en la suya", () => {
+  for (const presentation of [makeHtmlInCanvasPresentation(() => {})({}), blurSlide(), dissolve()]) assert.deepEqual(styles(presentation, "entering", 0.4), [{ opacity: 0.4 }]);
 });
 
 test("las presentaciones que son un shader juntan las dos escenas en un solo dibujo, también encadenadas", async () => {

@@ -30,11 +30,11 @@ export function splitReplies(on) {
 }
 
 /**
- * Motor abierto para los medios de `root`. `litter`: carpeta temporal que tiene que borrar él si este proceso muere de golpe. `warned({ about, warning })` recibe lo que diga de un archivo. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
+ * Motor abierto para los medios de `root`. `litter`: carpeta temporal que tiene que borrar él si este proceso muere de golpe. `warned({ about, warning })` recibe lo que diga de un archivo. `quiet`: lo que escribe el motor en su salida de errores solo sale si falla. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
  *   render(json, sink) — `json`: los campos de la petición sin el id; `sink`: { head(h), data(b), end(), fail(error) }
  *   bytes(json) — lo mismo, pero junta la respuesta: Promise<{ head, data }>. No le afecta cancel(): se vuelve a pedir
  */
-export function startFrames(exe, root, { litter = null, warned = () => {} } = {}) {
+export function startFrames(exe, root, { litter = null, warned = () => {}, quiet = false } = {}) {
   const waiting = new Map();
   let child = null;
   let ids = 0;
@@ -46,7 +46,7 @@ export function startFrames(exe, root, { litter = null, warned = () => {} } = {}
     let said = "";
     own.stderr.setEncoding("utf8").on("data", (d) => {
       said = (said + d).slice(-2000);
-      process.stderr.write(d);
+      if (!quiet) process.stderr.write(d);
     });
     own.stdin.on("error", () => {}); // se ha cerrado: el motivo es su código de salida
     let now = null;
@@ -98,6 +98,10 @@ export function startFrames(exe, root, { litter = null, warned = () => {} } = {}
         let head;
         api.render(json, { head: (h) => (head = h), data: (b) => parts.push(Buffer.from(b)), end: () => ok({ head, data: Buffer.concat(parts) }), fail: (e) => (e ? bad(e) : ok(api.bytes(json))) });
       }),
+    /** Si el proceso tiene que seguir abierto por él. */
+    hold(on) {
+      for (const part of child ? [child, ...child.stdio] : []) part[on ? "ref" : "unref"]?.();
+    },
     /** Lo pedido hasta ahora que no haya empezado ya no hace falta. */
     cancel: () => void child?.stdin.write(`{"cancel":${ids + 1}}\n`),
     async close() {

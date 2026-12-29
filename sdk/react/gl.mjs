@@ -2,8 +2,9 @@
 // getContext("webgl"), el WebGLRenderer de Three.js y los efectos en GLSL. Lo pintado se lee de la GPU y va al motor como un mapa de
 // bits (sdk/bitmap.mjs): leer un fotograma de 1080p cuesta alrededor de 1,5 ms.
 import { createRequire } from "node:module";
+import { elementTextures } from "./element-image.mjs";
 import { currentAuthor, warn } from "./env.mjs";
-import { straight } from "./image.mjs";
+import { createCanvas, straight } from "./image.mjs";
 import { findPackage } from "./optional.mjs";
 
 const PACKAGE = "@kmamal/gl";
@@ -113,6 +114,7 @@ export class GlCanvas {
     }
     Object.defineProperty(gl, "canvas", { value: el, configurable: true });
     for (const name of UPLOADS) if (gl[name]) this.wrap(gl, name, (native, args) => native(...args.map(asSource)));
+    elementTextures(gl, resampled);
     this.blit = gl.blitFramebuffer?.bind(gl);
     const draw = (native, args) => (this.stale && this.fresh(), native(...args));
     for (const name of DRAWS) if (gl[name]) this.wrap(gl, name, draw);
@@ -307,10 +309,16 @@ export class GlCanvas {
   }
 }
 
+function resampled(image, crop, width, height) {
+  const canvas = createCanvas(width, height);
+  canvas.getContext("2d").drawImage(image, ...crop, 0, 0, width, height);
+  return canvas;
+}
+
 /** Con qué se hace una textura: las imágenes de aquí (image.mjs, elements.mjs, frames.mjs) como las entiende el paquete. */
 function asSource(v) {
   if (!v || typeof v !== "object" || ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return v;
-  const image = v.picture ?? v; // la de un <video>
+  const image = v.pixels ? v : v.picture ?? v; // la de un <video>
   if (image.pixels) {
     const { data, width, height, premultiplied } = image.pixels;
     return { width, height, data: premultiplied ? straight(new Uint8ClampedArray(data)) : data };
