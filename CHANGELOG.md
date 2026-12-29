@@ -70,6 +70,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - There is no limit of 512 draws per frame.
 - React components follow CSS where they used to differ: positioned, transformed and translucent boxes are painted above the others; links, lists, headings, `sub`,
   `sup` and `hr` have their browser look; a word longer than its box sticks out of it; `opacity` fades a box and its children as one layer.
+- The layout of React components is closer to Chrome: margins between blocks collapse, flex items do not shrink below their content, images sit on the baseline of
+  their line, and every line of text lands on Chrome's pixel. Simple texts may move by up to 1.5 px.
+- Photos are turned as their EXIF data says, and images shown at less than half their size are smoother.
 - An unknown color gives a warning in React components instead of stopping the render.
 - A font family that is neither installed nor declared gives a warning.
 - React components: styles on inline children, which used to be ignored with a warning, are now drawn (`<strong>` is

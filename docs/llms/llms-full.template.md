@@ -271,11 +271,13 @@ Styles come from `style`, from classes and from stylesheets, with the cascade of
 
 Style properties the layout reads: {{CSS_PROPS}}.
 
-- **Values**: px (also plain numbers), `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax`, `in`, `cm`, `mm`, `pt`, `calc()`, `min()`, `max()`, `clamp()`.
+- **Values**: px (also plain numbers), `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax`, `lh`, `rlh`, `in`, `cm`, `mm`, `pt`, `calc()`, `min()`, `max()`, `clamp()`.
   Colors: every CSS name, hex, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `color-mix()`, `currentColor`.
 - **Layout** is flexbox (Yoga) and grid. `display: block` (the default) stacks children vertically and stretches them; `display:
   flex` defaults to `flexDirection: "row"` like the web. `position: absolute` is relative to the parent box;
   `left` + `right` (or `top` + `bottom`) without a size stretch the box between them, as in CSS. `inset`, `aspectRatio`, `zIndex` and stacking contexts work.
+  Margins between blocks collapse, flex items do not shrink below their content (`minWidth: 0` lets them), and sizes take `min-content`, `max-content` and
+  `fit-content`.
 - **Grid**: `gridTemplateColumns` / `gridTemplateRows` with px, %, `fr`, `auto`, `min-content`, `max-content`, `minmax()`, `fit-content()`, `repeat()` (also `auto-fill` and
   `auto-fit`), named lines and areas; spans, negative lines, `gridAutoFlow`, `gap`, and every `justify-*`, `align-*` and `place-*`. No `subgrid`.
 - **Browser defaults** apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`; headings, paragraphs, lists (with their markers),
@@ -301,7 +303,8 @@ Style properties the layout reads: {{CSS_PROPS}}.
 - **Boxes**: `background` with several layers, each a color, `linear-gradient()`, `radial-gradient()`, `conic-gradient()` (also `repeating-`, up to 32 stops) or
   `url()`, with `backgroundSize`, `backgroundPosition`, `backgroundRepeat`, `backgroundOrigin` and `backgroundClip`; `border` per side, solid, dashed, dotted, double,
   inset or outset; `borderRadius` per corner, also elliptical; any number of `boxShadow`, with spread and `inset`; `outline`; `opacity`; `visibility`.
-- **Images and videos**: `objectFit` and `objectPosition`. An `<Img>` without a size takes the size of its file.
+- **Images and videos**: `objectFit` and `objectPosition`. An `<Img>` without a size takes the size of its file, and photos are turned as their EXIF data says.
+  Inside a line of text they sit on its baseline.
 - **Transforms**: every function of `transform`, 2D and 3D, and `rotate`, `scale`, `translate`, `transformOrigin`, `perspective`, `perspectiveOrigin`, `transformStyle:
   "preserve-3d"`, `backfaceVisibility`.
 - **Effects**: `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.
