@@ -75,12 +75,12 @@ them value by value against Remotion's own output. The implementation is written
 
 | Building block | What it does |
 |---|---|
-| `rect` | Rounded rectangle with solid color or linear gradient (CSS angles), border and a soft drop shadow |
-| `text` | Shaped text (bidi, Arabic, CJK, fallback fonts), weight, wrapping, shadows, underlines, pill background, scale |
-| `image` | PNG/JPEG/WebP with rounded corners |
+| `rect` | Rounded rectangle with a color or a gradient (linear, radial, conic), borders and shadows |
+| `text` | Shaped text (bidi, Arabic, CJK, your own fonts), weight, wrapping, shadows, outlines, gradients, underlines, pill background |
+| `image` | PNG/JPEG/WebP with rounded corners and `fit` |
 | `svg` | Icons, lines and charts from SVG markup or a file, sharp at any scale |
 | `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC |
-| `group` | Translate, scale, rotate, fade, blur, clip and mask a subtree |
+| `group` | Move, scale, rotate, skew and tilt in 3D, fade, filter, blend, clip and mask a subtree |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 
 ## Bring your Remotion components
@@ -124,9 +124,34 @@ weight, size, italic, `letterSpacing`, line height, `textAlign`, `textTransform`
 shapes and `maskImage` with a gradient. `<svg>`: icons, lines and charts, including lucide-react, react-icons, d3,
 `@remotion/shapes` and `@remotion/paths`.
 
-**Not yet:** `<canvas>`, 3D transforms, filters other than `blur()`, `backdropFilter`, blend modes, masks made of images, `zIndex`,
-`toneFrequency`, and other `@remotion/*` packages.
-Anything unsupported is reported once as a warning and skipped, so the render still finishes.
+Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
+[`docs/llms-full.txt`](docs/llms-full.txt).
+
+## See it while you write it
+
+```bash
+npx fullgpu studio src/index.tsx
+```
+
+A live preview in the browser, drawn by the same engine as the final video: timeline, props form, sound, reload on save, and a Render button.
+
+To put a composition in a web page, `npx fullgpu bundle src/index.tsx --out public/promo` writes a `<fullgpu-player>` that draws it with WebGPU in the
+visitor's browser. React apps can use `Player` from `fullgpu-render/player`.
+
+## Any format
+
+```bash
+npx fullgpu render src/index.tsx Promo promo.mp4 --codec h265 --crf 20     # also av1
+npx fullgpu render src/index.tsx Promo promo.mov --prores-profile 4444     # transparent, for editors
+npx fullgpu render src/index.tsx Promo promo.gif --every-nth-frame 2 --scale 0.5
+npx fullgpu render src/index.tsx Promo part.mp4 --frames 60-119
+```
+
+H.264, H.265 and AV1 stay on the GPU. VP8, VP9, ProRes, GIF, MP3, WAV and image sequences are encoded on the CPU. The same from JavaScript:
+`import { render, still, getCompositions } from "fullgpu-render"`.
+
+`fullgpu serve` turns a machine with a GPU into a render server, and `renderOnServer()` sends it work, or splits a video over several: see
+[`examples/cloud`](examples/cloud/README.md).
 
 ## What it improves
 
@@ -199,10 +224,13 @@ Set `FULLGPU_BIN` to use your own engine build.
 
 | Command | What it does |
 |---|---|
-| `fullgpu render <entry> [id] <out.mp4>` | Render a video |
-| `fullgpu still <entry> [id] <out.png> --frame 0,45,90` | Render single frames as PNG in about a second each |
+| `fullgpu render <entry> [id] <out.mp4>` | Render a video, a GIF, the sound alone or a folder of images |
+| `fullgpu still <entry> [id] <out.png> --frame 0,45,90` | Render single frames in about a second each |
+| `fullgpu studio <entry>` | Live preview in the browser |
 | `fullgpu compositions <entry>` | List compositions with size, fps and duration |
-| `fullgpu check <entry> [id]` | Compile every frame without rendering: unsupported CSS, missing media, draw limits |
+| `fullgpu check <entry> [id]` | Compile every frame without rendering: unsupported CSS, missing media and fonts |
+| `fullgpu bundle <entry> [id] --out <dir>` | Write the composition as a web page |
+| `fullgpu serve --entry <id>=<path>` | Render on request over HTTP |
 | `fullgpu doctor` | Check GPU, ffmpeg and the engine |
 
 Add `--json` to any command for one machine-readable object on stdout.
@@ -267,8 +295,7 @@ npm run bench                                   # ~20 min, results in out/bench/
 
 ## Status and roadmap
 
-Early preview: the API may change. Today it covers shapes, gradients, borders, shadows, text, images, SVG, video and
-sequences, from the SDK or from Remotion components. It does not run arbitrary HTML/CSS (see
+Early preview: the API may change. It is not a browser: most of the CSS that videos use works, but not every page will (see
 [what is supported](#bring-your-remotion-components)).
 
 - [x] Remotion-compatible animation core (`interpolate`, `spring`, `Easing`, `interpolateColors`)
@@ -283,10 +310,14 @@ sequences, from the SDK or from Remotion components. It does not run arbitrary H
 - [x] SVG: icons, lines and charts
 - [x] Text shadows, underlines, clipping and gradient masks
 - [x] Streaming draw lists from Node to Rust
-- [ ] Blend modes
-- [ ] Parallel segment rendering
-- [ ] Zero-copy decode/encode (CUDA/D3D12↔Vulkan external memory)
-- [ ] Live preview in the browser with a timeline
+- [x] Stylesheets, Tailwind, web fonts, CSS grid
+- [x] 3D transforms, filters, blend modes
+- [x] Live preview with a timeline, and a player for web pages
+- [x] H.265, AV1, ProRes, GIF, WebM, transparency
+- [x] Render servers, and one video split over several GPUs
+- [x] Zero-copy decode/encode on Linux (CUDA↔Vulkan), opt-in
+- [ ] Zero-copy on Windows (D3D12↔Vulkan)
+- [ ] Prebuilt engines with zero-copy
 - [ ] QuickSync / VideoToolbox / AMF backends
 
 ## Contributing
