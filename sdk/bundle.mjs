@@ -160,12 +160,19 @@ async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
   const size = (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 });
   let comp = info.comp;
   let own = info;
+  const pages = new Set(); // las de los <iframe>
   const env = await import("./react/env.mjs");
   if (kind === "react") {
     env.enter({ measurer: estimateText });
     ({ info: own, props } = await withMetadata(info, props));
     const { reactComposition } = await import("./react/project.mjs");
-    comp = reactComposition(own, { props, warn, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null), sourceSize: sizeReader(mediaRoot, size) });
+    const visit = (src) => {
+      const name = src.replace(/[?#].*$/, "");
+      if (/^([a-z][\w+.-]*:|\/\/)/i.test(src) || pages.has(name)) return;
+      pages.add(name);
+      warn(`the page ${name} may use other files: if it does, bundle it with --all-assets`);
+    };
+    comp = reactComposition(own, { props, warn, pages: { visit }, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null), sourceSize: sizeReader(mediaRoot, size) });
   }
   const layout = await compile(comp, { mediaRoot, warn, bitmaps: null, measure: async (specs) => estimateText(specs), probe: async (src) => size(src) });
   const hrefs = (layout.svgs ?? []).flatMap((v) => [...(v.svg ?? "").matchAll(/<image\b[^>]*?\shref=["']([^"']+)["']/g)].map((m) => m[1]));
@@ -177,6 +184,7 @@ async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
     ...(layout.svgs ?? []).flatMap((v) => v.file ?? []),
     ...(layout.fonts ?? []).flatMap((f) => f.file ?? []),
     ...hrefs,
+    ...pages,
     ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).map((c) => c.file)] : []),
   ].filter((f) => f && !/^data:/i.test(f));
   const cached = givenMedia();

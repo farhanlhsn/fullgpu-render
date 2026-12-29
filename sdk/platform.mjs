@@ -54,7 +54,7 @@ export function listFiles(root) {
   }
 }
 
-const TYPES = { json: "application/json", txt: "text/plain", srt: "text/plain", vtt: "text/vtt", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", mp3: "audio/mpeg", wav: "audio/wav", mp4: "video/mp4", webm: "video/webm" };
+const TYPES = { html: "text/html", htm: "text/html", css: "text/css", js: "text/javascript", mjs: "text/javascript", wasm: "application/wasm", json: "application/json", txt: "text/plain", srt: "text/plain", vtt: "text/vtt", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", avif: "image/avif", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf", mp3: "audio/mpeg", wav: "audio/wav", mp4: "video/mp4", webm: "video/webm" };
 
 /** fetch() de un archivo del disco, con su `Range` si lo pide (así leen mediabunny y @remotion/media-parser). `name`: cómo lo llama quien lo pide. */
 export async function fetchFile(file, name, init) {

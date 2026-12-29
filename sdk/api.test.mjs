@@ -1,7 +1,9 @@
 // Tests de la API de render con un motor de mentira (un script de node que guarda lo que recibe) y composiciones del SDK.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdtempSync, chmodSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { once } from "node:events";
+import { writeFileSync, mkdtempSync, chmodSync, readdirSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, still, getCompositions, composition, rect, audio } from "./index.mjs";
@@ -115,4 +117,56 @@ test("withMetadata: una fecha de --props llega como Date al componente y a calcu
   const { info, props } = await withMetadata(from, { at: at.toJSON(), title: at.toJSON() });
   assert.deepEqual([info.durationInFrames, props], [2024, { at, title: at.toJSON() }]);
   assert.equal((await withMetadata(from)).props, undefined);
+});
+
+// ---------- <iframe> ----------
+
+const react = (name, body) => {
+  const file = join(dir, `${name}.jsx`);
+  writeFileSync(file, `import { Composition, registerRoot, IFrame, useCurrentFrame } from "remotion";
+const Scene = () => { const frame = useCurrentFrame(); return ${body}; };
+registerRoot(() => <Composition id="C" component={Scene} width={100} height={50} fps={30} durationInFrames={6} />);`);
+  return file;
+};
+/** Con otro FULLGPU_CHROME. */
+async function withBrowser(path, fn) {
+  const before = process.env.FULLGPU_CHROME;
+  process.env.FULLGPU_CHROME = path;
+  try {
+    return await fn();
+  } finally {
+    if (before == null) delete process.env.FULLGPU_CHROME;
+    else process.env.FULLGPU_CHROME = before;
+  }
+}
+const FRAME = "<IFrame srcDoc={`<body style='background:rgb(${frame * 10},0,0)'>`} width={100} height={50} style={{ border: 0 }} />";
+
+test("un proyecto sin <iframe> no busca ningún navegador; con uno, y sin él, se dice", posix, async () => {
+  const [plain, framed] = [react("plain", "<div style={{ width: 10, height: 10, background: 'red' }} />"), react("framed", FRAME)];
+  await withBrowser(join(dir, "no-hay"), async () => {
+    assert.deepEqual((await still({ entry: plain, id: "C", out: out("p.png") })).warnings, []);
+    const { warnings } = await still({ entry: framed, id: "C", out: out("p.png") });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /^<iframe>: it needs a browser to draw the page, and FULLGPU_CHROME is .*no-hay/);
+  });
+});
+
+test("un <iframe> que cambia con el fotograma: una foto por cada uno, y el navegador se cierra al acabar", { skip: posix.skip || (!process.env.FULLGPU_CHROME && "falta FULLGPU_CHROME"), timeout: 60_000 }, async () => {
+  const profiles = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`fullgpu-browser-${process.pid}-`));
+  const r = await render({ entry: react("framed", FRAME), id: "C", out: out("f.mp4") });
+  assert.deepEqual([r.frames, r.warnings], [6, []]);
+  assert.equal(new Set(sent().frames.map((f) => f.draws[0].id)).size, 6);
+  assert.deepEqual(profiles(), []);
+  // Cancelado mientras una página carga.
+  const slow = createServer(() => {}).listen(0, "127.0.0.1");
+  await once(slow, "listening");
+  try {
+    const cancel = new AbortController();
+    slow.once("request", () => cancel.abort(new Error("cancelado")));
+    await assert.rejects(render({ entry: react("slow", `<iframe src="http://127.0.0.1:${slow.address().port}/" />`), id: "C", out: out("f.mp4"), signal: cancel.signal }), /^Error: cancelado$/);
+    assert.deepEqual(profiles(), []);
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
+  }
 });

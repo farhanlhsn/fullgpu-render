@@ -6,7 +6,7 @@ import * as css from "./css.mjs";
 import { isGrid, parse, solve } from "./grid.mjs";
 
 const isOut = (c) => c.kind === "audio" || /^(absolute|fixed)$/.test(c.style.position);
-const isReplaced = (c) => ["img", "video", "canvas", "svg"].includes(c.tag);
+const isReplaced = (c) => ["img", "video", "canvas", "svg", "iframe"].includes(c.tag);
 const clips = (s) => ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
 const edges = (n, a, b) => [a, b].reduce((v, e) => v + n.getComputedPadding(e) + n.getComputedBorder(e), 0);
 const margins = (n, a, b) => n.getComputedMargin(a) + n.getComputedMargin(b);
@@ -64,7 +64,9 @@ export class Cells {
     const n = c.node;
     const s = c.style;
     const m = this.tools.boxSides(s, "margin");
-    const fills = (prop, how, a, b) => (s[prop] == null || s[prop] === "auto") && /^(normal|stretch)$/.test(how) && !isReplaced(c) && m[a] !== "auto" && m[b] !== "auto";
+    // Un <iframe> no guarda proporción: se estira si se lo dicen.
+    const stretches = isReplaced(c) ? (how) => c.tag === "iframe" && how === "stretch" : (how) => /^(normal|stretch)$/.test(how);
+    const fills = (prop, how, a, b) => (s[prop] == null || s[prop] === "auto") && stretches(how) && m[a] !== "auto" && m[b] !== "auto";
     const auto = (prop) => s[prop] == null || s[prop] === "auto" || isHug(s[prop]);
     if (auto("width")) n.setWidthAuto();
     if (auto("height")) n.setHeightAuto();

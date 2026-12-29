@@ -22,6 +22,7 @@ Remotion entry (.tsx) ──┘    ▲
 |---|---|
 | `sdk/cli.mjs`, `api.mjs`, `output.mjs` | The `fullgpu` CLI on top of the JavaScript API (`render`, `still`, `getCompositions`), and what each output format means |
 | `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON. Helpers: `paint.mjs` (backgrounds, borders, shadows), `color.mjs`, `filters.mjs`, `matrix.mjs` and `extent.mjs` (3D, what a layer covers), `bitmap.mjs` (pixels made in JS) |
+| `sdk/chrome.mjs`, `pages.mjs` | An installed browser over a DevTools pipe, and the pictures it takes of the pages of `<iframe>` (`react/iframe.mjs`). Loaded only when a frame has one |
 | `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
 | `sdk/fonts.mjs`, `media-cache.mjs`, `media-size.mjs` | Project fonts, downloads and their cache in the user's folder, natural sizes |

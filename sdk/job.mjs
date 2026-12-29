@@ -3,7 +3,7 @@
 //
 // Trabajo: { task: "info" | "render" | "still", entry, mediaRoot, composition, props, options, part, out, remote }. `entry` es lo mismo
 // que en `fullgpu render` y `options`, las opciones de salida de render() y still() (api.mjs), ya revisadas. Los medios solo se leen de
-// su carpeta, y de internet según `remote`: { trusted, allow, maxBytes }, ver media-rules.mjs.
+// su carpeta, y de internet según `remote`: { trusted, allow, maxBytes, pages }, ver media-rules.mjs. Con `pages`, dibuja las de los <iframe>.
 import { fork } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,15 +66,16 @@ async function run({ task, entry, mediaRoot, composition, props, options, part, 
   const onCode = (loaded) => Object.assign(project, loaded);
   const rules = mediaRules(remote, { props, dir, signal, project });
   setRules(rules);
+  const pages = remote.pages ? { request: rules.page } : { refuse: "this server does not draw web pages (its operator can allow it with --allow-iframes)" };
   try {
     if (task === "info") {
-      const { info, comp, done } = await prepare({ ...options, entry, mediaRoot, compositionId: composition, props, signal, onCode }, { download: true });
+      const { info, comp, done } = await prepare({ ...options, entry, mediaRoot, compositionId: composition, props, signal, onCode, pages }, { download: true });
       await done?.();
       const { width, height, fps, durationInFrames } = comp;
       return { composition: info.id, width, height, fps, durationInFrames, ...defaults(info) };
     }
     const { files, out: file, ...result } = await (task === "still" ? still : render)({
-      ...options, entry, mediaRoot, compositionId: composition, props, part, out, signal, onLog: () => {},
+      ...options, entry, mediaRoot, compositionId: composition, props, part, out, signal, pages, onLog: () => {},
       inspect: inspector(rules.files), onCode,
       onProgress: ({ renderedFrames, totalFrames }) => onProgress(renderedFrames, totalFrames),
     });

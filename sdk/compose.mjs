@@ -1075,10 +1075,12 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       case "bitmap": {
         const q = box(node);
         if (!bitmaps || !(q[2] > 0 && q[3] > 0)) return;
+        // `shown(escala, fotograma, girado)`: su `key` y su `data`, que dependen de los píxeles por px a los que se ve.
+        if (node.shown) node = { ...node, ...node.shown(ctx.s, ctx.start + ctx.frame, ctx.m !== mat.FLAT) };
         const { radii } = cornersOf(node.radius, q, ctx.s);
         const draw = { kind: "image", id: null, quad: q, radius: round(node, q), opacity }; // el id lo pone settle()
         // Con key puede que no haga falta; sin ella se empieza ya, que mientras tanto se prepara el fotograma siguiente.
-        const pixels = node.key == null ? pixelsOf(node) : null;
+        const pixels = node.key == null || node.shown ? pixelsOf(node) : null;
         pixels?.catch(() => {});
         maps.push({ node, draw, pixels });
         draws.push(radii ? { kind: "group", mask: { kind: "box", rect: q, radii }, draws: [draw] } : draw);

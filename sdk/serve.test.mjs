@@ -59,6 +59,18 @@ test("los argumentos de serve: fuera de esta máquina hace falta un token", () =
   assert.throws(() => parseServeArgs(["--entry", "a=b", "--open", "1"]), /Unknown option/);
 });
 
+test("las páginas de los <iframe> solo si lo dice quien lleva el servidor, no quien pide", async (t) => {
+  assert.deepEqual([[], ["--allow-iframes"]].map((o) => parseServeArgs(["--entry", "a=b", ...o]).allowIframes), [false, true]);
+  for (const allowIframes of [false, true]) {
+    const { run, seen } = fakeRun();
+    const { url } = await serving(t, { run, allowIframes });
+    const ask = (body) => fetch(`${url}/compositions`, { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+    assert.equal((await ask({ entry: "promo" })).status, 200);
+    assert.equal(seen[0].remote.pages, allowIframes);
+    assert.match((await (await ask({ entry: "promo", pages: true })).json()).error, /unknown field: pages/);
+  }
+});
+
 test("ninguna ruta se sale de su carpeta", () => {
   assert.equal(safeJoin("/b", "assets/a b/ñ.png"), "/b/assets/a b/ñ.png");
   for (const bad of ["../x", "a/../../x", "/etc/passwd", "a//b", "a/./b", "", "a\\..\\b", "C:/x", "a\0b", "a/"]) assert.equal(safeJoin("/b", bad), null, bad);
@@ -116,7 +128,7 @@ test("un render de principio a fin: cola, progreso, descarga por rangos y borrad
   go();
   const end = await wait;
   assert.deepEqual([states[0], states.at(-1), end.progress, end.result.warnings], ["queued", "done", 1, ["w"]]);
-  assert.deepEqual(seen.find((s) => s.props), { task: "render", entry: "/p/index.tsx", mediaRoot: undefined, composition: undefined, props: { x: 1 }, options: {}, out: join(workDir, "renders", `${a.id}.mp4`), remote: { trusted: true, allow: false, maxBytes: 1024e6 } });
+  assert.deepEqual(seen.find((s) => s.props), { task: "render", entry: "/p/index.tsx", mediaRoot: undefined, composition: undefined, props: { x: 1 }, options: {}, out: join(workDir, "renders", `${a.id}.mp4`), remote: { trusted: true, allow: false, maxBytes: 1024e6, pages: false } });
 
   const part = await fetch(`${url}/renders/${a.id}/file`, { headers: { Range: "bytes=0-4" } });
   assert.deepEqual([part.status, part.headers.get("content-range"), await part.text()], [206, "bytes 0-4/10", "video"]);

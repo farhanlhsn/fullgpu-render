@@ -19,10 +19,10 @@ export class ProjectError extends Error {
  * Empieza a cargar `entry`. `mediaRoot`: la carpeta de los medios, { sdk, react } según de qué tipo sea.
  * `measure(specs, { key, fonts })` mide textos con las fuentes del proyecto: `key` las identifica y `fonts` son las que hacen falta;
  * `exe`, el motor para los que no pueden esperar. `bitmaps`: { dir, bytes }, una carpeta por hacer para los píxeles de los lienzos, que
- * se borra al acabar, y cuántos se guardan. `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con { kind, comps } o falla con un ProjectError.
+ * se borra al acabar, y cuántos se guardan. `capture(spec)`: la foto de una página para un <iframe> (ver pages.mjs). `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con { kind, comps } o falla con un ProjectError.
  */
-export function startCompiler({ entry, mediaRoot, props, measure, exe, bitmaps, on, patience = PATIENCE }) {
-  const worker = new Worker(WORKER, { workerData: { entry, mediaRoot, props, exe, bitmaps, patience }, stdout: false, stderr: false });
+export function startCompiler({ entry, mediaRoot, props, measure, exe, bitmaps, capture, on, patience = PATIENCE }) {
+  const worker = new Worker(WORKER, { workerData: { entry, mediaRoot, props, exe, bitmaps, pages: !!capture, patience }, stdout: false, stderr: false });
   const stop = async () => {
     await worker.terminate();
     if (bitmaps) rmSync(bitmaps.dir, { recursive: true, force: true, maxRetries: 3 });
@@ -62,6 +62,11 @@ export function startCompiler({ entry, mediaRoot, props, measure, exe, bitmaps, 
     heard = performance.now();
     if (m.event === "measure") {
       measure(m.specs, m.fonts).then(
+        (results) => worker.postMessage({ measured: m.ask, results }),
+        (e) => worker.postMessage({ measured: m.ask, error: e.message }),
+      );
+    } else if (m.event === "capture") {
+      capture(m.spec).then(
         (results) => worker.postMessage({ measured: m.ask, results }),
         (e) => worker.postMessage({ measured: m.ask, error: e.message }),
       );

@@ -350,6 +350,7 @@ function evaluateElement(node, contexts, fiber) {
     const host = { type, props: rest, children: inside(fiber, children, contexts) };
     if (__media) host.media = __media;
     if (node.owner) host.owner = node.owner;
+    if (type === "iframe" && props.onLoad) call(fiber, contexts, node, () => useLoaded(props));
     if (props.ref && (type === "canvas" || type === "video")) fiber.root.elements.push({ fiber, host, contexts, setRef });
     return [host];
   }
@@ -379,6 +380,15 @@ function evaluateElement(node, contexts, fiber) {
     }
   }
   throw new Error(`Unsupported element type: ${String(type?.toString?.() ?? type)}`);
+}
+
+/**
+ * El onLoad de un <iframe>, cada vez que cambia de página. No espera a la foto, que se hace con el fotograma ya acabado: quien tiene el render
+ * parado hasta que cargue (delayRender) no lo soltaría nunca.
+ */
+function useLoaded({ onLoad, src, srcDoc }) {
+  const target = { tagName: "IFRAME", src, contentWindow: null, contentDocument: null };
+  useEffect(() => void onLoad({ type: "load", target, currentTarget: target }), [src, srcDoc]);
 }
 
 function evaluateClass(node, contexts, fiber) {

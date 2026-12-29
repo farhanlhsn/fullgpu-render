@@ -266,10 +266,12 @@ export const Solid = (props) =>
     return h("div", { ...rest, style: { width, height, backgroundColor: color, ...style, ...crop?.(style) } });
   });
 
-export function IFrame({ src }) {
-  warn(`<IFrame> is not drawn: there is no browser to load ${src ?? "it"}`);
-  return null;
-}
+/** Una página web. La pinta un navegador ya instalado, si lo hay (ver iframe.mjs). */
+export const IFrame = (props) =>
+  timed(props, ({ style, ...rest }, crop) => {
+    const look = crop ? { ...style, ...crop(style) } : style;
+    return h("iframe", { ...rest, ...(look && { style: look }) });
+  });
 export function Artifact({ filename }) {
   warn(`<Artifact> is not supported yet: ${filename} is not written`);
   return null;

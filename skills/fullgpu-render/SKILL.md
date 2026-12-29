@@ -117,6 +117,8 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - `<canvas>`, `@remotion/three`, `skia`, `rive` and `effects` work, and need packages in the project: `@napi-rs/canvas` for 2D canvases, `webgpu` for
   Three.js, both for effects. The error or warning gives the `npm install` command. There is no WebGL: Three.js runs on WebGPU, so use node
   materials (TSL) and not GLSL. A canvas is slower than CSS or `<svg>`: use it only for what they cannot draw.
+- `<iframe>` needs an installed Chrome, Chromium, Edge or Brave (or `FULLGPU_CHROME`) and is a still picture of the page: to animate it, put the frame in its
+  `srcDoc` or `src`. Each different page takes 50 to 100 ms, so prefer components for what they can draw.
 - Style single words inside a paragraph with inline children (`<span style={{ color, fontWeight, fontStyle }}>`), or in
   the SDK with `text: ["one ", { text: "word", color: "#F472B6" }]`. To move, scale, rotate or blur words one by one, add
   `display: "inline-block"` to the span (a plain inline span ignores `transform`, as in a browser) and keep the spaces

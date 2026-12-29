@@ -62,6 +62,9 @@ Options:
   --max-queue <n>         renders waiting before new ones are refused (default 100)
   --allow-remote-media    load images, videos and sounds from URLs that come in the props of a request, from public
                           internet addresses only. URLs written in the code of an --entry project always work
+  --allow-iframes         draw web pages (<iframe>) with an installed browser (see FULLGPU_CHROME in \`fullgpu --help\`).
+                          They may read the media folder and load anything from public internet addresses, also when
+                          a request chooses the page
   --max-upload <MB>       largest file of an uploaded bundle, and of remote media (default 1024)
   --keep <minutes>        how long finished videos can be downloaded (default 60)
   --timeout <minutes>     a render that takes longer is stopped (default 60)
@@ -79,7 +82,7 @@ const refuse = (status, message) => {
 };
 
 export function parseServeArgs(argv, env = {}) {
-  const args = { entries: {}, port: 7788, host: "127.0.0.1", token: env.FULLGPU_TOKEN || null, concurrency: 1, maxQueue: 100, maxUpload: 1024, keep: 60, timeout: 60, allowBundles: false, allowRemoteMedia: false };
+  const args = { entries: {}, port: 7788, host: "127.0.0.1", token: env.FULLGPU_TOKEN || null, concurrency: 1, maxQueue: 100, maxUpload: 1024, keep: 60, timeout: 60, allowBundles: false, allowRemoteMedia: false, allowIframes: false };
   const count = (name, v, min) => {
     if (!(Number.isInteger(Number(v)) && v !== "" && Number(v) >= min)) throw new Error(`${name} takes a whole number of at least ${min} (got ${v})`);
     return Number(v);
@@ -87,8 +90,9 @@ export function parseServeArgs(argv, env = {}) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") return { help: true };
-    if (a === "--allow-bundles" || a === "--allow-remote-media") {
-      args[a === "--allow-bundles" ? "allowBundles" : "allowRemoteMedia"] = true;
+    const allowed = { "--allow-bundles": "allowBundles", "--allow-remote-media": "allowRemoteMedia", "--allow-iframes": "allowIframes" }[a];
+    if (allowed) {
+      args[allowed] = true;
       continue;
     }
     const v = argv[++i];
@@ -165,7 +169,7 @@ export function readRequest(body, { entries, bundleDir, mediaRoot }) {
  * Crea el servidor sin abrir el puerto: { server, close() }. Las opciones son las de parseServeArgs; `run(trabajo, { onProgress })` hace
  * el render (startJob, o uno de mentira en los tests).
  */
-export function createRenderServer({ entries = {}, mediaRoot, token = null, concurrency = 1, maxQueue = 100, maxUpload = 1024, keep = 60, timeout = 60, allowBundles = false, allowRemoteMedia = false, workDir, run = startJob, log = () => {} }) {
+export function createRenderServer({ entries = {}, mediaRoot, token = null, concurrency = 1, maxQueue = 100, maxUpload = 1024, keep = 60, timeout = 60, allowBundles = false, allowRemoteMedia = false, allowIframes = false, workDir, run = startJob, log = () => {} }) {
   const work = workDir ?? mkdtempSync(join(tmpdir(), "fullgpu-serve-"));
   const dirs = { renders: join(work, "renders"), bundles: join(work, "bundles"), uploads: join(work, "uploads") };
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
@@ -191,7 +195,7 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
   };
   const finished = (job) => ["done", "error", "canceled"].includes(job.status);
 
-  const remote = (trusted) => ({ trusted, allow: allowRemoteMedia, maxBytes: maxUpload * 1e6 });
+  const remote = (trusted) => ({ trusted, allow: allowRemoteMedia, maxBytes: maxUpload * 1e6, pages: allowIframes });
 
   function next() {
     while (running < concurrency && queue.length) {
@@ -436,6 +440,12 @@ export async function main(argv) {
   }
   const { address, port, family } = server.address();
   console.error(`fullgpu serve: http://${family === "IPv6" ? `[${address}]` : address}:${port} (${Object.keys(args.entries).join(", ") || "bundles only"}${args.token ? ", token required" : ", this machine only"})`);
+  if (args.allowIframes) {
+    const { findChrome, isRoot, NO_CHROME } = await import("./chrome.mjs");
+    const missing = await Promise.resolve().then(findChrome).then((exe) => (exe ? null : NO_CHROME), (e) => e.message);
+    if (missing) console.error(`warning: --allow-iframes: ${missing}`);
+    if (isRoot()) console.error("warning: --allow-iframes: running as root, the browser works without its sandbox: use another user");
+  }
   await new Promise((ok) => {
     for (const s of ["SIGINT", "SIGTERM"]) process.once(s, ok);
   });

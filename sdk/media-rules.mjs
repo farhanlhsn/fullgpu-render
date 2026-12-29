@@ -61,5 +61,17 @@ export function mediaRules({ trusted = false, allow = false, maxBytes }, { props
         throw e;
       });
     },
+    /**
+     * Lo que piden las páginas de los <iframe>, si se admiten: cualquier sitio de internet y ninguno privado, ni aunque esté en el código, porque la
+     * página la puede haber elegido el cliente. Por eso mismo, solo leen; escribir, en los sitios del código.
+     */
+    page: (input, init) =>
+      guardedFetch(input, init, {
+        ...net, signal,
+        permit(url, { method }) {
+          if (!/^(GET|HEAD|OPTIONS)$/.test(method) && !(trusted && (!chosen || namesSite(url.origin, written())))) throw new Error(`this server only reads from addresses chosen in a request: ${method} ${url.href}`);
+          return "public";
+        },
+      }),
   };
 }

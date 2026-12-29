@@ -81,6 +81,8 @@ Options of render:
 
 Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
+  FULLGPU_CHROME        path to the browser that draws the web pages of <iframe> (default: an installed Chrome,
+                        Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)
 ```
 
 ### JSON output (`--json`)
@@ -438,8 +440,19 @@ Style properties the layout reads: `WebkitBackdropFilter`, `WebkitBackfaceVisibi
     with `autoFocus`, as in a Remotion render: draw the caret with a `<span>` next to the text in a box of your own.
   - Give fields a `width`: the default one depends on the font, and in fonts that are not measured it is an estimate, with a warning.
 
+- **`<iframe>`** and `<IFrame>`: only a browser can draw a web page, so a render that has one, and no other, takes a picture of it with a browser that is already
+  installed: Chrome, Chromium, Edge, Brave, or the program in `FULLGPU_CHROME`. None is ever downloaded; without one, a warning says what to install.
+  - `src` (a URL, `staticFile("page.html")` with its own styles, scripts and images, a `data:` or `blob:` URL), `srcDoc`, `width`, `height`, `sandbox`, `allow`,
+    `delayRenderTimeoutInMilliseconds` and `delayRenderRetries` work as in Remotion. The background is transparent unless the page paints one, and the page is
+    drawn at the size it is shown, so its text stays sharp when it is enlarged.
+  - The page is drawn once, when it has loaded and stopped changing, and used for every frame. What moves by itself (CSS animations, timers, videos) is still,
+    with a warning. To animate it, make it depend on the frame: `srcDoc={html(frame)}` or ``src={staticFile("page.html") + `?frame=${frame}`}``. Each different page
+    takes about 50 to 100 ms at 1280x720.
+  - `onLoad` is called when the element appears, before the picture is taken. A `ref` stays empty: there is no `contentWindow` or `postMessage`.
+  - Each render uses a new temporary profile, so nobody is logged in.
+
 Not supported (reported as warnings by `check` and skipped): `@keyframes`, `transition`, `@container`, `::first-letter`, `subgrid`, `url()` filters,
-`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>`, `<table>`,
+`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<table>`,
 `toneFrequency`, `audioStreamIndex`.
 
 ## In a web page
@@ -465,6 +478,7 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
 - **Canvases** use the 2D, WebGL and WebGPU of the browser: `<canvas>`, `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `effects` and `bitmap()`. They do
   not need the npm packages `webgpu` and `@napi-rs/canvas`, and only Skia paints on the CPU. Three.js uses its WebGL renderer, so a page also shows the GLSL
   materials that a render skips: check them with `fullgpu still`. While a composition has canvases, no frame is prepared ahead.
+- **`<iframe>`** is not drawn in the player, with a warning: a page cannot be put in a canvas. A render of the bundle does draw it.
 - **Videos** are decoded by the browser, with their rotation and transparency, also when their speed changes or they go backwards, and so are their sounds. A file that it cannot decode (ProRes, MPEG-4 Part 2, MJPEG, HEVC in some browsers) is not
   shown, and an `error` event gives its name: H.264, VP9 and AV1 are safe. HDR and BT.2020 videos are shown with the colors of the browser, and a warning says that
   they are not the ones of the render.
@@ -515,6 +529,8 @@ await renderOnServer({
 - It listens on this computer unless you pass `--host`, which then needs a token (`FULLGPU_TOKEN`). It speaks plain HTTP: put HTTPS or a VPN in front.
 - A request that brings props cannot choose what the server reads. A URL (media, font or stylesheet) loads if it is whole in the project's code or
   stylesheets. The others are refused; with `--allow-remote-media` they load, but only from public addresses.
+- An `<iframe>` is not drawn, with a warning, unless the server has `--allow-iframes`. Its pages can then read the media folder and load anything from public
+  addresses, also when a request chooses the page, and nothing from this machine or its network. Do not run such a server as root: the browser would work without its sandbox.
 - `fetch()` in your code can complete a URL with the props (`https://api.example.com/users/${id}`) if the site is written in the code and is public. To reach
   this machine or its network, the whole URL must be in the code. Each redirect is checked too.
 - Components can only read files from the media folder and files that the code imports. These rules do not cover other ways to use the network or the disk from
@@ -527,6 +543,6 @@ await renderOnServer({
 - There is no limit of elements per frame. What costs is layers as large as the frame: `filter`, `backdrop-filter`, blend modes other than `screen` and `plus-lighter`.
 - Fonts that are not in the project come from the system: declare them (see Fonts) or give a fallback list.
 - Intersecting planes in `preserve-3d` are sorted by depth, not cut where they cross.
-- Renders are deterministic: the same code, props and media give the same frames.
+- Renders are deterministic: the same code, props and media give the same frames. The page of an `<iframe>` is as deterministic as its own code.
 - When the GPU is missing or busy the engine fails with an error from wgpu or ffmpeg; run `npx fullgpu doctor`.
 - If the engine crashes in the middle of a render, the command ends with exit code 1 and the reason. In the Studio, the frame shows the error and the next one starts the engine again.

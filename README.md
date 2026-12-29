@@ -96,7 +96,7 @@ npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --pro
   <img src="docs/examples/remotion-project.gif" width="560" alt="A Remotion project rendered by fullgpu-render: spring title, cards in a flex row, captions in a Series">
 </p>
 
-There is no browser involved. `react`, `remotion` and `@remotion/media` are mapped at bundle time (esbuild) to a small
+There is no browser involved, except to draw the web page of an `<iframe>`. `react`, `remotion` and `@remotion/media` are mapped at bundle time (esbuild) to a small
 runtime that evaluates your components once per frame, lays the result out with flexbox
 ([Yoga](https://github.com/facebook/yoga)) and CSS grid, measures text with the same font engine that draws it, and hands the
 native engine a draw list.
@@ -119,6 +119,8 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
 - `<svg>`, `<canvas>` (2D and WebGPU), web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
+- `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never
+  downloaded, and never started if there is no iframe.
 
 `<canvas>`, Three.js, Skia, Rive and effects need packages that are not installed by default:
 
@@ -130,7 +132,7 @@ npm install @remotion/rive @napi-rs/canvas                         # Rive
 npm install @remotion/effects webgpu @napi-rs/canvas               # effects
 ```
 
-**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, `<table>` and `<iframe>`.
+**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, and `<table>`.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
 [`docs/llms-full.txt`](docs/llms-full.txt).
 
