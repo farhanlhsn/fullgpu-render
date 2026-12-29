@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileWith, getCompositions, prepare } from "./api.mjs";
+import { bitmapStore } from "./bitmap.mjs";
 import { blocks } from "../tools/font.mjs";
 import { bundle, bundleForWeb, examplePage, parseBundleArgs } from "./bundle.mjs";
 
@@ -59,6 +60,23 @@ test("un paquete se renderiza también desde un proyecto CommonJS, que es lo que
   const out = join(dir, "web");
   await bundle({ entry: join(dir, "index.tsx"), ids: ["Promo"], out, mediaRoot: join(dir, "public"), minify: true });
   assert.deepEqual((await getCompositions(out)).map((c) => c.id), ["Promo"]);
+});
+
+test("un <iframe>: el paquete lleva su página y avisa de que el reproductor no la dibuja; al renderizarlo, sí", async (t) => {
+  const dir = folder(t);
+  writeFileSync(join(dir, "public/page.html"), "<!doctype html><body style='background:rgb(1,2,3)'>");
+  writeFileSync(join(dir, "index.tsx"), `
+import { registerRoot, Composition, IFrame, staticFile } from "remotion";
+registerRoot(() => <Composition id="Web" component={() => <IFrame src={staticFile("page.html") + "?a=1"} />} width={64} height={36} fps={30} durationInFrames={3} />);`);
+  const out = join(dir, "web");
+  const { result } = await bundle({ entry: join(dir, "index.tsx"), ids: [], out, mediaRoot: join(dir, "public"), minify: true });
+  assert.deepEqual(result.assets, ["page.html"]);
+  assert.equal(result.warnings.length, 2);
+  assert.match(result.warnings[0], /^<iframe> is not drawn in the web player.*page\.html/);
+  assert.match(result.warnings[1], /page\.html .*--all-assets/);
+  const p = await prepare({ entry: out, compositionId: "Web", pages: { find: () => null } }, { download: false });
+  await compileWith(p, { bitmaps: bitmapStore({ discard: true }) });
+  assert.deepEqual([...p.warnings].filter((w) => /iframe/.test(w)).map((w) => w.slice(0, 46)), ["<iframe>: it needs a browser to draw the page,"]);
 });
 
 test("no borra ni pisa lo que ya hubiera en la carpeta", async (t) => {

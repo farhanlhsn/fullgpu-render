@@ -137,7 +137,7 @@ test("lo que dice la cámara sale como aviso, y sin foto queda solo la caja", as
   assert.deepEqual(warnings, ["<iframe>: no hay navegador"]);
   assert.ok(layout.frames[0].draws.length >= 1);
   const { warnings: other } = await film(h(IFrame, { src: "a.html" }), { pages: null });
-  assert.match(other.join(), /<iframe> is not drawn here: there is no browser to draw a\.html/);
+  assert.match(other.join(), /<iframe> is not drawn in the web player.*: a\.html/);
 });
 
 test("lo invisible no pide foto, y lo oculto guarda su sitio", async () => {

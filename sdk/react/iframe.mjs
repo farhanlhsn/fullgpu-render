@@ -54,13 +54,17 @@ export function zoomOf(pages, content, zoom, f) {
 const round = (v) => Math.round(v * 1e4) / 1e4;
 const NOTHING = { data: new Uint8Array(4), width: 1, height: 1 };
 
-/** Nodo del SDK de la página de un <iframe> en `spot`, o ninguno si no tiene. `say(mensaje)`: los avisos; `colorScheme`: el del elemento. */
+/**
+ * Nodo del SDK de la página de un <iframe> en `spot`, o ninguno si no tiene. `pages`: { capture(spec) } hace la foto; en el reproductor web no hay
+ * quien la haga, y al hacer un paquete { visit(src) } se entera de qué página es. `say(mensaje)`: los avisos; `colorScheme`: el del elemento.
+ */
 export function pageNode({ props }, spot, radius, { pages, scale, say, colorScheme }) {
   const { src, srcDoc, delayRenderTimeoutInMilliseconds: timeout, delayRenderRetries: retries } = props;
   if (props.ref) say("<iframe ref> stays empty: the page is drawn by another program, so there is no contentWindow to talk to (pass it what it needs in its src or srcDoc)");
   if (srcDoc == null && !src) return [];
-  if (!pages) {
-    say(`<iframe> is not drawn here: there is no browser to draw ${srcDoc == null ? String(src).replace(/[?#].*$/, "").slice(0, 200) : "its srcDoc"}`);
+  if (!pages?.capture) {
+    say(`<iframe> is not drawn in the web player, whose canvas cannot show a web page (a render does draw it): ${srcDoc == null ? String(src).replace(/[?#].*$/, "").slice(0, 200) : "its srcDoc"}`);
+    if (srcDoc == null) pages?.visit?.(String(src));
     return [];
   }
   const content = { ...(srcDoc == null ? { src: String(src) } : { srcDoc: String(srcDoc) }), width: spot.width, height: spot.height, scale };
