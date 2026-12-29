@@ -94,11 +94,11 @@ const STATES = { root: (el) => el.tag === "html", scope: (el) => el.tag === "htm
   required: (el) => isField(el) && el.attr("required") != null, optional: (el) => isField(el) && el.attr("required") == null,
   "read-write": (el) => /^(input|textarea)$/.test(el.tag) && el.attr("readonly") == null && !STATES.disabled(el), "read-only": (el) => !STATES["read-write"](el),
   "placeholder-shown": (el) => /^(input|textarea)$/.test(el.tag) && Boolean(el.attr("placeholder")) && !(el.attr("value") ?? el.attr("defaultvalue")),
-  indeterminate: (el) => el.attr("indeterminate") != null || (el.tag === "progress" && el.attr("value") == null), open: (el) => /^(details|dialog)$/.test(el.tag) && el.attr("open") != null };
+  indeterminate: (el) => el.tag === "progress" && el.attr("value") == null, open: (el) => /^(details|dialog)$/.test(el.tag) && el.attr("open") != null };
 STATES.link = STATES["any-link"];
 const isField = (el) => /^(input|select|textarea)$/.test(el.tag);
 /** Los atributos que miran algunas. */
-const READS = { required: ["required"], optional: ["required"], "read-write": ["readonly"], "read-only": ["readonly"], "placeholder-shown": ["placeholder", "value", "defaultvalue"], indeterminate: ["indeterminate", "value"], checked: ["selected"] };
+const READS = { required: ["required"], optional: ["required"], "read-write": ["readonly"], "read-only": ["readonly"], "placeholder-shown": ["placeholder", "value", "defaultvalue"], indeterminate: ["value"], checked: ["selected"] };
 
 /** Las partes de un control que se pueden cambiar desde una hoja, y sus otros nombres. */
 const PART = /^(placeholder|file-selector-button|-webkit-(slider|progress|meter|color|search|inner|details)-.*)$/;

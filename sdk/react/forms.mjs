@@ -101,6 +101,7 @@ const EMPTY = "\u200b"; // ocupa una línea sin escribir nada
 const NAMES = /^(background|border)/;
 /** Fondo y borde con los que Chrome pinta un control que nadie ha retocado. */
 const skin = (fill, edge, radius = 2.5) => ({ backgroundColor: fill, border: `1px solid ${edge}`, borderRadius: radius });
+const plain = ({ look, disabled, ts }) => (disabled && !isDark(ts) ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.field, look.edge));
 const rect = (x, y, width, height, more) => ({ type: "rect", x, y, width, height, radius: 0, ...more });
 const drawing = (x, y, width, height, box, body) => ({ type: "svg", x, y, width, height, svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${box}">${body}</svg>` });
 const isDark = ({ colorScheme = "" }) => /\bdark\b/.test(colorScheme) && !/\blight\b/.test(colorScheme);
@@ -108,7 +109,7 @@ const isDark = ({ colorScheme = "" }) => /\bdark\b/.test(colorScheme) && !/\blig
 const LOOK = { edge: "#767676", field: "#ffffff", button: "#efefef", buttonEdge: "#767676", accent: "#0075ff", track: "#efefef", line: "rgba(118, 118, 118, 0.5)", pick: "#cecece", mark: "#ffffff", good: "#107c10", fair: "#ffb900", poor: "#d83b01" };
 const DARK = { ...LOOK, edge: "#858585", field: "#3b3b3b", button: "#6b6b6b", buttonEdge: "#6b6b6b", accent: "#99c8ff", track: "#3b3b3b", line: "#858585", pick: "#545454", mark: "#3b3b3b", good: "#74b374", fair: "#f2c812", poor: "#e98f6d" };
 const FADED = { ...LOOK, buttonEdge: FAINT, edge: "#d1d1d1", field: "#f8f8f8", accent: "#cbcbcb", track: "#fafafa", line: FAINT, mark: "#ededed" };
-const FADED_DARK = { ...DARK, edge: "#626262", field: "#3b3b3b", button: "#363636", buttonEdge: "#363636", accent: "#757575", line: "#626262" };
+const FADED_DARK = { ...DARK, edge: "#626262", field: "#3b3b3b", button: "#363636", buttonEdge: "#363636", accent: "#757575", track: "#363636", line: "#626262" };
 
 const light = (rgb) => rgb.slice(0, 3).map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
 const contrast = (a, b) => (([x, y]) => (x + 0.05) / (y + 0.05))([light(a), light(b)].sort((x, y) => y - x));
@@ -122,7 +123,7 @@ function colorsOf(ts, disabled, warn) {
   try {
     const accent = css.color(ts.accentColor, ts.color);
     const out = { ...base, accent: ts.accentColor };
-    if (!dark && contrast(accent, [255, 255, 255]) < 3) out.mark = "#3b3b3b";
+    out.mark = contrast(accent, [255, 255, 255]) < 3 ? "#3b3b3b" : "#ffffff";
     if (!dark && contrast(accent, [239, 239, 239]) < 3) Object.assign(out, { track: "#3b3b3b", line: "#858585" });
     return out;
   } catch (e) {
@@ -188,15 +189,18 @@ function text(c) {
   const { n: { props }, look, disabled, ts } = c;
   const type = typeOf(c.n);
   const value = String(props.value ?? props.defaultValue ?? "").replace(/[\r\n]/g, "");
-  if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.field, look.edge);
+  if (c.native) c.skin = plain(c);
   // Las flechas de number y la cruz de search guardan su sitio aunque no se vean.
   const shown = (part) => !isBare(c.part(part)) && c.part(part)?.display !== "none";
   const room = type === "number" ? (shown("-webkit-inner-spin-button") ? 15 : 0) : type === "search" ? (shown("-webkit-search-cancel-button") ? Math.min(25, 0.7 * ts.fontSize + 4) : 0) : 0;
   const width = c.hugs ? null : columns(ts, whole(props.size, 20), null, c.sized ? () => {} : c.warn, "input");
   const inside = value ? [say(type === "password" ? "•".repeat([...value].length) : value)] : placeholder(c, true);
-  if (/\bellipsis\b/.test(c.style.textOverflow)) c.ellipsis = true;
   const out = single(c, inside, { width: width == null ? null : width - room, room });
-  if (c.ellipsis) Object.assign(out[0].children[0].props.style, { overflow: "hidden", textOverflow: "ellipsis" });
+  if (/\bellipsis\b/.test(c.style.textOverflow)) {
+    const [line] = out[0].children;
+    line.base = "content";
+    Object.assign(line.props.style, { overflow: "hidden", textOverflow: "ellipsis" });
+  }
   return out;
 }
 
@@ -210,10 +214,10 @@ function placeholder(c, single) {
 
 function textarea(c) {
   const { n: { props, children }, look, disabled, ts, style } = c;
-  if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.field, look.edge);
+  if (c.native) c.skin = plain(c);
   const value = String(props.value ?? props.defaultValue ?? textOf(children));
   const inside = value ? [say(value.endsWith("\n") ? value + EMPTY : value)] : placeholder(c, false);
-  if (!/^none/.test(c.props.resize) && !c.hugs) {
+  if (!/^none/.test(c.props.resize)) {
     c.over = (w, h) => {
       const [r, b] = c.edges.map((v) => v ?? 0);
       return [drawing(w - r - 10, h - b - 9, 7, 7, "7 7", `<path d="M0 7 7 0M4 7 7 4" stroke="${isDark(ts) ? "#b0b0b0" : "#666666"}" stroke-width="1" fill="none"/>`)];
@@ -243,24 +247,23 @@ function tick(c, art) {
 function checkbox(c) {
   const { look, disabled } = c;
   const on = isChecked(c.n);
-  const mixed = Boolean(c.n.props.indeterminate);
   return tick(c, (w, h) => {
     const d = Math.min(w, h);
     const [x, y] = [(w - d) / 2, (h - d) / 2];
-    if (!on && !mixed) return [rect(x, y, d, d, { radius: 2, color: look.field, border: { width: 1, color: look.edge } })];
-    const box = rect(x, y, d, d, { radius: 2, color: disabled ? look.edge : look.accent });
-    return [box, mixed ? rect(x + d * 0.2, y + d * 0.4, d * 0.6, d * 0.2, { radius: d * 0.1, color: look.mark }) : drawing(x, y, d, d, "16 16", `${CHECK} fill="${look.mark}"/>`)];
+    if (!on) return [rect(x, y, d, d, { radius: 2, color: look.field, border: { width: 1, color: look.edge } })];
+    const box = rect(x, y, d, d, { radius: 2, color: disabled && !isDark(c.ts) ? look.edge : look.accent });
+    return [box, drawing(x, y, d, d, "16 16", `${CHECK} fill="${look.mark}"/>`)];
   });
 }
 
 function radio(c) {
   const { look, disabled } = c;
   const on = isChecked(c.n);
-  const ink = disabled ? look.edge : look.accent;
+  const ink = disabled && !isDark(c.ts) ? look.edge : look.accent;
   return tick(c, (w, h) => {
     const d = Math.min(w, h);
     const [x, y] = [(w - d) / 2, (h - d) / 2];
-    const ring = rect(x, y, d, d, { radius: d / 2, color: on && isDark(c.ts) ? look.mark : look.field, border: { width: 1, color: on ? ink : look.edge } });
+    const ring = rect(x, y, d, d, { radius: d / 2, color: on && (!disabled || isDark(c.ts)) ? look.mark : look.field, border: { width: 1, color: on ? ink : look.edge } });
     return on ? [ring, rect(x + d * 0.2, y + d * 0.2, d * 0.6, d * 0.6, { radius: d * 0.3, color: ink })] : [ring];
   });
 }
@@ -346,7 +349,7 @@ const CALENDAR = '<path fill-rule="evenodd" d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 
 function date(c) {
   const { n: { props }, look, disabled, ts } = c;
   const type = typeOf(c.n);
-  if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.field, look.edge);
+  if (c.native) c.skin = plain(c);
   const value = String(props.value ?? props.defaultValue ?? "");
   const write = (v) => dated(type, v, WIDTHS[familiesOf(ts)[0]] === WIDTHS.mono).map((p) => (Array.isArray(p) ? { type: "span", props: { style: { padding: "0 1px" } }, children: [say(p[0])] } : typeof p === "string" ? say(p) : p));
   const size = ts.fontSize;
@@ -367,7 +370,7 @@ function file(c) {
   const { look, disabled } = c;
   const own = c.part("file-selector-button") ?? c.part("-webkit-file-upload-button");
   const { style } = c.clean(own ?? {});
-  const said = disabled ? { ...STYLES["button off"], ...Object.fromEntries(Object.keys(LETTER).filter((k) => k !== "color").map((k) => [k, undefined])) } : { ...GRIP, color: BUTTON.color };
+  const said = disabled ? { ...STYLES["button off"], ...Object.fromEntries(Object.keys(LETTER).filter((k) => k !== "color").map((k) => [k, undefined])) } : { ...GRIP, color: isDark(c.ts) ? "#ffffff" : BUTTON.color };
   for (const [all, k] of [["background", "backgroundColor"], ["border", "border"], ["padding", "padding"]]) if (style[all] != null) delete said[k];
   const grip = c.el({ ...said, whiteSpace: "pre", flexShrink: 0, marginRight: 4, ...style, ...(/^none/.test(style.display) ? {} : { display: "block" }) }, [say(c.n.props.multiple ? "Choose Files" : "Choose File")]);
   if (!Object.keys(style).some((k) => NAMES.test(k))) grip.skin = skin(look.button, look.buttonEdge);
@@ -403,10 +406,10 @@ function select(c) {
   const options = optionsOf(n.children);
   const picked = chosen(n, options);
   if (isList(n.props)) return list(c, options, picked);
-  if (c.native) c.skin = disabled ? skin("rgba(255, 255, 255, 0.3)", FAINT) : skin(look.field, look.edge);
+  if (c.native) c.skin = !disabled ? skin(look.field, look.edge) : isDark(ts) ? skin("rgba(59, 59, 59, 0.7)", "rgba(98, 98, 98, 0.7)") : skin("rgba(255, 255, 255, 0.3)", FAINT);
   const arrow = !c.none;
   if (arrow) c.over = (w, h) => {
-    const ink = css.color(ts.color);
+    const ink = css.color(c.ink ?? ts.color);
     const [x, y] = [w - (c.edges[0] ?? 0) - 14, css.toPixel(h / 2 - 0.5) - 6];
     return [drawing(x, y, 12, 12, "12 12", `<path d="M2 4.05 6 8.05 10 4.05" fill="none" stroke="rgb(${ink.slice(0, 3).join(",")})" stroke-opacity="${ink[3]}" stroke-width="2"/>`)];
   };
@@ -632,19 +635,20 @@ export function control(n, style, parent, ts, warn) {
   const children = kind === "button" && n.type === "input" ? button(c, [say(String(n.props.value ?? n.props.defaultValue ?? LABELS[type] ?? EMPTY) || EMPTY)]) : make(c);
   if (kind === "button" && n.type === "input") children[0].props.style.whiteSpace = "pre";
   if (c.native && !c.skin && /^(progress|meter)$/.test(kind)) c.skin = null;
-  const { boxShadow } = style;
-  const outline = Object.fromEntries(Object.entries(style).filter(([k]) => k.startsWith("outline")));
+  // La sombra y el contorno siguen las esquinas que diga el autor, no las del aspecto del navegador.
+  const aura = Object.entries(style).filter(([k]) => /^(outline|boxShadow)/.test(k));
   return {
-    n: { ...n, ...(c.as && { type: c.as }), children, ...(c.skin && { skin: { ...c.skin, ...(boxShadow != null && { boxShadow }), ...outline } }), ...(c.art && { art: c.art }), ...(c.over && { art: c.over }), ...(c.base != null && { base: c.base }), ...(c.legend && { legend: c.legend }), ...(c.disabledInside && { off: true }) },
+    n: { ...n, ...(c.as && { type: c.as }), children, ...(c.skin && { skin: c.skin, ...(aura.length && { aura: Object.fromEntries(aura) }) }), ...(c.art && { art: c.art }), ...(c.over && { art: c.over }), ...(c.base != null && { base: c.base }), ...(c.legend && { legend: c.legend }), ...(c.disabledInside && { off: true }) },
     style: c.style,
   };
 }
 
 /** color-scheme: dark: letra blanca y fondo oscuro donde el autor no dice otra cosa. */
-function darken({ style, disabled, look }, kind, said) {
+function darken(c, kind, said) {
+  const { style, disabled, look } = c;
   const has = (r) => Object.keys(said).some((k) => said[k] != null && r.test(k));
   if (/^(button|text|date|textarea|select|list)$/.test(kind)) {
-    if (!has(/^color$/)) style.color = disabled ? "#aaaaaa" : "#ffffff";
+    if (!has(/^color$/)) c.ink = style.color = disabled ? "#aaaaaa" : "#ffffff";
     if (!has(/^background/)) style.backgroundColor = kind === "button" ? look.button : look.field;
   }
   if (kind === "dialog") Object.assign(style, !has(/^color$/) && { color: "#ffffff" }, !has(/^background/) && { backgroundColor: "#121212" });

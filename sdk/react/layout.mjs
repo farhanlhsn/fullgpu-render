@@ -1613,7 +1613,7 @@ function measureText(b, texts, maxWidth) {
   // Sin partirse también puede tener más líneas de la cuenta, por saltos explícitos.
   const cut = !wraps && how?.maxLines < natural.lines;
   const res = wraps ? get({ ...base, maxWidth: round2(maxWidth), ...how }) : cut ? get({ ...base, maxLines: how.maxLines }) : natural;
-  return { width: b.host?.whole ? Math.ceil(res.width - 0.05) : res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
+  return { width: b.host?.whole ? Math.ceil((res.width * Math.floor(b.ts.fontSize * 64)) / 64 / b.ts.fontSize - 0.01) : res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
 }
 
 /** Línea base de una caja en línea de alto `h` según su vertical-align; `base`: la suya. */
@@ -2098,10 +2098,14 @@ function emitBox(b, corners, texts, opts, stack) {
 
 /** Lo mismo que paint para un control con el aspecto del navegador, o para un <fieldset>, cuyo borde baja con su leyenda. */
 function skinned(b, w, h, dy, opts) {
-  const { skin: style, legend } = b.host;
-  const own = { style, ts: b.ts };
-  const draw = (high) => paint(own, w, high, radiusOf(own, w, high, opts.warn), opts);
-  return legend ? forms.framed(b, w, h, dy, draw) : draw(h);
+  const { skin, aura, legend } = b.host;
+  const draw = (style, high) => {
+    const own = { style, ts: b.ts };
+    return paint(own, w, high, radiusOf(own, w, high, opts.warn), opts);
+  };
+  if (legend) return forms.framed(b, w, h, dy, (high) => draw(skin, high));
+  const [main, around] = [draw(skin, h), aura ? draw(aura, h) : null];
+  return around ? { ...main, behind: [...around.behind, ...main.behind], front: [...main.front, ...around.front] } : main;
 }
 
 /**

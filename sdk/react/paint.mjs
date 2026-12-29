@@ -94,6 +94,7 @@ export function bordersOf(style, ts, warn = () => {}) {
       warn(`border: ${e.message}`);
     }
     if (look === "inset" || look === "outset") Object.assign(out, { style: "solid", color: shaded(out.color, (look === "inset") === (i === 0 || i === 3)) });
+    else if ((look === "groove" || look === "ridge") && !inPixels(out.width / 2, Math.floor)) out.style = "solid"; // no se puede partir
     else if (look === "groove" || look === "ridge") {
       // La mitad de fuera, hundida, y la de dentro, en relieve (o al revés).
       const dark = (look === "groove") === (i === 0 || i === 3);
@@ -114,7 +115,8 @@ export function borderNode(sides) {
 /** Las dos mitades de un borde groove o ridge, cada una como la quiere borderNode: la de fuera y la de dentro (null si no hay ninguno). */
 export function halves(sides) {
   if (!sides?.some((s) => s.inner)) return [sides, null];
-  const split = sides.map((s) => [s, s.inner ? inPixels(s.width / 2, Math.ceil) : s.width]);
+  // La mitad de más, si son impares, es para la de arriba y la izquierda de fuera, y la de abajo y la derecha de dentro.
+  const split = sides.map((s, i) => [s, s.inner ? inPixels(s.width / 2, i % 3 ? Math.floor : Math.ceil) : s.width]);
   return [split.map(([{ inner, ...s }, width]) => ({ ...s, width })), split.map(([s, width]) => ({ ...s, width: s.width - width, color: s.inner ?? "transparent" }))];
 }
 
