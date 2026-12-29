@@ -38,16 +38,18 @@ export function cloneElement(el, config, ...children) {
 }
 
 export function createContext(defaultValue) {
-  const ctx = { $$typeof: CONTEXT, _default: defaultValue };
-  ctx.Provider = { $$typeof: PROVIDER, _context: ctx };
+  // Con los campos y el Provider de los de React 19: dentro de un <ThreeCanvas> los lee el React del proyecto.
+  const ctx = { $$typeof: CONTEXT, _default: defaultValue, _currentValue: defaultValue, _currentValue2: defaultValue, _threadCount: 0 };
+  ctx.Provider = ctx;
   ctx.Consumer = { $$typeof: CONSUMER, _context: ctx };
   return ctx;
 }
 
-export const memo = (type) => ({ $$typeof: MEMO, type });
+export const memo = (type, compare = null) => ({ $$typeof: MEMO, type, compare });
 export const forwardRef = (render) => ({ $$typeof: FORWARD_REF, render });
 /** Componente que se importa al usarlo; el fotograma espera a que llegue. */
-export const lazy = (load) => ({ $$typeof: LAZY, load });
+export const lazy = (load) => ({ $$typeof: LAZY, load, _init: read, get _payload() { return loading(this); } });
+const loading = (type) => (type.loading ??= track(Promise.resolve(type.load())).then((m) => m?.default ?? m));
 
 const isEmpty = (v) => v == null || typeof v === "boolean";
 /** Hijos aplanados, sin los vacíos. Cada elemento lleva una key según su sitio: al quitar uno, los demás siguen siendo ellos. */
@@ -94,6 +96,10 @@ function cell(make) {
   const c = dispatcher();
   return (c.fiber.hooks[c.next++] ??= make(c.fiber));
 }
+/** Si el que evalúa ahora es este runtime, y no el React del proyecto. */
+export const isEvaluating = () => current !== null;
+/** Los valores de los contextos que ve el componente que se está evaluando. */
+export const currentContexts = () => dispatcher().contexts;
 const changedDeps = (a, b) => !a || !b || a.length !== b.length || a.some((v, i) => !Object.is(v, b[i]));
 
 export const useContext = (ctx) => {
@@ -201,13 +207,15 @@ export class Component {
     Object.assign(this, { props, context, state: this.state ?? null, refs: {} });
   }
   setState(update, done) {
+    if (this.updater) return this.updater.enqueueSetState(this, update, done, "setState"); // la monta el React del proyecto
     const next = apply(update, this.state);
     if (next == null) return;
     this.state = { ...this.state, ...next };
     this._touch?.();
     done?.();
   }
-  forceUpdate() {
+  forceUpdate(done) {
+    if (this.updater) return this.updater.enqueueForceUpdate(this, done, "forceUpdate");
     this._touch?.();
   }
 }
@@ -326,6 +334,7 @@ function evaluateElement(node, contexts, fiber) {
     const { children, __media, ...rest } = props;
     const host = { type, props: rest, children: inside(fiber, children, contexts) };
     if (__media) host.media = __media;
+    if (props.ref && (type === "canvas" || type === "video")) fiber.root.elements.push({ fiber, host, contexts, setRef });
     return [host];
   }
   if (typeof type === "function") {
@@ -345,8 +354,8 @@ function evaluateElement(node, contexts, fiber) {
     case MEMO:
       return inside(fiber, element(type.type, props), contexts);
     case LAZY: {
-      const own = guard(fiber, () => read((type.loading ??= track(Promise.resolve(type.load())))));
-      return own ? inside(fiber, element(own.default ?? own, props), contexts) : [];
+      const own = guard(fiber, () => read(loading(type)));
+      return own ? inside(fiber, element(own, props), contexts) : [];
     }
     case FORWARD_REF: {
       const { ref = null, ...rest } = props;
@@ -385,7 +394,7 @@ const MAX_PASSES = 100;
 /** Una composición montada: guarda el estado de sus componentes de un fotograma al siguiente. */
 export class Root {
   constructor() {
-    Object.assign(this, { pass: 0, ids: 0, effects: [], waiting: [], dirty: false, open: false, listeners: new Set() });
+    Object.assign(this, { pass: 0, ids: 0, effects: [], elements: [], waiting: [], dirty: false, open: false, listeners: new Set() });
     this.fiber = new Fiber(this, null, null);
   }
 
@@ -402,6 +411,7 @@ export class Root {
     this.pass++;
     this.dirty = false;
     this.effects = [];
+    this.elements = [];
     this.waiting = [];
     return inside(this.fiber, el, contexts);
   }
@@ -432,6 +442,7 @@ export class Root {
         if (passes > MAX_PASSES) throw new Error("Too many re-renders: a component changes its state every time it is rendered");
         const host = this.evaluate(el, contexts);
         const { waiting } = this;
+        if (this.elements.length) await (await import("./elements.mjs")).mountElements(this.elements);
         const ran = this.runEffects();
         passes += waiting.length || pending() ? 0.05 : 1; // cargar algo por partes puede llevar muchas
         if (waiting.length) await Promise.allSettled(waiting);

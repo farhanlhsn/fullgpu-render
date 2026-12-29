@@ -330,7 +330,7 @@ function box(n, parent, warn) {
     style = { ...svgSize(n.props, style), ...rest };
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
-  if (n.type === "img" || n.type === "video" || isSvg) return [b];
+  if (n.type === "img" || n.type === "video" || n.type === "canvas" || isSvg) return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
   if (!flex && n.children.length && n.children.every(isInlineText)) {
     Object.assign(b, inlineText(n.children, b.ts, warn));
@@ -339,6 +339,9 @@ function box(n, parent, warn) {
   b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
   return [b];
 }
+
+/** Tamaño de un <canvas> en píxeles: es también el que tiene en la página si el CSS no dice otro. */
+const canvasPixels = ({ props: { width, height }, media }) => media?.size?.() ?? [Number(width ?? 300) || 300, Number(height ?? 150) || 150];
 
 const hasSvg = (n) => n.type === "svg" || n.children.some(hasSvg);
 
@@ -583,6 +586,14 @@ function yogaTree(b, texts, warn) {
     });
     return node;
   }
+  if (b.tag === "canvas") {
+    // Con un solo lado dado, el otro guarda la proporción. Fuera de un flex no se estira.
+    const [W, H] = canvasPixels(b.host);
+    const is = (mode) => mode === MeasureMode.Exactly;
+    node.setMeasureFunc((w, wm, h, hm) => (is(wm) ? { width: w, height: is(hm) ? h : (w * H) / W } : is(hm) ? { width: (h * W) / H, height: h } : { width: W, height: H }));
+    if (!b.parentFlex && b.style.alignSelf == null) node.setAlignSelf(Align.FlexStart);
+    return node;
+  }
   const flex = b.style.display === "flex" || b.style.display === "inline-flex";
   b.children.forEach((c, i) => {
     c.parentFlex = flex;
@@ -698,6 +709,10 @@ function emit(b, corners, texts, opts) {
     return [group];
   }
   kids.push(...paint(b, W, H, radius, warn));
+  if (b.tag === "canvas") {
+    kids.push(...canvasNode(b, content, Math.max(0, radius - Math.max(...bw)), warn));
+    return [group];
+  }
   if (b.tag === "svg") {
     kids.push(...svgNode(b, content, Math.max(0, radius - Math.max(...bw)), warn));
     return [group];
@@ -853,6 +868,24 @@ function imageNode(b, [x, y, w, h], radius, warn) {
   if (b.style.objectFit && b.style.objectFit !== "fill") warn(`objectFit ${b.style.objectFit} on <Img> is not supported yet: the image is stretched`);
   if (!w || !h) warn("<Img> needs a width and height");
   return { type: "image", src: b.host.props.src, x, y, width: w, height: h, radius };
+}
+
+/** Un <canvas>: lo que han pintado los efectos del proyecto, o la biblioteca que lo lleva (`media.paint`), como un mapa de bits. */
+function canvasNode(b, [x, y, w, h], radius, warn) {
+  const { paint } = b.host.media ?? {};
+  if (!paint || !(w > 0 && h > 0)) return [];
+  const [pixelWidth, pixelHeight] = canvasPixels(b.host);
+  const fit = b.style.objectFit ?? "fill";
+  // Se pinta al compilar el fotograma, no aquí: el layout puede dar varias vueltas.
+  const node = { type: "bitmap", data: paint, pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
+  if (fit === "contain" || fit === "scale-down" || fit === "none" || fit === "cover") {
+    const [width, height] = [pixelWidth, pixelHeight];
+    const k = fit === "none" ? 1 : fit === "cover" ? Math.max(w / width, h / height) : Math.min(w / width, h / height, fit === "scale-down" ? 1 : Infinity);
+    const inside = { ...node, x: (w - width * k) / 2, y: (h - height * k) / 2, width: width * k, height: height * k, radius: 0 };
+    return [{ type: "group", x, y, clip: { x: 0, y: 0, width: w, height: h, radius }, children: [inside] }];
+  }
+  if (fit !== "fill") warn(`objectFit ${fit} on <canvas> is not supported`);
+  return [node];
 }
 
 /** Un <svg>: Chrome pinta su contenido desde un píxel entero. */

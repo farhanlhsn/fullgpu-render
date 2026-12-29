@@ -1,6 +1,7 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
+import { useContext } from "./hooks.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as env from "./env.mjs";

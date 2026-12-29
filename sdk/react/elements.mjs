@@ -1,0 +1,48 @@
+// Los elementos que el proyecto maneja por su `ref`. Un <canvas> es un lienzo de verdad: se le da a la ref antes de que corran
+// los efectos, que pintan en él como en un navegador, y dura mientras el elemento está en el árbol. Un <video> da el fotograma
+// que toca (useVideoTexture() de @remotion/three). El resto de elementos no existe y su ref se queda en null.
+import { warn } from "./env.mjs";
+import { videoFrame } from "./frames.mjs";
+import { createCanvas, openCanvas, pixelsOfImage } from "./image.mjs";
+import { Timeline } from "./runtime.mjs";
+
+/** @param found los de esta pasada: { fiber, host, contexts, setRef } */
+export async function mountElements(found) {
+  for (const { fiber, host, contexts, setRef } of found) {
+    const own = (fiber.hooks[0] ??= {});
+    const el = host.type === "canvas" ? await canvasOf(host, own) : videoOf(host, own, contexts);
+    if (!el) continue;
+    const { ref } = host.props;
+    if (own.ref === ref && own.el === el) continue;
+    own.cleanup?.();
+    Object.assign(own, { ref, el, cleanup: setRef(ref, el) });
+  }
+}
+
+async function canvasOf(host, own) {
+  if (host.media?.paint) return null; // lo pinta <ThreeCanvas>, <SkiaCanvas>...
+  try {
+    await openCanvas("<canvas>");
+  } catch (e) {
+    if (e.missing) return void warn(`a <canvas> is not drawn: ${e.message}`);
+    throw e;
+  }
+  const el = own.el ?? createCanvas();
+  for (const [k, initial] of [["width", 300], ["height", 150]]) {
+    const v = host.props[k] == null ? initial : Number(host.props[k]);
+    // Como en el DOM, asignar el tamaño borra lo pintado: solo cuando cambia el atributo.
+    if (own[k] !== v) el[k] = own[k] = v;
+  }
+  host.media = { paint: () => (el.gpu ? el.gpu.read() : pixelsOfImage(el)), size: () => [el.width, el.height] };
+  return el;
+}
+
+/** Lo justo de un HTMLVideoElement: de dónde sale su imagen y por qué segundo va. */
+function videoOf(host, own, contexts) {
+  const { media, props } = host;
+  const { now, config } = contexts.get(Timeline);
+  const el = own.el ?? { nodeName: "VIDEO", tagName: "VIDEO", style: {}, paused: true, readyState: 4, addEventListener() {}, removeEventListener() {}, play: async () => {}, pause() {} };
+  const currentTime = media ? media.startFromSec + ((now - media.start) / config.fps) * media.rate : 0;
+  const step = (media?.rate ?? 1) / config.fps;
+  return Object.assign(el, { src: props.src, currentSrc: props.src, currentTime, frame: () => videoFrame(props.src, currentTime, step) });
+}

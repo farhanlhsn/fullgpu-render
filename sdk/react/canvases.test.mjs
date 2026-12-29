@@ -1,0 +1,183 @@
+// Lienzos del proyecto: <canvas> con su ref, Three.js, Skia y Rive. Los que pintan de verdad necesitan paquetes opcionales: se
+// buscan aquí o en el proyecto de FULLGPU_TEST_PROJECT, y sin ellos se saltan.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { bitmapStore } from "../bitmap.mjs";
+import { compile } from "../compose.mjs";
+import { useProjectReact, useState } from "./hooks.mjs";
+import { layoutFrame } from "./layout.mjs";
+import { findPackage, setProjectDir } from "./optional.mjs";
+import { loadProject, reactComposition } from "./project.mjs";
+import { createElement as h, renderFrame } from "./runtime.mjs";
+
+const HOME = process.env.FULLGPU_TEST_PROJECT ?? process.cwd();
+const needs = (...names) => {
+  setProjectDir(HOME);
+  const missing = names.filter((n) => !findPackage(n));
+  return { skip: missing.length ? `falta ${missing.join(", ")}` : false };
+};
+const measure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
+const video = { width: 400, height: 300, fps: 30, durationInFrames: 3 };
+
+/** Un proyecto dentro de HOME, para que encuentre sus paquetes. */
+async function project(code, files = {}) {
+  const dir = mkdtempSync(join(HOME, ".test-"));
+  try {
+    for (const [name, data] of Object.entries({ ...files, "index.tsx": code })) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), data);
+    }
+    const [info] = await loadProject(join(dir, "index.tsx"), { mediaRoot: join(dir, "public") });
+    const warnings = [];
+    const bitmaps = bitmapStore({ dir: mkdtempSync(join(tmpdir(), "fullgpu-test-")) });
+    const layout = await compile(reactComposition(info, { measure, warn: (m) => warnings.push(m) }), { bitmaps });
+    const frames = layout.frames.map(({ draws }) =>
+      draws.filter((d) => d.kind === "image").map((d) => {
+        const { file, raw } = layout.images.find((i) => i.id === d.id);
+        const data = readFileSync(file);
+        const at = (x, y) => [...data.subarray(y * (raw.stride ?? raw.width * 4) + x * 4, y * (raw.stride ?? raw.width * 4) + x * 4 + 4)];
+        return { ...raw, size: d.quad.slice(2), at };
+      }),
+    );
+    bitmaps.dispose();
+    return { frames, warnings };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const entry = (body, imports = "") => `
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AbsoluteFill, Composition, Sequence, registerRoot, staticFile, useCurrentFrame, useVideoConfig, delayRender, continueRender } from "remotion";
+${imports}
+const Scene = () => { const frame = useCurrentFrame(); ${body} };
+registerRoot(() => <Composition id="A" component={Scene} width={400} height={300} fps={30} durationInFrames={3} />);`;
+const near = (got, want, by = 3) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= by), `${got} no es ${want}`);
+
+test("un <canvas> mide lo que sus píxeles, o guarda su proporción, y se pinta una vez aunque el layout dé varias vueltas", async () => {
+  let painted = 0;
+  const __media = { paint: () => (painted++, { data: new Uint8Array(4), width: 1, height: 1 }) };
+  const el = h("div", { style: { width: 400 } }, h("canvas", { width: 200, height: 100, __media }), h("canvas", { width: 200, height: 100, style: { width: 62, border: "1px solid red" }, __media }), h("canvas", {}), h("p", null, "texto"));
+  const nodes = await layoutFrame(renderFrame(el, video), { ...video, measure });
+  const found = [];
+  const walk = (list) => list.forEach((n) => (n.type === "bitmap" && found.push(n), walk(n.children ?? [])));
+  walk(nodes);
+  assert.equal(painted, 0);
+  assert.deepEqual(found.map((n) => [n.x, n.y, n.width, n.height, n.pixelWidth, n.pixelHeight]), [[0, 0, 200, 100, 200, 100], [1, 1, 60, 30, 200, 100]]);
+});
+
+test("object-fit coloca los píxeles dentro del <canvas>", async () => {
+  const canvas = (objectFit) => h("canvas", { width: 200, height: 100, style: { width: 100, height: 100, objectFit }, __media: { paint: () => null } });
+  const one = async (fit) => {
+    const [out] = await layoutFrame(renderFrame(canvas(fit), video), { ...video, measure });
+    const [{ clip, children: [{ x, y, width, height }] }] = out.children;
+    return [[clip.width, clip.height], [x, y, width, height]];
+  };
+  assert.deepEqual(await one("contain"), [[100, 100], [0, 25, 100, 50]]);
+  assert.deepEqual(await one("cover"), [[100, 100], [-50, 0, 200, 100]]);
+  assert.deepEqual(await one("none"), [[100, 100], [-50, 0, 200, 100]]);
+});
+
+test("fuera del runtime propio, los hooks son los del React del proyecto", () => {
+  useProjectReact({ useState: (v) => [`suyo ${v}`] });
+  try {
+    assert.deepEqual(useState(1), ["suyo 1"]);
+    assert.deepEqual(renderFrame(h(() => h("b", null, useState(1)[0])), video)[0].children[0].text, "1");
+  } finally {
+    useProjectReact(null);
+  }
+});
+
+test("sin los paquetes que hacen falta, el error dice qué instalar", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
+  writeFileSync(join(dir, "index.tsx"), entry(`return <ThreeCanvas width={4} height={4} />;`, `import { ThreeCanvas } from "@remotion/three";`));
+  await assert.rejects(loadProject(join(dir, "index.tsx")), /@remotion\/three needs "react" and "three" and "@react-three\/fiber" in your project: npm install react three @react-three\/fiber/);
+});
+
+test("un efecto pinta en el <canvas> de su ref, que dura de un fotograma al siguiente", needs("@napi-rs/canvas"), async () => {
+  const { frames, warnings } = await project(
+    entry(`
+      const ref = useRef(null); const other = useRef(null); const [big, setBig] = useState(false);
+      useLayoutEffect(() => { const c = ref.current.getContext("2d"); c.fillStyle = "rgba(255,0,0,0.5)"; c.fillRect(frame * 10, 0, 10, 10); }, [frame]);
+      useEffect(() => { const h = delayRender(); const im = new Image(); im.onload = () => { other.current.getContext("2d").drawImage(im, 0, 0); setBig(true); continueRender(h); }; im.src = staticFile("a.svg"); }, []);
+      return <AbsoluteFill><canvas ref={ref} width={40} height={20} />{frame < 2 ? <canvas ref={other} style={{ width: big ? 50 : 10 }} /> : null}</AbsoluteFill>;`),
+    { "public/a.svg": `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#0000ff"/></svg>` },
+  );
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(frames.map((f) => f.length), [2, 2, 1]);
+  assert.ok(frames[0][0].premultiplied);
+  near(frames[0][0].at(5, 5), [128, 0, 0, 128]);
+  near(frames[0][0].at(15, 5), [0, 0, 0, 0]);
+  near(frames[2][0].at(5, 5), [128, 0, 0, 128]); // sigue lo de los fotogramas de antes
+  near(frames[2][0].at(25, 5), [128, 0, 0, 128]);
+  near(frames[0][1].at(10, 10), [0, 0, 255, 255]);
+  assert.deepEqual(frames[0][1].size, [50, 25]); // 300x150, como en el DOM
+});
+
+test("un <canvas> puede pintar con WebGPU", needs("@napi-rs/canvas", "webgpu"), async () => {
+  const { frames, warnings } = await project(
+    entry(`
+      const ref = useRef(null);
+      useEffect(() => { const h = delayRender(); (async () => {
+        const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+        const context = ref.current.getContext("webgpu");
+        context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: "premultiplied" });
+        const encoder = device.createCommandEncoder();
+        encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [0, frame / 2, 1, 1] }] }).end();
+        device.queue.submit([encoder.finish()]);
+        continueRender(h);
+      })(); }, [frame]);
+      return <canvas ref={ref} width={30} height={20} />;`),
+  );
+  assert.deepEqual(warnings, []);
+  frames.forEach(([f], i) => near(f.at(3, 3), [0, i * 127.5, 255, 255]));
+});
+
+const THREE = ["react", "three", "@react-three/fiber", "webgpu", "@napi-rs/canvas"];
+test("<ThreeCanvas>: la línea de tiempo y los contextos llegan a la escena, con useFrame, texturas y los colores de WebGL", needs(...THREE), async () => {
+  const { frames, warnings } = await project(
+    entry(
+      `return <Name.Provider value="orange"><ThreeCanvas width={64} height={32} orthographic camera={{ zoom: 1 }}>
+        <Sequence from={1} layout="none"><Square x={-24} /></Sequence>
+        <Picture />
+      </ThreeCanvas></Name.Provider>;`,
+      `import { ThreeCanvas } from "@remotion/three";
+       import { useFrame, useLoader, useThree } from "@react-three/fiber";
+       import * as THREE from "three";
+       const Name = React.createContext("red");
+       const Square = ({ x }) => {
+         const color = React.useContext(Name); const ref = useRef(null); const { width } = useThree((s) => s.size);
+         const local = useCurrentFrame();
+         useFrame(({ clock }) => { ref.current.position.x = x + Math.round(clock.elapsedTime * 30) + width - 64; });
+         return <mesh ref={ref} position={[0, local ? 0 : 8, 0]}><planeGeometry args={[8, 8]} /><meshBasicMaterial color={color} transparent opacity={0.5} toneMapped={false} /></mesh>;
+       };
+       const Picture = () => { const map = useLoader(THREE.TextureLoader, staticFile("a.svg")); map.colorSpace = THREE.SRGBColorSpace; return <mesh position={[20, 0, 0]}><planeGeometry args={[16, 16]} /><meshBasicMaterial map={map} toneMapped={false} /></mesh>; };`,
+    ),
+    { "public/a.svg": `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#336699"/></svg>` },
+  );
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(frames.map((f) => f.length), [1, 1, 1]);
+  near(frames[0][0].at(8, 8), [0, 0, 0, 0]); // la secuencia aún no ha empezado
+  near(frames[1][0].at(9, 8), [128, 83, 0, 128]); // #ffa500 al 50 %, mezclado en sRGB
+  near(frames[2][0].at(10, 16), [128, 83, 0, 128]);
+  near(frames[0][0].at(52, 16), [0x33, 0x66, 0x99, 255]);
+});
+
+test("un error dentro de <ThreeCanvas> anula el render", needs(...THREE), async () => {
+  const code = entry(`return <ThreeCanvas width={64} height={32}><Bad /></ThreeCanvas>;`, `import { ThreeCanvas } from "@remotion/three"; const Bad = () => { throw new Error("algo falla"); };`);
+  await assert.rejects(project(code), /algo falla/);
+});
+
+test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
+  const { warnings } = await project(
+    entry(
+      `return <ThreeCanvas width={64} height={32}><mesh><boxGeometry /><shaderMaterial /></mesh><EffectComposer><Bloom /></EffectComposer></ThreeCanvas>;`,
+      `import { ThreeCanvas } from "@remotion/three"; import { EffectComposer, Bloom } from "@react-three/postprocessing";`,
+    ),
+  );
+  assert.equal(new Set(warnings).size, 2);
+  assert.match(warnings.join("\n"), /ShaderMaterial \(GLSL shaders\) cannot be drawn/);
+  assert.match(warnings.join("\n"), /@react-three\/postprocessing is not supported/);
+});

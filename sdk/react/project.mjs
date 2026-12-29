@@ -7,10 +7,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { composition } from "../compose.mjs";
+import { canvases } from "./canvases.mjs";
 import { isForeign, resolveMedia } from "./assets.mjs";
 import { resetEnv, setWarn, warn as note, watchRejections } from "./env.mjs";
 import { createElement, getCompositions, Root, setRoot } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
+import { setProjectDir } from "./optional.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -78,6 +80,7 @@ function explain(error) {
 export async function loadProject(entry, { mediaRoot, inputProps } = {}) {
   resetEnv({ mediaRoot, inputProps });
   watchRejections();
+  setProjectDir(dirname(resolve(entry)));
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
@@ -88,7 +91,7 @@ export async function loadProject(entry, { mediaRoot, inputProps } = {}) {
     platform: "node",
     format: "esm",
     jsx: "automatic",
-    plugins: [shims],
+    plugins: [canvases, shims],
     inject: [join(HERE, "globals.mjs")],
     loader: { ".css": "empty" },
     define: { "process.env.NODE_ENV": '"production"' },

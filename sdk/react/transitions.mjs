@@ -5,7 +5,8 @@ import { interpolate, measureSpring, spring } from "../animation.mjs";
 import { warn } from "./env.mjs";
 import { AbsoluteFill, Sequence, seriesChildren, timeline } from "./remotion.mjs";
 import { average, centered, checkShutter } from "./motion-blur.mjs";
-import { createContext, createElement as h, Fragment, useContext } from "./runtime.mjs";
+import { useContext } from "./hooks.mjs";
+import { createContext, createElement as h, Fragment } from "./runtime.mjs";
 
 // ---------- Tiempos ----------
 
