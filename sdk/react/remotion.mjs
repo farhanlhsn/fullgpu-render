@@ -57,8 +57,20 @@ export const getStaticFiles = () => {
 };
 export const watchStaticFile = () => ({ cancel: () => {} });
 
+const FILL = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column" };
+// Las clases de Tailwind que dicen lo mismo que alguno de los estilos de AbsoluteFill: un style propio no las dejaría mandar.
+const FILL_CLASS = {
+  top: /^(top|inset)-/, right: /^(right|inset)-/, bottom: /^(bottom|inset)-/, left: /^(left|inset)-/,
+  width: /^w-/, height: /^h-/, flexDirection: /^flex-(row|col)/, display: /^(block|inline-block|inline|flex|inline-flex|flow-root|grid|inline-grid|contents|list-item|hidden)$/,
+};
+function fillStyle(className) {
+  if (!className) return FILL;
+  const names = String(className).split(/\s+/).map((c) => c.replace(/^.*:/, "").replace(/^!/, ""));
+  return Object.fromEntries(Object.entries(FILL).filter(([k]) => !names.some((n) => FILL_CLASS[k]?.test(n))));
+}
+
 export const AbsoluteFill = ({ style, children, ...rest }) =>
-  timed(rest, (own, crop) => h("div", { ...own, style: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column", ...style, ...crop?.(style) } }, children));
+  timed(rest, (own, crop) => h("div", { ...own, style: { ...fillStyle(own.className), ...style, ...crop?.(style) } }, children));
 export const absoluteFillSchema = {};
 
 // ---------- Tiempo ----------

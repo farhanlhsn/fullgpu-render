@@ -1,13 +1,15 @@
 //! Ruta sin copias por la CPU (feature `zerocopy`, Linux + NVIDIA): NVDEC y NVENC trabajan dentro de este proceso y
-//! comparten memoria con Vulkan. Cada fotograma NV12 vive en un `SharedBuffer`: un buffer de Vulkan exportado a CUDA.
+//! comparten memoria con Vulkan. Cada fotograma vive en un `SharedBuffer`: un buffer de Vulkan exportado a CUDA.
 //!
 //! Sincronización: siempre espera la CPU (la valla del submit antes de leer desde CUDA, cuStreamSynchronize antes de
 //! leer desde Vulkan), con varios buffers en vuelo para que nadie se quede parado.
 
 use crate::ffmpeg::{self, padded_row};
 use crate::gpu::Compositor;
-use crate::feed::Feed;
-use crate::layout::{Scene, Stream};
+use crate::feed::{Aborted, Feed};
+use crate::export::{Export, Kind};
+use crate::layout::{rational, Scene, Stream};
+use crate::pixels::{Color, Pixels};
 use crate::Stats;
 use anyhow::{anyhow, bail, ensure, Context};
 use ash::vk;
@@ -25,14 +27,32 @@ extern "C" {
     fn fg_free_mem(hw: *mut c_void, mem: *mut c_void, ptr: u64);
     #[cfg(test)]
     fn fg_read(hw: *mut c_void, src: u64, dst: *mut u8, len: u64) -> c_int;
-    fn fg_enc_open(hw: *mut c_void, path: *const c_char, w: c_int, h: c_int, fps: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
-    fn fg_enc_frame(enc: *mut c_void, src: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
+    fn fg_enc_open(hw: *mut c_void, spec: *const EncSpec, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_enc_frame(enc: *mut c_void, src: u64, offsets: *const u64, pitches: *const u64, err: *mut c_char, len: c_int) -> c_int;
     fn fg_enc_finish(enc: *mut c_void, err: *mut c_char, len: c_int) -> c_int;
     fn fg_enc_free(enc: *mut c_void);
-    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, fps: *const c_char, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
     fn fg_dec_next(dec: *mut c_void, dst: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
     fn fg_dec_free(dec: *mut c_void);
     fn close(fd: c_int) -> c_int;
+}
+
+/// Lo que hay que codificar y cómo (EncSpec en shim.c).
+#[repr(C)]
+struct EncSpec {
+    path: *const c_char,
+    encoder: *const c_char,
+    /// Formato de píxel, con el nombre de ffmpeg.
+    pixels: *const c_char,
+    /// Líneas "opción=valor".
+    options: *const c_char,
+    /// Etiqueta del códec en el contenedor, o nulo.
+    tag: *const c_char,
+    w: c_int,
+    h: c_int,
+    fps_num: c_int,
+    fps_den: c_int,
+    bt2020: c_int,
 }
 
 const ERR: usize = 512;
@@ -160,32 +180,54 @@ impl Drop for SharedBuffer {
     }
 }
 
-/// NVENC + mp4 dentro del proceso.
-pub struct Encoder(*mut c_void);
+/// NVENC y el contenedor dentro del proceso.
+pub struct Encoder {
+    raw: *mut c_void,
+    /// Dónde empieza cada plano en su buffer y lo que ocupa cada fila.
+    offsets: Vec<u64>,
+    pitches: Vec<u64>,
+}
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    pub fn open(cuda: &Cuda, path: &str, w: u32, h: u32, fps: u32) -> anyhow::Result<Self> {
-        let path = CString::new(path)?;
-        let (p, err) = call(|e, n| unsafe { fg_enc_open(cuda.0, path.as_ptr(), w as c_int, h as c_int, fps as c_int, e, n) });
-        ensure!(!p.is_null(), "{err}");
-        Ok(Self(p))
+    pub fn open(cuda: &Cuda, path: &str, sc: &Scene, export: &Export) -> anyhow::Result<Self> {
+        let options: Vec<String> = export.video_options(sc.fps).iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let [path, encoder, pixels, options] = [path, &export.video.encoder, export.pixels.name(), &options.join("\n")].map(CString::new);
+        let (path, encoder, pixels, options) = (path?, encoder?, pixels?, options?);
+        let tag = export.video.tag.as_deref().map(CString::new).transpose()?;
+        let (fps_num, fps_den) = rational(sc.fps);
+        let spec = EncSpec {
+            path: path.as_ptr(),
+            encoder: encoder.as_ptr(),
+            pixels: pixels.as_ptr(),
+            options: options.as_ptr(),
+            tag: tag.as_ref().map_or(std::ptr::null(), |t| t.as_ptr()),
+            w: sc.width as c_int,
+            h: sc.height as c_int,
+            fps_num,
+            fps_den,
+            bt2020: (export.color == Color::Bt2020) as c_int,
+        };
+        let (raw, err) = call(|e, n| unsafe { fg_enc_open(cuda.0, &spec, e, n) });
+        ensure!(!raw.is_null(), "{err}");
+        let planes = export.pixels.planes(sc.width, sc.height);
+        Ok(Self { raw, offsets: planes.iter().map(|p| p.offset).collect(), pitches: planes.iter().map(|p| p.pitch as u64).collect() })
     }
 
-    pub fn write(&mut self, src: &SharedBuffer, pitch: u32) -> anyhow::Result<()> {
-        let (r, err) = call(|e, n| unsafe { fg_enc_frame(self.0, src.ptr, pitch as u64, e, n) });
+    pub fn write(&mut self, src: &SharedBuffer) -> anyhow::Result<()> {
+        let (r, err) = call(|e, n| unsafe { fg_enc_frame(self.raw, src.ptr, self.offsets.as_ptr(), self.pitches.as_ptr(), e, n) });
         if r == 0 { Ok(()) } else { Err(anyhow!(err)) }
     }
 
     pub fn finish(self) -> anyhow::Result<()> {
-        let (r, err) = call(|e, n| unsafe { fg_enc_finish(self.0, e, n) });
+        let (r, err) = call(|e, n| unsafe { fg_enc_finish(self.raw, e, n) });
         if r == 0 { Ok(()) } else { Err(anyhow!(err)) }
     }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        unsafe { fg_enc_free(self.0) }
+        unsafe { fg_enc_free(self.raw) }
     }
 }
 
@@ -194,9 +236,10 @@ pub struct Decoder(*mut c_void);
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, w: u32, h: u32) -> anyhow::Result<Self> {
-        let path = CString::new(path)?;
-        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, w as c_int, h as c_int, e, n) });
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, w: u32, h: u32) -> anyhow::Result<Self> {
+        let (path, fps) = (CString::new(path)?, CString::new(fps)?);
+        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, fps.as_ptr(), w as c_int, h as c_int, e, n) });
         ensure!(!p.is_null(), "{err}");
         Ok(Self(p))
     }
@@ -222,8 +265,8 @@ const OUT_SLOTS: usize = 4;
 /// Fotogramas decodificados por plano: los que retiene la GPU más unos cuantos de adelanto.
 const DEC_SLOTS: usize = OUT_SLOTS + 4;
 
-fn nv12_buffers(device: &wgpu::Device, cuda: &Arc<Cuda>, w: u32, h: u32, n: usize) -> anyhow::Result<Arc<Vec<SharedBuffer>>> {
-    let size = (padded_row(w) * h * 3 / 2) as u64;
+fn buffers(device: &wgpu::Device, cuda: &Arc<Cuda>, pixels: Pixels, w: u32, h: u32, n: usize) -> anyhow::Result<Arc<Vec<SharedBuffer>>> {
+    let size = pixels.size(w, h);
     Ok(Arc::new((0..n).map(|_| SharedBuffer::new(device, cuda, size)).collect::<Result<_, _>>()?))
 }
 
@@ -247,13 +290,14 @@ struct Job {
     release: Vec<(Sender<usize>, usize)>,
 }
 
-fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: u32, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
+fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
     let (row, dur) = (padded_row(s.w), s.src_duration(fps));
-    let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, s.w, s.h) {
+    let fps = ffmpeg::sampling(fps, s.step);
+    let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, &fps, s.w, s.h) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{path}: decoding through a pipe: {e:#}");
-            let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, s.frames, s.w, s.h);
+            let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, &fps, s.frames, s.w, s.h);
             let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h).expect("lanzar ffmpeg (NVDEC)");
             while let Ok(Some(frame)) = dec.next_frame() {
                 if tx.send(Decoded::Bytes(frame)).is_err() {
@@ -281,19 +325,24 @@ pub struct Session {
     cuda: Arc<Cuda>,
     enc: Encoder,
     out: Arc<Vec<SharedBuffer>>,
-    row: u32,
 }
 
 impl Session {
-    pub fn open(comp: &Compositor, sc: &Scene, path: &str) -> anyhow::Result<Self> {
+    /// Si `export` es un vídeo de los que hace NVENC con los fotogramas tal como salen de la GPU. Lo demás va por tuberías.
+    pub fn suits(export: &Export) -> bool {
+        let native = matches!(export.pixels, Pixels::Nv12 | Pixels::P010le | Pixels::Yuv444p | Pixels::Yuv444p16le);
+        export.kind == Kind::Video && export.video.encoder.ends_with("_nvenc") && native
+    }
+
+    pub fn open(comp: &Compositor, sc: &Scene, export: &Export, path: &str) -> anyhow::Result<Self> {
         let cuda = Cuda::open(comp.device())?;
-        let out = nv12_buffers(comp.device(), &cuda, sc.width, sc.height, OUT_SLOTS)?;
-        let enc = Encoder::open(&cuda, path, sc.width, sc.height, sc.fps)?;
-        Ok(Self { cuda, enc, out, row: padded_row(sc.width) })
+        let out = buffers(comp.device(), &cuda, export.pixels, sc.width, sc.height, OUT_SLOTS)?;
+        let enc = Encoder::open(&cuda, path, sc, export)?;
+        Ok(Self { cuda, enc, out })
     }
 
     pub fn render(self, comp: &mut Compositor, feed: &mut Feed) -> anyhow::Result<Stats> {
-        let Self { cuda, mut enc, out, row } = self;
+        let Self { cuda, mut enc, out } = self;
         let (jobs, job_rx) = channel::<Job>();
         let (free_tx, free_out) = channel();
         (0..OUT_SLOTS).for_each(|i| free_tx.send(i).unwrap());
@@ -304,7 +353,7 @@ impl Session {
                 for (free, slot) in job.release {
                     let _ = free.send(slot); // el plano puede haber terminado ya
                 }
-                enc.write(&bufs[job.slot], row)?;
+                enc.write(&bufs[job.slot])?;
                 let _ = free_tx.send(job.slot);
             }
             enc.finish()
@@ -320,7 +369,7 @@ impl Session {
                 let f = feed.frames - 1;
                 for s in feed.starting(f) {
                     comp.add_source(&s.id, s.w, s.h, s.full_range);
-                    let bufs = nv12_buffers(comp.device(), &cuda, s.w, s.h, DEC_SLOTS)?;
+                    let bufs = buffers(comp.device(), &cuda, Pixels::Nv12, s.w, s.h, DEC_SLOTS)?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
@@ -373,14 +422,18 @@ impl Session {
         for w in workers {
             w.join().expect("hilo NVDEC");
         }
-        written?; // si falla NVENC, este es el error de origen
-        painted
+        // Si falla NVENC, ese es el error de origen; pero si se ha cancelado, da igual cómo haya acabado.
+        match painted {
+            Err(e) if e.is::<Aborted>() => Err(e),
+            painted => written.and(painted),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::Temps;
     use crate::ffmpeg::{nv12_size, strip_rows};
     use crate::layout::Layout;
     use crate::rasters::BUDGET;
@@ -417,8 +470,8 @@ mod tests {
         ] {
             let path = media(file);
             let dur = frames as f64 / 30.0 * rate + 0.5;
-            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, frames, w, h), w, h).unwrap();
-            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, w, h).unwrap();
+            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, "fps=30/1", frames, w, h), w, h).unwrap();
+            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, "fps=30/1", w, h).unwrap();
             let row = padded_row(w);
             let shared = SharedBuffer::new(c.device(), &cuda, (row * h * 3 / 2) as u64).unwrap();
             for f in 0..frames {
@@ -435,6 +488,10 @@ mod tests {
                 assert!(got == want, "{file} {start}s x{rate}: el fotograma {f} es distinto");
             }
         }
+    }
+
+    fn temps(out: &str) -> std::mem::ManuallyDrop<Temps> {
+        std::mem::ManuallyDrop::new(Temps::new(out, &Export::default()).unwrap())
     }
 
     /// Huella de cada fotograma decodificado de un mp4.
@@ -470,9 +527,9 @@ mod tests {
             let out = format!("{}/target/test-zerocopy-{zero}.mp4", env!("CARGO_MANIFEST_DIR"));
             let mut comp = Compositor::new(642, 360, "#F4F1EC").unwrap();
             let mut feed = Feed::whole(Layout::parse(&json).unwrap(), &media(""), comp.max_side(), BUDGET);
-            let stats = crate::render_video(&mut comp, &mut feed, &out, zero).unwrap();
+            let stats = crate::render_video(&mut comp, &mut feed, &Export::default(), &temps(&out), zero).unwrap();
             assert_eq!((stats.zero_copy, stats.max_active), (zero, 2));
-            frame_md5(&out)
+            frame_md5(&format!("{out}.video.mp4"))
         });
         assert_eq!(md5[0].lines().filter(|l| !l.starts_with('#')).count(), 150);
         assert!(md5[0] == md5[1], "las dos rutas dan vídeos distintos");
@@ -492,7 +549,7 @@ mod tests {
         let mut comp = Compositor::new(320, 180, "#000000").unwrap();
         let out = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-hilos.mp4");
         let mut feed = Feed::whole(layout, &media(""), comp.max_side(), BUDGET);
-        let session = Session::open(&comp, &feed.scene, out).unwrap();
+        let session = Session::open(&comp, &feed.scene, &Export::default(), out).unwrap();
         let cuda = session.cuda.clone();
         session.render(&mut comp, &mut feed).unwrap();
         assert_eq!(Arc::strong_count(&cuda), 1);
@@ -503,7 +560,7 @@ mod tests {
     fn un_archivo_que_no_existe_da_un_error_legible() {
         let c = Compositor::new(64, 32, "#000000").unwrap();
         let cuda = Cuda::open(c.device()).unwrap();
-        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, 64, 32).err().unwrap().to_string();
+        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, "fps=30/1", 64, 32).err().unwrap().to_string();
         assert!(e.contains("No such file"), "{e}");
     }
 }

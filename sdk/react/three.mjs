@@ -2,7 +2,7 @@
 // Three.js sobre Dawn. El reconciliador de R3F y el React del proyecto montan la escena y la conservan entre fotogramas; en
 // cada uno se actualiza, se espera a lo que cargue y se pinta con el reloj puesto en su segundo.
 import { localMedia } from "./assets.mjs";
-import { cancelRender, track, warn } from "./env.mjs";
+import { cancelRender, outputScale, track, warn } from "./env.mjs";
 import { GpuCanvas, openGpu } from "./gpu.mjs";
 import { videoFrame } from "./frames.mjs";
 import { useLayoutEffect, useProjectReact, useRef, useState } from "./hooks.mjs";
@@ -135,11 +135,13 @@ class Scene {
   async configure(root, options) {
     this.options = options;
     const { width, height, gl, frameloop, events, dpr, onCreated, resize, fallback, eventSource, eventPrefix, ...rest } = options;
+    // Como mínimo un píxel por cada uno de la página, y los que tenga la salida si es mayor.
+    const ratio = typeof dpr === "number" ? dpr : Math.max(1, outputScale());
     const created = (state) => {
       this.state = state;
       onCreated?.(state);
     };
-    await root.configure({ ...rest, gl: () => this.renderer(gl), size: { width, height, top: 0, left: 0 }, dpr: 1, frameloop: "never", onCreated: created });
+    await root.configure({ ...rest, gl: () => this.renderer(gl), size: { width, height, top: 0, left: 0 }, dpr: ratio, frameloop: "never", onCreated: created });
     if (isOptions(gl)) this.kit.fiber.applyProps(this.gl, gl); // toneMapping, toneMappingExposure...
   }
 

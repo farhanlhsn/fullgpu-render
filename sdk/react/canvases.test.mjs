@@ -27,7 +27,7 @@ const measure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fo
 const video = { width: 400, height: 300, fps: 30, durationInFrames: 3 };
 
 /** Un proyecto dentro de HOME, para que encuentre sus paquetes. */
-async function project(code, files = {}) {
+async function project(code, files = {}, options = {}) {
   const dir = mkdtempSync(join(HOME, ".test-"));
   try {
     for (const [name, data] of Object.entries({ ...files, "index.tsx": code })) {
@@ -37,7 +37,7 @@ async function project(code, files = {}) {
     const [info] = await loadProject(join(dir, "index.tsx"), { mediaRoot: join(dir, "public") });
     const warnings = [];
     const bitmaps = bitmapStore({ dir: mkdtempSync(join(tmpdir(), "fullgpu-test-")) });
-    const layout = await compile(reactComposition(info, { measure, warn: (m) => warnings.push(m) }), { bitmaps });
+    const layout = await compile(reactComposition(info, { measure, warn: (m) => warnings.push(m) }), { bitmaps, ...options });
     const frames = layout.frames.map(({ draws }) =>
       draws.filter((d) => d.kind === "image").map((d) => {
         const { file, raw } = layout.images.find((i) => i.id === d.id);
@@ -139,6 +139,7 @@ test("un <canvas> puede pintar con WebGPU", needs("@napi-rs/canvas", "webgpu"), 
   frames.forEach(([f], i) => near(f.at(3, 3), [0, i * 127.5, 255, 255]));
 });
 
+const SKIA = ["react", "@shopify/react-native-skia", "canvaskit-wasm"];
 const THREE = ["react", "three", "@react-three/fiber", "webgpu", "@napi-rs/canvas"];
 test("<ThreeCanvas>: la línea de tiempo y los contextos llegan a la escena, con useFrame, texturas y los colores de WebGL", needs(...THREE), async () => {
   const { frames, warnings } = await project(
@@ -169,6 +170,29 @@ test("<ThreeCanvas>: la línea de tiempo y los contextos llegan a la escena, con
   near(frames[0][0].at(52, 16), [0x33, 0x66, 0x99, 255]);
 });
 
+test("con --scale, Three.js y Skia pintan a la resolución de la salida, y el tamaño que ve la escena no cambia", needs(...THREE, ...SKIA), async () => {
+  const { frames, warnings } = await project(
+    entry(
+      `return <><ThreeCanvas width={64} height={32} orthographic camera={{ zoom: 1 }}><Size /></ThreeCanvas>
+        <SkiaCanvas width={40} height={20} colorSpace="srgb"><Rect x={20} y={0} width={20} height={20} color="#ff0000" /></SkiaCanvas>
+        <canvas width={10} height={10} ref={(c) => c?.getContext("2d").fillRect(0, 0, 10, 10)} /><Ratio /></>;`,
+      `import { ThreeCanvas } from "@remotion/three"; import { useThree } from "@react-three/fiber";
+       import { SkiaCanvas } from "@remotion/skia"; import { Rect } from "@shopify/react-native-skia";
+       const Size = () => { const { width, height } = useThree((s) => s.size); return <mesh><planeGeometry args={[width / 2, height]} /><meshBasicMaterial color="#00ff00" toneMapped={false} /></mesh>; };
+       const Ratio = () => { const ref = useRef(null); useEffect(() => { ref.current.width = 5 * window.devicePixelRatio; ref.current.getContext("2d").fillRect(0, 0, 50, 50); }); return <canvas ref={ref} height={5} style={{ width: 5, height: 5 }} />; };`,
+    ),
+    {},
+    { scale: 2 },
+  );
+  const [three, skia, own, ratio] = frames[0];
+  assert.deepEqual([three.width, three.height, three.size], [128, 64, [128, 64]]);
+  assert.deepEqual([three.at(30, 32)[3], three.at(34, 32), three.at(94, 32), three.at(98, 32)[3]], [0, [0, 255, 0, 255], [0, 255, 0, 255], 0]);
+  assert.deepEqual([skia.width, skia.height, skia.size, skia.at(38, 5)[3], skia.at(41, 39)], [80, 40, [80, 40], 0, [255, 0, 0, 255]]);
+  assert.deepEqual([own.width, own.size], [10, [20, 20]]); // un <canvas> tiene los píxeles que dice
+  assert.deepEqual([ratio.width, ratio.size], [10, [10, 10]]);
+  assert.deepEqual(warnings, []);
+});
+
 test("un error dentro de <ThreeCanvas> anula el render", needs(...THREE), async () => {
   const code = entry(`return <ThreeCanvas width={64} height={32}><Bad /></ThreeCanvas>;`, `import { ThreeCanvas } from "@remotion/three"; const Bad = () => { throw new Error("algo falla"); };`);
   await assert.rejects(project(code), /algo falla/);
@@ -186,7 +210,6 @@ test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
   assert.match(warnings.join("\n"), /@react-three\/postprocessing is not supported/);
 });
 
-const SKIA = ["react", "@shopify/react-native-skia", "canvaskit-wasm"];
 const skia = (body, imports = "") => entry(body, `import { SkiaCanvas } from "@remotion/skia"; import { Canvas, Circle, Fill, Group, Image, Rect, Skia, useImage } from "@shopify/react-native-skia"; ${imports}`);
 
 test("<SkiaCanvas>: la línea de tiempo, los contextos y las imágenes llegan a los nodos de Skia", needs(...SKIA), async () => {

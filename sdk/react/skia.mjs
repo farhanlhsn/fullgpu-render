@@ -30,7 +30,7 @@ export function setup(kit) {
       measure: (done) => done(0, 0, ...drawing.current.size, 0, 0),
       measureInWindow: (done) => done(0, 0, ...drawing.current.size),
     }));
-    const media = { fluid: true, paint: (width, height) => ({ ...drawing.current.paint(width, height, opaque), p3: colorSpace === "p3" }) };
+    const media = { fluid: true, paint: (width, height, scale) => ({ ...drawing.current.paint(width, height, scale, opaque), p3: colorSpace === "p3" }) };
     // Una View de React Native: columna, sin encoger y con el borde dentro.
     return h("div", { ...box, style: { display: "flex", flexDirection: "column", alignItems: "stretch", flexShrink: 0, position: "relative", boxSizing: "border-box", ...flatten(style) } }, h("canvas", { style: { flex: 1, width: "100%", minHeight: 0 }, __media: media }));
   };
@@ -55,7 +55,7 @@ function fail(error) {
 
 class Drawing {
   constructor(kit) {
-    Object.assign(this, { kit, size: [0, 0], idle: [], root: new kit.SkiaSGRoot(kit.Skia) });
+    Object.assign(this, { kit, size: [0, 0], pixels: [0, 0], scale: 1, idle: [], root: new kit.SkiaSGRoot(kit.Skia) });
     // El paquete manda los errores a la consola; así anulan el render.
     this.failed = new Promise((_, reject) => (this.reject = reject));
     this.failed.catch(() => {});
@@ -72,12 +72,15 @@ class Drawing {
     await tick(); // efectos que cambian el estado
   }
 
-  /** Dibuja lo que hay ahora en un lienzo de CanvasKit. */
-  draw(canvas) {
+  /** Dibuja lo que hay ahora en un lienzo de CanvasKit que tiene `scale` píxeles por cada uno de la página. */
+  draw(canvas, scale = 1) {
     const recorder = this.kit.Skia.PictureRecorder();
     this.root.drawOnCanvas(recorder.beginRecording());
     const picture = recorder.finishRecordingAsPicture();
+    canvas.save();
+    canvas.scale(scale, scale);
     canvas.drawPicture(picture.ref);
+    canvas.restore();
     picture.dispose?.();
     recorder.dispose?.();
   }
@@ -85,27 +88,28 @@ class Drawing {
   /** Superficie de memoria de este tamaño; se conserva mientras no cambie. */
   surface(width, height) {
     const { CanvasKit } = globalThis;
-    if (this.own && this.size[0] === width && this.size[1] === height) return this.own;
+    if (this.own && this.pixels[0] === width && this.pixels[1] === height) return this.own;
     this.free();
     const info = { width, height, colorType: CanvasKit.ColorType.RGBA_8888, alphaType: CanvasKit.AlphaType.Premul, colorSpace: CanvasKit.ColorSpace.SRGB };
     const memory = CanvasKit.Malloc(Uint8Array, width * height * 4);
     const surface = CanvasKit.MakeRasterDirectSurface(info, memory, width * 4);
     if (!surface) throw new Error(`Skia could not make a surface of ${width}x${height}`);
-    this.size = [width, height];
+    this.pixels = [width, height];
     return (this.own = { surface, memory });
   }
 
-  paint(width, height, opaque) {
+  paint(width, height, scale, opaque) {
     if (!(width > 0 && height > 0) || !this.root.container?.recording) return BLANK;
     const { surface, memory } = this.surface(width, height);
+    this.size = [width / scale, height / scale];
     const canvas = surface.getCanvas();
     canvas.clear(opaque ? globalThis.CanvasKit.BLACK : globalThis.CanvasKit.TRANSPARENT);
-    this.draw(canvas);
+    this.draw(canvas, scale);
     surface.flush();
     // Fuera de la memoria de CanvasKit, que el fotograma siguiente vuelve a usar mientras este se escribe.
     const data = this.idle.pop() ?? Buffer.allocUnsafe(width * height * 4);
     data.set(memory.toTypedArray());
-    return { data, width, height, premultiplied: true, release: () => data.length === this.size[0] * this.size[1] * 4 && this.idle.push(data) };
+    return { data, width, height, premultiplied: true, release: () => data.length === this.pixels[0] * this.pixels[1] * 4 && this.idle.push(data) };
   }
 
   snapshot(rect) {

@@ -7,20 +7,23 @@ import { fileURLToPath } from "node:url";
 import { fromRoot as relativeTo } from "../media-cache.mjs";
 
 const TIMEOUT = 30_000; // el de delayRender() en Remotion
-const state = { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null };
+const state = { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null, fonts: null, scale: 1 };
 let ids = 0;
 let lastRejection = null;
 let broken = false; // algo del proyecto ha fallado: puede que nadie llame ya a continueRender()
 
 /** Prepara el entorno de un proyecto: olvida lo del anterior. */
 export function resetEnv({ mediaRoot = ".", inputProps = {}, measurer = null } = {}) {
-  Object.assign(state, { mediaRoot: resolve(mediaRoot), inputProps, measurer, warn: null, notes: [], failure: null });
+  Object.assign(state, { mediaRoot: resolve(mediaRoot), inputProps, measurer, fonts: null, scale: 1, warn: null, notes: [], failure: null });
   state.handles.clear();
   state.jobs.clear();
   [lastRejection, broken] = [null, false];
 }
 export const inputProps = () => state.inputProps;
 export const mediaRoot = () => state.mediaRoot;
+/** Cuánto se amplía la salida (--scale): para el proyecto es window.devicePixelRatio, como en Remotion. */
+export const outputScale = () => state.scale;
+export const setOutputScale = (scale) => (state.scale = scale);
 
 /** Avisa de algo que no está soportado. Lo que se avisa antes de saber a quién (al cargar el proyecto) se guarda. */
 export const warn = (message) => (state.warn ? state.warn(message) : void state.notes.push(message));
@@ -29,8 +32,10 @@ export function setWarn(fn) {
   for (const m of state.notes.splice(0)) fn(m);
 }
 
-/** Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. */
-export const setMeasurer = (measurer) => (state.measurer = measurer);
+/** Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía; `fonts(specs)` da las fuentes del proyecto que usan. */
+export const setMeasurer = (measurer, fonts = null) => Object.assign(state, { measurer, fonts });
+/** Las fuentes del proyecto que piden unos textos ({ font, weight, italic, text }), con la ruta de cada archivo. */
+export const fontsNow = (specs) => state.fonts?.(specs) ?? [];
 export function measureNow(specs) {
   if (!state.measurer) throw new Error("text can only be measured while fullgpu-render renders a composition");
   return state.measurer(specs);

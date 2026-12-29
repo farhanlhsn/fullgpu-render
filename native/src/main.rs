@@ -2,15 +2,19 @@
 //! con el audio mezclado aparte (audio.rs) y unido al final sin recodificar.
 //! Uso: fullgpu-render <layout.json> <carpeta raíz de medios> <salida.mp4>
 //!      fullgpu-render --stream    (el layout por stdin, línea a línea, mientras se calcula: ver feed.rs)
+//!      fullgpu-render --audio     (como --stream, pero solo saca el sonido y no abre la GPU)
 //!      fullgpu-render --measure   (mide textos para el layout: una línea JSON por texto)
 //! Imprime en stdout un JSON con las métricas.
 
 mod audio;
+mod export;
 mod feed;
 mod ffmpeg;
+mod fonts;
 mod gpu;
 mod layout;
 mod p3;
+mod pixels;
 mod rasters;
 mod sharp;
 mod svg;
@@ -23,30 +27,65 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use feed::Feed;
+use export::{Export, Temps};
+use feed::{Cancel, Feed};
 use layout::Stream;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--measure") => Ok(text::serve_measure(&mut text::TextRasterizer::new(), std::io::stdin().lock(), std::io::stdout().lock())?),
-        Some("--stream") => match stream() {
-            // Quien lo ha cancelado ya cuenta por qué.
-            Err(e) if e.is::<feed::Aborted>() => std::process::exit(1),
-            other => other,
-        },
+        Some("--stream") => cancellable(stream()),
+        Some("--audio") => cancellable(audio_only()),
         _ => {
             anyhow::ensure!(args.len() == 4, "usage: fullgpu-render <layout.json> <media root> <out.mp4>
        fullgpu-render --stream   (layout as JSON lines on stdin)
        fullgpu-render --measure  (TextSpec JSON lines on stdin)");
             let t = Instant::now();
-            let layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;
+            let mut layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;
+            let export = std::mem::take(&mut layout.output);
             let mut comp = open_gpu()?;
+            comp.output(export.pixels, export.color);
+            comp.scale = layout.scene.scale;
             comp.resize(layout.scene.width, layout.scene.height, &layout.scene.background);
             let feed = Feed::whole(layout, &args[2], comp.max_side(), rasters::BUDGET);
-            render(comp, feed, &args[3], t)
+            render(comp, feed, &export, &args[3], t)
         }
     }
+}
+
+/// Quien lo ha cancelado ya cuenta por qué.
+fn cancellable(done: anyhow::Result<()>) -> anyhow::Result<()> {
+    match done {
+        Err(e) if e.is::<feed::Aborted>() => std::process::exit(1),
+        other => other,
+    }
+}
+
+/// Primera línea de stdin.
+fn read_header(input: &mut impl BufRead) -> anyhow::Result<feed::Header> {
+    let mut first = String::new();
+    input.read_line(&mut first)?;
+    match serde_json::from_str(&first) {
+        Ok(h) => Ok(h),
+        Err(_) if first.is_empty() || first.contains("\"abort\"") => Err(feed::Aborted.into()),
+        Err(e) => anyhow::bail!("invalid layout header: {e}"),
+    }
+}
+
+/// Mezcla el sonido de un layout que llega por stdin, sin pintar nada.
+fn audio_only() -> anyhow::Result<()> {
+    let t = Instant::now();
+    let mut input = std::io::BufReader::new(std::io::stdin());
+    let header = read_header(&mut input)?;
+    let (export, cancel) = (&header.output, Cancel::default());
+    let temps = Temps::new(&header.out, export)?;
+    let audio = feed::read_audio(input, header.attended, &cancel)?;
+    let audible = audio::mix(&header.root, audio.as_ref(), &temps.part, &export.audio, &export.metadata_args(), &cancel)?;
+    anyhow::ensure!(audible, "the composition has no sound");
+    export.finish(&temps, &header.out, true, &cancel)?;
+    println!("{}", serde_json::json!({ "audioClips": audio.map_or(0, |a| a.clips.len()), "renderMs": t.elapsed().as_secs_f64() * 1000.0 }));
+    Ok(())
 }
 
 /// El layout llega por stdin mientras se calcula. La GPU y las fuentes se preparan antes de saber nada de él.
@@ -55,17 +94,14 @@ fn stream() -> anyhow::Result<()> {
     thread::spawn(text::TextRasterizer::new);
     let mut comp = open_gpu()?;
     let mut input = std::io::BufReader::new(std::io::stdin());
-    let mut first = String::new();
-    input.read_line(&mut first)?;
-    let header: feed::Header = match serde_json::from_str(&first) {
-        Ok(h) => h,
-        Err(_) if first.is_empty() || first.contains("\"abort\"") => return Err(feed::Aborted.into()),
-        Err(e) => anyhow::bail!("invalid layout header: {e}"),
-    };
+    let mut header = read_header(&mut input)?;
+    let export = std::mem::take(&mut header.output);
+    comp.output(export.pixels, export.color);
+    comp.scale = header.scene.scale;
     comp.resize(header.scene.width, header.scene.height, &header.scene.background);
     let out = header.out.clone();
     let feed = Feed::lines(input, header, comp.max_side(), rasters::BUDGET);
-    render(comp, feed, &out, t)
+    render(comp, feed, &export, &out, t)
 }
 
 fn open_gpu() -> anyhow::Result<gpu::Compositor> {
@@ -75,32 +111,28 @@ fn open_gpu() -> anyhow::Result<gpu::Compositor> {
 }
 
 /// Renderiza en archivos temporales junto a `out`, que solo aparece (o cambia) si todo sale bien.
-fn render(mut comp: gpu::Compositor, mut feed: Feed, out: &str, started: Instant) -> anyhow::Result<()> {
-    let (video_out, voice_out) = (format!("{out}.video.mp4"), format!("{out}.voice.m4a"));
+fn render(mut comp: gpu::Compositor, mut feed: Feed, export: &Export, out: &str, started: Instant) -> anyhow::Result<()> {
+    let temps = Temps::new(out, export)?;
     let init_ms = started.elapsed().as_secs_f64() * 1000.0;
     let t0 = Instant::now();
     let zero_copy = std::env::var("FULLGPU_ZEROCOPY").map_or(true, |v| v != "0");
-    // El audio se mezcla en paralelo; el vídeo va a NVENC y al final se unen sin recodificar.
-    let (root, audio, voice) = (feed.root.clone(), feed.take_audio(), voice_out.clone());
+    // El audio se mezcla en paralelo; el vídeo va a su codificador y al final se unen sin recodificar.
+    let (root, audio, voice, sound, cancel) = (feed.root.clone(), feed.take_audio(), temps.voice.clone(), export.audio.clone(), feed.cancel.clone());
+    let stop = cancel.clone();
     let mixer = thread::spawn(move || -> anyhow::Result<(bool, usize)> {
-        let Some(a) = audio() else { return Ok((false, 0)) };
-        Ok((audio::mix(&root, &a, &voice)?, a.clips.len()))
-    });
-    let work = || -> anyhow::Result<_> {
-        let stats = render_video(&mut comp, &mut feed, &video_out, zero_copy)?;
-        let (audible, clips) = mixer.join().expect("hilo de audio")?;
-        if audible {
-            ffmpeg::run(&ffmpeg::mux_args(&video_out, &voice_out, out))?;
-        } else {
-            std::fs::rename(&video_out, out)?;
+        let a = audio();
+        if stop.is_set() {
+            return Ok((false, 0));
         }
-        Ok((stats, clips))
-    };
-    let done = work();
-    for temp in [&video_out, &voice_out] {
-        let _ = std::fs::remove_file(temp); // lo normal es que ya no esté
+        Ok((audio::mix(&root, a.as_ref(), &voice, &sound, &[], &stop)?, a.map_or(0, |a| a.clips.len())))
+    });
+    let painted = render_video(&mut comp, &mut feed, export, &temps, zero_copy);
+    if painted.is_err() {
+        cancel.set(); // nadie va a usar el sonido, pero hay que esperar a que suelte su archivo
     }
-    let (stats, clips) = done?;
+    let mixed = mixer.join().expect("hilo de audio");
+    let (stats, (audible, clips)) = (painted?, mixed?);
+    export.finish(&temps, out, audible, &cancel)?;
     let render_s = t0.elapsed().as_secs_f64();
 
     println!(
@@ -134,35 +166,36 @@ pub struct Stats {
     pub encode_wait: Duration,
 }
 
-/// Renderiza el vídeo (sin voz) en `out`: por la GPU de punta a punta si se puede y si no por tuberías de ffmpeg.
-fn render_video(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str, zero_copy: bool) -> anyhow::Result<Stats> {
+/// Renderiza los fotogramas (sin sonido) en sus temporales: por la GPU de punta a punta si se puede y si no por tuberías de ffmpeg.
+fn render_video(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, temps: &Temps, zero_copy: bool) -> anyhow::Result<Stats> {
     #[cfg(feature = "zerocopy")]
-    if zero_copy {
-        match zerocopy::Session::open(comp, &feed.scene, out) {
+    if zero_copy && zerocopy::Session::suits(export) {
+        match zerocopy::Session::open(comp, &feed.scene, export, &temps.video) {
             Ok(session) => return session.render(comp, feed),
             Err(e) => eprintln!("zero-copy unavailable, using ffmpeg pipes: {e:#}"),
         }
     }
     let _ = zero_copy;
-    render_pipes(comp, feed, out)
+    render_pipes(comp, feed, export, temps)
 }
 
-fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyhow::Result<Stats> {
+fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, temps: &Temps) -> anyhow::Result<Stats> {
     let fps = feed.scene.fps;
-    let eargs = ffmpeg::encode_args(feed.scene.width, feed.scene.height, fps, out);
+    let eargs = export.encode_args(feed.scene.width, feed.scene.height, fps, temps);
+    let cancel = feed.cancel.clone();
     let (to_enc, enc_rx) = sync_channel::<Vec<u8>>(4);
     let writer = thread::spawn(move || -> anyhow::Result<()> {
         let mut enc = ffmpeg::Encoder::spawn(&eargs)?;
         for frame in enc_rx {
             enc.write(&frame)?;
         }
-        enc.finish()
+        enc.finish(&cancel)
     });
     let mut active: Vec<(Stream, Receiver<Vec<u8>>)> = Vec::new();
     let mut max_active = 0;
 
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
-    // En un cierre para que cualquier error pase también por el join de abajo: el ffmpeg que escribe `out` tiene que acabar.
+    // En un cierre para que cualquier error pase también por el join de abajo: el ffmpeg que codifica tiene que acabar.
     let mut paint = || -> anyhow::Result<()> {
         let mut send = |frame: Vec<u8>| -> anyhow::Result<()> {
             let t = Instant::now();
@@ -175,7 +208,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyho
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, s.full_range);
-                let dargs = ffmpeg::decode_args(&ffmpeg::media_path(&feed.root, &s.file), s.src_start_sec, s.src_duration(fps), s.rate, s.frames, s.w, s.h);
+                let dargs = ffmpeg::decode_args(&ffmpeg::media_path(&feed.root, &s.file), s.src_start_sec, s.src_duration(fps), s.rate, &ffmpeg::sampling(fps, s.step), s.frames, s.w, s.h);
                 let (w, h) = (s.w, s.h);
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || {

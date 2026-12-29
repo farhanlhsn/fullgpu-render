@@ -10,7 +10,7 @@ import { measureSpec, HOLE } from "../compose.mjs";
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
 // Hoja de estilos del navegador para las etiquetas que más se usan en vídeos.
-const UA = {
+export const UA = {
   h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" },
   h2: { fontSize: "1.5em", fontWeight: 700, marginTop: "0.83em", marginBottom: "0.83em" },
   h3: { fontSize: "1.17em", fontWeight: 700, marginTop: "1em", marginBottom: "1em" },
@@ -62,18 +62,19 @@ const ROUNDS = 20;
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight }]> para specs { text, fontSize, weight, font, maxWidth? }.
  * Con cursiva, espaciado o trozos, la spec es la de `textSpec` (sin colores) y la respuesta trae además `height`,
  * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco).
+ * `text`: estilo de texto que la página da a la composición (letra, color...). `scale`: cuánto se amplía la salida.
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {} }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, text, scale = 1 }) {
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn);
-  const root = { kind: "element", tag: "#root", style: { width, height }, tall: true, ts: { ...ROOT_TEXT }, children: [] };
+  const root = { kind: "element", tag: "#root", style: { width, height }, tall: true, ts: text ? inherit(ROOT_TEXT, text, warn) : { ...ROOT_TEXT }, children: [] };
   root.children = host.flatMap((n) => box(n, root, warn));
   // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
   for (let round = 0; round < ROUNDS; round++) {
     texts.round++;
     const node = yogaTree(root, texts, warn);
     node.calculateLayout(width, height, Direction.LTR);
-    const out = root.children.flatMap((b) => emit(b, 0, texts, { fps, warn }));
+    const out = root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, scale }));
     for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
     if (!(await texts.flush())) return out;
   }
@@ -764,7 +765,7 @@ function emit(b, corners, texts, opts) {
   }
   kids.push(...paint(b, W, H, radius, warn));
   if (b.tag === "canvas") {
-    kids.push(...canvasNode(b, content, Math.max(0, radius - Math.max(...bw)), warn));
+    kids.push(...canvasNode(b, content, Math.max(0, radius - Math.max(...bw)), opts));
     return [group];
   }
   if (b.tag === "svg") {
@@ -925,14 +926,14 @@ function imageNode(b, [x, y, w, h], radius, warn) {
 }
 
 /** Un <canvas>: lo que han pintado los efectos del proyecto, o la biblioteca que lo lleva (`media.paint`), como un mapa de bits. */
-function canvasNode(b, [x, y, w, h], radius, warn) {
+function canvasNode(b, [x, y, w, h], radius, { warn, scale }) {
   const { paint, fluid } = b.host.media ?? {};
   if (!paint || !(w > 0 && h > 0)) return [];
-  // `fluid`: tiene los píxeles que ocupa en la página.
-  const [pixelWidth, pixelHeight] = fluid ? [Math.max(1, Math.round(w)), Math.max(1, Math.round(h))] : canvasPixels(b.host);
+  // `fluid`: tiene los píxeles que ocupa en la salida. Los demás, los suyos: si la salida es mayor, los amplía el motor.
+  const [pixelWidth, pixelHeight] = fluid ? [w, h].map((v) => Math.max(1, Math.round(v * scale))) : canvasPixels(b.host);
   const fit = b.style.objectFit ?? "fill";
   // Se pinta al compilar el fotograma, no aquí: el layout puede dar varias vueltas.
-  const node = { type: "bitmap", data: () => paint(pixelWidth, pixelHeight), pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
+  const node = { type: "bitmap", data: () => paint(pixelWidth, pixelHeight, scale), pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
   if (fit === "contain" || fit === "scale-down" || fit === "none" || fit === "cover") {
     const [width, height] = [pixelWidth, pixelHeight];
     const k = fit === "none" ? 1 : fit === "cover" ? Math.max(w / width, h / height) : Math.min(w / width, h / height, fit === "scale-down" ? 1 : Infinity);

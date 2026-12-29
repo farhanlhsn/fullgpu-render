@@ -1,7 +1,7 @@
 // Lienzos e imágenes de JS sin navegador, sobre @napi-rs/canvas (Skia): los <canvas> del proyecto, `new Image()`,
 // OffscreenCanvas, createImageBitmap()... Solo se carga si algo lo usa.
 import { execFile } from "node:child_process";
-import { fetch, track, warn } from "./env.mjs";
+import { fetch, outputScale, track, warn } from "./env.mjs";
 import { GpuCanvas, webgpuOnDemand } from "./gpu.mjs";
 import { loadPackage } from "./optional.mjs";
 
@@ -22,7 +22,8 @@ export function provide(globals) {
 export function openCanvas(user) {
   loading ??= loadPackage("@napi-rs/canvas", user).then((m) => {
     napi = m.default?.createCanvas ? m.default : m;
-    provide({ Image: imageClass(), OffscreenCanvas, createImageBitmap, document: documentStub(), window: globalThis, devicePixelRatio: 1 });
+    provide({ Image: imageClass(), OffscreenCanvas, createImageBitmap, document: documentStub(), window: globalThis });
+    if (!("devicePixelRatio" in globalThis)) Object.defineProperty(globalThis, "devicePixelRatio", { get: outputScale, configurable: true });
     webgpuOnDemand();
     provide(Object.fromEntries(["ImageData", "Path2D", "DOMMatrix", "DOMPoint", "DOMRect"].map((k) => [k, napi[k]])));
     return napi;

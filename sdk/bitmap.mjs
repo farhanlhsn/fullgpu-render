@@ -48,6 +48,7 @@ function hook() {
   process.on("exit", clean);
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.once(signal, () => {
+      if (process.listenerCount(signal)) return; // quien lo escucha (la CLI) acaba a su manera, y al salir se limpia
       clean();
       process.kill(process.pid, signal); // ya sin este oyente: acaba como habría acabado
     });
