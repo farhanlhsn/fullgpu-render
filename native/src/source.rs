@@ -1,11 +1,10 @@
 //! Qué hay en un archivo de vídeo de entrada: su pista, su color, su orientación y si tiene transparencia. De ahí sale
 //! cómo se decodifica (ffmpeg.rs) y qué hay que hacerle en la GPU antes de componerlo (develop.rs).
 
-use crate::ffmpeg;
 use crate::warn::warn;
+use crate::{ffmpeg, probe};
 use anyhow::Context;
 use serde_json::Value;
-use std::process::Command;
 
 /// Matriz YUV -> RGB.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -72,7 +71,7 @@ pub struct Source {
     /// Unidad en la que cuenta el tiempo, en segundos (numerador y denominador).
     pub tick: (u64, u64),
     /// Segundos antes del instante buscado en los que hay que empezar a decodificar: los contenedores sin índice no saben dónde
-    /// está el fotograma clave anterior.
+    /// está el fotograma clave anterior. Infinito si no se puede buscar en él.
     pub back: f64,
     /// Segundos entre el principio del archivo y el de la pista, si ffmpeg los quita al leer solo esa pista (MPEG-TS y PS).
     pub late: f64,
@@ -118,16 +117,14 @@ impl Source {
             found = found.raw();
         }
         if let Some(why) = found.untrue() {
-            warn(format!("{} will show wrong colors: {why}", ffmpeg::name(path)));
+            warn(path, wrong_colors(path, why));
         }
         Ok(found)
     }
 
     pub fn probe(path: &str) -> anyhow::Result<Self> {
-        let out = Command::new("ffprobe").args(["-v", "error", "-show_streams", "-show_format", "-of", "json", path]).output().context("could not run ffprobe")?;
-        let said = String::from_utf8_lossy(&out.stderr);
-        anyhow::ensure!(out.status.success(), "could not read the video {path}: {}", reason(&said, path));
-        Self::parse(&serde_json::from_slice(&out.stdout)?).with_context(|| format!("{path} has no video track"))
+        let found = probe::probe(path).map_err(|why| anyhow::anyhow!("could not read the video {path}: {why}"))?;
+        Self::parse(&found).with_context(|| format!("{path} has no video track"))
     }
 
     /// De lo que dice ffprobe. La pista es la primera que no sea una carátula, como en Remotion.
@@ -169,7 +166,11 @@ impl Source {
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
             end: number(&track["duration"]).map(|d| start + d).or(last),
             tick: text("time_base").split_once('/').and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?))).unwrap_or((1, 90_000)),
-            back: if loose { 10.0 } else { 0.0 },
+            back: match probed["format"]["format_name"].as_str() {
+                Some("webp_anim") => f64::INFINITY,
+                _ if loose => 10.0,
+                _ => 0.0,
+            },
             late: if loose { start } else { 0.0 },
             odd: track["height"].as_u64().is_some_and(|h| h % 2 == 1),
             dolby: side("dv_profile").and_then(number) == Some(5.0),
@@ -225,6 +226,10 @@ impl Source {
     }
 }
 
+fn wrong_colors(path: &str, why: &str) -> String {
+    format!("{} will show wrong colors: {why}", ffmpeg::name(path))
+}
+
 /// Matriz de orientación que escribe ffprobe: tres filas "00000000:  0  65536  0". None si no es de cuartos de vuelta.
 fn turn(matrix: &str) -> Option<[i8; 4]> {
     let mut rows = matrix.lines().filter_map(|l| l.split_once(':')).map(|(_, r)| r.split_whitespace().filter_map(|n| n.parse::<f64>().ok()).collect::<Vec<_>>());
@@ -266,6 +271,31 @@ mod tests {
         let mut full = json!({ "index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p" });
         full.as_object_mut().unwrap().extend(track.as_object().unwrap().clone());
         Source::parse(&json!({ "streams": [full], "format": {} })).unwrap()
+    }
+
+    /// Los mismos casos que sdk/probe.test.mjs: `check` y el motor tienen que decir lo mismo.
+    #[test]
+    fn dice_lo_mismo_que_el_sdk() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../../sdk/probe.fixture.json")).unwrap();
+        for c in cases {
+            let file = c["file"].as_str().unwrap();
+            let says: Vec<&str> = c["says"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+            let Some(mut s) = Source::parse(&c["probed"]) else {
+                assert_eq!(says, [format!("{file} has no video track, so it shows nothing")]);
+                continue;
+            };
+            if c["opaque"] == true {
+                s = s.opaque();
+            }
+            if c["raw"] == true {
+                s = s.raw();
+            }
+            // Que NVDEC no puede con un códec lo descubre al abrirlo.
+            let runtime = says.iter().any(|m| m.ends_with("the GPU cannot decode it"));
+            assert!(!(runtime && s.cpu_only().is_some()), "{file}");
+            let slow = (runtime || s.cpu_only().is_some()).then(|| ffmpeg::slow(file, &s));
+            assert_eq!(says, slow.into_iter().chain(s.untrue().map(|why| wrong_colors(file, why))).collect::<Vec<_>>(), "{file}");
+        }
     }
 
     #[test]

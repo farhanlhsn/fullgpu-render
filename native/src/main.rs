@@ -19,6 +19,7 @@ mod gpu;
 mod layout;
 mod paint;
 mod pixels;
+mod probe;
 mod rasters;
 mod serve;
 mod sharp;

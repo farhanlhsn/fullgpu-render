@@ -18,6 +18,7 @@ use serde::Deserialize;
 use crate::export::Export;
 use crate::fonts::{self, FontSpec};
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
+use crate::probe;
 use crate::rasters::{needs, Gpu, Job, Key, Rasters};
 use crate::source::Source;
 
@@ -161,12 +162,14 @@ impl Outlets {
         if part.abort {
             return Err(Aborted.into());
         }
+        let at = |file: &str| format!("{}/{file}", self.root);
+        probe::ahead(part.streams.iter().map(|s| at(&s.file)).collect());
         for mut s in std::mem::take(&mut part.streams) {
             let key = (s.file.clone(), s.opaque, s.raw);
             s.source = match self.sources.get(&key) {
                 Some(known) => known.clone(),
                 None => {
-                    let found = Arc::new(Source::open(&format!("{}/{}", self.root, s.file), s.opaque, s.raw)?);
+                    let found = Arc::new(Source::open(&at(&s.file), s.opaque, s.raw)?);
                     self.sources.insert(key, found.clone());
                     found
                 }

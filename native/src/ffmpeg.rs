@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use crate::feed::{Aborted, Cancel};
 use crate::layout::{rational, Stream};
-use crate::source::{complaints, reason};
+use crate::probe::probe;
+use crate::source::{complaints, reason, Source};
 use crate::warn::warn;
 
 pub fn nv12_size(w: u32, h: u32) -> usize {
@@ -105,7 +106,11 @@ pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
         args.extend(strings(&["-c:v", decoder]));
     }
     // La orientación la pone la GPU, venga de donde venga el fotograma.
-    args.extend(strings(&["-noautorotate", "-noaccurate_seek", "-ss", &seek(s).0.to_string()]));
+    args.push("-noautorotate".into());
+    // Un WebP animado no da ni un fotograma si se busca en él, aunque sea el principio.
+    if src.back.is_finite() {
+        args.extend(strings(&["-noaccurate_seek", "-ss", &seek(s).0.to_string()]));
+    }
     let download = if gpu { ",hwdownload,format=nv12" } else { "" };
     let vf = format!("{}{download}", filters(s, fps, gpu));
     args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string(), "-f", "rawvideo", "-"]));
@@ -160,14 +165,14 @@ pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
 
 /// Segundos que dura un archivo.
 pub fn probe_duration(path: &str) -> anyhow::Result<f64> {
-    let out = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]).output()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| anyhow::anyhow!("could not read the duration of {path}"))
+    let found = probe(path).ok();
+    found.and_then(|p| p["format"]["duration"].as_str()?.parse().ok()).ok_or_else(|| anyhow::anyhow!("could not read the duration of {path}"))
 }
 
 /// Último fotograma de un vídeo, para un plano que empieza cuando ya ha terminado: un render desde el principio se habría quedado en
 /// él. El sonido puede durar más que la imagen, así que se busca cada vez más atrás.
 pub fn ending(path: &str, s: &Stream, fps: f64, gpu: bool) -> Option<Vec<u8>> {
-    let end = probe_duration(path).ok()?;
+    let end = probe_duration(path).unwrap_or(0.0); // si no se sabe, se recorre entero
     for back in [1.0, 10.0, f64::INFINITY] {
         let at = (end - back).max(0.0);
         let tail = Stream { src_start_sec: at, rate: 1.0, step: 1, frames: i32::MAX as usize, ..s.clone() };
@@ -240,7 +245,7 @@ impl Frames {
                 self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s))?;
                 continue;
             } else if let Some(decoder) = s.source.decoder {
-                warn(format!("{}: its transparency is lost, because this ffmpeg has no {decoder} decoder", name(path)));
+                warn(path, format!("{}: its transparency is lost, because this ffmpeg has no {decoder} decoder", name(path)));
                 s.source = std::sync::Arc::new(crate::source::Source { decoder: None, ..(*s.source).clone() });
                 self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s))?;
                 continue;
@@ -270,18 +275,27 @@ pub fn name(path: &str) -> &str {
 }
 
 fn on_cpu(path: &str, s: &Stream) {
-    let why = s.source.cpu_only().unwrap_or("the GPU cannot decode it");
-    warn(format!("{} ({}) is decoded on the CPU, which is slower: {why}", name(path), s.source.format));
+    warn(path, slow(path, &s.source));
+}
+
+pub fn slow(path: &str, source: &Source) -> String {
+    let why = source.cpu_only().unwrap_or("the GPU cannot decode it");
+    format!("{} ({}) is decoded on the CPU, which is slower: {why}", name(path), source.format)
+}
+
+/// El archivo ha cambiado: puede que NVDEC ya pueda con él.
+pub fn forget(path: &str) {
+    CPU_ONLY.lock().unwrap().get_or_insert_default().remove(path);
 }
 
 /// Avisa si un plano se acaba bastante antes de lo que dice durar su archivo.
 pub fn cut_short(path: &str, s: &Stream, fps: f64, got: usize) {
     let Some(end) = s.source.end else { return };
-    let each = s.rate * s.step as f64 / fps;
+    let each = s.rate / fps;
     let due = (((end - s.src_start_sec) / each) as usize).min(s.frames);
     if (due.saturating_sub(got)) as f64 * each > 0.25 {
         let last = s.src_start_sec + got as f64 * each;
-        warn(format!("{} is cut short: it ends at {last:.1} s of the {end:.1} s it declares, and its last picture stays on screen", name(path)));
+        warn(path, format!("{} is cut short: it ends at {last:.1} s of the {end:.1} s it declares, and its last picture stays on screen", name(path)));
     }
 }
 
@@ -289,7 +303,7 @@ pub fn cut_short(path: &str, s: &Stream, fps: f64, got: usize) {
 pub fn damaged(path: &str, s: &Stream, said: &str) {
     // Sin índice se empieza en un fotograma cualquiera, y es normal que falten los de antes.
     if complaints(said).next().is_some() && (s.source.back == 0.0 || s.src_start_sec == 0.0) {
-        warn(format!("{} is damaged, so some of its pictures may be wrong: {}", name(path), reason(said, path)));
+        warn(path, format!("{} is damaged, so some of its pictures may be wrong: {}", name(path), reason(said, path)));
     }
 }
 
@@ -482,11 +496,26 @@ mod tests {
         let got = frames(&cut, 0.0, 90, 320, 240).into_iter().filter(|f| f.is_ok()).count();
         assert!((10..85).contains(&got), "{got}");
         assert!(said("test-cortado.mp4").contains("is cut short"), "{}", said("test-cortado.mp4"));
+        let cut_third = cut.replace("cortado", "tercio");
+        std::fs::copy(&cut, &cut_third).unwrap();
+        let third = Stream { step: 3, ..stream(0.0, 1.0, 30, 320, 240, Source::probe(&cut_third).unwrap()) };
+        assert!(Frames::open(&cut_third, &third, 10.0).unwrap().count() < 28);
+        assert!(said("test-tercio.mp4").contains("is cut short"), "de cada tres fotogramas, uno");
         assert_eq!(frames(&whole, 0.0, 200, 320, 240).len(), 90, "un plano más largo que su vídeo no es un corte");
         assert_eq!(said("test-entero.mp4"), "");
         let text = whole.replace("entero.mp4", "texto.mp4");
         std::fs::write(&text, "no es un vídeo").unwrap();
         assert!(Source::probe(&text).unwrap_err().to_string().contains("could not read the video"));
+    }
+
+    #[test]
+    #[ignore = "necesita un ffmpeg que lea los WebP animados"]
+    fn un_webp_animado_se_lee_sin_buscar_en_el() {
+        let path = make("test-animado.webp", &["color=c=black:s=64x64:r=10:d=2,format=yuva420p,geq=lum='20+N*8':cb=128:cr=128:a=255", "-c:v", "libwebp_anim", "-lossless", "1"]);
+        let at = |start: f64| frames(&path, start, 10, 64, 64).iter().map(|f| f.as_ref().unwrap()[8000]).collect::<Vec<_>>();
+        let (first, later) = (at(0.0), at(1.0));
+        assert!(first.len() == 10 && later[0] > first[9], "{first:?} {later:?}");
+        assert_eq!(at(9.0)[0], at(1.9)[0], "después del final, el último");
     }
 
     #[test]
