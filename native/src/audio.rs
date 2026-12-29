@@ -21,7 +21,9 @@ fn sample(sec: f64) -> usize {
 /// Tramos que salen de una misma decodificación: un archivo a una velocidad.
 struct Source<'a> {
     file: &'a str,
-    mono: bool,
+    channels: u32,
+    /// Segundos del archivo que ffmpeg se salta al leer solo el sonido.
+    late: f64,
     rate: f64,
     preserve_pitch: bool,
     /// Segundo del archivo en el que empieza lo que se decodifica.
@@ -29,8 +31,8 @@ struct Source<'a> {
     clips: Vec<&'a Clip>,
 }
 
-/// Agrupa los tramos por archivo y velocidad. `channels(archivo)` da sus canales de audio, 0 si no tiene sonido.
-fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<u32>) -> anyhow::Result<Vec<Source<'_>>> {
+/// Agrupa los tramos por archivo y velocidad. `channels(archivo)` da sus canales de audio, 0 si no tiene sonido, y lo que se retrasa.
+fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<(u32, f64)>) -> anyhow::Result<Vec<Source<'_>>> {
     let mut known = std::collections::HashMap::new();
     let mut out: Vec<Source> = Vec::new();
     for c in &audio.clips {
@@ -38,7 +40,8 @@ fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<u32>) -> any
         if !known.contains_key(file) {
             known.insert(file, channels(file)?);
         }
-        if known[file] == 0 {
+        let (channels, late) = known[file];
+        if channels == 0 {
             continue;
         }
         let same = |s: &&mut Source| s.file == file && s.rate == c.rate && (c.rate == 1.0 || s.preserve_pitch == c.preserve_pitch);
@@ -47,7 +50,7 @@ fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<u32>) -> any
                 s.seek = s.seek.min(c.src_start_sec);
                 s.clips.push(c);
             }
-            None => out.push(Source { file, mono: known[file] == 1, rate: c.rate, preserve_pitch: c.preserve_pitch, seek: c.src_start_sec, clips: vec![c] }),
+            None => out.push(Source { file, channels, late, rate: c.rate, preserve_pitch: c.preserve_pitch, seek: c.src_start_sec, clips: vec![c] }),
         }
     }
     Ok(out)
@@ -137,15 +140,21 @@ impl Source<'_> {
         let ext = self.file.rsplit('.').next().unwrap_or("").to_lowercase();
         // Con índice se salta directo a `seek`; en los demás formatos esa búsqueda es una estimación y se lee desde el principio.
         let indexed = self.seek > 0.0 && ["mp4", "m4v", "m4a", "mov", "mkv", "webm"].contains(&ext.as_str());
-        let start = if indexed { 0.0 } else { self.seek };
+        let start = if indexed { 0.0 } else { self.seek - self.late };
         let seconds = samples as f64 / RATE;
         let mut f = vec![
             // El remuestreo y atempo miran más allá de cada muestra: se les da algo más de fuente y se corta a la salida.
-            format!("atrim=start={start}:duration={}", seconds * self.rate + 0.2),
+            format!("atrim=start={}:end={}", start.max(0.0), start + seconds * self.rate + 0.2),
             // Restar el inicio pedido, y no el primer instante con sonido, conserva el hueco de una pista que empieza tarde.
-            format!("asetpts=PTS-{start}/TB,aresample=48000:async=1:first_pts=0"),
+            format!("asetpts=PTS{:+}/TB,aresample=48000:async=1:first_pts=0", -start),
             // De mono a estéreo, ffmpeg baja 3 dB; aquí el sonido va entero a los dos canales, como en un navegador.
-            if self.mono { "pan=stereo|c0=c0|c1=c0" } else { "aformat=channel_layouts=stereo" }.to_string(),
+            match self.channels {
+                1 => "pan=stereo|c0=c0|c1=c0",
+                2 => "aformat=channel_layouts=stereo",
+                // La suma de varios canales en f32 pasaría de 1 y saturaría.
+                _ => "aresample=ochl=stereo:rematrix_maxval=1",
+            }
+            .to_string(),
         ];
         if self.rate != 1.0 {
             f.push(if self.preserve_pitch { tempo(self.rate) } else { format!("asetrate={},aresample=48000", (RATE * self.rate).round()) });
@@ -209,13 +218,21 @@ impl Iterator for Gain<'_> {
     }
 }
 
-/// Canales de la primera pista de audio, o 0 si no hay ninguna.
-fn probe_channels(path: &str) -> anyhow::Result<u32> {
+/// Canales de la primera pista de audio, o 0 si no hay ninguna, y cuánto empieza después que el archivo si ffmpeg quita ese hueco al
+/// leer solo esa pista (MPEG-TS y PS).
+fn probe_channels(path: &str) -> anyhow::Result<(u32, f64)> {
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=nw=1:nk=1", path])
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels,start_time:format=start_time,format_name", "-of", "json", path])
         .output()?;
     anyhow::ensure!(out.status.success(), "could not read the audio of {path}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    Ok(String::from_utf8_lossy(&out.stdout).lines().next().and_then(|l| l.trim().parse().ok()).unwrap_or(0))
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let (track, file) = (&said["streams"][0], &said["format"]);
+    let start = |v: &serde_json::Value| v["start_time"].as_str().and_then(|s| s.parse::<f64>().ok());
+    let late = match (start(track), start(file), file["format_name"].as_str()) {
+        (Some(t), Some(f), Some("mpegts" | "mpeg")) => (t - f).max(0.0),
+        _ => 0.0,
+    };
+    Ok((track["channels"].as_u64().unwrap_or(0) as u32, late))
 }
 
 #[cfg(test)]
@@ -236,9 +253,9 @@ mod tests {
             { "file": "b.mp4", "fromSec": 4, "srcStartSec": 3600, "durationSec": 2 },
             { "fromSec": 9, "srcStartSec": 7, "durationSec": 1, "rate": 2 },
         ] }));
-        let s = sources(&a, |f| Ok(if f == "a.mp3" { 1 } else { 2 })).unwrap();
+        let s = sources(&a, |f| Ok((if f == "a.mp3" { 1 } else { 2 }, 0.0))).unwrap();
         assert_eq!(s.iter().map(|s| (s.file, s.rate, s.seek, s.clips.len())).collect::<Vec<_>>(), [("a.mp3", 1.0, 5.0, 2), ("b.mp4", 1.0, 3600.0, 2), ("a.mp3", 2.0, 7.0, 1)]);
-        let silent = |f: &str| Ok(if f == "a.mp3" { 0 } else { 2 });
+        let silent = |f: &str| Ok((if f == "a.mp3" { 0 } else { 2 }, 0.0));
         assert_eq!(sources(&a, silent).unwrap().len(), 1, "lo que no tiene pista de sonido no se abre");
     }
 
@@ -246,13 +263,13 @@ mod tests {
     fn busca_solo_en_los_contenedores_con_indice() {
         let args = |file: &str, channels| {
             let json = serde_json::json!({ "file": file, "clips": [{ "fromSec": 0, "srcStartSec": 3600, "durationSec": 2 }] });
-            sources(&audio(json), |_| Ok(channels)).unwrap()[0].decode_args("m", 96000).join(" ")
+            sources(&audio(json), |_| Ok((channels, 0.0))).unwrap()[0].decode_args("m", 96000).join(" ")
         };
         let mp4 = args("charla.MP4", 2);
-        assert!(mp4.contains("-ss 3600 -i m/charla.MP4") && mp4.contains("atrim=start=0:duration=2.2,") && mp4.contains("aformat=channel_layouts=stereo"), "{mp4}");
+        assert!(mp4.contains("-ss 3600 -i m/charla.MP4") && mp4.contains("atrim=start=0:end=2.2,") && mp4.contains("aformat=channel_layouts=stereo"), "{mp4}");
         // En un mp3 sin índice la búsqueda es una estimación: se lee desde el principio.
         let mp3 = args("voz.mp3", 1);
-        assert!(!mp3.contains("-ss") && mp3.contains("atrim=start=3600:duration=2.2,") && mp3.contains("pan=stereo|c0=c0|c1=c0"), "{mp3}");
+        assert!(!mp3.contains("-ss") && mp3.contains("atrim=start=3600:end=3602.2,") && mp3.contains("pan=stereo|c0=c0|c1=c0"), "{mp3}");
         assert!(mp3.ends_with("-f f32le -"), "{mp3}");
     }
 
@@ -361,13 +378,30 @@ mod tests {
     #[ignore = "necesita ffmpeg"]
     fn el_sonido_que_empieza_tarde_en_su_archivo_sigue_sincronizado() {
         // La pista de audio de una grabación puede empezar después que la imagen: ese hueco no se puede perder.
-        make("-f lavfi -i testsrc2=s=64x64:r=30:d=3 -itsoffset 0.5 -f lavfi -i aevalsrc=0.4*sin(2*PI*440*t):s=48000:d=2.5 -c:v mpeg4 -c:a aac", "tarde.mp4");
-        let [l, _] = mixed("tarde", serde_json::json!({ "file": "test-tarde.mp4", "clips": [
-            { "fromSec": 1, "srcStartSec": 0, "durationSec": 1.5, "volume": 0.5 },
-        ] }));
-        near(tone(&l, 1.4, 440.0), 0.0, "el hueco del principio");
-        near(tone(&l, 1.6, 440.0), 0.2, "el sonido, en su sitio");
-        near(tone(&l, 2.6, 440.0), 0.0, "termina con el tramo");
+        for ext in ["mp4", "ts"] {
+            let file = format!("tarde.{ext}");
+            make("-f lavfi -i testsrc2=s=64x64:r=30:d=3 -itsoffset 0.5 -f lavfi -i aevalsrc=0.4*sin(2*PI*440*t):s=48000:d=2.5 -c:v mpeg4 -c:a aac", &file);
+            let [l, _] = mixed("tarde", serde_json::json!({ "file": format!("test-{file}"), "clips": [
+                { "fromSec": 1, "srcStartSec": 0, "durationSec": 1.5, "volume": 0.5 },
+            ] }));
+            near(tone(&l, 1.4, 440.0), 0.0, &format!("el hueco del principio, {ext}"));
+            near(tone(&l, 1.6, 440.0), 0.2, &format!("el sonido, en su sitio, {ext}"));
+            near(tone(&l, 2.6, 440.0), 0.0, &format!("termina con el tramo, {ext}"));
+            let [l, _] = mixed("tarde", serde_json::json!({ "file": format!("test-{file}"), "clips": [
+                { "fromSec": 0, "srcStartSec": 0.3, "durationSec": 1.5 },
+            ] }));
+            near(tone(&l, 0.1, 440.0), 0.0, &format!("el hueco, empezando dentro de él, {ext}"));
+            near(tone(&l, 0.3, 440.0), 0.4, &format!("el sonido, empezando en el hueco, {ext}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn el_sonido_envolvente_baja_a_estereo_sin_saturar() {
+        make("-f lavfi -i aevalsrc=0.9*sin(2*PI*440*t)|0|0.9*sin(2*PI*440*t)|0|0.9*sin(2*PI*440*t)|0:c=5.1:s=48000:d=2 -c:a pcm_s16le", "envolvente.wav");
+        let [l, r] = mixed("envolvente", serde_json::json!({ "file": "test-envolvente.wav", "clips": [{ "fromSec": 0, "srcStartSec": 0, "durationSec": 2 }] }));
+        near(tone(&l, 1.0, 440.0), 0.9, "la suma de los canales de la izquierda, sin pasar de lo que cabe");
+        near(tone(&r, 1.0, 440.0), 0.9 * 0.2929, "el centro va a los dos lados");
     }
 
     #[test]
@@ -409,7 +443,7 @@ mod tests {
             { "fromSec": 1, "srcStartSec": 2, "durationSec": 1.5, "rate": 1.3, "volume": 0.5 },
         ] }));
         let root = format!("{}/target", env!("CARGO_MANIFEST_DIR"));
-        let s = sources(&a, |_| Ok(1)).unwrap();
+        let s = sources(&a, |_| Ok((1, 0.0))).unwrap();
         let mixed = |window: usize| {
             let mut all = Vec::new();
             for start in (0..length(&s)).step_by(window) {
