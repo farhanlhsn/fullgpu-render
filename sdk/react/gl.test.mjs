@@ -271,6 +271,25 @@ test("cambiar el tamaño de un lienzo de WebGL cambia el de lo pintado, y un lie
   assert.deepEqual(told, []);
 });
 
+test("un lienzo dice lo que mide en la página, y las clases de WebGL están, como en un navegador", needs(), async () => {
+  const { frames, told } = await project(`
+    const ref = useRef(null);
+    useLayoutEffect(() => {
+      const canvas = ref.current;
+      canvas.width = canvas.clientWidth * window.devicePixelRatio;
+      const gl = canvas.getContext("webgl2");
+      const ok = gl instanceof WebGL2RenderingContext && !(gl instanceof WebGLRenderingContext) && canvas.offsetHeight === 20 && WebGL2RenderingContext.RGBA8 === gl.RGBA8;
+      gl.clearColor(ok ? 0 : 1, ok ? 1 : 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }, [frame]);
+    return <canvas ref={ref} height={20} style={{ width: "10%" }} />;`, { options: { scale: 2 } });
+  assert.deepEqual(told, []);
+  for (const [bitmap] of frames) {
+    assert.deepEqual([bitmap.width, bitmap.height], [80, 20]);
+    near(bitmap.at(0, 0), [0, 255, 0, 255]);
+  }
+});
+
 test("los contextos se sueltan: el de un <canvas> al quitarlo, y de los sueltos quedan los últimos", needs(), async () => {
   const before = liveContexts().length;
   const { frames } = await project(`

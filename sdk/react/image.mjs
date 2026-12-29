@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { withFonts } from "./canvas-fonts.mjs";
 import { drawElement } from "./element-image.mjs";
 import { currentAuthor, fetch, outputScale, track, warn } from "./env.mjs";
-import { GL_KIND, GlCanvas, glMissing, hasGl, openGl } from "./gl.mjs";
+import { GL_KIND, GlCanvas, glMissing, hasGl, openGl, provideClasses } from "./gl.mjs";
 import { GpuCanvas, isOpaque, webgpuOnDemand } from "./gpu.mjs";
 import { findPackage, loadPackage } from "./optional.mjs";
 
@@ -28,6 +28,7 @@ export function openCanvas(user) {
     provide({ Image: imageClass(), OffscreenCanvas, createImageBitmap, document: documentStub(), window: globalThis });
     if (!("devicePixelRatio" in globalThis)) Object.defineProperty(globalThis, "devicePixelRatio", { get: outputScale, configurable: true });
     webgpuOnDemand();
+    provideClasses();
     provide(Object.fromEntries(["ImageData", "Path2D", "DOMMatrix", "DOMPoint", "DOMRect"].map((k) => [k, napi[k]])));
     return napi;
   });

@@ -196,7 +196,7 @@ const forget = () => {
  * primer render. Sin @napi-rs/canvas no están, como si no se usaran.
  */
 async function ownCanvases(code) {
-  const makes = /\bdocument\.createElement(NS)?\(|\bnew (OffscreenCanvas|Image)\(|\bcreateImageBitmap\(/;
+  const makes = /\bdocument\.createElement(NS)?\(|\bnew (OffscreenCanvas|Image)\(|\bcreateImageBitmap\(|\bWebGL2?RenderingContext\b/;
   if (!makes.test(code) || !code.split(/^(?=\/\/ \S.*\.[cm]?[jt]sx?$)/m).some((part) => makes.test(part) && !/^\/\/ .*node_modules/.test(part))) return;
   const { openCanvas } = await import("./canvas.mjs");
   await openCanvas("document.createElement()").catch(() => {});

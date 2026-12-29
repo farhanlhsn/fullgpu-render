@@ -21,6 +21,21 @@ export const liveContexts = () => [...live].map((ref) => ref.deref() ?? void liv
 /** Si el proyecto tiene el paquete, sin cargarlo. */
 export const hasGl = () => !!findPackage(PACKAGE);
 
+const CLASSES = ["WebGLRenderingContext", "WebGL2RenderingContext"];
+/** Las clases de los contextos, por las que preguntan algunos paquetes. Si nadie las mira no se carga nada. */
+export function provideClasses() {
+  if (!hasGl()) return;
+  const absent = CLASSES.filter((name) => !(name in globalThis));
+  const put = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  const find = (name) => {
+    const file = findPackage(PACKAGE);
+    try {
+      return createRequire(file)(file)[name];
+    } catch {} // lo dirá getContext()
+  };
+  for (const name of absent) Object.defineProperty(globalThis, name, { configurable: true, get: () => put(name, find(name))[name], set: (v) => put(name, v) });
+}
+
 let opened = null; // { file, createCanvas, backend } o { file, error }
 /** El paquete y con qué API lo mueve esta máquina: se prueba una vez, con un lienzo de 1x1. */
 function open() {
