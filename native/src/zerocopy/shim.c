@@ -405,7 +405,7 @@ typedef struct {
     AVFilterContext *src, *sink;
     AVPacket *pkt;
     AVFrame *raw, *out;
-    char filters[256];
+    char filters[512];
     int64_t offset; // desplazamiento de -ss, en unidades de AV_TIME_BASE
     int st, w, h, have, eof_in, eof_dec;
 } Dec;

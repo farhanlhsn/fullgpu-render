@@ -54,11 +54,13 @@ export const svg = (props) => ({ type: "svg", ...props });
 /**
  * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
  * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio.
+ * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
  */
 export const video = (props) => ({ type: "video", ...props });
 /**
  * Audio: { src, from, startFrom (s), durationInSeconds, volume, playbackRate, preservePitch }. volume (1 = el del archivo) se lee
  * en cada fotograma: interpolate(frame, ...) hace un fundido. preservePitch: false cambia el tono con la velocidad, como una cinta.
+ * at: segundo de la fuente que suena en este fotograma, como en video.
  */
 export const audio = (props) => ({ type: "audio", ...props });
 /**
@@ -401,7 +403,40 @@ function simplify(points, eps = 5e-4) {
  * Tramo de audio del motor (con su `src`) a partir de un sonido y del volumen que tuvo en cada fotograma; null si no se oye.
  * `first` es el fotograma que será el 0 de la salida.
  */
-function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels }, { first, fps }) {
+/**
+ * Un sonido que cambia de velocidad llega como un tramo por fotograma: une los seguidos de la misma fuente en uno con `times`, los
+ * puntos [fotograma, segundo de la fuente] por los que pasa.
+ */
+function ramps(clips, fps) {
+  const out = [];
+  for (const c of clips) {
+    const [f] = c.levels.keys();
+    if (c.levels.size > 1 || !(c.whileShown || c.at != null)) {
+      out.push(c);
+      continue;
+    }
+    // El inicio de una <Sequence> que empieza en cada fotograma está redondeado a fotogramas: si cuadra, vale lo que da la velocidad.
+    const rounded = c.at == null && Math.abs(c.from - f) < 1e-6;
+    const at = c.at ?? c.startFrom + ((f - c.from) / fps) * c.rate;
+    const [ahead] = out.filter((r) => r.ramp && r.next === f && r.src === c.src && r.preservePitch === c.preservePitch).sort((a, b) => Math.abs(a.due - at) - Math.abs(b.due - at));
+    const joins = ahead && Math.abs(ahead.due - at) < RAMP.gap;
+    const due = joins && rounded && Math.abs(ahead.due - at) <= 1 / fps + 1e-9 ? ahead.due : at;
+    const next = { next: f + 1, due: due + c.rate / fps };
+    if (joins) {
+      Object.assign(ahead, next).ramp.push([f, due]);
+      for (const [k, v] of c.levels) ahead.levels.set(k, v);
+    } else out.push({ ...c, ...next, levels: new Map(c.levels), ramp: [[f, at]], alone: c });
+  }
+  return out.map(({ ramp, alone, due, next, ...c }) => {
+    if (!ramp) return c;
+    if (ramp.length === 1 && alone.at == null) return alone;
+    const [from] = ramp[0];
+    const times = [...ramp, [next, due]].map(([f, at]) => [round5((f - from) / fps), round5(at)]);
+    return { ...c, from, seconds: ramp.length / fps, startFrom: times[0][1], rate: 1, whileShown: true, times };
+  });
+}
+
+function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels, times }, { first, fps }) {
   let [fromSec, srcStartSec, durationSec] = [from / fps, startFrom, seconds];
   const shown = [...levels.keys()];
   if (whileShown) {
@@ -431,7 +466,8 @@ function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileSh
   if (fixed && level === 0) return null;
   const clip = { src, fromSec, srcStartSec, durationSec };
   if (rate !== 1) clip.rate = rate;
-  if (rate !== 1 && !preservePitch) clip.preservePitch = false;
+  if (times) clip.times = times;
+  if ((rate !== 1 || times) && !preservePitch) clip.preservePitch = false;
   if (!fixed) clip.volume = simplify(points);
   else if (level !== 1) clip.volume = level;
   return clip;
@@ -646,7 +682,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (!Number.isFinite(volume)) throw new Error(`the volume of ${node.src} must be a number (got ${volume} in frame ${ctx.start + ctx.frame})`);
     if (!clips.has(key)) {
       const { src, preservePitch = true, whileShown = false } = node;
-      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, levels: new Map(), ...props });
+      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, at: node.at, levels: new Map(), ...props });
     }
     clips.get(key).levels.set(ctx.start + ctx.frame, Math.max(0, volume));
   };
@@ -826,7 +862,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
       case "audio": {
         const from = ctx.start + (node.from ?? 0);
-        hear(`audio|${node.src}|${from}|${node.startFrom ?? 0}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
+        hear(`audio|${node.src}|${from}|${node.startFrom ?? 0}|${node.whileShown ? (node.playbackRate ?? 1) : ""}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
         return;
       }
       case "svg":
@@ -873,8 +909,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           visible = [Math.min(1, r[2] / scale / src.w), Math.min(1, r[3] / scale / src.h)];
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
-        const at = node.at ?? startFrom + ((absFrame - from) / fps) * rate;
-        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom, rate, from, frames, at, ramp: node.at != null, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
+        const at = node.at ?? startFrom + (node.slack ?? 0) + ((absFrame - from) / fps) * rate;
+        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: startFrom + (node.slack ?? 0), rate, from, frames, at, ramp: node.at != null, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
         const v = shown.get(key);
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.
         const w = Math.min(src.w, r[2] / visible[0]);
@@ -1039,7 +1075,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     else planes.push({ m, node: group({}, [n]), ctx, backface, shared: true });
   }
 
-  const sounds = [...clips.values()].map((c) => soundClip(c, { first, fps })).filter(Boolean);
+  const sounds = ramps([...clips.values()], fps).map((c) => soundClip(c, { first, fps })).filter(Boolean);
   const file = sounds[0]?.src;
   const audio = file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null;
   if (sink) {

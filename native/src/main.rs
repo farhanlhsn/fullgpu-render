@@ -177,7 +177,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyho
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, s.full_range);
                 let path = ffmpeg::media_path(&feed.root, &s.file);
-                let cut = ffmpeg::Cut::new(&s, &path, s.src_duration(fps), "fps=30")?;
+                let cut = ffmpeg::Cut::new(&s, &path, fps)?;
                 let (w, h) = (s.w, s.h);
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || {

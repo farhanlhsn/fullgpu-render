@@ -26,28 +26,37 @@ pub fn strip_rows(src: &[u8], row: usize, padded: usize, rows: usize, dst: &mut 
 pub struct Cut {
     pub start: f64,
     pub dur: f64,
-    pub rate: f64,
     pub fps: String,
     pub frames: usize,
     pub picks: Vec<usize>,
 }
 
 impl Cut {
-    /// `fps` es el filtro con que se muestrea un plano de velocidad fija.
-    pub fn new(s: &Stream, path: &str, src_dur: f64, fps: &str) -> anyhow::Result<Self> {
-        let Some(times) = &s.times else {
-            return Ok(Self { start: s.src_start_sec, dur: src_dur, rate: s.rate, fps: fps.into(), frames: s.frames, picks: (0..s.frames).collect() });
-        };
-        // Se sacan todos los fotogramas de la fuente, y de cada momento se ve el último que ya ha empezado.
+    /// `fps` son los de la salida.
+    pub fn new(s: &Stream, path: &str, fps: u32) -> anyhow::Result<Self> {
+        // Se sacan todos los fotogramas de la fuente, y de cada momento se ve el último que ya ha empezado, como en un navegador.
         let (n, d) = probe_fps(path)?;
         let rate = n / d;
-        let at: Vec<_> = times.iter().map(|t| (t.max(0.0) * rate + 1e-4).floor() as usize).collect();
+        let index = |t: f64| t.max(0.0) * rate + 1e-4;
+        // A velocidad fija, de fotograma a fotograma se avanzan siempre `step` de la fuente desde `zero`.
+        let (zero, step) = (index(s.src_start_sec), s.rate * rate / fps as f64);
+        let at: Vec<_> = match &s.times {
+            Some(times) => times.iter().map(|&t| index(t).floor() as usize).collect(),
+            None => (0..s.frames).map(|k| (zero + k as f64 * step).floor() as usize).collect(),
+        };
         let (first, last) = (*at.iter().min().unwrap_or(&0), *at.iter().max().unwrap_or(&0));
+        let start = ((first as f64 - 0.5) / rate).max(0.0);
+        let dur = (last - first + 1) as f64 / rate;
+        if s.times.is_none() && step > 1.0 + 1e-9 {
+            // Más deprisa que la salida sobran fotogramas: se quitan antes de escalarlos.
+            let zero = zero - first as f64;
+            let fps = format!("fps={n}/{d},select='lt({zero}+ceil((n-{zero})/{step})*{step},n+1)',setpts=N");
+            return Ok(Self { start, dur, fps, frames: s.frames, picks: (0..s.frames).collect() });
+        }
         Ok(Self {
             // Medio fotograma antes: el primero que sale es el que toca, aunque su tiempo esté redondeado.
-            start: ((first as f64 - 0.5) / rate).max(0.0),
-            dur: (last - first + 1) as f64 / rate,
-            rate: 1.0,
+            start,
+            dur,
             fps: format!("fps={n}/{d}"),
             frames: last - first + 1,
             picks: at.iter().map(|k| k - first).collect(),
@@ -55,7 +64,7 @@ impl Cut {
     }
 
     pub fn args(&self, path: &str, w: u32, h: u32) -> Vec<String> {
-        decode_args(path, self.start, self.dur, self.rate, &self.fps, self.frames, w, h)
+        decode_args(path, self.start, self.dur, 1.0, &self.fps, self.frames, w, h)
     }
 }
 
@@ -349,12 +358,24 @@ mod tests {
         assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x36:r=25:d=4", path]).status().unwrap().success());
         let stream = |times: &str| serde_json::from_str::<Stream>(&format!(r#"{{"id":"a","file":"x","srcStartSec":1,"rate":1,"from":0,"frames":4,"w":64,"h":36{times}}}"#)).unwrap();
         // 25 fps: 1,0 s es el fotograma 25; 1,05, el 26; 1,3, el 32.
-        let c = Cut::new(&stream(r#","times":[1,1.05,1.07,1.3]"#), path, 0.0, "fps=30").unwrap();
+        let c = Cut::new(&stream(r#","times":[1,1.05,1.07,1.3]"#), path, 30).unwrap();
         assert_eq!((c.picks.as_slice(), c.frames, c.fps.as_str(), c.start, c.dur), ([0, 1, 1, 7].as_slice(), 8, "fps=25/1", 0.98, 0.32));
-        let c = Cut::new(&stream(r#","times":[1.3,1.05,1]"#), path, 0.0, "fps=30").unwrap();
+        let c = Cut::new(&stream(r#","times":[1.3,1.05,1]"#), path, 30).unwrap();
         assert_eq!((c.picks.as_slice(), c.frames), ([7, 1, 0].as_slice(), 8));
-        let c = Cut::new(&stream(""), path, 5.0, "fps=30").unwrap();
-        assert_eq!((c.picks.as_slice(), c.start, c.dur, c.fps.as_str()), ([0, 1, 2, 3].as_slice(), 1.0, 5.0, "fps=30"));
+        // A velocidad fija: 1,0, 1,033, 1,067 y 1,1 s.
+        let c = Cut::new(&stream(""), path, 30).unwrap();
+        assert_eq!((c.picks.as_slice(), c.start), ([0, 0, 1, 2].as_slice(), 0.98));
+        // Al triple sobran: de 25 a 30 fps se avanzan 2,5 fotogramas de la fuente cada vez (25, 27, 30, 32...).
+        let of = |vf: String, frames: usize| {
+            let raw = Command::new("ffmpeg").args(["-v", "error", "-ss", "0.98", "-t", "0.32", "-i", path, "-vf", &vf, "-frames:v", &frames.to_string(), "-f", "rawvideo", "-pix_fmt", "gray", "-"]).output().unwrap().stdout;
+            raw.chunks(64 * 36).map(<[u8]>::to_vec).collect::<Vec<_>>()
+        };
+        let mut fast = stream("");
+        fast.rate = 3.0;
+        let c = Cut::new(&fast, path, 30).unwrap();
+        assert_eq!((c.picks.as_slice(), c.start, c.dur), ([0, 1, 2, 3].as_slice(), 0.98, 0.32));
+        let (all, some) = (of("fps=25/1".into(), 8), of(c.fps, 4));
+        assert_eq!(some, [0, 2, 5, 7].map(|k| all[k].clone()));
     }
 
     #[test]

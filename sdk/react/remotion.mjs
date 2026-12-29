@@ -271,7 +271,7 @@ function volumeAt(volume, frame) {
 
 /** Nodo anfitrión de vídeo o audio con su tramo absoluto y el punto de inicio en la fuente. */
 export function media(tag, props) {
-  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
+  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, slack = 0, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
   const t = timeline();
   const { fps } = t.config;
   const name = tag === "video" ? "Video" : "Audio";
@@ -291,7 +291,7 @@ export function media(tag, props) {
     const at = (before + v.frame) / fps;
     if (t.frozen) return tag === "video" ? frozen(file, at, rest) : null;
     const since = v.loop && loopVolumeCurveBehavior === "repeat" ? t.frame - v.loop.iteration * lasting(own, sourceLength) : t.frame;
-    const __media = { start: t.now, end: t.now + 1, startFromSec: at, at, rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
+    const __media = { start: t.now, end: t.now + 1, startFromSec: at, at: at + slack, rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
     if (loop && sourceLength === Infinity) __media.unknownLoop = true;
     return h(tag, { ...rest, src: file, __media });
   }
@@ -313,7 +313,7 @@ export function media(tag, props) {
     from += (t.first - start) * playbackRate;
     start = t.first;
   }
-  const __media = { start, end, startFromSec: from / fps, rate: playbackRate, preservePitch, muted, volume: volumeAt(volume, Math.min(heard, inTurn) * outer) };
+  const __media = { start, end, startFromSec: from / fps, ...(slack && { slack }), rate: playbackRate, preservePitch, muted, volume: volumeAt(volume, Math.min(heard, inTurn) * outer) };
   if (loop && length === Infinity) __media.unknownLoop = true;
   return h(tag, { ...rest, src: file, __media });
 }

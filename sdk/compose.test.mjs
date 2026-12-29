@@ -593,6 +593,20 @@ test("dos vídeos de la misma fuente que cambian de velocidad no se mezclan con 
   assert.ok(frames.slice(4).every((fr) => fr.draws.map((d) => d.source).join() === "v0,v2,v1"));
 });
 
+test("un sonido que cambia de velocidad es un solo tramo que pasa por el momento de cada fotograma", async () => {
+  const run = async (props, frames = 20) => (await compile(composition({ width: 10, height: 10, fps: 10, durationInFrames: frames }, ({ frame: f }) => props(f) && audio({ src: "a.mp3", whileShown: true, ...props(f) })))).audio.clips;
+  assert.deepEqual(await run((f) => ({ from: f, at: 1 + (f * f) / 100, playbackRate: 1, preservePitch: false, volume: 0.5 }), 4), [
+    { fromSec: 0, srcStartSec: 1, durationSec: 0.4, preservePitch: false, volume: 0.5, times: [[0, 1], [0.1, 1.01], [0.2, 1.04], [0.3, 1.09], [0.4, 1.19]] },
+  ]);
+  // La receta de la <Sequence> por fotograma: el redondeo de su inicio no se oye.
+  const [clip, ...more] = await run((f) => ({ from: f, startFrom: Math.round(f * 1.25) / 10, playbackRate: 1.25 }));
+  assert.equal(more.length, 0);
+  assert.ok(clip.times.every(([t, at]) => Math.abs(at - t * 1.25) < 1e-4), JSON.stringify(clip.times));
+  // Un salto es otro tramo; uno suelto, el de siempre.
+  assert.deepEqual((await run((f) => ({ from: f, at: f < 10 ? f / 10 : 30 + f / 10 }))).map((c) => [c.fromSec, c.durationSec, c.srcStartSec]), [[0, 1, 0], [1, 1, 31]]);
+  assert.deepEqual(await run((f) => f === 3 && { from: 3, startFrom: 2, durationInSeconds: 0.1 }, 6), [{ fromSec: 0.3, srcStartSec: 2, durationSec: 0.1 }]);
+});
+
 test("un vídeo que se empieza a ver tarde se decodifica desde lo primero que se ve", async () => {
   const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: 90 }, ({ frame: f }) => video({ src: "a.mp4", width: 1000, height: 500, startFrom: 1, playbackRate: 2, opacity: f < 60 ? 0 : 1 }));
   const { streams } = await compile(comp, PROBE);

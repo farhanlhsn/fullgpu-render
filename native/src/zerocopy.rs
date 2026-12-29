@@ -252,11 +252,11 @@ struct Job {
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: u32, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
     let row = padded_row(s.w);
-    let cut = match ffmpeg::Cut::new(&s, &path, s.src_duration(fps), "fps=30") {
+    let cut = match ffmpeg::Cut::new(&s, &path, fps) {
         Ok(c) => c,
         Err(e) => return eprintln!("{path}: {e:#}"),
     };
-    let mut dec = match Decoder::open(&cuda, &path, cut.start, cut.dur, cut.rate, &cut.fps, s.w, s.h) {
+    let mut dec = match Decoder::open(&cuda, &path, cut.start, cut.dur, 1.0, &cut.fps, s.w, s.h) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{path}: decoding through a pipe: {e:#}");

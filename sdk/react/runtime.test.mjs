@@ -120,7 +120,7 @@ test("Video de @remotion/media dentro de una Sequence: inicio absoluto, trimBefo
   assert.deepEqual(at(tree, 29), []);
   const [v] = find(at(tree, 40), "video");
   assert.equal(v.props.src, "clip.mp4");
-  assert.deepEqual(v.media, { start: 30, end: 90, startFromSec: 0.5, rate: 2, preservePitch: false, muted: true, volume: 1 });
+  assert.deepEqual(v.media, { start: 30, end: 90, startFromSec: 0.5, slack: 0.001, rate: 2, preservePitch: false, muted: true, volume: 1 });
   assert.deepEqual(v.props.style, { width: "100%" });
 });
 
@@ -134,6 +134,19 @@ test("Video y OffthreadVideo de remotion aceptan startFrom (fotogramas); Img y A
   assert.equal(img.props.src, "logo.png");
   const [a] = find(at(h(Sequence, { from: 3 }, h(Audio, { src: "voz.mp3", volume: 0.5 })), 5), "audio");
   assert.deepEqual(a.media, { start: 3, end: 300, startFromSec: 0, rate: 1, preservePitch: true, muted: false, volume: 0.5 });
+});
+
+test("una velocidad que cambia dice qué momento de la fuente toca en cada fotograma", () => {
+  const of = (el, f) => find(at(el, f), "video")[0]?.media;
+  const own = h(Video, { src: "a.mp4", trimBefore: 30, playbackRate: (f) => (f < 10 ? 1 : 3) });
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} no es ${b}`);
+  near(of(own, 5).startFromSec, 35 / 30);
+  near(of(own, 20).startFromSec, (30 + 10 + 30) / 30);
+  near(of(own, 20).at, 70 / 30 + 0.001);
+  assert.deepEqual([of(own, 20).start, of(own, 20).end, of(own, 20).rate], [20, 21, 3]);
+  // Dentro de una <Sequence> con velocidad propia, y recortado.
+  const inside = h(Sequence, { from: 10, playbackRate: (f) => (f < 10 ? 1 : 2) }, h(Video, { src: "a.mp4", trimBefore: 6 }));
+  near(of(inside, 25).startFromSec, (6 + 10 + 10) / 30);
 });
 
 /** Nodo de audio de un elemento en un fotograma, con archivos de 2 s. */

@@ -261,11 +261,6 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Segundos de fuente que hay que decodificar (con un fotograma de margen).
-    pub fn src_duration(&self, fps: u32) -> f64 {
-        (self.frames + 1) as f64 * self.rate / fps as f64
-    }
-
     /// ¿Va hacia atrás? Entonces se decodifica entero antes de mostrar el primer fotograma.
     pub fn is_backward(&self) -> bool {
         self.times.as_ref().is_some_and(|t| t.last() < t.first())
@@ -293,6 +288,9 @@ pub struct Clip {
     /// Con `rate`: true conserva el tono; false lo sube o lo baja, como una cinta.
     #[serde(default = "yes")]
     pub preserve_pitch: bool,
+    /// Si la velocidad cambia: puntos [segundos desde el inicio del tramo, segundo de la fuente] unidos por rectas. `rate` no cuenta.
+    #[serde(default)]
+    pub times: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     pub volume: Volume,
 }
@@ -573,12 +571,6 @@ mod tests {
         assert_eq!((old.file.as_deref(), old.rate, old.preserve_pitch, &old.volume), (None, 1.0, true, &Volume::Level(1.0)));
         assert_eq!((new.file.as_deref(), new.rate, new.preserve_pitch, &new.volume), (Some("b.mp4"), 1.5, false, &Volume::Level(0.3)));
         assert_eq!(faded.volume, Volume::Curve(vec![[0.0, 0.0], [0.5, 1.0]]));
-    }
-
-    #[test]
-    fn duracion_de_fuente_con_margen() {
-        let l = Layout::parse(SAMPLE).unwrap();
-        assert!((l.streams[0].src_duration(30) - 572.0 * 0.3 / 30.0).abs() < 1e-9);
     }
 
     #[test]
