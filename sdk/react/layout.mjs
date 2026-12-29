@@ -374,6 +374,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
     }
     const [own, o] = [{ ...inherit(ts, style, warn), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
     if (style.verticalAlign != null) own.rise = (ts.rise ?? 0) + risen(style.verticalAlign, ts, own, warn);
+    if (o > 0 && o < 1 && Object.keys(style).some((k) => PAINTS.test(k))) warn(`opacity on <${n.type}> with a background or a border inside a line of text: they show through its letters; add display: "inline-block"`);
     const wrap = Object.keys(style).some(isBoxProp) ? [...wraps, inlineBox(style, own, o, warn)] : wraps;
     collectRuns(n.children, own, o, warn, style, wrap, out);
   }
@@ -1286,6 +1287,7 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
   const [x0, y0] = [m.wraps ? left : cx - m.width / 2, at.T + y];
   const center = m.styled ? { x: x0 + Math.ceil(m.wraps ? round2(W) : m.width) / 2, y: y0 + Math.ceil(m.height) / 2 } : { x: cx, y: y0 + m.height / 2 };
   const node = { type: "text", ...center, color: hex([r, g, bl]), lineHeight: m.lh, opacity: a, ...textProps(b) };
+  node.measured = [m.wraps ? W : m.width, m.height]; // lo que ocupa, sin sombras (ver overlaps en extent.mjs)
   const { textShadow: shadow, lines = [] } = b.ts;
   if (shadow.length) node.shadow = shadow.map((s) => (s.color == null && fill !== b.ts.color ? { ...s, color: b.ts.color } : s));
   if (lines.length) node.decoration = linesOf(lines, b.ts);
@@ -1322,7 +1324,7 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
     const [hx, hy] = [x0 + bx, Math.round(y0 + by)];
     r.box.at = [b.here[0] + hx, b.here[1] + hy];
     r.box.view = b.looks && { ...b.looks, x: b.looks.x - hx, y: b.looks.y - hy };
-    boxes.push({ type: "group", x: hx, y: hy, opacity: r.opacity, children: emit(r.box, 0, texts, opts) });
+    boxes.push({ type: "group", x: hx, y: hy, opacity: r.opacity, isolate: "auto", children: emit(r.box, 0, texts, opts) });
   }
   if (m.wraps) Object.assign(node, { maxWidth: round2(W), textAlign: align });
   if (m.extra) Object.assign(node, m.extra);

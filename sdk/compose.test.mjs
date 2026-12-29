@@ -725,3 +725,10 @@ test("una deformación en perspectiva cuenta el tamaño de los fondos y de los t
   assert.deepEqual(a.matrix, b.matrix);
   assert.equal((await far(text({ text: "hola", x: 0, y: 0, size: 40, gradient: stops })))[0].draws[0].kind, "paint");
 });
+
+test("group({ opacity }) multiplica la de sus hijos aunque se pisen; isolate: true lo hace una capa", async () => {
+  const two = [rect({ x: 0, y: 0, width: 10, height: 10, color: "#ff0000" }), rect({ x: 5, y: 0, width: 10, height: 10, color: "#00ff00" })];
+  assert.deepEqual((await paintOf([group({ opacity: 0.5 }, two)])).map((d) => [d.kind, d.opacity]), [["shape", 0.5], ["shape", 0.5]]);
+  const [g] = await paintOf([group({ opacity: 0.5, isolate: true }, two)]);
+  assert.deepEqual([g.isolate, g.opacity, g.draws.map((d) => d.opacity)], [true, 0.5, [1, 1]]);
+});

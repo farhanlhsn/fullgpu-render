@@ -7,6 +7,7 @@
 //   ]);
 import { execFileSync } from "node:child_process";
 import { parseColor } from "./color.mjs";
+import { extentOf, overlaps, turnAbout } from "./extent.mjs";
 import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
 import * as mat from "./matrix.mjs";
 import { sizeReader } from "./media-size.mjs";
@@ -62,7 +63,13 @@ export const audio = (props) => ({ type: "audio", ...props });
 /**
  * Grupo: desplaza ({ x, y }), escala y gira desde su origen ({ scale, rotate: grados en sentido horario }) y multiplica la
  * opacidad de sus hijos. blur (px, como `filter: blur()` de CSS) los difumina juntos, como una sola capa.
- * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
+ * Otras transformaciones: scale: [x, y], skew: [x, y], rotateX, rotateY, z, perspective (grados y px) y matrix (6 o 16 números,
+ * como en CSS); preserve3d pone a los hijos en su mismo espacio y backface: "hidden" lo oculta de espaldas.
+ * filter: "brightness(1.2) drop-shadow(0 4px 8px #000)"; backdrop: { filter, x, y, width, height, radius } filtra lo que hay
+ * detrás; blend: "multiply"...; clip: { x, y, width, height, radius }; mask (ver placeMask). isolate: true lo compone siempre como
+ * una capa: con opacity, lo que se solapa dentro no se transparenta entre sí, y lo que se mezcla no ve lo de fuera.
+ * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto), blur y todo lo demás
+ * menos clip, mask e isolate.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
@@ -307,6 +314,9 @@ async function splitText(node, measure) {
 const WARPS = ["skew", "rotateX", "rotateY", "z", "perspective", "matrix"];
 const isPlain = (n) => !WARPS.some((k) => n[k] != null) && !Array.isArray(n.scale) && !(n.scale < 0);
 
+/** Opacidad desde la que lo de debajo no llega a verse a través: menos de medio nivel de 255 (un muelle tarda en llegar a 1). */
+const NEARLY_OPAQUE = 0.998;
+
 /** Lo que hace de un group una sola capa, que en CSS aplana lo que lleve dentro en 3D. */
 const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || n.isolate === true;
 
@@ -367,36 +377,6 @@ function asGroup(node) {
   if (typeof fx.backdrop === "string") fx.backdrop = { filter: fx.backdrop, x: -w / 2, y: -h / 2, width: w, height: h, radius: node.radius };
   return group({ x: x + w / 2, y: y + h / 2, ...fx, opacity, ...(w && h && { box: [-w / 2, -h / 2, w, h] }) }, { ...leaf, x: -w / 2, y: -h / 2 });
 }
-
-const union = (a, b) => (a && b ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : (a ?? b));
-
-/** Caja aproximada [x0, y0, x1, y1] de unos dibujos ya compilados (un texto, a ojo); `find(id)`: su texto o su SVG. */
-function extentOf(draws, find) {
-  const sides = ([x, y, w, h]) => [x, y, x + w, y + h];
-  return draws.reduce((all, d) => {
-    if (d.kind === "paint" && !d.rect) return union(all, extentOf([d.text], find));
-    if (d.kind === "paint" || d.quad) return union(all, sides(d.rect ?? d.quad));
-    if (d.kind === "svg") return union(all, sides([d.x, d.y, find(d.id).width * d.scale, find(d.id).height * d.scale]));
-    if (d.kind === "text") {
-      const { text, fontSize, maxWidth = Infinity, lineHeight = fontSize * 1.3 } = find(d.id);
-      const long = Math.max(...text.split("\n").map((l) => l.length)) * fontSize * 0.55;
-      const w = Math.min(long, maxWidth) * d.scale;
-      const h = lineHeight * Math.max(text.split("\n").length, Math.ceil(long / maxWidth)) * d.scale;
-      return union(all, sides([d.align === "left" ? d.cx : d.cx - w / 2, d.anchorBottom ? d.cy - h : d.cy - h / 2, w, h]));
-    }
-    let box = union(extentOf(d.draws, find), d.backdrop && sides(d.backdrop.rect));
-    if (box && d.clip) box = [Math.max(box[0], d.clip.rect[0]), Math.max(box[1], d.clip.rect[1]), Math.min(box[2], d.clip.rect[0] + d.clip.rect[2]), Math.min(box[3], d.clip.rect[1] + d.clip.rect[3])];
-    if (!box) return all;
-    const [x0, y0, x1, y1] = box;
-    let m = d.matrix ? mat.homography(d.matrix) : mat.FLAT;
-    if (d.rotate) m = mat.compose(m, turnAbout(...d.rotate));
-    const at = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => [0, 3, 6].map((i) => m[i] * x + m[i + 1] * y + m[i + 2])).filter((p) => p[2] > 1e-3);
-    return at.reduce((a, [x, y, w]) => union(a, [x / w, y / w, x / w, y / w]), all);
-  }, null);
-}
-
-/** Homografía de un giro de `a` radianes en torno a (x, y). */
-const turnAbout = (a, x, y) => [Math.cos(a), -Math.sin(a), x - Math.cos(a) * x + Math.sin(a) * y, Math.sin(a), Math.cos(a), y - Math.sin(a) * x - Math.cos(a) * y, 0, 0, 1];
 
 const round5 = (v) => Math.round(v * 1e5) / 1e5;
 
@@ -589,6 +569,14 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     }
     return textIds.get(key);
   };
+  const textSizes = new Map(); // de los que se sabe: { id: [ancho, alto] }
+  /** Lo que mide un texto o un SVG, para extentOf y overlaps. */
+  const find = (id) => {
+    const i = Number(/\d+$/.exec(id)[0]);
+    return id[0] === "t" ? { ...texts[i], size: textSizes.get(id) } : svgs[i];
+  };
+  // Los group translúcidos en los que algo se pisa: al volver a pasar por ellos ya se sabe.
+  const solid = new WeakSet();
   const imageId = (src) => {
     if (!imageIds.has(src)) {
       imageIds.set(src, `img${images.length}`);
@@ -757,6 +745,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const { through } = node;
         const spec = textSpec(through ? tinted(node, "#000000") : node);
         const d = { kind: "text", id: textId(spec), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
+        if (node.measured) textSizes.set(d.id, node.measured);
         if (node.anchor === "bottom") d.anchorBottom = true;
         if (node.align === "left") d.align = "left";
         if (through) {
@@ -878,14 +867,18 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       if (node.isolate === true) fx.isolate = true;
       if (mask) fx.mask = true;
     }
-    let layer = Object.keys(fx).length > 0;
+    let layer = Object.keys(fx).length > 0 || solid.has(node);
     // Como una capa, la opacidad se aplica a lo ya compuesto y no a cada hijo.
     let inner = [];
     await walk(node.children, { ...own, o: layer ? 1 : opacity }, inner);
     if (!layer && (opacity < 1 || node.isolate)) {
       const { blend, backdrop } = looksBehind(inner);
-      if (opacity > 0 && opacity < 1 && (blend || backdrop)) {
+      // isolate: "auto" (interno, de React): como en un navegador, lo que se solapa en una caja translúcida no se transparenta
+      // entre sí. Si nada se solapa da lo mismo, y sale más barato multiplicar.
+      const shows = () => node.isolate === "auto" && (node.opacity ?? 1) < NEARLY_OPAQUE && overlaps(inner, find);
+      if (opacity > 0 && opacity < 1 && (blend || backdrop || shows())) {
         layer = true;
+        solid.add(node);
         inner = [];
         await walk(node.children, { ...own, o: 1 }, inner);
       } else if (node.isolate && blend) layer = fx.isolate = true;
@@ -914,7 +907,6 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (node.box) return node.box;
     const list = [];
     await walk(node.children, { ...ctx, tx: 0, ty: 0, s: 1, o: 1, m: mat.FLAT }, list);
-    const find = (id) => texts[/^t(\d+)$/.exec(id)?.[1]] ?? svgs[/^svg(\d+)$/.exec(id)?.[1]];
     const b = extentOf(list, find);
     return b && b[2] > b[0] && b[3] > b[1] ? [b[0], b[1], b[2] - b[0], b[3] - b[1]] : null;
   }

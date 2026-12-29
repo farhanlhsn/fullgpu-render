@@ -169,8 +169,6 @@ test("un contexto de apilamiento solo es una capa aparte si dentro algo se mezcl
   // Translúcido, la opacidad es de la capa entera y no de cada dibujo.
   const [g] = await draws(at({ opacity: 0.5 }, child({ mixBlendMode: "screen" })));
   assert.deepEqual([g.opacity, g.draws[0].opacity, g.draws[1].blend], [0.5, 1, "screen"]);
-  const [one] = await draws(at({ opacity: 0.5, isolation: "isolate" }, child({})));
-  assert.deepEqual([one.isolate, one.opacity, one.draws[1].opacity], [true, 0.5, 1], "se puede pedir");
   // Lo que se filtra detrás de una caja de cristal no ve el cristal de fuera.
   const [glass] = await draws(at({ backdropFilter: "blur(1px)" }, child({ backdropFilter: "blur(1px)" })));
   assert.equal(glass.draws[0].isolate, true);
@@ -223,4 +221,49 @@ test("calc() en los filtros y en el origen", async () => {
   assert.deepEqual(f.filters.map((v) => v.kind), ["color", "color", "shadow"]);
   assert.deepEqual(f.filters[2].offset, [3, 2]);
   assert.deepEqual(origin("calc(100% - 10px) 0", 80, 40, {}), [70, 0, 0]);
+});
+
+test("opacity: una caja translúcida es una capa si lo que lleva se pisa, y si no, cada dibujo lleva la suya", async () => {
+  const layer = async (el) => {
+    const list = await draws(el);
+    return list.length === 1 && list[0].kind === "group" && list[0].opacity < 1 ? list[0] : null;
+  };
+  const kid = (style, ...kids) => h("div", { style: { position: "absolute", left: 0, top: 0, width: 10, height: 10, background: "#00ff00", ...style } }, ...kids);
+  const g = await layer(at({ opacity: 0.5 }, kid({})));
+  assert.deepEqual([g.opacity, g.draws.map((d) => d.opacity)], [0.5, [1, 1]], "un hijo sobre el fondo");
+  // Un solo dibujo, o varios que no se tocan: sin capa.
+  assert.deepEqual((await draws(at({ opacity: 0.5 }))).map((d) => [d.kind, d.opacity]), [["shape", 0.5]]);
+  const apart = at({ opacity: 0.5, background: "none" }, kid({}), kid({ left: 10 }), kid({ left: 30 }));
+  assert.deepEqual((await draws(apart)).map((d) => [d.kind, d.opacity]), [["shape", 0.5], ["shape", 0.5], ["shape", 0.5]]);
+  assert.equal(await layer(at({ opacity: 0.5, boxShadow: "0 4px 10px black" })), null, "la sombra no se ve bajo su caja");
+  assert.ok(await layer(at({ opacity: 0.5, border: "2px solid blue" })), "el borde va sobre el fondo");
+  assert.equal(await layer(at({ opacity: 0.5, border: "2px solid blue", background: "none" }, kid({ width: 20 }))), null, "dentro del borde no lo pisa");
+  // Un texto ocupa lo que mide: 5 letras de 10 px.
+  const label = (left) => at({ opacity: 0.5, background: "none", fontSize: 20 }, h("div", { style: { position: "absolute", left: 0, top: 0 } }, "abcde"), kid({ left }));
+  assert.equal(await layer(label(50)), null);
+  assert.ok(await layer(label(49)));
+  assert.ok(await layer(at({ opacity: 0.5, fontSize: 20 }, "abc")), "un texto sobre su fondo");
+  assert.equal((await draws(at({ opacity: 0.999 }, kid({})))).length, 2, "casi opaca no se nota");
+});
+
+test("opacity: capas dentro de capas, y la de fuera multiplica a la de dentro si nada se pisa", async () => {
+  const kid = (style, ...kids) => h("div", { style: { position: "absolute", left: 0, top: 0, width: 10, height: 10, background: "#00ff00", ...style } }, ...kids);
+  const [out] = await draws(at({ opacity: 0.5 }, kid({ opacity: 0.4 }, kid({ width: 5 }))));
+  assert.deepEqual([out.opacity, out.draws[1].opacity, out.draws[1].draws.map((d) => d.opacity)], [0.5, 0.4, [1, 1]]);
+  const [one] = await draws(at({ opacity: 0.5, background: "none" }, kid({ opacity: 0.4 }, kid({ width: 5 }))));
+  assert.deepEqual([one.opacity, one.draws.map((d) => d.opacity)], [0.2, [1, 1]], "una sola capa");
+  // Muchos niveles no cuestan el doble cada uno.
+  let deep = kid({});
+  for (let i = 0; i < 24; i++) deep = kid({ opacity: 0.99, width: 20 + i }, deep);
+  const t = performance.now();
+  await draws(deep);
+  assert.ok(performance.now() - t < 1000, "24 niveles");
+});
+
+test("opacity en un trozo de texto con fondo: se avisa de que se ve a través de las letras", async () => {
+  const span = (style) => h("div", { style: { fontSize: 20 } }, "a ", h("span", { style: { opacity: 0.5, ...style } }, "b"));
+  const warned = async (el, warnings = []) => (await draws(el, warnings), warnings);
+  assert.match((await warned(span({ background: "red" }))).join(), /opacity on <span> with a background .*"inline-block"/);
+  assert.deepEqual(await warned(span({})), []);
+  assert.deepEqual(await warned(span({ background: "red", display: "inline-block" })), []);
 });
