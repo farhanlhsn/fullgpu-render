@@ -123,9 +123,8 @@ let author;
 
 /**
  * Calcula el layout de un fotograma y devuelve nodos del SDK.
- * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight }]> para specs { text, fontSize, weight, font, maxWidth? }.
- * Con cursiva, espaciado o trozos, la spec es la de `textSpec` (sin colores) y la respuesta trae además `height`,
- * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco); sin nada de eso, `mixed` dice si lleva letras de otra fuente.
+ * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight, height, baseline, boxes }]> para specs como las de `textSpec`, sin
+ * colores: `baseline` es la de la última línea y `boxes`, dónde queda cada hueco.
  * `sizeOf(src)` da el tamaño natural de una imagen ({ w, h, ratio }), o null. `text`: estilo de texto que la página da a la
  * composición (letra, color...). `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
  */
@@ -370,7 +369,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
     if (style.display === "none") continue;
     if (n.type === "q") warn("<q> is drawn without its quotation marks");
     if (isInlineBox(style) || isInlineSvg(n)) {
-      const [b] = box(n, { ts, style: parent, exact: true }, warn);
+      const [b] = box(n, { ts, style: parent }, warn);
       Object.assign(b, { rise: ts.rise, outer: ts });
       out.push({ text: HOLE, ts, opacity, box: b, wraps });
       continue;
@@ -520,7 +519,7 @@ function inlineText(nodes, ts, warn, parent) {
 function box(n, parent, warn) {
   if (n.type === "#text") {
     const { text } = inlineText([n], parent.ts, warn, parent.style);
-    return text ? [{ kind: "text", text, ts: parent.ts, exact: parent.exact, style: {}, children: [] }] : [];
+    return text ? [{ kind: "text", text, ts: parent.ts, style: {}, children: [] }] : [];
   }
   author = n.owner;
   let style;
@@ -539,7 +538,7 @@ function box(n, parent, warn) {
     const { width, height, ...rest } = style;
     style = { ...svgSize(n.props, style), ...rest };
   }
-  const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
+  const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), children: [] };
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   b.layer = layerOf(style, parent, warn);
   if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
@@ -601,7 +600,7 @@ function flow(nodes, b, warn) {
   const out = [];
   let line = [];
   const close = () => {
-    if (line.some(hasSvg)) out.push({ kind: "element", tag: "#line", host: { props: {} }, style: {}, ts: b.ts, exact: b.exact, children: [], ...inlineText(line, b.ts, warn, b.style) });
+    if (line.some(hasSvg)) out.push({ kind: "element", tag: "#line", host: { props: {} }, style: {}, ts: b.ts, children: [], ...inlineText(line, b.ts, warn, b.style) });
     else out.push(...line.flatMap((n) => box(n, b, warn)));
     line = [];
   };
@@ -810,8 +809,8 @@ const lineHeightOf = (ts) => (ts.lineHeight == null || ts.lineHeight === "normal
 /** Propiedades de un nodo text del SDK que deciden su tamaño. Las del texto con estilos incluyen la altura de línea. */
 function textProps(b) {
   const { ts, runs } = b;
-  const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily };
-  if (b.exact) node.exact = true; // dentro de una caja en línea hace falta su línea base
+  // exact: con las medidas de Chrome (ascendente y descendente redondeados uno a uno), también si la altura de línea es fija.
+  const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, exact: true };
   if (ts.fontStyle === "italic") node.italic = true;
   if (ts.letterSpacing) node.letterSpacing = ts.letterSpacing;
   const features = featuresOf(ts);
@@ -820,7 +819,6 @@ function textProps(b) {
   if (ts.wordSpacing) node.wordSpacing = ts.wordSpacing;
   if (ts.textIndent) node.indent = ts.textIndent;
   if (stroke) node.stroke = stroke;
-  if (!runs && !node.italic && !node.letterSpacing && !b.exact && !b.mixed && !ts.lines?.length && !features && !stroke && !ts.wordSpacing && !ts.textIndent) return node;
   const lineHeight = lineHeightOf(ts);
   if (runs) {
     node.text = runs.map((r) => {
@@ -872,11 +870,6 @@ function measureText(b, texts, maxWidth) {
   // Con algo por medir, las cajas pueden no tener aún su tamaño: el texto que las lleva espera a la ronda siguiente.
   const get = (spec) => (inline.length && texts.pending.size ? TextCache.guess(spec) : texts.get(spec));
   const natural = get(base);
-  if (natural.mixed && !b.mixed && lineHeightOf(b.ts) === "normal") {
-    // Lleva letras de otra fuente, que también cuentan para el alto de su línea: lo reparte el motor.
-    Object.assign(b, { mixed: true, spec: undefined });
-    return measureText(b, texts, maxWidth);
-  }
   const lh = lineHeightPx(b.ts, natural.normalLineHeight);
   const how = maxWidth == null ? null : breaking(b);
   const over = how != null && natural.width > maxWidth + 0.01;
@@ -884,8 +877,7 @@ function measureText(b, texts, maxWidth) {
   // Sin partirse también puede tener más líneas de la cuenta, por saltos explícitos.
   const cut = !wraps && how?.maxLines < natural.lines;
   const res = wraps ? get({ ...base, maxWidth: round2(maxWidth), ...how }) : cut ? get({ ...base, maxLines: how.maxLines }) : natural;
-  const styled = base.normalLineHeight || base.lineHeight;
-  return { styled, width: res.width, lines: res.lines, lh, height: (styled && res.height) || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
+  return { width: res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
 }
 
 /** Coloca una caja en línea: tan ancha como su contenido, sin pasar del ancho de la línea. -> [ancho, alto, línea base], con márgenes. */
@@ -971,7 +963,7 @@ function markerNodes(b, [x, y, W], texts, opts) {
   const { type, inside, number: n, ts: letter } = b.marker;
   if (!lists.SYMBOLS.has(type)) {
     const ts = { ...letter, ...MARKER_TEXT, whiteSpace: "pre", textIndent: 0, textAlign: "left", lineHeight: "normal" };
-    const text = { kind: "text", text: lists.label(type, n), ts, style: {}, children: [] };
+    const text = { kind: "text", text: lists.label(type, n), ts, style: {}, children: [], here: b.here, page: b.page };
     return textNode(text, x - measureText(text, texts, null).width, base - own.baseline, W, 0, texts, opts);
   }
   const { size, left, down } = lists.bullet(own.baseline);
@@ -1164,6 +1156,8 @@ function emitBox(b, corners, texts, opts, stack) {
   // Dónde está en el lienzo (o en el último ancestro con transform): los <svg> se ajustan ahí al píxel.
   const at = b.at ?? [0, 0];
   b.here = at;
+  // Lo mismo, pero sin contar lo que mueven los transform: ahí se ajustan los textos (ver onPixel).
+  b.page = b.pageAt ?? [0, 0];
   if (b.kind === "text") return textNode(b, 0, 0, W, H, texts, opts, { L, T });
 
   const s = b.style;
@@ -1194,6 +1188,9 @@ function emitBox(b, corners, texts, opts, stack) {
   const group = { type: "group", x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate, blur, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
   b.here = t.tx || t.ty || t.rotate || t.scale !== 1 ? [0, 0] : [at[0] + L, at[1] + T];
+  // Media caja justa es la forma de centrar (`translate(-50%, -50%)`), no un movimiento.
+  const half = (v, size) => (Math.abs(v) === size / 2 ? v : 0);
+  b.page = [b.page[0] + L + half(t.tx, W), b.page[1] + T + half(t.ty, H)];
 
   const kids = masked(group, s, W, H, b.ts, warn);
 
@@ -1220,7 +1217,7 @@ function emitBox(b, corners, texts, opts, stack) {
   const inner = [];
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
-  for (const c of b.children) c.at = b.here;
+  for (const c of b.children) Object.assign(c, { at: b.here, pageAt: b.page });
   const own = stack === undefined || b.layer?.own;
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
@@ -1314,6 +1311,22 @@ function throughText(nodes, fill, dx = 0, dy = 0) {
   });
 }
 
+/**
+ * Chrome pone cada línea base en un píxel entero de la página. Un texto cuya caja empieza en `y0`, en un elemento que está en `page`
+ * -> dónde empieza de verdad y, si sus líneas no miden un número entero de píxeles, `snap`: la fracción de píxel que tiene que
+ * contar el motor al redondear cada una.
+ */
+function onPixel(page, y0, { lines, lh, height }) {
+  if (lines === 1 || (lh % 1 === 0 && height % 1 === 0)) return { top: Math.round(page + y0) - page };
+  const y = Math.floor(page + y0);
+  // En 1/64 de px, como Chrome. Al moverse, el texto solo cambia cuando salta alguna línea: así se pinta lo justo.
+  const units = (v) => Math.floor(v * 64 + 1e-3);
+  const [from, line] = [units(page + y0 - y), units(lh)];
+  const jumps = Array.from({ length: lines }, (_, i) => (((32 - i * line) % 64) + 64) % 64);
+  const same = Math.abs(lines * lh - height) < 0.05;
+  return { top: y - page, snap: (same ? Math.max(0, ...jumps.filter((j) => j <= from)) : from) / 64 };
+}
+
 function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
   if (!b.text) return [];
   const hidden = b.ts.visibility !== "visible";
@@ -1324,11 +1337,11 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
   const align = alignOf(b.ts);
   const left = at.L + x;
   const cx = m.wraps ? left + W / 2 : align === "center" ? left + W / 2 : align === "right" ? left + W - m.width / 2 : left + m.width / 2;
-  // Esquina de la caja del texto. El motor redondea su tamaño hacia arriba y la centra en (x, y): con eso en cuenta, un texto
-  // con estilos cae en píxeles enteros y no se emborrona (los demás se colocan como siempre).
+  // Esquina de la caja del texto. El motor redondea su tamaño hacia arriba y la centra en (x, y).
   const [x0, y0] = [m.wraps ? left : cx - m.width / 2, at.T + y];
-  const center = m.styled ? { x: x0 + Math.ceil(m.wraps ? round2(W) : m.width) / 2, y: y0 + Math.ceil(m.height) / 2 } : { x: cx, y: y0 + m.height / 2 };
-  const node = { type: "text", ...center, color: hex([r, g, bl]), lineHeight: m.lh, opacity: a, ...textProps(b) };
+  const { top, snap } = onPixel(b.page[1], y0, m);
+  const center = { x: x0 + Math.ceil(m.wraps ? round2(W) : m.width) / 2, y: top + Math.ceil(m.height) / 2 };
+  const node = { type: "text", ...center, ...(snap != null && { snap }), color: hex([r, g, bl]), lineHeight: m.lh, opacity: a, ...textProps(b) };
   const { textShadow: shadow, lines = [] } = b.ts;
   if (shadow.length) node.shadow = shadow.map((s) => (s.color == null && fill !== b.ts.color ? { ...s, color: b.ts.color } : s));
   if (lines.length) node.decoration = linesOf(lines, b.ts);
@@ -1362,8 +1375,8 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
     const at = m.boxes[hole++];
     if (at === null && m.extra) continue; // cae en lo que se recorta
     const [bx, by] = at ?? [0, 0];
-    const [hx, hy] = [x0 + bx, Math.round(y0 + by)];
-    r.box.at = [b.here[0] + hx, b.here[1] + hy];
+    const [hx, hy] = [x0 + bx, Math.round(b.page[1] + y0 + by) - b.page[1]];
+    Object.assign(r.box, { at: [b.here[0] + hx, b.here[1] + hy], pageAt: [b.page[0] + hx, b.page[1] + hy] });
     boxes.push({ type: "group", x: hx, y: hy, opacity: r.opacity, children: emit(r.box, 0, texts, opts) });
   }
   if (m.wraps) Object.assign(node, { maxWidth: round2(W), textAlign: align });
@@ -1412,7 +1425,7 @@ function inlineBoxes(b, parts, x0, y0, text, opts) {
     if (!drawn.length && !through.length) return [];
     let used = 0;
     return rows.map((r, k) => {
-      const [x, y] = [r.left - used, Math.round(y0 + r.base - up - w.inset.Top)];
+      const [x, y] = [r.left - used, Math.round(b.page[1] + y0 + r.base - up - w.inset.Top) - b.page[1]];
       used += r.right - r.left;
       const nodes = drawn.map((n) => ({ ...n, x: x + n.x, y: y + n.y }));
       if (through.length) {
