@@ -1,6 +1,6 @@
 // Fondos, bordes, esquinas, sombras y contornos de CSS -> nodos rect e image del SDK. Lo que no se sabe pintar lanza un error
 // con el nombre de la propiedad (el layout lo convierte en un aviso) o llama a `warn`, y se sigue sin ello.
-import { along, angle, color, corners, four, isLength, length, resolve, splitTop } from "./css.mjs";
+import { along, angle, color, corners, four, isLength, length, mixing, resolve, splitTop } from "./css.mjs";
 import { mix, mixSpaces, wideColor } from "../color.mjs";
 import { allCorners, cornersOf, grown, MAX_STOPS } from "../paint.mjs";
 
@@ -314,15 +314,8 @@ export function gradientOf(s, w, h, ts, warn = () => {}) {
     if (!m) continue;
     const repeat = m[1] != null;
     const parts = splitTop(m[2]);
-    // "in oklch longer hue" puede ir antes o después de la dirección.
-    let how = {};
-    const head = parts[0].match(/(?:^|\s)in\s+([\w-]+)(?:\s+(shorter|longer|increasing|decreasing)\s+hue)?(?=\s|$)/);
-    if (head) {
-      if (!mixSpaces.includes(head[1])) throw new Error(`gradient color space ${head[1]} is not supported`);
-      how = { space: head[1], route: head[2] };
-      parts[0] = parts[0].replace(head[0], " ").trim();
-      if (!parts[0]) parts.shift();
-    }
+    const how = mixing(parts);
+    if (how.space && !mixSpaces.includes(how.space)) throw new Error(`gradient color space ${how.space} is not supported`);
     const out = { type, ...(repeat && { repeat }) };
     let place;
     if (type === "linear") {

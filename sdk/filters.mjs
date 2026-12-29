@@ -1,6 +1,7 @@
 // Funciones de `filter` de CSS -> pasos del motor (ver Filter en native/src/layout.rs). Los colores se calculan en sRGB, como
 // dice la especificación para las funciones abreviadas y hace Chrome.
 import { parseColor } from "./color.mjs";
+import { angle, closing, evaluate, factor, isMath, split } from "./react/values.mjs";
 
 /** Modos de mix-blend-mode. */
 export const BLEND_MODES = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"];
@@ -11,43 +12,28 @@ export function functions(v) {
   let rest = String(v).trim();
   while (rest) {
     const open = rest.indexOf("(");
-    let [depth, end] = [0, open];
-    do {
-      if (rest[end] === "(") depth++;
-      else if (rest[end] === ")") depth--;
-      end++;
-    } while (depth > 0 && end < rest.length);
+    const end = open < 0 ? -1 : closing(rest, open);
     const name = rest.slice(0, open).trim();
-    if (open < 0 || depth > 0 || !/^[\w-]+$/.test(name)) throw new Error(`"${String(v).slice(0, 60)}" is not a list of functions`);
-    out.push([name, rest.slice(open + 1, end - 1).trim()]);
-    rest = rest.slice(end).trim();
+    if (end < 0 || !/^[\w-]+$/.test(name)) throw new Error(`"${String(v).slice(0, 60)}" is not a list of functions`);
+    out.push([name, rest.slice(open + 1, end).trim()]);
+    rest = rest.slice(end + 1).trim();
   }
   return out;
 }
 
-const NUMBER = String.raw`[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?`;
-
 /** Número o porcentaje ("50%" es 0.5). */
 export function ratio(v) {
-  const m = String(v).trim().match(new RegExp(`^(${NUMBER})(%?)$`, "i"));
-  if (!m) throw new Error(`"${v}" is not a number`);
-  return Number(m[1]) / (m[2] ? 100 : 1);
+  const n = factor(v);
+  if (String(v).trim() === "" || !Number.isFinite(n)) throw new Error(`"${v}" is not a number`);
+  return n;
 }
 
-const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
-
-/** Ángulo CSS -> grados. */
-export function angle(v) {
-  const m = String(v).trim().match(new RegExp(`^(${NUMBER})(deg|rad|turn|grad)?$`, "i"));
-  if (!m || (!m[2] && Number(m[1]) !== 0)) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
-  return Number(m[1]) * (m[2] ? TURN[m[2].toLowerCase()] : 1);
-}
-
-/** Longitud en px, que es lo que entiende un filtro del SDK. */
+/** Longitud en px, que es lo que entiende un filtro del SDK: ahí no hay letra de la que contar los em. */
 function px(v) {
-  const m = String(v).trim().match(new RegExp(`^(${NUMBER})(px)?$`, "i"));
-  if (!m) throw new Error(`length "${v}" is not supported (use px)`);
-  return Number(m[1]);
+  const q = /[\d.](r?em|ex|ch|%)/i.test(v) ? null : evaluate(String(v).trim());
+  const n = q?.px ?? q?.n;
+  if (n == null) throw new Error(`length "${v}" is not supported (use px)`);
+  return n;
 }
 
 const color = (...matrix) => ({ kind: "color", matrix });
@@ -65,9 +51,6 @@ function hueRotate(deg) {
   const spin = [[-0.213, -0.715, 0.928], [0.143, 0.14, -0.283], [-0.787, 0.715, 0.072]];
   return color(...spin.map((row, i) => [...row.map((k, j) => GRAY[j] + c * ((i === j ? 1 : 0) - GRAY[j]) + s * k), 0]));
 }
-
-/** Trocea por espacios, sin partir lo que va entre paréntesis. */
-const words = (v) => v.match(/(?:[^\s(]+(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?)/g) ?? [];
 
 function step(name, arg, { length, ratio, angle, color: current }) {
   const amount = (max = Infinity) => {
@@ -100,8 +83,8 @@ function step(name, arg, { length, ratio, angle, color: current }) {
     case "hue-rotate":
       return hueRotate(arg === "" ? 0 : angle(arg));
     case "drop-shadow": {
-      const parts = words(arg);
-      const sizes = parts.filter((p) => /^([-+.\d]|(calc|min|max|clamp)\()/.test(p));
+      const parts = split(arg, " ");
+      const sizes = parts.filter((p) => /^[-+.\d]/.test(p) || (isMath(p) && !/^(rgb|hsl|hwb|lab|lch|ok|color)/i.test(p)));
       const rest = parts.filter((p) => !sizes.includes(p));
       if (sizes.length < 2 || sizes.length > 3 || rest.length > 1) throw new Error("it takes two or three lengths and a color");
       const [x, y, sigma = 0] = sizes.map((p) => length(p));

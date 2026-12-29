@@ -31,8 +31,19 @@ export const prefetch = () => ({ free: () => {}, waitUntilDone: () => Promise.re
 export const staticFile = (path) => String(path).replace(/^\/+/, "");
 const mediaSrc = (src) => (/^[a-z]+:/i.test(src) ? src : staticFile(src));
 
-export const AbsoluteFill = ({ style, children, ...rest }) =>
-  h("div", { ...rest, style: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column", ...style } }, children);
+const FILL = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column" };
+// Las clases de Tailwind que dicen lo mismo que alguno de los estilos de AbsoluteFill: un style propio no las dejaría mandar.
+const FILL_CLASS = {
+  top: /^(top|inset)-/, right: /^(right|inset)-/, bottom: /^(bottom|inset)-/, left: /^(left|inset)-/,
+  width: /^w-/, height: /^h-/, flexDirection: /^flex-(row|col)/, display: /^(block|inline-block|inline|flex|inline-flex|flow-root|grid|inline-grid|contents|list-item|hidden)$/,
+};
+function fillStyle(className) {
+  if (!className) return FILL;
+  const names = String(className).split(/\s+/).map((c) => c.replace(/^.*:/, "").replace(/^!/, ""));
+  return Object.fromEntries(Object.entries(FILL).filter(([k]) => !names.some((n) => FILL_CLASS[k]?.test(n))));
+}
+
+export const AbsoluteFill = ({ style, children, ...rest }) => h("div", { ...rest, style: { ...fillStyle(rest.className), ...style } }, children);
 
 const withTimeline = (value, layout, style, children, rest = {}) =>
   h(Timeline.Provider, { value }, layout === "none" ? children : h(AbsoluteFill, { ...rest, style }, children));

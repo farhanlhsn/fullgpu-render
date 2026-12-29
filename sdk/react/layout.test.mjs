@@ -853,6 +853,7 @@ test("listas: puntos, números y marcas de dentro", async () => {
   const [dot, text] = await list("ul", {}, li(null, "a"));
   assert.deepEqual([dot.type, dot.width, dot.radius, dot.color, text.text], ["rect", 6, 3, "red", "a"]);
   assert.ok(dot.x + dot.width < 40 && dot.x > 0, "fuera del texto, que empieza en 40");
+  assert.equal((await list("ul", { lineHeight: "28px" }, li(null, "a")))[0].y, 10, "de los 3 px que sobran en la línea, 1 va arriba");
   const [n1, , n2] = await list("ol", {}, li({ value: 3 }, "a"), li(null, "b"));
   assert.deepEqual([n1.text, n2.text, n1.features], ["3. ", "4. ", { tnum: 1 }]);
   near(n1.x + (3 * 10) / 2, 40, "acaba donde empieza el texto");
@@ -906,4 +907,32 @@ test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe 
   await draw(h("div", { style: { textShadow: "0 0 4px var(--x)" } }, "a"), { warnings });
   assert.equal(warnings.length, 2, warnings.join("; "));
   assert.match(warnings[1], /^textShadow: unknown color/);
+});
+
+test("una línea normal con letras de dos fuentes la mide y la reparte el motor", async () => {
+  const seen = [];
+  // Como el motor: en el camino sencillo la línea es la de la fuente del texto, y avisa de que lleva letras de otra.
+  const measure = async (specs) => specs.map((s) => {
+    seen.push(s);
+    const two = /日/.test(s.text);
+    return { width: 100, lines: 1, normalLineHeight: 25, ...(s.normalLineHeight ? { height: two ? 40 : 25 } : two ? { mixed: true } : {}) };
+  });
+  const page = (style, text) => renderFrame(h("div", null, h("div", { style: { fontSize: 20, ...style } }, text), h("div", { style: { height: 10, background: "red" } })), { ...CONFIG, frame: 0 });
+  const at = async (style, text) => resolve(await layoutFrame(page(style, text), { ...CONFIG, measure, warn: assert.fail }));
+  const [mixed, below] = await at({}, "a日");
+  assert.deepEqual([mixed.lineHeight, below.y], ["normal", 40]);
+  const [plain, next] = await at({}, "ab");
+  assert.deepEqual([plain.lineHeight, next.y], [25, 25], "con una sola, como siempre");
+  assert.equal((await at({ lineHeight: 2 }, "a日"))[1].y, 40, "con un alto propio no hace falta");
+  assert.equal(seen.filter((s) => s.normalLineHeight && s.text === "ab").length, 0);
+});
+
+test("dos renders de tamaños distintos a la vez no se cambian los vw", async () => {
+  const width = async (w) => {
+    const config = { ...CONFIG, width: w };
+    const host = renderFrame(h("div", null, "texto", h("div", { style: { width: "50vw", height: 5, background: "red" } })), { ...config, frame: 0 });
+    const slow = async (specs) => (await new Promise((r) => setTimeout(r, w / 100)), fakeMeasure(specs));
+    return resolve(await layoutFrame(host, { ...config, measure: slow })).at(-1).width;
+  };
+  assert.deepEqual(await Promise.all([width(1000), width(400)]), [500, 200]);
 });

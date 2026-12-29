@@ -13,12 +13,13 @@ import { Cells } from "./cells.mjs";
 import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, viewOf } from "./effects.mjs";
 import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
 
-const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal",
+/** Estilo de texto inicial, y con él las propiedades que se heredan. */
+export const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal",
   WebkitTextFillColor: null, WebkitTextStrokeWidth: 0, WebkitTextStrokeColor: null, paintOrder: null, wordSpacing: 0, textIndent: 0, visibility: "visible", overflowWrap: "normal", wordBreak: "normal", textWrap: "wrap",
   fontVariant: null, fontVariantNumeric: null, fontVariantCaps: null, fontVariantLigatures: null, fontFeatureSettings: null, fontKerning: null,
   listStyleType: "disc", listStylePosition: "outside", listStyleImage: "none" };
 const INHERITED = Object.keys(ROOT_TEXT);
-// Hoja de estilos del navegador para las etiquetas que más se usan en vídeos.
+// Hoja de estilos del navegador para las etiquetas que más se usan en vídeos (ver uaStyle).
 const UA = {
   h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" },
   h2: { fontSize: "1.5em", fontWeight: 700, marginTop: "0.83em", marginBottom: "0.83em" },
@@ -65,10 +66,10 @@ const UA = {
   sub: { verticalAlign: "sub", fontSize: "smaller" },
 };
 const INLINE = new Set(["span", "strong", "b", "em", "i", "a", "small", "code", "u", "ins", "s", "del", "mark", "sup", "sub", "label", "br", "big", "kbd", "samp", "tt", "cite", "dfn", "var", "strike", "abbr", "time", "data", "output", "bdi", "q", "font"]);
-const LISTS = new Set(["ul", "ol", "menu"]);
+export const LISTS = new Set(["ul", "ol", "menu"]);
 
-/** Estilos del navegador de una etiqueta. `depth`: dentro de cuántas listas está. */
-function uaStyle({ type, props }, depth = 0) {
+/** Estilos del navegador de una etiqueta. `depth`: dentro de cuántas listas está. Las hojas de estilos (styles.mjs) van encima de ellos. */
+export function uaStyle({ type, props }, depth = 0) {
   if (type === "a") return props?.href == null ? undefined : UA["a[href]"];
   if (!LISTS.has(type)) return UA[type];
   if (type === "ol") return depth ? UA["ul ol"] : UA.ol;
@@ -123,18 +124,20 @@ const ROUNDS = 20;
  * Calcula el layout de un fotograma y devuelve nodos del SDK.
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight }]> para specs { text, fontSize, weight, font, maxWidth? }.
  * Con cursiva, espaciado o trozos, la spec es la de `textSpec` (sin colores) y la respuesta trae además `height`,
- * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco). `sizeOf(src)` da el tamaño natural de una imagen
- * ({ w, h, ratio }), o null.
+ * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco); sin nada de eso, `mixed` dice si lleva letras de otra fuente.
+ * `sizeOf(src)` da el tamaño natural de una imagen ({ w, h, ratio }), o null. `text`: estilo de texto que la página da a la
+ * composición (letra, color...).
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text }) {
   css.setViewport(width, height);
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn, sizeOf);
-  const root = { kind: "element", tag: "#root", style: { width, height }, ts: { ...ROOT_TEXT }, children: [] };
+  const root = { kind: "element", tag: "#root", style: { width, height }, ts: text ? inherit(ROOT_TEXT, text, warn) : { ...ROOT_TEXT }, children: [] };
   root.children = host.flatMap((n) => box(n, root, warn));
   // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
   for (let round = 0; round < ROUNDS; round++) {
     texts.round++;
+    css.setViewport(width, height); // mientras se medía puede haber empezado otro render
     const late = [];
     const node = yogaTree(root, texts, warn, late);
     calculate(node, late, width, height);
@@ -232,7 +235,7 @@ function normalize(style = {}, ua, parent = {}, warn = () => {}) {
 }
 
 // Tamaños de letra con nombre, los de Chrome.
-const FONT_SIZES = { ...Object.fromEntries(Object.entries({ "xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32, "xxx-large": 48 }).map(([k, v]) => [k, () => v])), smaller: (v) => v / 1.2, larger: (v) => v * 1.2 };
+export const FONT_SIZES = { ...Object.fromEntries(Object.entries({ "xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32, "xxx-large": 48 }).map(([k, v]) => [k, () => v])), smaller: (v) => v / 1.2, larger: (v) => v * 1.2 };
 
 // Propiedades del texto que se heredan ya calculadas, y cómo se leen.
 const colorOf = (v, ts) => (/currentcolor/i.test(v) ? `rgba(${css.color(v, ts.color).join(", ")})` : (css.color(v), v));
@@ -562,7 +565,7 @@ function ordered(children, warn) {
 
 const MARKER_TEXT = { fontVariantNumeric: "tabular-nums", lines: [] };
 
-/** Marca de un elemento de lista, o null; su número lo pone la lista (ver number). */
+/** Marca de un elemento de lista, o null; su número lo pone la lista (ver number), y su letra es la del elemento con lo que diga su ::marker. */
 function markerOf(b, warn) {
   let { listStyleType: type, listStylePosition: place, listStyleImage: image } = b.ts;
   if (set(image)) warn("listStyleImage is not supported yet: the item gets the marker of listStyleType");
@@ -570,7 +573,7 @@ function markerOf(b, warn) {
     warn(`listStyleType: ${type} is not supported yet: the items are numbered 1, 2, 3`);
     type = "decimal";
   }
-  return type === "none" ? null : { type, inside: place === "inside", number: 1 };
+  return type === "none" ? null : { type, inside: place === "inside", number: 1, ts: b.host.marker ? inherit(b.ts, b.host.marker, warn) : b.ts };
 }
 
 /** Numera los elementos de una lista, y escribe la marca de los que la llevan dentro del texto. */
@@ -593,7 +596,7 @@ function number(list, warn) {
     if (!m.inside || lists.SYMBOLS.has(m.type)) return;
     const text = lists.label(m.type, m.number);
     const run = (t, ts) => ({ text: t, ts, opacity: 1, wraps: [] });
-    b.runs = [run(text, { ...b.ts, ...MARKER_TEXT }), ...(b.runs ?? [run(b.text, b.ts)])];
+    b.runs = [run(text, { ...m.ts, ...MARKER_TEXT }), ...(b.runs ?? [run(b.text, b.ts)])];
     b.text = text + b.text;
     b.marker = null;
   });
@@ -838,7 +841,7 @@ function textProps(b) {
   if (ts.wordSpacing) node.wordSpacing = ts.wordSpacing;
   if (ts.textIndent) node.indent = ts.textIndent;
   if (stroke) node.stroke = stroke;
-  if (!runs && !node.italic && !node.letterSpacing && !b.exact && !ts.lines?.length && !features && !stroke && !ts.wordSpacing && !ts.textIndent) return node;
+  if (!runs && !node.italic && !node.letterSpacing && !b.exact && !b.mixed && !ts.lines?.length && !features && !stroke && !ts.wordSpacing && !ts.textIndent) return node;
   const lineHeight = lineHeightOf(ts);
   if (runs) {
     node.text = runs.map((r) => {
@@ -890,6 +893,11 @@ function measureText(b, texts, maxWidth) {
   // Con algo por medir, las cajas pueden no tener aún su tamaño: el texto que las lleva espera a la ronda siguiente.
   const get = (spec) => (inline.length && texts.pending.size ? TextCache.guess(spec) : texts.get(spec));
   const natural = get(base);
+  if (natural.mixed && !b.mixed && lineHeightOf(b.ts) === "normal") {
+    // Lleva letras de otra fuente, que también cuentan para el alto de su línea: lo reparte el motor.
+    Object.assign(b, { mixed: true, spec: undefined });
+    return measureText(b, texts, maxWidth);
+  }
   const lh = lineHeightPx(b.ts, natural.normalLineHeight);
   const how = maxWidth == null ? null : breaking(b);
   const over = how != null && natural.width > maxWidth + 0.01;
@@ -953,9 +961,9 @@ function baselineOf(b, texts) {
 
 /** Un punto de dentro empuja la primera línea, y un elemento vacío tiene el alto de una línea. */
 function roomForMarker(node, b, texts) {
-  const { height, baseline } = fontBox(b, texts);
+  const { height } = fontBox(b, texts);
   if (b.marker.inside) {
-    const indent = (b.marker.indent ??= b.ts.textIndent) + lists.bullet(baseline).size + 1 + b.ts.fontSize;
+    const indent = (b.marker.indent ??= b.ts.textIndent) + lists.bullet(fontBox(b.marker, texts).baseline).size + 1 + b.marker.ts.fontSize;
     if (indent !== b.ts.textIndent) Object.assign(b, { ts: { ...b.ts, textIndent: indent }, spec: undefined });
   } else if (b.text == null && !b.children.length && !hasHeight(b)) node.setMinHeight(lineHeightPx(b.ts, height));
 }
@@ -980,11 +988,11 @@ function markerNodes(b, [x, y, W], texts, opts) {
     line = next;
     top += next.node.getComputedTop() + (next.kind === "text" ? 0 : next.node.getComputedPadding(Edge.Top) + next.node.getComputedBorder(Edge.Top));
   }
-  const [own, first] = [fontBox(b, texts), fontBox(line, texts)];
-  const base = top + (lineHeightPx(line.ts, first.height) - first.height) / 2 + first.baseline;
-  const { type, inside, number: n } = b.marker;
+  const [own, first] = [fontBox(b.marker, texts), fontBox(line, texts)];
+  const base = top + Math.floor((lineHeightPx(line.ts, first.height) - first.height) / 2) + first.baseline;
+  const { type, inside, number: n, ts: letter } = b.marker;
   if (!lists.SYMBOLS.has(type)) {
-    const ts = { ...b.ts, ...MARKER_TEXT, whiteSpace: "pre", textIndent: 0, textAlign: "left", lineHeight: "normal" };
+    const ts = { ...letter, ...MARKER_TEXT, whiteSpace: "pre", textIndent: 0, textAlign: "left", lineHeight: "normal" };
     const text = { kind: "text", text: lists.label(type, n), ts, style: {}, children: [] };
     return textNode(text, x - measureText(text, texts, null).width, base - own.baseline, W, 0, texts, opts);
   }
@@ -992,8 +1000,8 @@ function markerNodes(b, [x, y, W], texts, opts) {
   const snap = (v, i) => Math.round(b.here[i] + v) - b.here[i];
   const [bx, by] = [snap(inside ? x : x - left, 0), snap(base - own.baseline + down, 1)];
   // La circunferencia es un trazo de 1 px a caballo del borde del punto.
-  if (type === "circle") return [{ type: "rect", x: bx - 0.5, y: by - 0.5, width: size + 1, height: size + 1, radius: (size + 1) / 2, border: { width: 1, color: b.ts.color } }];
-  return [{ type: "rect", x: bx, y: by, width: size, height: size, radius: type === "disc" ? size / 2 : 0, color: b.ts.color }];
+  if (type === "circle") return [{ type: "rect", x: bx - 0.5, y: by - 0.5, width: size + 1, height: size + 1, radius: (size + 1) / 2, border: { width: 1, color: letter.color } }];
+  return [{ type: "rect", x: bx, y: by, width: size, height: size, radius: type === "disc" ? size / 2 : 0, color: letter.color }];
 }
 
 function yogaTree(b, texts, warn, late) {

@@ -2,17 +2,20 @@
 //! Devuelve RGBA premultiplicado del tamaño justo, como el canvas 2D de la variante navegador.
 
 use cosmic_text::{
-    fontdb, Align, Attrs, AttrsList, Buffer, CacheKey, Color, Family, FeatureTag, FontFeatures, FontSystem, Hinting, LayoutGlyph, LayoutLine, Metrics, ShapeLine, Shaping, Style, SwashCache,
+    fontdb, Align, Attrs, AttrsList, Buffer, CacheKey, CacheKeyFlags, Color, Fallback, Family, FeatureTag, FontFeatures, FontSystem, Hinting, LayoutGlyph, LayoutLine, Metrics, PlatformFallback, ShapeLine, Shaping, Style, SwashCache, SwashImage,
     Weight, Wrap,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use resvg::tiny_skia;
 use resvg::usvg::{self, FontData, FontKey, FontResolver};
+use swash::scale::{Render, ScaleContext, Source};
+use swash::zeno::{Angle, Format, Transform, Vector};
 
+use crate::fonts;
 use crate::layout::{hex_color, Breaks, Decoration, Line, TextSpan, TextSpec};
 
 #[derive(Default)]
@@ -60,6 +63,9 @@ pub struct Measure {
     pub width: f32,
     pub lines: u32,
     pub normal_line_height: f32,
+    /// Alguna letra no sale en la fuente del texto, que es la de sus espacios: con `line-height: normal`, el alto de su línea cuenta
+    /// las dos, y eso solo lo sabe un texto con estilos. En ellos no se dice.
+    pub mixed: bool,
     /// Alto de todas las líneas.
     pub height: f32,
     /// Línea base de la última línea, desde arriba, y esquina superior izquierda de cada hueco (TextSpan::hole), en
@@ -83,8 +89,64 @@ pub fn vpad(size: f32) -> u32 {
 pub struct TextRasterizer {
     fonts: FontSystem,
     cache: SwashCache,
+    /// Cuántas entradas de `fonts::missing` hay ya en la base de fuentes, y cuáles van en negrita fingida.
+    web: usize,
+    bold: HashSet<fontdb::ID>,
+    /// Glifos en negrita fingida, que cosmic-text no sabe hacer.
+    thick: HashMap<CacheKey, Option<SwashImage>>,
+    scaler: ScaleContext,
 }
 
+/// Las fuentes del sistema, que se buscan una vez por proceso.
+fn found() -> &'static (String, fontdb::Database) {
+    static FOUND: OnceLock<(String, fontdb::Database)> = OnceLock::new();
+    FOUND.get_or_init(|| FontSystem::new().into_locale_and_db())
+}
+
+/// La fuente instalada con ese nombre completo o PostScript, que es lo que busca local() en CSS: sus datos y su posición en ellos.
+pub fn installed(name: &str) -> Option<(Vec<u8>, u32)> {
+    let db = &found().1;
+    let same = |s: &str| s.eq_ignore_ascii_case(name);
+    let full = |data: &[u8], i: u32| {
+        let font = swash::FontRef::from_index(data, i as usize)?;
+        Some(font.localized_strings().any(|s| s.id() == swash::StringId::Full && same(&s.to_string())))
+    };
+    // El nombre completo hay que leerlo del archivo: solo se miran las familias por las que empieza.
+    let starts = |family: &str| name.to_lowercase().starts_with(&family.to_lowercase());
+    let hit = |f: &&fontdb::FaceInfo| same(&f.post_script_name) || (f.families.iter().any(|(n, _)| starts(n)) && db.with_face_data(f.id, full).flatten() == Some(true));
+    db.with_face_data(db.faces().find(hit)?.id, |data, i| (data.to_vec(), i))
+}
+
+/// Las fuentes de reserva de cosmic-text sin las del proyecto, que solo están en las bases de los hilos que ya las han usado:
+/// una letra rara saldría distinta según el hilo.
+struct Spare {
+    never: Vec<&'static str>,
+}
+
+impl Spare {
+    fn new() -> Self {
+        Self { never: PlatformFallback.forbidden_fallback().iter().copied().chain([fonts::OWN]).collect() }
+    }
+}
+
+impl Fallback for Spare {
+    fn common_fallback(&self) -> &[&'static str] {
+        PlatformFallback.common_fallback()
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        &self.never
+    }
+
+    fn script_fallback(&self, script: unicode_script::Script, locale: &str) -> &[&'static str] {
+        PlatformFallback.script_fallback(script, locale)
+    }
+}
+
+/// Un trozo de texto con la fuente que le toca.
+type FaceSpan = (std::ops::Range<usize>, Fam, Weight);
+
+#[derive(Clone, PartialEq)]
 enum Fam {
     Name(String),
     Serif,
@@ -195,6 +257,8 @@ struct Paragraph {
     shape: ShapeLine,
     text: Rc<str>,
     parts: Vec<Part>,
+    /// Trozos que van con otra fuente que la de su tramo.
+    faces: Vec<(FaceSpan, usize)>,
 }
 
 /// Texto con estilos ya partido en líneas.
@@ -250,6 +314,12 @@ fn line_box([ascent, descent, gap]: [f32; 3], line_height: Option<f32>) -> (f32,
     (above, l - above)
 }
 
+/// Cuánto engorda la negrita fingida, en partes del tamaño de letra: 1/24 hasta 9 px, 1/32 desde 36 y entre medias, a proporción.
+fn bold_extra(size: f32) -> f32 {
+    let t = ((size - 9.0) / 27.0).clamp(0.0, 1.0);
+    1.0 / 24.0 + (1.0 / 32.0 - 1.0 / 24.0) * t
+}
+
 /// Escrituras cuyas letras van unidas: CSS no las separa con `letter-spacing`.
 fn is_cursive_script(c: char) -> bool {
     matches!(c as u32,
@@ -268,6 +338,20 @@ fn alignment(spec: &TextSpec) -> Align {
         Some("right") | Some("end") => Align::Right,
         Some("justify") => Align::Justified,
         _ => Align::Center,
+    }
+}
+
+/// Nombres de una lista CSS de familias.
+fn family_names(list: &str) -> Vec<&str> {
+    list.split(',').map(|n| n.trim().trim_matches(|c| c == '"' || c == '\'')).filter(|n| !n.is_empty()).collect()
+}
+
+fn generic(name: &str) -> Option<Fam> {
+    match name.to_ascii_lowercase().as_str() {
+        "serif" => Some(Fam::Serif),
+        "sans-serif" | "system-ui" => Some(Fam::SansSerif),
+        "monospace" => Some(Fam::Monospace),
+        _ => None,
     }
 }
 
@@ -306,9 +390,64 @@ fn stand_ins(family: &str) -> &'static [&'static str] {
 impl TextRasterizer {
     /// Las fuentes del sistema se buscan una vez por proceso.
     pub fn new() -> Self {
-        static FOUND: OnceLock<(String, fontdb::Database)> = OnceLock::new();
-        let (locale, db) = FOUND.get_or_init(|| FontSystem::new().into_locale_and_db()).clone();
-        Self { fonts: FontSystem::new_with_locale_and_db(locale, db), cache: SwashCache::new() }
+        let (locale, db) = found().clone();
+        Self { fonts: FontSystem::new_with_locale_and_db_and_fallback(locale, db, Spare::new()), cache: SwashCache::new(), web: 0, bold: HashSet::new(), thick: HashMap::new(), scaler: ScaleContext::new() }
+    }
+
+    /// Fuentes del proyecto entre las que se elige para una lista CSS, y la que queda detrás de ellas; None si la primera que
+    /// vale de la lista es una instalada.
+    fn web_faces(&mut self, list: Option<&str>, weight: Option<u16>, italic: bool) -> Option<(Vec<(fonts::Pick, Fam)>, Fam, Weight)> {
+        let list = list.filter(|_| fonts::any())?;
+        let mut picks = vec![];
+        let names = family_names(list);
+        let mut rest = None;
+        for (i, name) in names.iter().enumerate() {
+            match fonts::pick(name, weight.unwrap_or(600), italic) {
+                Some(faces) => picks.extend(faces),
+                None if picks.is_empty() && self.usable(name) => return None,
+                None if self.usable(name) => {
+                    rest = Some(names[i..].join(","));
+                    break;
+                }
+                None => {}
+            }
+        }
+        if picks.is_empty() {
+            return None;
+        }
+        let (fam, w) = self.face(Some(rest.as_deref().unwrap_or("sans-serif")), weight, italic);
+        let picks: Vec<_> = picks.into_iter().map(|p| { let name = fonts::alias(&p); (p, Fam::Name(name)) }).collect();
+        for (info, bold) in fonts::missing(self.web) {
+            let id = self.fonts.db_mut().push_face_info(info);
+            self.web += 1;
+            if bold {
+                self.bold.insert(id);
+            }
+        }
+        Some((picks, fam, w))
+    }
+
+    /// Reparte un texto entre las fuentes del proyecto que pide, letra a letra: cada una va con la primera que la tiene. Vacío si
+    /// no pide ninguna.
+    fn split_faces(&mut self, text: &str, font: Option<&str>, weight: Option<u16>, italic: bool) -> Vec<FaceSpan> {
+        let Some((picks, fam, w)) = self.web_faces(font, weight, italic) else { return vec![] };
+        let mut out: Vec<FaceSpan> = vec![];
+        let mut now: Option<usize> = None; // la de la letra anterior; picks.len() es la que queda detrás
+        for (at, c) in text.char_indices() {
+            // Los espacios y las marcas siguen con la fuente de su letra.
+            let stays = c.is_whitespace() || c.is_control() || matches!(c as u32, 0x300..=0x36f | 0x200c..=0x200f | 0xfe00..=0xfe0f | 0x20d0..=0x20ff);
+            let next = match now {
+                Some(i) if stays && (i == picks.len() || c.is_whitespace() || c.is_control() || picks[i].0.covers(c)) => i,
+                _ => picks.iter().position(|(p, _)| p.covers(c)).unwrap_or(picks.len()),
+            };
+            if now != Some(next) || out.is_empty() {
+                let (fam, w) = picks.get(next).map_or_else(|| (fam.clone(), w), |(p, f)| (f.clone(), Weight(p.weight)));
+                out.push((at..at, fam, w));
+                now = Some(next);
+            }
+            out.last_mut().unwrap().0.end = at + c.len_utf8();
+        }
+        out
     }
 
     /// Peso que hay que pedir a cosmic-text para no salir de `family`: el exacto si existe; si no, el más cercano de esa
@@ -327,6 +466,11 @@ impl TextRasterizer {
         }
     }
 
+    /// Si una familia da una fuente por sí misma: genérica, instalada o con sustituta.
+    fn usable(&self, name: &str) -> bool {
+        generic(name).is_some() || self.installed(name) || self.stand_in(name).is_some()
+    }
+
     fn installed(&self, family: &str) -> bool {
         self.fonts.db().faces().any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(family)))
     }
@@ -338,14 +482,9 @@ impl TextRasterizer {
 
     /// Primera familia instalada de una lista CSS, o la que la sustituye; si no hay ninguna, la sans-serif del sistema.
     fn resolve_family(&self, list: &str) -> Fam {
-        let names: Vec<&str> = list.split(',').map(|n| n.trim().trim_matches(|c| c == '"' || c == '\'')).filter(|n| !n.is_empty()).collect();
+        let names = family_names(list);
         for n in &names {
-            let generic = match n.to_ascii_lowercase().as_str() {
-                "serif" => Some(Fam::Serif),
-                "sans-serif" | "system-ui" => Some(Fam::SansSerif),
-                "monospace" => Some(Fam::Monospace),
-                _ => None,
-            };
+            let generic = generic(n);
             if generic.is_none() && self.installed(n) {
                 return Fam::Name(n.to_string());
             }
@@ -356,6 +495,29 @@ impl TextRasterizer {
         // Una familia que no existe no puede llegar a cosmic-text: buscaría cada carácter por su cuenta y en Linux saca
         // los espacios de la fuente de emojis.
         self.stand_in("sans-serif").unwrap_or_else(|| Fam::Name(names.first().unwrap_or(&"Segoe UI").to_string()))
+    }
+
+    /// La fuente con que sale una lista CSS si no es ninguna de las que pide por su nombre; null si sale una de ellas, la que la
+    /// sustituye en este sistema, o si no pide ninguna concreta.
+    fn stand_for(&self, list: &str) -> Option<String> {
+        let mut asked = false;
+        for n in family_names(list) {
+            let lower = n.to_ascii_lowercase();
+            if generic(n).is_some() || lower.starts_with("ui-") {
+                break;
+            }
+            if fonts::has(n) || self.installed(n) || self.stand_in(n).is_some() {
+                return None;
+            }
+            asked |= !matches!(lower.as_str(), "-apple-system" | "blinkmacsystemfont" | "segoe ui");
+        }
+        let used = match self.resolve_family(list) {
+            Fam::Name(n) => n,
+            Fam::Serif => "serif".into(),
+            Fam::SansSerif => "sans-serif".into(),
+            Fam::Monospace => "monospace".into(),
+        };
+        asked.then_some(used)
     }
 
     /// Familia y peso con los que se pide un texto a cosmic-text.
@@ -371,19 +533,28 @@ impl TextRasterizer {
 
     /// Buffer con el texto colocado (ancho natural o partido en `max_width`, con la alineación pedida) y el ancho de su caja.
     fn layout(&mut self, spec: &TextSpec, line_h: f32) -> (Buffer, f32) {
+        let faces = self.split_faces(&spec.text, spec.font.as_deref(), spec.weight, false);
         let (fam, weight) = self.face(spec.font.as_deref(), spec.weight, false);
         let attrs = Attrs::new().family(fam.family()).weight(weight);
         let align = alignment(spec);
         let mut buf = Buffer::new(&mut self.fonts, Metrics::new(spec.font_size, line_h));
         buf.set_wrap(&mut self.fonts, wrapping(spec.wrap));
+        let put = |buf: &mut Buffer, fonts: &mut FontSystem, align: Option<Align>| match faces.as_slice() {
+            [] => buf.set_text(fonts, &spec.text, &attrs, Shaping::Advanced, align),
+            _ => {
+                let spans = faces.iter().map(|(r, fam, weight)| (&spec.text[r.clone()], Attrs::new().family(fam.family()).weight(*weight)));
+                // cosmic-text no apunta los trozos iguales a los atributos por defecto y les da la fuente del vecino: que no haya.
+                buf.set_rich_text(fonts, spans, &attrs.clone().metadata(1), Shaping::Advanced, align);
+            }
+        };
         buf.set_size(&mut self.fonts, None, None);
-        buf.set_text(&mut self.fonts, &spec.text, &attrs, Shaping::Advanced, None);
+        put(&mut buf, &mut self.fonts, None);
         buf.shape_until_scroll(&mut self.fonts, false);
         let natural = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
         match spec.max_width {
             Some(m) if natural > m => {
                 buf.set_size(&mut self.fonts, Some(m), None);
-                buf.set_text(&mut self.fonts, &spec.text, &attrs, Shaping::Advanced, Some(align));
+                put(&mut buf, &mut self.fonts, Some(align));
                 buf.shape_until_scroll(&mut self.fonts, false);
                 (buf, m)
             }
@@ -391,7 +562,7 @@ impl TextRasterizer {
             // (sin textAlign se quedan a la izquierda, como antes).
             _ if spec.text_align.is_some() && align != Align::Left && buf.layout_runs().count() > 1 => {
                 buf.set_size(&mut self.fonts, Some(natural + 0.01), None);
-                buf.set_text(&mut self.fonts, &spec.text, &attrs, Shaping::Advanced, Some(align));
+                put(&mut buf, &mut self.fonts, Some(align));
                 buf.shape_until_scroll(&mut self.fonts, false);
                 (buf, natural)
             }
@@ -431,15 +602,25 @@ impl TextRasterizer {
         }
     }
 
+    /// Fuente de la que salen las medidas de una lista CSS: la que tiene el espacio, como en Chrome.
+    fn own_font(&mut self, font: Option<&str>, weight: Option<u16>, italic: bool) -> (Fam, Weight, Option<fontdb::ID>) {
+        let (fam, weight) = match self.split_faces(" ", font, weight, italic).pop() {
+            Some((_, fam, weight)) => (fam, weight),
+            None => self.face(font, weight, italic),
+        };
+        let style = if italic { Style::Italic } else { Style::Normal };
+        let id = self.fonts.db().query(&fontdb::Query { families: &[fam.family()], weight, stretch: fontdb::Stretch::Normal, style });
+        (fam, weight, id)
+    }
+
     /// Estilo de un tramo; sin tramo, el del texto base.
     fn run(&mut self, spec: &TextSpec, span: Option<&TextSpan>, color: [f32; 4]) -> Run {
         let pick = |v: Option<f32>, base: f32| v.unwrap_or(base);
         let size = pick(span.and_then(|s| s.font_size), spec.font_size);
         let italic = span.and_then(|s| s.italic).unwrap_or(spec.italic);
         let font = span.and_then(|s| s.font.as_deref()).or(spec.font.as_deref());
-        let (fam, weight) = self.face(font, span.and_then(|s| s.weight).or(spec.weight), italic);
-        let style = if italic { Style::Italic } else { Style::Normal };
-        let id = self.fonts.db().query(&fontdb::Query { families: &[fam.family()], weight, stretch: fontdb::Stretch::Normal, style });
+        let wanted = span.and_then(|s| s.weight).or(spec.weight);
+        let (fam, weight, id) = self.own_font(font, wanted, italic);
         let metrics = self.font_metrics(id, weight, size);
         // Las líneas del texto siguen a su letra y a su color, también debajo de un tramo distinto.
         let own = span.map_or(&[][..], |s| &s.decorations);
@@ -488,8 +669,9 @@ impl TextRasterizer {
     }
 
     /// Da forma a una línea (sin saltos) cuyos trozos de bytes llevan el estilo `runs[i]`. `ends`: si el tramo empieza y si
-    /// acaba en este trozo. `indent`: sangría delante de su primera letra.
-    fn shape(&mut self, line: &str, parts: &[Part], runs: &[Run], indent: f32) -> ShapeLine {
+    /// acaba en este trozo. `faces`: los trozos que van con otra fuente que la de su tramo. `indent`: sangría delante de su primera
+    /// letra.
+    fn shape(&mut self, line: &str, parts: &[Part], faces: &[(FaceSpan, usize)], runs: &[Run], indent: f32) -> ShapeLine {
         let attrs = |i: usize| {
             let r = &runs[i];
             let mut features = FontFeatures::new();
@@ -508,6 +690,9 @@ impl TextRasterizer {
         let mut list = AttrsList::new(&attrs(0));
         for (range, i, _) in parts {
             list.add_span(range.clone(), &attrs(*i));
+        }
+        for ((range, fam, weight), i) in faces {
+            list.add_span(range.clone(), &attrs(*i).family(fam.family()).weight(*weight));
         }
         let mut shape = ShapeLine::new(&mut self.fonts, line, &list, Shaping::Advanced, 8);
         // El espacio se suma aquí y no con Attrs::letter_spacing, que lo repetiría en cada acento de una misma letra.
@@ -562,6 +747,15 @@ impl TextRasterizer {
             runs.push(self.run(spec, Some(s), color));
         }
 
+        let mut faces: Vec<(FaceSpan, usize)> = vec![];
+        for (range, i) in &parts {
+            let span = i.checked_sub(1).map(|i| &spec.spans[i]);
+            let font = span.and_then(|s| s.font.as_deref()).or(spec.font.as_deref());
+            let wanted = span.and_then(|s| s.weight).or(spec.weight);
+            let split = self.split_faces(&text[range.clone()], font, wanted, runs[*i].italic);
+            faces.extend(split.into_iter().map(|(r, fam, w)| ((r.start + range.start..r.end + range.start, fam, w), *i)));
+        }
+
         let mut paragraphs = vec![];
         let mut at = 0;
         // Todos los separadores de párrafo de Unicode: ShapeLine solo admite un párrafo.
@@ -569,8 +763,9 @@ impl TextRasterizer {
             let end = at + line.len();
             let clip = |r: &std::ops::Range<usize>| r.start.clamp(at, end) - at..r.end.clamp(at, end) - at;
             let inside: Vec<Part> = parts.iter().map(|(r, i)| (clip(r), *i, [r.start >= at, r.end <= end])).filter(|(r, ..)| !r.is_empty()).collect();
-            let shape = self.shape(line, &inside, &runs, if at == 0 { spec.indent } else { 0.0 });
-            paragraphs.push(Paragraph { shape, text: line.into(), parts: inside });
+            let faces: Vec<_> = faces.iter().map(|((r, fam, w), i)| ((clip(r), fam.clone(), *w), *i)).filter(|((r, ..), _)| !r.is_empty()).collect();
+            let shape = self.shape(line, &inside, &faces, &runs, if at == 0 { spec.indent } else { 0.0 });
+            paragraphs.push(Paragraph { shape, text: line.into(), parts: inside, faces });
             at = end + text[end..].chars().next().map_or(0, char::len_utf8);
         }
 
@@ -596,6 +791,7 @@ impl TextRasterizer {
         }
         // Lo que no cabe: las líneas de más y, sin partir, las que se salen.
         let total = lines.len();
+        let dots = if spec.ellipsis || spec.max_lines.is_some() { self.split_faces("\u{2026}", spec.font.as_deref(), spec.weight, spec.italic) } else { vec![] };
         let limit = spec.max_lines.map_or(total, |m| m.max(1));
         let mut lines: Vec<(LayoutLine, Rc<str>)> = lines
             .into_iter()
@@ -605,7 +801,7 @@ impl TextRasterizer {
                 let more = n + 1 == limit && total > limit;
                 if more || (spec.ellipsis && spec.max_width.is_some_and(|m| line.w > m + 0.01)) {
                     let indent = if i == 0 { spec.indent } else { 0.0 };
-                    return self.ellipsis(&paragraphs[i], &line, &runs, (spec.font_size, indent), (box_w, if more { align } else { Align::Left }), more);
+                    return self.ellipsis(&paragraphs[i], &line, &runs, (spec.font_size, indent, &dots), (box_w, if more { align } else { Align::Left }), more);
                 }
                 (line, paragraphs[i].text.clone())
             })
@@ -651,8 +847,8 @@ impl TextRasterizer {
     }
 
     /// Una línea que no cabe, o tras la que hay más texto (`more`), recortada para que quepan en ella unos puntos suspensivos con la
-    /// letra del texto. `font`: tamaño y sangría; `fit`: ancho de la caja y alineación.
-    fn ellipsis(&mut self, p: &Paragraph, line: &LayoutLine, runs: &[Run], font: (f32, f32), fit: (f32, Align), more: bool) -> (LayoutLine, Rc<str>) {
+    /// letra del texto. `font`: tamaño, sangría y la fuente del proyecto que tiene los puntos; `fit`: ancho de la caja y alineación.
+    fn ellipsis(&mut self, p: &Paragraph, line: &LayoutLine, runs: &[Run], font: (f32, f32, &[FaceSpan]), fit: (f32, Align), more: bool) -> (LayoutLine, Rc<str>) {
         let start = line.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
         let end = line.glyphs.iter().map(|g| g.end).max().unwrap_or(start);
         let end = if more { start + p.text[start..end].trim_end().len() } else { end };
@@ -663,8 +859,12 @@ impl TextRasterizer {
             let text = format!("{}\u{2026}", &p.text[start..e]);
             let inside = p.parts.iter().filter(|(r, ..)| r.start < e && r.end > start);
             let mut parts: Vec<Part> = inside.map(|(r, i, [first, last])| (r.start.max(start) - start..r.end.min(e) - start, *i, [*first && r.start >= start, *last && r.end <= e])).collect();
-            parts.push((e - start..text.len(), 0, [true, true]));
-            let shape = self.shape(&text, &parts, runs, if start == 0 { font.1 } else { 0.0 });
+            let end = e - start;
+            parts.push((end..text.len(), 0, [true, true]));
+            let inside = p.faces.iter().filter(|((r, ..), _)| r.start < e && r.end > start);
+            let mut faces: Vec<_> = inside.map(|((r, fam, w), i)| ((r.start.max(start) - start..r.end.min(e) - start, fam.clone(), *w), *i)).collect();
+            faces.extend(font.2.iter().map(|(r, fam, w)| ((r.start + end..r.end + end, fam.clone(), *w), 0)));
+            let shape = self.shape(&text, &parts, &faces, runs, if start == 0 { font.1 } else { 0.0 });
             let line = shape.layout(font.0, Some(fit.0), Wrap::None, Some(fit.1), None, Hinting::default()).swap_remove(0);
             (line, Rc::<str>::from(text))
         };
@@ -696,7 +896,7 @@ impl TextRasterizer {
                     }
                 }
             }
-            return Measure { width: s.width, lines: s.lines.len() as u32, normal_line_height, height: s.height, baseline: s.lines.last().map(|r| r.base), holes, parts };
+            return Measure { width: s.width, lines: s.lines.len() as u32, normal_line_height, mixed: false, height: s.height, baseline: s.lines.last().map(|r| r.base), holes, parts };
         }
         let (buf, _) = self.layout(spec, Self::line_height(spec));
         let width = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
@@ -710,7 +910,9 @@ impl TextRasterizer {
                 (m.ascent - m.descent + m.leading) / f32::from(m.units_per_em) * spec.font_size
             })
             .unwrap_or(spec.font_size * 1.2);
-        Measure { width, lines, normal_line_height, height: lines as f32 * Self::line_height(spec), baseline: None, holes: vec![], parts: vec![] }
+        let own = self.own_font(spec.font.as_deref(), spec.weight, false).2;
+        let mixed = own.is_some() && buf.layout_runs().flat_map(|r| r.glyphs).any(|g| Some(g.font_id) != own);
+        Measure { width, lines, normal_line_height, mixed, height: lines as f32 * Self::line_height(spec), baseline: None, holes: vec![], parts: vec![] }
     }
 
     #[cfg(test)]
@@ -755,7 +957,42 @@ impl TextRasterizer {
         let (key, x, y) = Self::place(g, base, pen);
         let ink = rgb(color);
         let silhouette = |c: Color| if pen.flat { Color::rgba(ink.r(), ink.g(), ink.b(), c.a()) } else { c };
-        self.cache.with_pixels(&mut self.fonts, key, ink, |px, py, c| img.blend(x + px, y + py, silhouette(c), color[3]));
+        self.pixels(key, ink, |px, py, c| img.blend(x + px, y + py, silhouette(c), color[3]));
+    }
+
+    /// Los píxeles de un glifo, desde su origen.
+    fn pixels(&mut self, key: CacheKey, ink: Color, mut paint: impl FnMut(i32, i32, Color)) {
+        if !self.bold.contains(&key.font_id) {
+            return self.cache.with_pixels(&mut self.fonts, key, ink, paint);
+        }
+        if !self.thick.contains_key(&key) {
+            let image = self.thicken(key);
+            self.thick.insert(key, image);
+        }
+        let Some(image) = &self.thick[&key] else { return };
+        let p = image.placement;
+        for (i, a) in image.data.iter().enumerate().filter(|(_, a)| **a > 0) {
+            let (col, row) = (i as i32 % p.width as i32, i as i32 / p.width as i32);
+            paint(p.left + col, row - p.top, Color::rgba(ink.r(), ink.g(), ink.b(), *a));
+        }
+    }
+
+    /// Un glifo con el trazo más gordo, como finge Chrome la negrita de una fuente que no la tiene.
+    fn thicken(&mut self, key: CacheKey) -> Option<SwashImage> {
+        let font = self.fonts.get_font(key.font_id, key.font_weight)?;
+        let size = f32::from_bits(key.font_size_bits);
+        let mut scaler = self.scaler.builder(font.as_swash()).size(size).build();
+        // swash lo hace crecer hacia arriba y a la derecha; aquí, hacia los cuatro lados por igual.
+        let extra = size * bold_extra(size) / 2.0;
+        let centered = Transform::translation(-extra, -extra);
+        let slant = key.flags.contains(CacheKeyFlags::FAKE_ITALIC);
+        let place = if slant { centered.then(&Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))) } else { centered };
+        Render::new(&[Source::Outline])
+            .format(Format::Alpha)
+            .offset(Vector::new(key.x_bin.as_float(), key.y_bin.as_float()))
+            .embolden(extra)
+            .transform(Some(place))
+            .render(&mut scaler, key.glyph_id)
     }
 
     /// Dibuja el trazo del contorno de un glifo (los emojis no tienen). Como en Chrome, las esquinas acaban en punta.
@@ -776,6 +1013,8 @@ impl TextRasterizer {
             }
         }
         let Some(path) = path.finish() else { return };
+        // Con la negrita fingida el trazo crece lo mismo que la letra.
+        let width = width + if self.bold.contains(&g.font_id) { g.font_size * bold_extra(g.font_size) } else { 0.0 };
         let stroke = tiny_skia::Stroke { width: width * pen.k, miter_limit: 4.0, ..Default::default() };
         let (b, m) = (path.bounds(), (2.0 * stroke.width).ceil() + 1.0);
         let (left, top) = ((b.left() - m).floor(), (b.top() - m).floor());
@@ -812,7 +1051,7 @@ impl TextRasterizer {
     fn ink_between(&mut self, g: &LayoutGlyph, base: f32, pen: Pen, rows: std::ops::Range<i32>) -> Option<[f32; 2]> {
         let (key, x, y) = Self::place(g, base, pen);
         let mut span: Option<[f32; 2]> = None;
-        self.cache.with_pixels(&mut self.fonts, key, Color::rgb(0, 0, 0), |px, py, c| {
+        self.pixels(key, Color::rgb(0, 0, 0), |px, py, c| {
             if c.a() > 0 && rows.contains(&(y + py)) {
                 let (at, a) = ((x + px) as f32, c.a() as f32 / 255.0);
                 let [lo, hi] = span.unwrap_or([f32::MAX, f32::MIN]);
@@ -897,18 +1136,52 @@ impl TextRasterizer {
     }
 }
 
+/// Una línea de `--measure` que no es un texto.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Ask {
+    /// Fuentes del proyecto para los textos de detrás.
+    Fonts {
+        fonts: Vec<fonts::FontSpec>,
+        #[serde(default)]
+        root: String,
+    },
+    /// Listas CSS de familias: con qué fuente salen y si es la que se pide (o la sustituta que le corresponde).
+    Families { families: Vec<String> },
+    /// Nombres de local(): si cada uno está instalado.
+    Locals { locals: Vec<String> },
+}
+
 /// Modo medición (`fullgpu-render --measure`): un TextSpec JSON por línea de entrada y una respuesta JSON por línea
-/// de salida, en orden. El SDK lo mantiene abierto mientras calcula el layout de los componentes React.
+/// de salida, en orden. El SDK lo mantiene abierto mientras calcula el layout de los componentes React. Una línea también
+/// puede ser { fonts, root }, { families } o { locals } (ver `Ask`).
 pub fn serve_measure(t: &mut TextRasterizer, input: impl std::io::BufRead, mut out: impl std::io::Write) -> std::io::Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
+        if let Ok(ask) = serde_json::from_str::<Ask>(&line) {
+            let reply = match ask {
+                Ask::Fonts { fonts, root } => match fonts::register(&fonts, &root) {
+                    Ok(()) => serde_json::json!({}),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                },
+                Ask::Families { families } => serde_json::json!({ "families": families.iter().map(|f| t.stand_for(f)).collect::<Vec<_>>() }),
+                Ask::Locals { locals } => serde_json::json!({ "locals": locals.iter().map(|n| installed(n).is_some()).collect::<Vec<_>>() }),
+            };
+            writeln!(out, "{reply}")?;
+            out.flush()?;
+            continue;
+        }
         let reply = match serde_json::from_str::<TextSpec>(&line) {
             Ok(spec) => {
                 let m = t.measure(&spec);
-                serde_json::json!({ "width": m.width, "lines": m.lines, "normalLineHeight": m.normal_line_height, "height": m.height, "baseline": m.baseline, "boxes": m.holes, "parts": m.parts })
+                let mut reply = serde_json::json!({ "width": m.width, "lines": m.lines, "normalLineHeight": m.normal_line_height, "height": m.height, "baseline": m.baseline, "boxes": m.holes, "parts": m.parts });
+                if m.mixed {
+                    reply["mixed"] = true.into();
+                }
+                reply
             }
             Err(e) => serde_json::json!({ "error": e.to_string() }),
         };
@@ -916,6 +1189,28 @@ pub fn serve_measure(t: &mut TextRasterizer, input: impl std::io::BufRead, mut o
         out.flush()?;
     }
     Ok(())
+}
+
+/// Las del proyecto se nombran en un SVG por su posición entre ellas, a partir de aquí.
+const WEB: u64 = 1 << 32;
+
+impl TextRasterizer {
+    /// Cara del proyecto para la letra de un SVG, si la que le toca lo es.
+    fn web_key(&self, font: &usvg::Font, fits: impl Fn(&fonts::Pick) -> bool) -> Option<FontKey> {
+        for f in font.families() {
+            let usvg::FontFamily::Named(name) = f else { return None };
+            match fonts::pick(name, font.weight(), font.style() != usvg::FontStyle::Normal) {
+                Some(picks) => {
+                    if let Some(p) = picks.iter().find(|p| fits(p)) {
+                        return Some(FontKey(WEB + p.index as u64));
+                    }
+                }
+                None if self.usable(name) => return None,
+                None => {}
+            }
+        }
+        None
+    }
 }
 
 /// Las fuentes de los textos de un SVG, elegidas como las de los demás textos. Una cara se nombra por su posición en la
@@ -933,6 +1228,9 @@ impl FontResolver for TextRasterizer {
             })
             .collect();
         let style = if font.style() == usvg::FontStyle::Normal { Style::Normal } else { Style::Italic };
+        if let Some(key) = self.web_key(font, |p| p.covers(' ')) {
+            return Some(key);
+        }
         let (fam, weight) = self.face(Some(&names.join(",")), Some(font.weight()), style != Style::Normal);
         let db = self.fonts.db();
         let id = db.query(&fontdb::Query { families: &[fam.family(), Family::SansSerif], weight, style, ..Default::default() })?;
@@ -940,16 +1238,20 @@ impl FontResolver for TextRasterizer {
     }
 
     /// La cara con ese carácter que más se parece a la primera.
-    fn select_fallback(&self, c: char, _: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
+    fn select_fallback(&self, c: char, font: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
+        if let Some(key) = self.web_key(font, |p| p.covers(c)).filter(|k| !used.contains(k)) {
+            return Some(key);
+        }
         type Found = HashMap<(char, FontKey), Option<FontKey>>;
         static FOUND: Mutex<Option<Found>> = Mutex::new(None);
         let first = *used.first()?;
         let db = self.fonts.db();
         let search = || {
-            let base = db.faces().nth(first.0 as usize)?;
-            let far = |f: &fontdb::FaceInfo| (f.style != base.style, f.monospaced != base.monospaced, f.weight.0.abs_diff(base.weight.0));
+            // Detrás de una del proyecto, una recta y normal.
+            let base = if first.0 >= WEB { (Style::Normal, false, 400) } else { db.faces().nth(first.0 as usize).map(|f| (f.style, f.monospaced, f.weight.0))? };
+            let far = |f: &fontdb::FaceInfo| (f.style != base.0, f.monospaced != base.1, f.weight.0.abs_diff(base.2));
             let has = |f: &fontdb::FaceInfo| db.with_face_data(f.id, |data, i| swash::FontRef::from_index(data, i as usize).is_some_and(|f| f.charmap().map(c) != 0)) == Some(true);
-            db.faces().enumerate().filter(|(_, f)| has(f)).min_by_key(|(_, f)| far(f)).map(|(i, _)| FontKey(i as u64))
+            db.faces().enumerate().filter(|(_, f)| !f.families[0].0.starts_with('\u{1}') && has(f)).min_by_key(|(_, f)| far(f)).map(|(i, _)| FontKey(i as u64))
         };
         let found = *FOUND.lock().ok()?.get_or_insert_default().entry((c, first)).or_insert_with(search);
         found.filter(|k| !used.contains(k))
@@ -962,7 +1264,10 @@ impl FontResolver for TextRasterizer {
             return Some(font.clone());
         }
         let db = self.fonts.db();
-        let font = db.with_face_data(db.faces().nth(key.0 as usize)?.id, |data, i| FontData::new(data.to_vec(), i))?;
+        let font = match key.0.checked_sub(WEB) {
+            Some(i) => fonts::data(i as usize).map(|(data, i)| FontData::new(data.to_vec(), i))?,
+            None => db.with_face_data(db.faces().nth(key.0 as usize)?.id, |data, i| FontData::new(data.to_vec(), i))?,
+        };
         loaded.get_or_insert_default().insert(key, font.clone());
         Some(font)
     }
@@ -1623,6 +1928,186 @@ ii", 32.0) };
         let img = t.raster_spec(&s);
         let gap = (a.ceil() as u32 + 2..a as u32 + 13).all(|x| (0..img.h).all(|y| alpha(&img, x + PAD as u32 + img.bleed[0], y) == 0));
         assert!(gap, "en el hueco no hay tinta");
+    }
+
+    /// Registra como del proyecto una fuente instalada, con otros nombres, y devuelve su familia de verdad.
+    fn borrowed(faces: &[(&str, u16, Option<&str>)], family: &str) -> String {
+        let t = TextRasterizer::new();
+        let family = t.stand_in(family).map_or(family.to_string(), |f| match f { Fam::Name(n) => n, _ => unreachable!() });
+        let query = fontdb::Query { families: &[Family::Name(&family)], ..Default::default() };
+        let id = t.fonts.db().query(&query).expect("falta la fuente de la prueba");
+        let bytes = t.fonts.db().with_face_data(id, |d, _| d.to_vec()).unwrap();
+        let dir = std::env::temp_dir().join("fullgpu-fonts-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{}-{}.ttf", faces[0].0.replace(' ', ""), std::process::id());
+        std::fs::write(dir.join(&name), bytes).unwrap();
+        let specs: Vec<_> = faces.iter().map(|(f, w, range)| fonts::FontSpec { family: f.to_string(), file: name.clone(), weight: fonts::Weights::One(*w), unicode_range: range.map(str::to_string), ..Default::default() }).collect();
+        fonts::register(&specs, dir.to_str().unwrap()).unwrap();
+        family
+    }
+
+    fn with_font(text: &str, font: &str, weight: u16) -> TextSpec {
+        TextSpec { font: Some(font.into()), weight: Some(weight), ..spec(text, 40.0) }
+    }
+
+    fn picture(t: &mut TextRasterizer, s: &TextSpec) -> (u32, u32, Vec<u8>) {
+        let img = t.raster_spec(s);
+        (img.w, img.h, img.rgba)
+    }
+
+    #[test]
+    fn una_fuente_del_proyecto_sale_como_la_misma_instalada() {
+        let real = borrowed(&[("Prestada", 400, None)], "Courier New");
+        let mut t = TextRasterizer::new();
+        for text in ["Hola iii MMM", "dos\nlíneas"] {
+            assert!(picture(&mut t, &with_font(text, "Prestada", 400)) == picture(&mut t, &with_font(text, &real, 400)), "{text}");
+            let italic = |font: &str| TextSpec { italic: true, ..with_font(text, font, 400) };
+            assert_eq!(t.measure(&italic("prestada, serif")).width, t.measure(&with_font(text, &real, 400)).width);
+        }
+        assert!(picture(&mut t, &with_font("Hola", "Prestada", 400)) != picture(&mut t, &with_font("Hola", "Arial", 400)));
+    }
+
+    #[test]
+    fn cada_letra_va_con_la_fuente_que_la_declara() {
+        let real = borrowed(&[("Rangos", 400, Some("U+61-7A"))], "Courier New");
+        let mut t = TextRasterizer::new();
+        let width = |t: &mut TextRasterizer, s: &str, f: &str| t.measure(&with_font(s, f, 400)).width;
+        let mixed = width(&mut t, "iiiiWWWW", "Rangos, Arial");
+        let parts = width(&mut t, "iiii", &real) + width(&mut t, "WWWW", "Arial");
+        assert!((mixed - parts).abs() < 1.0, "{mixed} {parts}");
+    }
+
+    #[test]
+    fn sin_negrita_en_la_fuente_se_engorda_la_que_hay() {
+        borrowed(&[("Una Sola", 400, None)], "Arial");
+        let mut t = TextRasterizer::new();
+        let ink = |t: &mut TextRasterizer, w: u16| picture(t, &with_font("HHHH", "Una Sola", w)).2.chunks(4).map(|p| p[3] as u64).sum::<u64>() as f32;
+        let (thin, thick) = (ink(&mut t, 400), ink(&mut t, 700));
+        assert!(thick > thin * 1.1 && thick < thin * 1.6, "{thin} {thick}");
+        assert_eq!(ink(&mut t, 500), thin);
+    }
+
+    #[test]
+    fn un_texto_que_no_pide_las_del_proyecto_no_las_usa() {
+        let mut before = TextRasterizer::new();
+        let odd = with_font("a\u{2603}\u{16a0}\u{1d400}", "Arial", 400);
+        let expected = picture(&mut before, &odd);
+        borrowed(&[("Ajena", 400, None)], "Courier New");
+        let mut after = TextRasterizer::new();
+        picture(&mut after, &with_font("x", "Ajena", 400));
+        assert!(picture(&mut after, &odd) == expected);
+    }
+
+    #[test]
+    fn el_modo_medicion_admite_fuentes_y_dice_las_que_faltan() {
+        let real = borrowed(&[("Ya Esta", 400, None)], "Courier New");
+        let input = format!(
+            "{}\n{}\n{}\n",
+            r#"{"fonts":[{"family":"Rota","file":"no-existe.woff2"}],"root":"/tmp"}"#,
+            serde_json::json!({ "families": ["Ya Esta, serif", real, "No Existe, sans-serif", "system-ui, No Existe", "-apple-system, Segoe UI, sans-serif"] }),
+            r#"{"text":"Hola","fontSize":20,"font":"Ya Esta"}"#
+        );
+        let mut out = vec![];
+        serve_measure(&mut TextRasterizer::new(), input.as_bytes(), &mut out).unwrap();
+        let lines: Vec<serde_json::Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(lines[0]["error"].as_str().unwrap().contains("no-existe.woff2"));
+        let missing: Vec<bool> = lines[1]["families"].as_array().unwrap().iter().map(|f| !f.is_null()).collect();
+        assert_eq!(missing, [false, false, true, false, false]);
+        assert!(lines[2]["width"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Caja de la tinta: [izquierda, arriba, derecha, abajo].
+    fn ink_box((w, _, rgba): &(u32, u32, Vec<u8>)) -> [u32; 4] {
+        let seen = || rgba.chunks(4).enumerate().filter(|(_, p)| p[3] > 128).map(|(i, _)| (i as u32 % w, i as u32 / w));
+        [seen().map(|p| p.0).min().unwrap(), seen().map(|p| p.1).min().unwrap(), seen().map(|p| p.0).max().unwrap(), seen().map(|p| p.1).max().unwrap()]
+    }
+
+    #[test]
+    fn local_da_la_instalada_con_ese_nombre_completo_y_ninguna_parecida() {
+        let real = borrowed(&[("Para Nombre", 400, None)], "Arial");
+        fonts::register(&[fonts::FontSpec { family: "Con Local".into(), local: Some(real.clone()), ..Default::default() }], "").unwrap();
+        let mut t = TextRasterizer::new();
+        assert!(picture(&mut t, &with_font("Hola", "Con Local", 400)) == picture(&mut t, &with_font("Hola", &real, 400)));
+        assert!(installed(&format!("{} bold", real.to_lowercase())).is_some());
+        assert!(installed(&format!("{real} No Existe")).is_none());
+        let none = fonts::FontSpec { family: "Sin Local".into(), local: Some("No Existe".into()), ..Default::default() };
+        assert!(fonts::register(&[none], "").unwrap_err().to_string().contains("not installed"));
+        let mut out = vec![];
+        let ask = serde_json::json!({ "locals": [real, "No Existe"] }).to_string();
+        serve_measure(&mut t, ask.as_bytes(), &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().trim(), r#"{"locals":[true,false]}"#);
+    }
+
+    #[test]
+    fn las_medidas_de_font_face_mandan_sobre_las_de_la_fuente() {
+        let real = borrowed(&[("Sin Tocar", 400, None)], "Arial");
+        let own = |family: &str| fonts::FontSpec { family: family.into(), local: Some(real.clone()), ..Default::default() };
+        fonts::register(&[
+            fonts::FontSpec { ascent_override: Some(1.5), descent_override: Some(0.5), line_gap_override: Some(0.25), ..own("Alta") },
+            fonts::FontSpec { size_adjust: Some(1.5), ..own("Grande") },
+            fonts::FontSpec { size_adjust: Some(1.5), ascent_override: Some(1.0), descent_override: Some(0.2), line_gap_override: Some(0.0), ..own("Las Dos") },
+        ], "").unwrap();
+        let mut t = TextRasterizer::new();
+        let normal = |font: &str| TextSpec { normal_line_height: true, ..with_font("Hxg", font, 400) };
+        let m = t.measure(&normal("Alta"));
+        assert_eq!((m.height, m.baseline), (90.0, Some(65.0))); // 40 px: 60 + 20, y 10 de interlineado repartidos
+        assert_eq!(m.width, t.measure(&normal("Sin Tocar")).width);
+        let m = t.measure(&normal("Las Dos"));
+        assert_eq!((m.height, m.baseline), (72.0, Some(60.0))); // size-adjust también cuenta para ellas
+        // Con size-adjust sale como la misma fuente a otro tamaño, en ancho y en tinta.
+        let big = TextSpec { font_size: 60.0, ..normal("Sin Tocar") };
+        assert!((t.measure(&normal("Grande")).width - t.measure(&big).width).abs() < 0.5);
+        let (a, b) = (ink_box(&picture(&mut t, &normal("Grande"))), ink_box(&picture(&mut t, &big)));
+        assert!((0..2).all(|i| (a[i + 2] - a[i]).abs_diff(b[i + 2] - b[i]) <= 1), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn una_linea_con_letras_de_dos_fuentes_se_dice_y_mide_lo_que_las_dos() {
+        let mono = borrowed(&[("Mezcla", 400, Some("U+20, U+61-7A"))], "Courier New");
+        let mut t = TextRasterizer::new();
+        let mixed = |t: &mut TextRasterizer, text: &str, font: &str| t.measure(&with_font(text, font, 400)).mixed;
+        assert!(!mixed(&mut t, "abc def", "Mezcla, Arial") && !mixed(&mut t, "ABC", &mono) && !mixed(&mut t, "", "Arial"));
+        // También si todas las letras son de la otra: el alto cuenta la del texto aunque no pinte nada.
+        assert!(mixed(&mut t, "abc DEF", "Mezcla, Arial") && mixed(&mut t, "DEF", "Mezcla, Arial"));
+        let high = |t: &mut TextRasterizer, text: &str, font: &str| t.measure(&TextSpec { normal_line_height: true, ..with_font(text, font, 400) }).height;
+        let (one, two, both) = (high(&mut t, "abc", &mono), high(&mut t, "DEF", "Arial"), high(&mut t, "abc DEF", "Mezcla, Arial"));
+        assert!(both >= one.max(two), "{one} {two} {both}");
+    }
+
+    // ---------- Las del proyecto en trazos, funciones, versalitas y puntos suspensivos ----------
+
+    #[test]
+    fn los_puntos_suspensivos_van_con_la_fuente_del_proyecto_que_los_tiene() {
+        let real = borrowed(&[("Con Puntos", 400, None), ("Sin Puntos", 400, Some("U+0-7F"))], "Courier New");
+        let mut t = TextRasterizer::new();
+        let cut = |font: &str| TextSpec { ellipsis: true, max_width: Some(200.0), ..with_font("iiii MMMM iiii MMMM", font, 400) };
+        let same = picture(&mut t, &cut(&real));
+        assert!(picture(&mut t, &cut("Con Puntos")) == same);
+        assert!(picture(&mut t, &cut("Sin Puntos, Arial")) != same);
+        // La fuente de lo que se recorta no se mueve de sitio: aquí solo las mayúsculas son de Arial.
+        borrowed(&[("Solo Bajas", 400, Some("U+20, U+61-7A, U+2026"))], "Courier New");
+        let s = t.layout_styled(&cut("Solo Bajas, Arial"), [1.0; 4]);
+        let line = &s.lines[0];
+        let faces: Vec<_> = line.line.glyphs.iter().map(|g| (&line.text[g.start..g.end], g.font_id)).collect();
+        let of = |c: &str| faces.iter().find(|f| f.0 == c).unwrap().1;
+        assert!(of("i") == of("\u{2026}") && of("i") != of("M"), "{faces:?}");
+    }
+
+    #[test]
+    fn el_trazo_y_las_funciones_llegan_a_las_fuentes_del_proyecto() {
+        use crate::layout::Stroke;
+        let real = borrowed(&[("Con Trazo", 400, None)], "Arial");
+        let mut t = TextRasterizer::new();
+        let with = |font: &str, weight| TextSpec { stroke: Some(Stroke { width: 4.0, color: "#FF0000".into(), under: false }), features: [("kern".to_string(), 0)].into(), ..with_font("AVAV", font, weight) };
+        assert!(picture(&mut t, &with("Con Trazo", 400)) == picture(&mut t, &with(&real, 400)));
+        // Con la negrita fingida, el trazo rodea la letra ya engordada: la caja de la tinta crece lo mismo que sin trazo.
+        let wide = |b: [u32; 4]| b[2] - b[0];
+        let grown = |t: &mut TextRasterizer, stroke: bool| {
+            let of = |t: &mut TextRasterizer, w| { let s = with("Con Trazo", w); wide(ink_box(&picture(t, &if stroke { s } else { TextSpec { stroke: None, ..s } }))) };
+            of(t, 700) as i32 - of(t, 400) as i32
+        };
+        let (plain, stroked) = (grown(&mut t, false), grown(&mut t, true));
+        assert!(plain >= 1 && (plain - stroked).abs() <= 1, "{plain} {stroked}");
     }
 
     // ---------- Trazo, funciones de la fuente, espacios y recorte ----------

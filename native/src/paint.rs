@@ -263,9 +263,10 @@ impl PaintUniform {
 pub struct Pipelines([wgpu::RenderPipeline; 4]);
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `canvas`: el formato de la textura en la que se pinta.
+    pub fn new(device: &wgpu::Device, canvas: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("paint"), source: wgpu::ShaderSource::Wgsl(format!("{COMPOSE}\n{PAINT}").into()) });
-        let pipe = |fs: &str| pipeline(device, &module, "vs", fs, wgpu::TextureFormat::Rgba8Unorm, Mix::Over);
+        let pipe = |fs: &str| pipeline(device, &module, "vs", fs, canvas, Mix::Over);
         Self(["fs_paint", "fs_paint_image", "fs_paint_text", "fs_paint_image_text"].map(pipe))
     }
 

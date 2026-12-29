@@ -88,6 +88,11 @@ test("un color que SVG no entiende se convierte", () => {
   assert.deepEqual(warnings, ["the color var(--x) on <rect> inside <svg> is not supported yet"]);
 });
 
+test("cuentas y unidades de la página en px, que es lo que lee resvg", () => {
+  assert.equal(inner(h("circle", { r: "calc(1rem / 2)", cx: "50%", style: { strokeWidth: "0.25rem", strokeDasharray: "1rem calc(2px * 3)", cy: "calc(10px + 1px)" } })), '<circle r="8px" cx="50%" cy="11px" style="stroke-width:4px;stroke-dasharray:16px 6px"></circle>');
+  assert.equal(inner(h("g", { style: { transform: "translate(calc(1rem * 2), 0) scale(50%)" } })), '<g transform="translate(32 0) scale(0.5)"></g>');
+});
+
 test("tamaño: el estilo manda sobre los atributos; lo que falta sale del viewBox", () => {
   const size = (props, style = {}) => svgSize(props, style);
   assert.deepEqual(size({ width: "24", height: 12 }), { width: 24, height: 12 });
