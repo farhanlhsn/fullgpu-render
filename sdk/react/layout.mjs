@@ -80,6 +80,27 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
   throw new Error(`text layout did not settle after ${ROUNDS} measuring rounds`);
 }
 
+/** Tamaño { width, height } de un elemento suelto, tan ancho como su contenido. `measure(specs)` responde sin esperar. */
+export function sizeOf(host, { measure, warn = () => {} }) {
+  if (!caches.has(measure)) caches.set(measure, new Map());
+  const texts = new TextCache(measure, caches.get(measure), warn);
+  const root = { kind: "element", tag: "#root", style: {}, ts: { ...ROOT_TEXT }, children: [] };
+  root.children = box(host, root, warn);
+  for (let round = 0; round < ROUNDS; round++) {
+    texts.round++;
+    const node = yogaTree(root, texts, warn);
+    node.setAlignItems(Align.FlexStart);
+    node.calculateLayout(undefined, undefined, Direction.LTR);
+    const [b] = root.children;
+    const size = { width: b?.node.getComputedWidth() ?? 0, height: b?.node.getComputedHeight() ?? 0 };
+    for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
+    if (!texts.pending.size) return size;
+    const specs = texts.take();
+    texts.store(specs, measure(specs));
+  }
+  throw new Error(`text layout did not settle after ${ROUNDS} measuring rounds`);
+}
+
 class TextCache {
   constructor(measure, cache, warn) {
     // inline: árboles de Yoga de las cajas en línea de esta ronda, para liberarlos.
@@ -93,12 +114,19 @@ class TextCache {
     this.pending.set(k, spec);
     return TextCache.guess(spec);
   }
-  async flush() {
-    if (!this.pending.size) return false;
+  /** Lo que falta por medir, que deja de estar pendiente. */
+  take() {
     const specs = [...this.pending.values()];
     this.pending.clear();
-    const res = await this.measure(specs);
+    return specs;
+  }
+  store(specs, res) {
     specs.forEach((s, i) => this.cache.set(TextCache.key(s), res[i]));
+  }
+  async flush() {
+    if (!this.pending.size) return false;
+    const specs = this.take();
+    this.store(specs, await this.measure(specs));
     return true;
   }
 }

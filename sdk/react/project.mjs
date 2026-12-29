@@ -26,6 +26,7 @@ const SHIMS = {
   "react-dom/server": "react-dom.mjs",
   "@remotion/media": "media.mjs",
   "@remotion/gif": "gif.mjs",
+  "@remotion/layout-utils": "layout-utils.mjs",
   "@remotion/motion-blur": "motion-blur.mjs",
   "@remotion/transitions": "transitions.mjs",
 };
