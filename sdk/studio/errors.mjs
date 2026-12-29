@@ -24,7 +24,7 @@ function excerpt(file, line) {
   }
 }
 
-/** { message, file?, line?, column?, excerpt, stack, more } de un error de esbuild o de JavaScript. */
+/** { message, file?, line?, column?, excerpt, stack, more, stale? } de un error de esbuild o de JavaScript. `stale`: era de antes de recargar. */
 export function describeError(e) {
   const [first, ...rest] = e?.errors ?? [];
   if (first?.text) {
@@ -34,5 +34,5 @@ export function describeError(e) {
   }
   const stack = frames(e?.stack).filter((f) => !f.file.startsWith(SDK + sep));
   const at = stack.find((f) => !/[\\/]node_modules[\\/]/.test(f.file));
-  return { message: e?.message ?? String(e), ...(at && { file: at.file, line: at.line, column: at.column }), excerpt: at ? excerpt(at.file, at.line) : [], stack: stack.slice(0, 12), more: 0 };
+  return { message: e?.message ?? String(e), ...(at && { file: at.file, line: at.line, column: at.column }), excerpt: at ? excerpt(at.file, at.line) : [], stack: stack.slice(0, 12), more: 0, ...(e?.stale && { stale: true }) };
 }

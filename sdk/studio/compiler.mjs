@@ -74,7 +74,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, on, patience =
 
   return {
     ready: loaded,
-    /** Pide algo al hilo: call("frame", { sel, frame }) y demás (ver JOBS en worker.mjs). */
+    /** Pide algo al hilo: "select", "frame", "sound" o "root" (ver el final de worker.mjs). */
     call: (what, args = {}) =>
       new Promise((ok, bad) => {
         if (gone) return bad(gone);
@@ -82,7 +82,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, on, patience =
         worker.postMessage({ id: ids, do: what, ...args });
       }),
     async close() {
-      gone ??= new ProjectError({ message: "the project was reloaded", excerpt: [], stack: [], more: 0 });
+      gone ??= new ProjectError({ message: "the project was reloaded", stale: true, excerpt: [], stack: [], more: 0 });
       clearInterval(watchdog);
       for (const w of waiting.values()) w.bad(gone);
       waiting.clear();

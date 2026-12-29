@@ -386,7 +386,9 @@ async function studio(args) {
   if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
   const { runStudio } = await import("./studio/run.mjs");
   const mediaRoot = (kind) => defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
-  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot });
+  // El botón de renderizar usa esta misma CLI: solo se le ofrece lo que aquí se entiende.
+  const can = { frames: USAGE.includes("--frames <"), progress: USAGE.includes("--progress ") };
+  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), can, mediaRoot });
 }
 
 const HANDLERS = { render, still, compositions, check, doctor, studio };

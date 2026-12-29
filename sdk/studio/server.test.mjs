@@ -51,8 +51,8 @@ registerRoot(() => <Composition id="A" component={Title} durationInFrames={20} f
 `;
 
 /** Un Studio y una página conectada: `next(filtro)` espera un mensaje y `ask` manda uno y espera su respuesta. */
-async function studio(t, entry) {
-  const s = await startStudio({ entry, exe, cli, mediaRoot: () => join(dir, "public"), log: () => {} });
+async function studio(t, entry, options = {}) {
+  const s = await startStudio({ entry, exe, cli, ...options, mediaRoot: () => join(dir, "public"), log: () => {} });
   t.after(() => s.close());
   const ws = new WebSocket(s.url.replace("http", "ws") + "ws");
   ws.binaryType = "arraybuffer";
@@ -113,7 +113,7 @@ test("parte y junta los mensajes, lleguen como lleguen", () => {
   assert.equal(got.at(-1), "mal", "un navegador siempre enmascara");
   assert.deepEqual([...frameHeader(2, 300)], [0x82, 126, 1, 44]);
   assert.equal(frameHeader(2, 70000).readBigUInt64BE(2), 70000n);
-  assert.equal(blobHead({ a: 1 }).readUInt32LE(0), 7);
+  assert.equal(blobHead({ a: 1 }).readUInt32LE(0), 8, "con un espacio detrás: los datos quedan alineados para Float32Array");
   assert.deepEqual([parseRange("bytes=2-", 10), parseRange("bytes=-3", 10), parseRange("bytes=9-99", 10), parseRange("bytes=10-", 10), parseRange(undefined, 10)], [{ start: 2, end: 9 }, { start: 7, end: 9 }, { start: 9, end: 9 }, null, null]);
   assert.deepEqual(openCommand("u", "linux"), ["xdg-open", ["u"]]);
 });
@@ -140,6 +140,11 @@ test("elige composición, da fotogramas y sonido, y cuenta los fallos del motor"
   assert.deepEqual([f.t, f.frame, f.width, f.height, f.data.length, ...f.data.slice(0, 4)], ["frame", 3, 32, 18, 32 * 18 * 4, 1, 7, 0, 255]);
   const quiet = await s.ask({ t: "sound", sel: info.sel, index: 0 });
   assert.deepEqual([quiet.t, quiet.data.length], ["sound", 0]);
+  // Cancelar los fotogramas pendientes no se lleva por delante lo demás.
+  const png = get(s.port, `/frame.png?sel=${encodeURIComponent(info.sel)}&frame=5`);
+  s.send({ t: "cancel", before: 1e6 });
+  assert.equal((await png).status, 200);
+  s.send({ t: "cancel", before: 0 });
   assert.equal((await get(s.port, `/frame.png?sel=${encodeURIComponent(info.sel)}&frame=2`)).body.toString(), "png");
 
   const bad = await s.ask({ t: "select", comp: "no" });
@@ -204,6 +209,16 @@ test("renderiza con la CLI, cuenta cómo va y da el archivo", posix, async (t) =
   next = s.next((m) => m.job?.state === "stopped");
   s.send({ t: "stop", job: slow.id });
   await next;
+});
+
+test("con una CLI que entiende --frames y --progress, renderiza el tramo elegido", posix, async (t) => {
+  const s = await studio(t, write("index.tsx", TITLE("a")), { can: { frames: true, progress: true } });
+  assert.equal(s.project.ranges, true);
+  const out = join(dir, "out", "tramo.mp4");
+  const next = s.next((m) => m.job?.state === "done");
+  s.send({ t: "render", comp: "A", out, range: [5, 9], total: 5 });
+  await next;
+  assert.match(readFileSync(out, "utf8"), / --progress --frames 5-9$/);
 });
 
 test("al cerrar no queda ningún motor", posix, async (t) => {

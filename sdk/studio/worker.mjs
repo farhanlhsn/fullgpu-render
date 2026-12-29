@@ -175,7 +175,7 @@ let current = null;
 function enter(p) {
   current = p;
   p.pass ??= review(p);
-  tell(p);
+  setImmediate(tell, p, true); // detrás de la respuesta
   return p.info;
 }
 function leave(p) {
@@ -186,7 +186,7 @@ function leave(p) {
 }
 const of = (sel) => {
   const p = prepared.get(sel);
-  if (!p) throw new Error("stale selection");
+  if (!p) throw Object.assign(new Error("this composition was reloaded"), { stale: true });
   return p;
 };
 
@@ -231,9 +231,11 @@ function upcoming(p, f, streams) {
   return soon;
 }
 
-async function frameJob({ sel, frame: f, live, pace = 1 }) {
+async function frameJob({ sel, frame: f, live, pace = 1, clear }) {
   const p = of(sel);
-  const { json, streams } = await frame(p, f);
+  const { json: packed, streams } = await frame(p, f);
+  // Para ver qué queda sin pintar: sin el fondo negro que tienen todas si no dicen otro (la escena va lo primero).
+  const json = clear ? packed.replace('"background":"#000000"', '"background":"#00000000"') : packed;
   if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace };
   return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [] };
 }
@@ -347,11 +349,9 @@ async function breathe() {
   while (running) await running;
 }
 
-const JOBS = { frame: frameJob };
-
-async function answer({ id, do: what, ...args }) {
+async function answer({ id, ...args }) {
   try {
-    post({ id, ok: await JOBS[what](args) });
+    post({ id, ok: await frameJob(args) });
   } catch (e) {
     post({ id, error: describeError(e) });
   }
@@ -366,11 +366,6 @@ parentPort.on("message", (m) => {
   if (m.do === "root") {
     mediaRoot = m.mediaRoot;
     return post({ id: m.id, ok: true });
-  }
-  if (m.do === "drop") {
-    const drop = new Set(m.ids);
-    for (const j of queue.splice(0)) drop.has(j.id) ? post({ id: j.id, ok: null }) : queue.push(j);
-    return;
   }
   // Elegir composición y el sonido no hacen cola detrás de los fotogramas.
   const direct = { select, sound }[m.do];

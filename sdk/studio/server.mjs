@@ -2,7 +2,7 @@
 // solo contesta a su propia página: ninguna otra web puede leer el proyecto a través del navegador.
 //
 //   GET /            la página (sdk/studio/ui)
-//   GET /frame.png   un fotograma exacto: ?sel=&frame=
+//   GET /frame.png   un fotograma exacto: ?sel=&frame=[&clear=1: sin el fondo negro]
 //   GET /renders/N/  un vídeo ya renderizado
 //   WebSocket /ws    todo lo demás; los mensajes están en `client`
 import { spawn } from "node:child_process";
@@ -39,9 +39,10 @@ export function parseRange(header, size) {
   return start <= end && start < size ? { start, end } : null;
 }
 
-/** Cabecera de un mensaje binario: su longitud (uint32 LE) y el JSON. */
+/** Cabecera de un mensaje binario: su longitud (uint32 LE) y el JSON, con espacios para que lo que sigue empiece en un múltiplo de 4. */
 export function blobHead(head) {
-  const json = Buffer.from(JSON.stringify(head));
+  let json = Buffer.from(JSON.stringify(head));
+  if (json.length % 4) json = Buffer.concat([json, Buffer.alloc(4 - (json.length % 4), " ")]);
   const size = Buffer.alloc(4);
   size.writeUInt32LE(json.length);
   return Buffer.concat([size, json]);
@@ -49,9 +50,9 @@ export function blobHead(head) {
 
 /**
  * Arranca el Studio de `entry`. `exe`: el motor; `cli`: el programa que renderiza; `mediaRoot(kind)`: la carpeta de los medios según el tipo
- * de proyecto. Devuelve { url, port, close() }.
+ * de proyecto; `can`: { frames, progress }, si la CLI entiende --frames a-b y --progress. Devuelve { url, port, close() }.
  */
-export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot, watchTree = true, patience, log = () => {} }) {
+export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, mediaRoot, patience, log = () => {} }) {
   const file = resolve(entry);
   const clients = new Set();
   const say = (m, to = clients) => {
@@ -97,7 +98,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
   });
   const watchAll = () => {
     // Si la carpeta de los medios es la del proyecto entero (con out/, node_modules...), solo se vigila lo que se usa de ella.
-    const whole = watchTree && !file.startsWith(root + "/") && !file.startsWith(root + "\\");
+    const whole = !file.startsWith(root + "/") && !file.startsWith(root + "\\");
     watcher.set({ list: [...inputs, ...media], dir: whole ? root : null, any: !!broken });
   };
 
@@ -162,7 +163,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     const short = (f) => (f && !relative(process.cwd(), f).startsWith("..") ? relative(process.cwd(), f) : f);
     return { ...d, file: short(d.file), stack: d.stack.map((s) => ({ ...s, file: short(s.file) })) };
   };
-  const state = () => ({ t: "project", rev, name: basename(file), entry: relative(process.cwd(), file) || basename(file), root, comps: project?.comps ?? [], props: props ?? null, sound: SOUND });
+  const state = () => ({ t: "project", rev, name: basename(file), entry: relative(process.cwd(), file) || basename(file), root, comps: project?.comps ?? [], props: props ?? null, sound: SOUND, ranges: !!can.frames });
   const live = () => {
     if (project) return project.compiler;
     throw broken ?? new Error("the project is still loading");
@@ -188,20 +189,20 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
   // ---------- Renders: los hace la CLI, como desde la terminal ----------
 
   const renders = [];
-  function render({ comp, out, own, frame }) {
+  function render({ comp, out, own, frame, range }) {
     const target = resolve(out || `out/${comp}.mp4`);
     const still = /\.png$/i.test(target);
     mkdirSync(dirname(target), { recursive: true });
     const job = { id: renders.length + 1, comp, out: relative(process.cwd(), target) || target, file: target, state: "running", done: 0, total: 0 };
     renders.push(job);
-    const args = [cli, still ? "still" : "render", file, ...(project?.comps.length > 1 ? [comp] : []), target, "--json", "--public-dir", root, ...(still && frame ? ["--frame", String(frame)] : []), ...(own && Object.keys(own).length ? ["--props", JSON.stringify(own)] : [])];
+    const args = [cli, still ? "still" : "render", file, ...(project?.comps.length > 1 ? [comp] : []), target, "--json", "--public-dir", root, ...(still && frame ? ["--frame", String(frame)] : []), ...(can.progress && !still ? ["--progress"] : []), ...(can.frames && range && !still ? ["--frames", range.join("-")] : []), ...(own && Object.keys(own).length ? ["--props", JSON.stringify(own)] : [])];
     const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, FULLGPU_BIN: exe, FULLGPU_PROGRESS: "1" } });
     job.child = child;
     let [json, said, told] = ["", "", 0];
     child.stdout.setEncoding("utf8").on("data", (d) => (json += d));
     child.stderr.setEncoding("utf8").on("data", (d) => {
       said = (said + d).slice(-4000);
-      const at = [...d.matchAll(/^progress (\d+)$/gm)].at(-1);
+      const at = [...d.matchAll(/^(?:progress |\{"progress":.*"renderedFrames":)(\d+)/gm)].at(-1);
       if (!at) return;
       job.done = Number(at[1]);
       if (performance.now() - told > 100) tellRender(job), (told = performance.now());
@@ -212,7 +213,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       try {
         r = JSON.parse(json.trim().split("\n").at(-1));
       } catch {
-        r = { ok: false, error: said.trim().split("\n").filter((l) => !/^progress /.test(l)).slice(-3).join("\n") || "the render stopped" };
+        r = { ok: false, error: said.trim().split("\n").filter((l) => !/^(progress |\{"progress")/.test(l)).slice(-3).join("\n") || "the render stopped" };
       }
       job.child = null;
       if (job.state !== "stopped") job.state = r.ok ? "done" : "failed";
@@ -237,9 +238,9 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       async select(m) {
         ws.send({ t: "selected", id: m.id, rev, info: await live().call("select", { comp: m.comp, props: m.props ?? undefined }) });
       },
-      /** { id, sel, frame, divide, live, scrub, pace } → binario { t: "frame", id, frame, width, height } + RGBA */
+      /** { id, sel, frame, divide, live, scrub, pace, clear } → binario { t: "frame", id, frame, width, height } + RGBA */
       async frame(m) {
-        const { json, ahead } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace });
+        const { json, ahead } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace, clear: !!m.clear });
         if (m.id < self.stale || !ws.open) return;
         const options = `"divide":${Math.max(1, Math.round(m.divide) || 1)},"live":${!!m.live},"scrub":${!!m.scrub},"ahead":${JSON.stringify(ahead)}`;
         let out = null;
@@ -312,7 +313,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       if (asset) return res.writeHead(200, { ...secure, "Content-Type": TYPES[extname(asset)] ?? "application/octet-stream" }).end(readFileSync(asset));
       if (url.pathname === "/frame.png") {
         const frame = Number(url.searchParams.get("frame"));
-        const { json } = await live().call("frame", { sel: url.searchParams.get("sel"), frame });
+        const { json } = await live().call("frame", { sel: url.searchParams.get("sel"), frame, clear: url.searchParams.has("clear") });
         const { data } = await frames.bytes(`"layout":${json},"png":true`);
         return res.writeHead(200, { ...secure, "Content-Type": "image/png", "Content-Disposition": `attachment; filename="frame-${frame}.png"` }).end(data);
       }

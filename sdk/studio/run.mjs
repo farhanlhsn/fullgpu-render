@@ -9,8 +9,8 @@ export function openCommand(url, platform = process.platform) {
   return ["xdg-open", [url]];
 }
 
-export async function runStudio({ entry, props, port, open, exe, cli, mediaRoot }) {
-  const studio = await startStudio({ entry, props, port, exe, cli, mediaRoot, log: (m) => console.error(m) }).catch((e) => {
+export async function runStudio({ entry, props, port, open, exe, cli, can, mediaRoot }) {
+  const studio = await startStudio({ entry, props, port, exe, cli, can, mediaRoot, log: (m) => console.error(m) }).catch((e) => {
     throw e.code === "EADDRINUSE" ? new Error(`port ${port} is in use: choose another with --port`) : e;
   });
   console.log(`Studio running at ${studio.url} (Ctrl+C to stop)`);

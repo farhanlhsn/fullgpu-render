@@ -32,7 +32,7 @@ export function splitReplies(on) {
 /**
  * Motor abierto para los medios de `root`. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
  *   render(json, sink) — `json`: los campos de la petición sin el id; `sink`: { head(h), data(b), end(), fail(error) }
- *   bytes(json) — lo mismo, pero junta la respuesta: Promise<{ head, data }>
+ *   bytes(json) — lo mismo, pero junta la respuesta: Promise<{ head, data }>. No le afecta cancel(): se vuelve a pedir
  */
 export function startFrames(exe, root) {
   const waiting = new Map();
@@ -94,7 +94,7 @@ export function startFrames(exe, root) {
       new Promise((ok, bad) => {
         const parts = [];
         let head;
-        api.render(json, { head: (h) => (head = h), data: (b) => parts.push(Buffer.from(b)), end: () => ok({ head, data: Buffer.concat(parts) }), fail: (e) => bad(e ?? new Error("cancelled")) });
+        api.render(json, { head: (h) => (head = h), data: (b) => parts.push(Buffer.from(b)), end: () => ok({ head, data: Buffer.concat(parts) }), fail: (e) => (e ? bad(e) : ok(api.bytes(json))) });
       }),
     /** Lo pedido hasta ahora que no haya empezado ya no hace falta. */
     cancel: () => void child?.stdin.write(`{"cancel":${ids + 1}}\n`),
