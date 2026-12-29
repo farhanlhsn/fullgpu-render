@@ -175,16 +175,18 @@ export async function prepare(args, { download, loadFonts = true }) {
   override(info, args);
   const { reactComposition } = await import("./react/project.mjs");
   const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { probeAhead } = await import("./probe.mjs");
   const { sizeReader } = await import("./media-size.mjs");
   const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(join(mediaRoot, src))), signal: args.signal, loadFonts });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(join(mediaRoot, src))), sourceAhead: (list) => probeAhead(list.map((src) => join(mediaRoot, src))), signal: args.signal, loadFonts });
   return { info, comp, mediaRoot, warnings, done, react: true };
 }
 
+/** Compila lo que devuelve prepare(). `tolerant`: un vídeo que falta o no se puede leer no lo para (`check` dice luego cuáles son). */
 export async function compileWith(p, { tolerant, keepOpen, ...opts } = {}) {
-  const { compile, probeSize } = await import("./compose.mjs");
+  const { compile, probeSizeLater } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: (src) => probeSizeLater(join(p.mediaRoot, src)).catch(() => ({ w: 1920, h: 1080 })) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
   } finally {
     if (!keepOpen) await p.done();
   }

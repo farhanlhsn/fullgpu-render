@@ -1,7 +1,7 @@
 // Tests del tamaño natural de las imágenes, con cabeceras hechas a mano.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sizeOfBytes, sizeOfSvg, sizeReader } from "./media-size.mjs";
@@ -22,6 +22,16 @@ test("JPEG: el tamaño del marco, y de lado si lo dice su EXIF", () => {
   assert.deepEqual(sizeOfBytes(pad([0xff, 0xd8], segment(0xe0, Array(14).fill(0)), frame)), { w: 200, h: 100 });
   const tiff = [...Buffer.from("MM"), 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0];
   assert.deepEqual(sizeOfBytes(pad([0xff, 0xd8], segment(0xe1, [...Buffer.from("Exif\0\0"), ...tiff]), frame)), { w: 100, h: 200 });
+});
+
+test("de un archivo se lee el principio, no un vídeo entero", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-size-"));
+  const film = join(dir, "largo.mp4");
+  writeFileSync(film, "ftyp");
+  truncateSync(film, 3e9); // más de lo que cabe en un Buffer de readFileSync
+  const asked = [];
+  assert.deepEqual(sizeReader(dir, (src) => (asked.push(src), { w: 4, h: 2 }))("largo.mp4"), { w: 4, h: 2, ratio: 2 });
+  assert.deepEqual(asked, ["largo.mp4"]);
 });
 
 test("SVG: width y height, o la proporción del viewBox", () => {

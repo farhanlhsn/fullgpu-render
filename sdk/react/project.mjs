@@ -78,13 +78,16 @@ export async function loadProject(entry, { mediaRoot, onBuild, sourcemap = false
   return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
 }
 
+/** Los archivos de los vídeos de unos nodos anfitriones. */
+const videosIn = (nodes) => nodes.flatMap((n) => (n.type === "video" ? (n.props.src ?? []) : videosIn(n.children ?? [])));
+
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
  * da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)` da el tamaño natural de una imagen o un
- * vídeo ({ w, h, ratio }), o null (ver media-size.mjs). `track`: ver renderFrame. Con `loadFonts: false` no se cargan las fuentes
+ * vídeo ({ w, h, ratio }), o null (ver media-size.mjs); `sourceAhead(srcs)`, antes, los vídeos nuevos de un fotograma, para mirarlos a la vez. `track`: ver renderFrame. Con `loadFonts: false` no se cargan las fuentes
  * del proyecto; `fonts`: el FontBook con las que ya se han buscado, si se comparte con otra.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, track, signal, loadFonts = true, fonts = new FontBook({ mediaRoot: info.mediaRoot, warn, signal, off: !loadFonts }).follow(declaredFonts) }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, sourceAhead, track, signal, loadFonts = true, fonts = new FontBook({ mediaRoot: info.mediaRoot, warn, signal, off: !loadFonts }).follow(declaredFonts) }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -92,12 +95,19 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     if (!known.has(src)) known.set(src, sourceDuration(src));
     return known.get(src);
   };
+  const met = new Set();
+  const meet = (nodes) => {
+    const fresh = [...new Set(videosIn(nodes))].filter((src) => !met.has(src));
+    fresh.forEach((src) => met.add(src));
+    return fresh.length && sourceAhead(fresh);
+  };
   if (measure) measure = fonts.wrap(measure);
   const styled = frameStyles({ css: info.css, width, height, warn, fonts });
   // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
   return composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame }) => {
     const tree = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration, track });
     const { host, text } = await styled(tree);
+    if (sourceAhead) await meet([host].flat());
     return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize });
   });
 }

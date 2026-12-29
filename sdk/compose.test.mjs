@@ -693,6 +693,30 @@ test("probeSize: el tamaño con el que se ve, con el giro y la forma de los píx
   assert.throws(() => probeSize("no-existe.mp4"), /could not read the video no-existe\.mp4: No such file/);
 });
 
+test("video: los que salen por primera vez en un fotograma se miran a la vez", async () => {
+  let [now, most] = [0, 0];
+  const asked = [];
+  const probe = async (src) => {
+    asked.push(src);
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 5));
+    now--;
+    if (src === "roto.mp4") throw new Error("roto");
+    return { w: 100, h: 100 };
+  };
+  const one = (src, more) => video({ src, x: 0, y: 0, width: 10, height: 10, ...more });
+  const scene = ({ frame }) => [
+    one("a.mp4"), one("a.mp4", { x: 5 }), group({ x: 1 }, [one("b.mp4")]), sequence({ from: 0, durationInFrames: 9 }, () => one("c.mp4")),
+    one("roto.mp4", { opacity: 0 }), group({ opacity: 0 }, [one("roto.mp4")]), one("luego.mp4", { from: 2 }), sequence({ from: 3, durationInFrames: 9 }, () => one("luego2.mp4")),
+    frame === 1 && one("roto.mp4", { opacity: 0 }),
+  ];
+  const film = (frames) => compile(composition({ width: 100, height: 100, fps: 30, durationInFrames: frames }, scene), { probe });
+  assert.equal((await film(1)).streams.length, 3);
+  assert.deepEqual([asked, most], [["a.mp4", "b.mp4", "c.mp4"], 3], "solo los que se ven");
+  assert.equal((await film(4)).streams.length, 5);
+  await assert.rejects(compile(composition({ width: 100, height: 100, fps: 30, durationInFrames: 1 }, () => [one("a.mp4"), one("roto.mp4")]), { probe }), /roto/);
+});
+
 test("video: sin imagen avisa y no pinta nada, pero se sigue oyendo", async () => {
   const warned = [];
   const out = await compile(comp(() => video({ src: "a.m4a", x: 0, y: 0, width: 10, height: 10, volume: 1 })), { probe: async () => null, warn: (m) => warned.push(m) });

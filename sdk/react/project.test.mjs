@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { loadProject, reactComposition } from "./project.mjs";
 import { startMeasurer } from "./measure.mjs";
 import { createElement } from "./react.mjs";
-import { Audio } from "./remotion.mjs";
+import { Audio, Sequence, Video } from "./remotion.mjs";
 import { compile } from "../compose.mjs";
 
 const fakeMeasure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
@@ -59,6 +59,16 @@ test("loadProject empaqueta un proyecto TSX de Remotion y devuelve sus composici
   assert.equal(out.streams[0].file, "clip.mp4");
   assert.equal(out.streams[0].from, 5);
   assert.deepEqual([...warnings], []);
+});
+
+test("reactComposition avisa de los vídeos nuevos de un fotograma, todos juntos, antes de que el layout pregunte su tamaño", async () => {
+  const log = [];
+  const at = (from, src) => createElement(Sequence, { key: src, from }, createElement(Video, { src }));
+  const component = () => [at(0, "a.mp4"), at(0, "b.mp4"), at(2, "c.mp4")];
+  const comp = reactComposition({ id: "V", component, width: 100, height: 100, fps: 30, durationInFrames: 4 }, { measure: fakeMeasure, sourceAhead: async (list) => log.push(list), sourceSize: (src) => (log.push(src), { w: 10, h: 10, ratio: 1 }) });
+  await compile(comp, { probe: async () => ({ w: 10, h: 10 }) });
+  assert.deepEqual(log.slice(0, 3), [["a.mp4", "b.mp4"], "a.mp4", "b.mp4"]);
+  assert.deepEqual(log.filter(Array.isArray), [["a.mp4", "b.mp4"], ["c.mp4"]]);
 });
 
 test("reactComposition pregunta una sola vez cuánto dura cada archivo con loop", async () => {
