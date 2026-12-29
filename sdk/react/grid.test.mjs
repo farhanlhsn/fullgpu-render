@@ -186,3 +186,14 @@ test("mínimos de los elementos, comprobados con Chrome", async () => {
   // Con el ancho del contenido, minmax(auto, 72px) mide 72 aunque lo de dentro, recortado, mida más.
   assert.deepEqual(await rects(h("div", { style: { display: "grid", position: "absolute", background: "#00ff00", gridTemplateColumns: "88px minmax(auto, 72px)" } }, cell({}, kid(18, 50)), cell({ overflow: "hidden" }, kid(115, 60)))), ["0 0 160 60", "0 0 88 60", "88 0 72 60"]);
 });
+
+test("gap con dos valores, y alineaciones que no se saben hacer", async () => {
+  const warnings = [];
+  const two = { gridTemplateColumns: "1fr 1fr" };
+  const three = [cell({ height: 10 }), cell({ height: 10 }), cell({ height: 10 })];
+  assert.deepEqual(await rects(grid({ ...two, gap: "5px 20px" }, ...three), warnings), ["100 50 90 10", "210 50 90 10", "100 65 90 10"]);
+  assert.deepEqual(await rects(h("div", { style: { display: "flex", flexWrap: "wrap", width: 100, gap: "5px 20px" } }, ...three.map(() => cell({ width: 40, height: 10 }))), warnings), ["0 0 40 10", "60 0 40 10", "0 15 40 10"], "también en un flex");
+  assert.deepEqual(warnings, []);
+  await rects(grid({ ...two, alignItems: "last baseline" }, cell({}, "a")), warnings);
+  assert.match(warnings[0], /alignItems: last baseline is not supported yet/);
+});

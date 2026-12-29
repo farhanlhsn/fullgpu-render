@@ -118,6 +118,7 @@ function normalize(style = {}, tag) {
     if (k === "font") Object.assign(out, css.font(v));
     else if (k === "inset") Object.assign(out, { top: v, right: v, bottom: v, left: v });
     else if (expand(k, v)) Object.assign(out, expand(k, v));
+    else if (k === "gap" && /\s/.test(String(v).trim()) && !/\(/.test(v)) Object.assign(out, expand("gap", v));
     else out[k] = v;
   }
   return out;

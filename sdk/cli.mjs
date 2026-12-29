@@ -20,7 +20,7 @@ export const USAGE = `Usage:
                                                            render single frames as PNG (default: frame 0)
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
-                                                           features, missing media, draw limits
+                                                           features, missing media
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 

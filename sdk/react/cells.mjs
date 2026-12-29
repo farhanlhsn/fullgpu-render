@@ -45,7 +45,7 @@ export class Cells {
   align(c, own, all) {
     const v = c.style[own] ?? "auto";
     const how = v === "auto" ? (this.b.style[all] ?? "normal") : v;
-    return String(how).replace(/^(safe|unsafe)\s+/, "");
+    return String(how).replace(/^(safe|unsafe|first)\s+/, "");
   }
 
   /** Calcula un elemento en un sitio de `w` x `h` (null: el que pida su contenido). -> [ancho, alto], con márgenes. */

@@ -20,8 +20,9 @@ export function expand(k, v) {
       return { alignContent: a, justifyContent: b };
     case "placeSelf":
       return { alignSelf: a, justifySelf: b };
+    case "gap":
     case "gridGap":
-      return { gap: v };
+      return { rowGap: a, columnGap: b };
     case "gridRowGap":
       return { rowGap: v };
     case "gridColumnGap":
@@ -174,6 +175,10 @@ export function parse(s, items, opts, warn) {
     const all = list(k, s[k]).filter((t) => t.track).map((t) => t.track);
     return all.length ? all : [{ min: AUTO, max: AUTO }];
   };
+  // Lo que no se sabe alinear se avisa: va al principio.
+  const known = /^(auto|normal|stretch|legacy|((safe|unsafe)\s+)?(start|end|center|self-start|self-end|flex-start|flex-end|left|right)|(first\s+)?baseline|space-(between|around|evenly))$/;
+  const aligned = [[s, ["justifyItems", "alignItems", "justifyContent", "alignContent"]], ...items.map((item) => [item, ["justifySelf", "alignSelf"]])];
+  for (const [style, props] of aligned) for (const k of props) if (style[k] != null && !known.test(String(style[k]).trim())) warn(`${k}: ${style[k]} is not supported yet`);
   const gap = String(s.gap ?? 0).trim().split(/\s+/);
   const length = (k, v) => read(k, () => (v === "normal" ? 0 : css.length(v, opts)), 0);
   const flow = String(s.gridAutoFlow ?? "row");
@@ -422,7 +427,7 @@ function offsets(sizes, avail, gap, how = "normal") {
   const extra = avail - sum(sizes) - gap * Math.max(0, sizes.length - 1);
   const n = sizes.length;
   let [start, between] = [0, gap];
-  if (/end$/.test(how)) start = extra;
+  if (/end$|^right$/.test(how)) start = extra;
   else if (/center$/.test(how)) start = extra / 2;
   else if (extra > 0 && how === "space-between" && n > 1) between += extra / (n - 1);
   else if (extra > 0 && how === "space-around") [start, between] = [extra / n / 2, gap + extra / n];
