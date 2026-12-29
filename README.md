@@ -224,6 +224,12 @@ npm run media        # synthetic test clips in media/ (used by the video example
 npm run examples     # renders the examples into out/
 ```
 
+**GPU-only path (Linux, opt-in).** `cargo build --release --manifest-path native/Cargo.toml --features zerocopy` links
+the installed FFmpeg libraries and runs NVDEC and NVENC inside the engine, sharing memory between Vulkan and CUDA, so
+frames never cross the CPU. Output is identical to the default path. It needs FFmpeg's headers, `pkg-config` and a C
+compiler, and the binary only works with that FFmpeg version. If it cannot start, the engine says why and uses the
+ffmpeg pipes; `FULLGPU_ZEROCOPY=0` forces them.
+
 ## Reproducing the benchmark
 
 ```bash

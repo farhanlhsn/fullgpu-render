@@ -107,8 +107,8 @@ test("el marco rodea la pantalla con su grosor y el quad de la sombra cubre el d
   assert.equal(bezel.rect[0], screen.rect[0] - 20);
   assert.equal(bezel.rect[2], screen.rect[2] + 40);
   assert.equal(bezel.radius, screen.radius + 20);
-  assert.ok(shadow.quad[0] <= shadow.rect[0] - shadow.softness);
-  assert.ok(shadow.quad[2] >= shadow.rect[2] + 2 * shadow.softness);
+  assert.ok(shadow.quad[0] <= shadow.rect[0] - 1.5 * shadow.softness);
+  assert.ok(shadow.quad[2] >= shadow.rect[2] + 3 * shadow.softness);
   assert.deepEqual(screen.quad, screen.rect);
 });
 

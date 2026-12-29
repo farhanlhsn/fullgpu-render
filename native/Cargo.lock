@@ -248,6 +248,7 @@ name = "fullgpu-render"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "cosmic-text",
  "pollster",

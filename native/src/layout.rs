@@ -62,6 +62,37 @@ pub struct TextSpec {
     pub line_height: Option<f32>,
     /// Alineación de las líneas partidas: "left", "center" (por defecto) o "right".
     pub text_align: Option<String>,
+    /// Cursiva: la cara cursiva de la familia o, si no tiene, la normal inclinada (como Chrome).
+    #[serde(default)]
+    pub italic: bool,
+    /// Espacio extra detrás de cada carácter, en px (`letter-spacing` de CSS).
+    #[serde(default)]
+    pub letter_spacing: f32,
+    /// Lo que no traiga `line_height` usa la altura de línea de su fuente (`line-height: normal`) y no la de por defecto.
+    #[serde(default)]
+    pub normal_line_height: bool,
+    /// Tramos con estilo propio, en orden. Si los hay, el texto es su unión (`text` solo es informativo).
+    #[serde(default)]
+    pub spans: Vec<TextSpan>,
+}
+
+/// Tramo de un texto: lo que no diga lo toma del TextSpec.
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextSpan {
+    pub text: String,
+    pub font_size: Option<f32>,
+    pub color: Option<String>,
+    pub opacity: Option<f32>,
+    pub weight: Option<u16>,
+    pub font: Option<String>,
+    pub italic: Option<bool>,
+    pub letter_spacing: Option<f32>,
+    pub line_height: Option<f32>,
+    /// Hueco para una caja que se dibuja aparte (`display: inline-block`): ancho, alto y altura de su línea base. Ocupa
+    /// su sitio en la línea y no se pinta; `--measure` dice dónde queda. Su `text` es un solo carácter, U+FFFC.
+    #[serde(rename = "box")]
+    pub hole: Option<[f32; 3]>,
 }
 
 fn white() -> String {
@@ -70,7 +101,21 @@ fn white() -> String {
 
 impl Default for TextSpec {
     fn default() -> Self {
-        Self { id: String::new(), text: String::new(), font_size: 16.0, color: white(), weight: None, max_width: None, font: None, line_height: None, text_align: None }
+        Self {
+            id: String::new(),
+            text: String::new(),
+            font_size: 16.0,
+            color: white(),
+            weight: None,
+            max_width: None,
+            font: None,
+            line_height: None,
+            text_align: None,
+            italic: false,
+            letter_spacing: 0.0,
+            normal_line_height: false,
+            spans: vec![],
+        }
     }
 }
 
@@ -79,7 +124,7 @@ fn is_left<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 }
 
 /// Un tramo de una fuente: el fotograma `from + k` muestra el segundo `src_start_sec + k * rate / fps`.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Stream {
     pub id: String,
@@ -172,6 +217,19 @@ pub enum Draw {
         align_left: bool,
     },
     Image { id: String, quad: [f32; 4], radius: f32, opacity: f32 },
+    /// Dibujos que giran juntos o se mezclan como una sola capa (en CSS: `rotate` y `filter: blur` de un elemento).
+    Group {
+        draws: Vec<Draw>,
+        /// Ángulo horario en radianes y punto en torno al que giran, en las coordenadas sin girar de `draws`.
+        #[serde(default)]
+        rotate: Option<[f32; 3]>,
+        /// Sigma del desenfoque, en px del lienzo.
+        #[serde(default)]
+        blur: f32,
+        /// Opacidad de la capa ya compuesta.
+        #[serde(default = "one")]
+        opacity: f32,
+    },
 }
 
 impl Layout {
@@ -204,6 +262,23 @@ mod tests {
           { "kind": "text", "id": "t", "cx": 960, "cy": 70, "opacity": 1 } ] }
       ]
     }"##;
+
+    #[test]
+    fn lee_los_estilos_y_los_tramos_de_un_texto() {
+        let t: TextSpec = serde_json::from_str(
+            r##"{ "text": "uno dos", "fontSize": 40, "italic": true, "letterSpacing": -0.5, "normalLineHeight": true,
+                  "spans": [ { "text": "uno " }, { "text": "dos", "fontSize": 60, "color": "#FF0000", "opacity": 0.5, "weight": 700, "font": "Inter", "italic": false, "letterSpacing": 2, "lineHeight": 70 }, { "text": "\uFFFC", "box": [30, 20, 15.5] } ] }"##,
+        )
+        .unwrap();
+        assert!(t.italic && t.normal_line_height);
+        assert_eq!((t.letter_spacing, t.spans.len(), t.spans[0].font_size), (-0.5, 3, None));
+        assert_eq!((t.spans[0].hole, t.spans[2].hole), (None, Some([30.0, 20.0, 15.5])));
+        let s = &t.spans[1];
+        assert_eq!((s.font_size, s.opacity, s.weight, s.italic, s.letter_spacing, s.line_height), (Some(60.0), Some(0.5), Some(700), Some(false), Some(2.0), Some(70.0)));
+        assert_eq!((s.color.as_deref(), s.font.as_deref()), (Some("#FF0000"), Some("Inter")));
+        let plain: TextSpec = serde_json::from_str(r#"{ "text": "a", "fontSize": 40 }"#).unwrap();
+        assert!(!plain.italic && plain.spans.is_empty() && plain.letter_spacing == 0.0 && !plain.normal_line_height);
+    }
 
     #[test]
     fn parsea_textos_flujos_voz_y_primitivas() {
@@ -261,6 +336,17 @@ mod tests {
         assert!(matches!(&d[4], Draw::Text { scale, .. } if *scale == 1.5));
         assert!(matches!(&d[5], Draw::Image { id, radius, .. } if id == "logo" && *radius == 2.0));
         assert!(Layout::parse(SAMPLE).unwrap().images.is_empty(), "images es opcional");
+    }
+
+    #[test]
+    fn parsea_grupos_con_giro_desenfoque_y_opacidad_opcionales() {
+        let d: Vec<Draw> = serde_json::from_str(
+            r#"[ { "kind": "group", "rotate": [1.5, 10, 20], "draws": [ { "kind": "image", "id": "i", "quad": [0,0,8,8], "radius": 2, "opacity": 1 } ] },
+                 { "kind": "group", "blur": 4, "opacity": 0.5, "draws": [] } ]"#,
+        )
+        .unwrap();
+        assert!(matches!(&d[0], Draw::Group { draws, rotate: Some([_, x, y]), blur, opacity } if draws.len() == 1 && (*x, *y, *blur, *opacity) == (10.0, 20.0, 0.0, 1.0)));
+        assert!(matches!(&d[1], Draw::Group { rotate: None, blur, opacity, .. } if (*blur, *opacity) == (4.0, 0.5)));
     }
 
     #[test]

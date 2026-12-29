@@ -5,9 +5,23 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Added
+- Opt-in `zerocopy` engine feature (Linux + NVIDIA): NVDEC → Vulkan → NVENC without copying frames through the CPU, with
+  automatic fallback to the ffmpeg pipes.
+- Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
+  `letterSpacing`, `normalLineHeight` and `spans` (a span with `box` reserves room for something drawn apart; `--measure`
+  returns where it ends up). Existing layouts render the same.
+
 ### Fixed
+- Text enlarged with `scale` (above 1.25x) is drawn at that size instead of stretching its normal raster, so it is as
+  sharp as in Chrome. The extra rasters use at most 512 MB of GPU memory; the engine warns when they do not fit.
 - Colors: the raw NV12 sent to ffmpeg is now tagged as limited-range BT.709. Newer ffmpeg versions converted the untagged
   frames on the CPU, which shifted colors and cost most of the encoder's CPU time.
+- Text on Linux: a missing font (including the default Segoe UI) took its spaces from the emoji font, which made them over
+  four times too wide. It now falls back to one installed sans-serif, and generic families, Arial, Times New Roman and
+  Courier New resolve to the same fonts as in Chrome.
+- Shadows are blurred with a Gaussian (sigma = blur / 2), like CSS `box-shadow`, instead of a shorter smoothstep ramp.
+  Existing shadows look softer and reach farther.
 
 ## [0.5.0] - 2026-10-30
 

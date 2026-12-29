@@ -18,6 +18,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cosmic-text = "0.17.0"
 anyhow = "1"
+ash = { version = "0.38", optional = true, default-features = false }
+
+[features]
+# Linux + NVIDIA: los fotogramas pasan de NVDEC a Vulkan y de Vulkan a NVENC sin salir de la GPU.
+# Enlaza con las librerías de FFmpeg instaladas, así que el binario solo vale para esa versión.
+zerocopy = ["dep:ash"]
 
 [profile.release]
 debug = false

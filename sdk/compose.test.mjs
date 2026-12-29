@@ -27,6 +27,7 @@ test("rect: color CSS, radio, sombra debajo y degradado con ángulo CSS", async 
   const [clipped] = await draws(() => rect({ x: 10, y: 20, width: 50, height: 30, color: "#f00", shadow: { y: 10, blur: 20, clip: true } }));
   assert.deepEqual(clipped.cutout, [10, 20, 50, 30], "clip: como CSS, no se ve debajo de la caja");
   assert.equal(shadow.softness, 20);
+  assert.deepEqual(shadow.quad, [-20, 0, 110, 90], "la gaussiana llega a 3 sigmas = 1,5 veces el blur");
   assert.deepEqual(shadow.color, [0, 0, 0, 0.5]);
   const [g] = await draws(() => rect({ x: 0, y: 0, width: 10, height: 10, gradient: { from: "#000", to: "#fff", angle: 90 } }));
   close(g.gradient.dir[0], 1);

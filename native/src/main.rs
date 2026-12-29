@@ -7,7 +7,10 @@
 mod ffmpeg;
 mod gpu;
 mod layout;
+mod sharp;
 mod text;
+#[cfg(feature = "zerocopy")]
+mod zerocopy;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -38,16 +41,20 @@ fn main() -> anyhow::Result<()> {
         let img = texts.raster_spec(t);
         comp.add_text(&t.id, &img);
     }
+    // Los textos que se dibujan ampliados llevan además un raster a ese tamaño, para que se vean nítidos.
+    let (enlarged, skipped) = sharp::plan(&sharp::needs(&layout.frames), |id| comp.text_size(id), comp.max_side(), sharp::BUDGET);
+    if !enlarged.is_empty() {
+        let specs: std::collections::HashMap<_, _> = sc.texts.iter().map(|t| (t.id.as_str(), t)).collect();
+        for (id, k) in enlarged {
+            comp.add_enlarged(id, k, &texts.raster_at(specs[id], k));
+        }
+    }
+    if skipped > 0 {
+        eprintln!("warning: {skipped} enlarged texts are scaled up from their normal size to save GPU memory, so they look softer");
+    }
     for img in &layout.images {
         comp.add_image(&img.id, &ffmpeg::load_image(&format!("{root}/{}", img.file))?);
     }
-    let mut full_range: HashMap<&str, bool> = HashMap::new();
-    for s in &layout.streams {
-        if !full_range.contains_key(s.file.as_str()) {
-            full_range.insert(&s.file, ffmpeg::probe_full_range(&format!("{root}/{}", s.file))?);
-        }
-    }
-
     // La voz se mezcla en paralelo en su propio ffmpeg; el vídeo va a NVENC y al final se unen sin recodificar.
     let video_out = if layout.audio.is_some() { format!("{}.video.mp4", args[3]) } else { args[3].clone() };
     let voice_out = format!("{}.voice.m4a", args[3]);
@@ -55,7 +62,72 @@ fn main() -> anyhow::Result<()> {
         let margs = ffmpeg::audio_mix_args(&format!("{root}/{}", a.file), &a.clips, &voice_out);
         thread::spawn(move || ffmpeg::run(&margs))
     });
-    let eargs = ffmpeg::encode_args(sc.width, sc.height, sc.fps, &video_out);
+    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+    let t0 = Instant::now();
+    let zero_copy = std::env::var("FULLGPU_ZEROCOPY").map_or(true, |v| v != "0");
+    let stats = render_video(&mut comp, &layout, root, &video_out, zero_copy)?;
+    if let Some(mixer) = mixer {
+        mixer.join().expect("hilo de voz")?;
+        ffmpeg::run(&ffmpeg::mux_args(&video_out, &voice_out, &args[3]))?;
+        std::fs::remove_file(&video_out)?;
+        std::fs::remove_file(&voice_out)?;
+    }
+    let render_s = t0.elapsed().as_secs_f64();
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "variant": "b-native-rust-wgpu-nvdec-nvenc",
+            "adapter": { "name": comp.adapter.name, "backend": format!("{:?}", comp.adapter.backend), "vendor": comp.adapter.vendor },
+            "frames": n,
+            "streams": layout.streams.len(),
+            "maxConcurrentStreams": stats.max_active,
+            "texts": sc.texts.len(),
+            "audioClips": layout.audio.as_ref().map_or(0, |a| a.clips.len()),
+            "initMs": init_ms,
+            "renderMs": render_s * 1000.0,
+            "fps": n as f64 / render_s,
+            "zeroCopy": stats.zero_copy,
+            "decodeWaitMs": stats.decode_wait.as_secs_f64() * 1000.0,
+            "encodeWaitMs": stats.encode_wait.as_secs_f64() * 1000.0,
+        })
+    );
+    Ok(())
+}
+
+/// Lo que se mide de la fase de vídeo.
+#[derive(Default)]
+pub struct Stats {
+    pub zero_copy: bool,
+    pub max_active: usize,
+    pub decode_wait: Duration,
+    pub encode_wait: Duration,
+}
+
+/// Renderiza el vídeo (sin voz) en `out`: por la GPU de punta a punta si se puede y si no por tuberías de ffmpeg.
+fn render_video(comp: &mut gpu::Compositor, layout: &layout::Layout, root: &str, out: &str, zero_copy: bool) -> anyhow::Result<Stats> {
+    let mut full_range: HashMap<&str, bool> = HashMap::new();
+    for s in &layout.streams {
+        if !full_range.contains_key(s.file.as_str()) {
+            full_range.insert(&s.file, ffmpeg::probe_full_range(&format!("{root}/{}", s.file))?);
+        }
+    }
+
+    #[cfg(feature = "zerocopy")]
+    if zero_copy {
+        match zerocopy::Session::open(comp, &layout.scene, out) {
+            Ok(session) => return session.render(comp, layout, root, &full_range),
+            Err(e) => eprintln!("zero-copy unavailable, using ffmpeg pipes: {e:#}"),
+        }
+    }
+    let _ = zero_copy;
+    render_pipes(comp, layout, root, &full_range, out)
+}
+
+fn render_pipes(comp: &mut gpu::Compositor, layout: &layout::Layout, root: &str, full_range: &HashMap<&str, bool>, out: &str) -> anyhow::Result<Stats> {
+    let sc = &layout.scene;
+    let n = layout.frames.len();
+    let eargs = ffmpeg::encode_args(sc.width, sc.height, sc.fps, out);
     let (to_enc, enc_rx) = sync_channel::<Vec<u8>>(4);
     let writer = thread::spawn(move || -> anyhow::Result<()> {
         let mut enc = ffmpeg::Encoder::spawn(&eargs)?;
@@ -64,15 +136,12 @@ fn main() -> anyhow::Result<()> {
         }
         enc.finish()
     });
-    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
-
     let mut order: Vec<usize> = (0..layout.streams.len()).collect();
     order.sort_by_key(|&i| layout.streams[i].from);
     let mut next = 0;
     let mut active: Vec<(usize, Receiver<Vec<u8>>)> = Vec::new();
     let mut max_active = 0;
 
-    let t0 = Instant::now();
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
     let mut send = |frame: Vec<u8>| -> anyhow::Result<()> {
         let t = Instant::now();
@@ -133,30 +202,5 @@ fn main() -> anyhow::Result<()> {
     drop(send);
     drop(to_enc);
     writer.join().expect("hilo NVENC")?;
-    if let Some(mixer) = mixer {
-        mixer.join().expect("hilo de voz")?;
-        ffmpeg::run(&ffmpeg::mux_args(&video_out, &voice_out, &args[3]))?;
-        std::fs::remove_file(&video_out)?;
-        std::fs::remove_file(&voice_out)?;
-    }
-    let render_s = t0.elapsed().as_secs_f64();
-
-    println!(
-        "{}",
-        serde_json::json!({
-            "variant": "b-native-rust-wgpu-nvdec-nvenc",
-            "adapter": { "name": comp.adapter.name, "backend": format!("{:?}", comp.adapter.backend), "vendor": comp.adapter.vendor },
-            "frames": n,
-            "streams": layout.streams.len(),
-            "maxConcurrentStreams": max_active,
-            "texts": sc.texts.len(),
-            "audioClips": layout.audio.as_ref().map_or(0, |a| a.clips.len()),
-            "initMs": init_ms,
-            "renderMs": render_s * 1000.0,
-            "fps": n as f64 / render_s,
-            "decodeWaitMs": decode_wait.as_secs_f64() * 1000.0,
-            "encodeWaitMs": encode_wait.as_secs_f64() * 1000.0,
-        })
-    );
-    Ok(())
+    Ok(Stats { zero_copy: false, max_active, decode_wait, encode_wait })
 }

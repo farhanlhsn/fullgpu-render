@@ -80,9 +80,9 @@ export function drawList(fr) {
     const b = d.bezel;
     const outer = [s[0] - b, s[1] - b, s[2] + 2 * b, s[3] + 2 * b];
     const shadowRect = [outer[0], outer[1] + SHADOW.dy, outer[2], outer[3]];
-    const m = SHADOW.blur;
+    const m = 1.5 * SHADOW.blur; // 3 sigmas de la gaussiana
     draws.push({
-      kind: "shape", source: d.source, rect: shadowRect, radius: d.radius + b, softness: m, color: SHADOW.color, opacity: 1,
+      kind: "shape", source: d.source, rect: shadowRect, radius: d.radius + b, softness: SHADOW.blur, color: SHADOW.color, opacity: 1,
       quad: [shadowRect[0] - m, shadowRect[1] - m, shadowRect[2] + 2 * m, shadowRect[3] + 2 * m],
     });
     draws.push({ kind: "shape", source: d.source, rect: outer, quad: outer, radius: d.radius + b, softness: 1, color: rgba(SCENE.bezelColor), opacity: 1 });

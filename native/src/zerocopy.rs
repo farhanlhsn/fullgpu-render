@@ -1,0 +1,508 @@
+//! Ruta sin copias por la CPU (feature `zerocopy`, Linux + NVIDIA): NVDEC y NVENC trabajan dentro de este proceso y
+//! comparten memoria con Vulkan. Cada fotograma NV12 vive en un `SharedBuffer`: un buffer de Vulkan exportado a CUDA.
+//!
+//! Sincronización: siempre espera la CPU (la valla del submit antes de leer desde CUDA, cuStreamSynchronize antes de
+//! leer desde Vulkan), con varios buffers en vuelo para que nadie se quede parado.
+
+use crate::ffmpeg::{self, padded_row};
+use crate::gpu::Compositor;
+use crate::layout::{Layout, Scene, Stream};
+use crate::{Stats, LOOKAHEAD};
+use anyhow::{anyhow, bail, ensure, Context};
+use ash::vk;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use wgpu::hal::{api::Vulkan, vulkan};
+
+extern "C" {
+    fn fg_device_open(uuid: *const u8, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_device_close(hw: *mut c_void);
+    fn fg_import_fd(hw: *mut c_void, fd: c_int, size: u64, mem: *mut *mut c_void, ptr: *mut u64, err: *mut c_char, len: c_int) -> c_int;
+    fn fg_free_mem(hw: *mut c_void, mem: *mut c_void, ptr: u64);
+    #[cfg(test)]
+    fn fg_read(hw: *mut c_void, src: u64, dst: *mut u8, len: u64) -> c_int;
+    fn fg_enc_open(hw: *mut c_void, path: *const c_char, w: c_int, h: c_int, fps: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_enc_frame(enc: *mut c_void, src: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
+    fn fg_enc_finish(enc: *mut c_void, err: *mut c_char, len: c_int) -> c_int;
+    fn fg_enc_free(enc: *mut c_void);
+    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_dec_next(dec: *mut c_void, dst: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
+    fn fg_dec_free(dec: *mut c_void);
+    fn close(fd: c_int) -> c_int;
+}
+
+const ERR: usize = 512;
+
+/// Llama a una función del puente dándole sitio para el mensaje de error.
+fn call<T>(f: impl FnOnce(*mut c_char, c_int) -> T) -> (T, String) {
+    let mut buf = [0u8; ERR];
+    let r = f(buf.as_mut_ptr().cast(), ERR as c_int);
+    (r, CStr::from_bytes_until_nul(&buf).unwrap_or_default().to_string_lossy().into_owned())
+}
+
+/// CUDA abierto en la misma GPU que el dispositivo de Vulkan.
+pub struct Cuda(*mut c_void);
+unsafe impl Send for Cuda {}
+unsafe impl Sync for Cuda {}
+
+impl Cuda {
+    pub fn open(device: &wgpu::Device) -> anyhow::Result<Arc<Self>> {
+        ensure!(device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD), "no VK_KHR_external_memory_fd");
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        {
+            let hal = unsafe { device.as_hal::<Vulkan>() }.context("not a Vulkan device")?;
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            unsafe { hal.shared_instance().raw_instance().get_physical_device_properties2(hal.raw_physical_device(), &mut props) };
+        }
+        let (hw, err) = call(|e, n| unsafe { fg_device_open(id.device_uuid.as_ptr(), e, n) });
+        ensure!(!hw.is_null(), "{err}");
+        Ok(Arc::new(Self(hw)))
+    }
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        unsafe { fg_device_close(self.0) }
+    }
+}
+
+/// Buffer de Vulkan (y de wgpu) que CUDA ve en la dirección `ptr`.
+pub struct SharedBuffer {
+    pub buf: wgpu::Buffer,
+    ptr: u64,
+    mem: *mut c_void,
+    cuda: Arc<Cuda>,
+}
+unsafe impl Send for SharedBuffer {}
+unsafe impl Sync for SharedBuffer {}
+
+impl SharedBuffer {
+    pub fn new(device: &wgpu::Device, cuda: &Arc<Cuda>, size: u64) -> anyhow::Result<Self> {
+        let handle = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+        let (raw, memory, alloc, fd) = unsafe {
+            let hal = device.as_hal::<Vulkan>().context("not a Vulkan device")?;
+            let (dev, inst) = (hal.raw_device(), hal.shared_instance().raw_instance());
+            let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+            let raw = dev.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+                    .push_next(&mut ext),
+                None,
+            )?;
+            let req = dev.get_buffer_memory_requirements(raw);
+            let types = inst.get_physical_device_memory_properties(hal.raw_physical_device());
+            let kind = types.memory_types_as_slice().iter().enumerate().position(|(i, t)| {
+                req.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            });
+            let export = || -> anyhow::Result<_> {
+                let mut exp = vk::ExportMemoryAllocateInfo::default().handle_types(handle);
+                let mut ded = vk::MemoryDedicatedAllocateInfo::default().buffer(raw);
+                let info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(kind.context("no device-local memory")? as u32)
+                    .push_next(&mut exp)
+                    .push_next(&mut ded);
+                let memory = dev.allocate_memory(&info, None)?;
+                let fd = dev.bind_buffer_memory(raw, memory, 0).and_then(|_| {
+                    ash::khr::external_memory_fd::Device::new(inst, dev)
+                        .get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(handle))
+                });
+                fd.map(|fd| (memory, fd)).map_err(|e| {
+                    dev.free_memory(memory, None);
+                    e.into()
+                })
+            };
+            match export() {
+                Ok((memory, fd)) => (raw, memory, req.size, fd),
+                Err(e) => {
+                    dev.destroy_buffer(raw, None);
+                    return Err(e);
+                }
+            }
+        };
+        // A partir de aquí el buffer y su memoria son de wgpu, que los libera cuando la GPU acaba con ellos.
+        let buf = unsafe {
+            device.create_buffer_from_hal::<Vulkan>(
+                vulkan::Buffer::from_raw_managed(raw, memory, 0, alloc),
+                &wgpu::BufferDescriptor {
+                    label: Some("shared nv12"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        };
+        let (mut mem, mut ptr) = (std::ptr::null_mut(), 0);
+        let (r, err) = call(|e, n| unsafe { fg_import_fd(cuda.0, fd, alloc, &mut mem, &mut ptr, e, n) });
+        if r == -1 {
+            unsafe { close(fd) };
+        }
+        ensure!(r == 0, "{err}");
+        Ok(Self { buf, ptr, mem, cuda: cuda.clone() })
+    }
+
+    #[cfg(test)]
+    fn read(&self, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        assert_eq!(unsafe { fg_read(self.cuda.0, self.ptr, out.as_mut_ptr(), len as u64) }, 0);
+        out
+    }
+}
+
+impl Drop for SharedBuffer {
+    fn drop(&mut self) {
+        unsafe { fg_free_mem(self.cuda.0, self.mem, self.ptr) }
+    }
+}
+
+/// NVENC + mp4 dentro del proceso.
+pub struct Encoder(*mut c_void);
+unsafe impl Send for Encoder {}
+
+impl Encoder {
+    pub fn open(cuda: &Cuda, path: &str, w: u32, h: u32, fps: u32) -> anyhow::Result<Self> {
+        let path = CString::new(path)?;
+        let (p, err) = call(|e, n| unsafe { fg_enc_open(cuda.0, path.as_ptr(), w as c_int, h as c_int, fps as c_int, e, n) });
+        ensure!(!p.is_null(), "{err}");
+        Ok(Self(p))
+    }
+
+    pub fn write(&mut self, src: &SharedBuffer, pitch: u32) -> anyhow::Result<()> {
+        let (r, err) = call(|e, n| unsafe { fg_enc_frame(self.0, src.ptr, pitch as u64, e, n) });
+        if r == 0 { Ok(()) } else { Err(anyhow!(err)) }
+    }
+
+    pub fn finish(self) -> anyhow::Result<()> {
+        let (r, err) = call(|e, n| unsafe { fg_enc_finish(self.0, e, n) });
+        if r == 0 { Ok(()) } else { Err(anyhow!(err)) }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { fg_enc_free(self.0) }
+    }
+}
+
+/// NVDEC + scale_cuda dentro del proceso; da los mismos fotogramas que `ffmpeg::decode_args`.
+pub struct Decoder(*mut c_void);
+unsafe impl Send for Decoder {}
+
+impl Decoder {
+    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, w: u32, h: u32) -> anyhow::Result<Self> {
+        let path = CString::new(path)?;
+        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, w as c_int, h as c_int, e, n) });
+        ensure!(!p.is_null(), "{err}");
+        Ok(Self(p))
+    }
+
+    /// Escribe el siguiente fotograma en `dst`; false al final del plano.
+    pub fn next(&mut self, dst: &SharedBuffer, pitch: u32) -> anyhow::Result<bool> {
+        let (r, err) = call(|e, n| unsafe { fg_dec_next(self.0, dst.ptr, pitch as u64, e, n) });
+        if r < 0 {
+            bail!(err);
+        }
+        Ok(r == 1)
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { fg_dec_free(self.0) }
+    }
+}
+
+/// Fotogramas compuestos que pueden estar en vuelo entre Vulkan y NVENC.
+const OUT_SLOTS: usize = 4;
+/// Fotogramas decodificados por plano: los que retiene la GPU más unos cuantos de adelanto.
+const DEC_SLOTS: usize = OUT_SLOTS + 4;
+
+fn nv12_buffers(device: &wgpu::Device, cuda: &Arc<Cuda>, w: u32, h: u32, n: usize) -> anyhow::Result<Arc<Vec<SharedBuffer>>> {
+    let size = (padded_row(w) * h * 3 / 2) as u64;
+    Ok(Arc::new((0..n).map(|_| SharedBuffer::new(device, cuda, size)).collect::<Result<_, _>>()?))
+}
+
+/// Un fotograma decodificado: en un buffer compartido o, si NVDEC no pudo abrir el plano aquí, en bytes de la tubería.
+enum Decoded {
+    Shared(usize),
+    Bytes(Vec<u8>),
+}
+
+struct Source {
+    index: usize,
+    frames: Receiver<Decoded>,
+    free: Sender<usize>,
+    bufs: Arc<Vec<SharedBuffer>>,
+}
+
+/// Fotograma ya enviado a la GPU, camino de NVENC. `release` son los buffers de decodificación que ha usado.
+struct Job {
+    submission: wgpu::SubmissionIndex,
+    slot: usize,
+    release: Vec<(Sender<usize>, usize)>,
+}
+
+fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: u32, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
+    let (row, dur) = (padded_row(s.w), s.src_duration(fps));
+    let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, s.w, s.h) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{path}: decoding through a pipe: {e:#}");
+            let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, s.frames, s.w, s.h);
+            let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h).expect("lanzar ffmpeg (NVDEC)");
+            while let Ok(Some(frame)) = dec.next_frame() {
+                if tx.send(Decoded::Bytes(frame)).is_err() {
+                    break;
+                }
+            }
+            return;
+        }
+    };
+    for _ in 0..s.frames {
+        let Ok(slot) = free.recv() else { return };
+        match dec.next(&bufs[slot], row) {
+            Ok(true) if tx.send(Decoded::Shared(slot)).is_ok() => {}
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!("{path}: {e:#}");
+                return;
+            }
+        }
+    }
+}
+
+/// Todo lo que puede fallar al preparar la ruta, para poder volver a las tuberías antes de pintar nada.
+pub struct Session {
+    cuda: Arc<Cuda>,
+    enc: Encoder,
+    out: Arc<Vec<SharedBuffer>>,
+    row: u32,
+}
+
+impl Session {
+    pub fn open(comp: &Compositor, sc: &Scene, path: &str) -> anyhow::Result<Self> {
+        let cuda = Cuda::open(comp.device())?;
+        let out = nv12_buffers(comp.device(), &cuda, sc.width, sc.height, OUT_SLOTS)?;
+        let enc = Encoder::open(&cuda, path, sc.width, sc.height, sc.fps)?;
+        Ok(Self { cuda, enc, out, row: padded_row(sc.width) })
+    }
+
+    pub fn render(self, comp: &mut Compositor, layout: &Layout, root: &str, full_range: &HashMap<&str, bool>) -> anyhow::Result<Stats> {
+        let Self { cuda, mut enc, out, row } = self;
+        let (jobs, job_rx) = channel::<Job>();
+        let (free_tx, free_out) = channel();
+        (0..OUT_SLOTS).for_each(|i| free_tx.send(i).unwrap());
+        let (device, bufs) = (comp.device().clone(), out.clone());
+        let writer = thread::spawn(move || -> anyhow::Result<()> {
+            for job in job_rx {
+                device.poll(wgpu::PollType::Wait { submission_index: Some(job.submission), timeout: None })?;
+                for (free, slot) in job.release {
+                    let _ = free.send(slot); // el plano puede haber terminado ya
+                }
+                enc.write(&bufs[job.slot], row)?;
+                let _ = free_tx.send(job.slot);
+            }
+            enc.finish()
+        });
+
+        let mut workers = Vec::new();
+        // En un cierre para que cualquier error pase también por los join de abajo.
+        let mut paint = || -> anyhow::Result<Stats> {
+            let mut order: Vec<usize> = (0..layout.streams.len()).collect();
+            order.sort_by_key(|&i| layout.streams[i].from);
+            let mut order = order.into_iter().peekable();
+            let mut active: Vec<Source> = Vec::new();
+            let mut stats = Stats { zero_copy: true, ..Default::default() };
+            let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
+            for (f, fr) in layout.frames.iter().enumerate() {
+                while let Some(index) = order.next_if(|&i| layout.streams[i].from <= f + LOOKAHEAD) {
+                    let s = &layout.streams[index];
+                    comp.add_source(&s.id, s.w, s.h, full_range[s.file.as_str()]);
+                    let bufs = nv12_buffers(comp.device(), &cuda, s.w, s.h, DEC_SLOTS)?;
+                    let (free, free_rx) = channel();
+                    (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
+                    let (tx, frames) = sync_channel(DEC_SLOTS);
+                    let (cuda, stream, path, fps, b) = (cuda.clone(), s.clone(), format!("{root}/{}", s.file), layout.scene.fps, bufs.clone());
+                    workers.push(thread::spawn(move || decode(cuda, stream, path, fps, b, free_rx, tx)));
+                    active.push(Source { index, frames, free, bufs });
+                }
+                active.retain(|a| {
+                    let s = &layout.streams[a.index];
+                    let alive = f < s.from + s.frames;
+                    if !alive {
+                        comp.remove_source(&s.id);
+                    }
+                    alive
+                });
+                stats.max_active = stats.max_active.max(active.len());
+
+                let (mut uploads, mut release) = (Vec::new(), Vec::new());
+                let t = Instant::now();
+                for a in active.iter().filter(|a| f >= layout.streams[a.index].from) {
+                    let id = layout.streams[a.index].id.as_str();
+                    // Si un plano da menos fotogramas de los previstos, se queda en el último.
+                    match a.frames.recv() {
+                        Ok(Decoded::Shared(slot)) => {
+                            uploads.push((id, &a.bufs[slot].buf));
+                            release.push((a.free.clone(), slot));
+                        }
+                        Ok(Decoded::Bytes(nv12)) => comp.upload(id, &nv12),
+                        Err(_) => {}
+                    }
+                }
+                decode_wait += t.elapsed();
+
+                let t = Instant::now();
+                let Ok(slot) = free_out.recv() else { break }; // NVENC ha fallado: el error sale en el join
+                encode_wait += t.elapsed();
+                let submission = comp.submit(&fr.draws, &uploads, &out[slot].buf);
+                if jobs.send(Job { submission, slot, release }).is_err() {
+                    break;
+                }
+            }
+            Ok(Stats { decode_wait, encode_wait, ..stats })
+        };
+        let painted = paint();
+        // Hay que esperar a todos los hilos, también si algo falla: si el proceso se cierra mientras uno usa CUDA, revienta.
+        // `paint` ya ha soltado los canales, así que ninguno se queda bloqueado.
+        drop(jobs);
+        let written = writer.join().expect("hilo NVENC");
+        for w in workers {
+            w.join().expect("hilo NVDEC");
+        }
+        written?; // si falla NVENC, este es el error de origen
+        painted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffmpeg::{nv12_size, strip_rows};
+
+    fn media(name: &str) -> String {
+        format!("{}/../media/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn cuda_ve_lo_que_escribe_vulkan() {
+        let c = Compositor::new(64, 32, "#000000").unwrap();
+        let cuda = Cuda::open(c.device()).unwrap();
+        let shared = SharedBuffer::new(c.device(), &cuda, 4096).unwrap();
+        let data: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        c.queue().write_buffer(&shared.buf, 0, &data);
+        c.queue().submit([]);
+        c.device().poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(shared.read(4096), data);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y media/ (tools/make-sample-media.sh)"]
+    fn decodifica_los_mismos_fotogramas_que_ffmpeg() {
+        let c = Compositor::new(64, 32, "#000000").unwrap();
+        let cuda = Cuda::open(c.device()).unwrap();
+        // (archivo, inicio, velocidad, fotogramas, tamaño): normal, inicio entre keyframes, acelerado, lento y final del archivo.
+        for (file, start, rate, frames, w, h) in [
+            ("phone.mp4", 60.0, 1.0, 40, 380u32, 824u32),
+            ("tablet.mp4", 30.51, 1.0, 40, 1240, 862),
+            ("phone.mp4", 7.03, 1.3888, 40, 360, 780),
+            ("tablet.mp4", 0.0, 0.5, 40, 960, 668),
+            ("tablet.mp4", 99.5, 1.0, 40, 960, 668),
+        ] {
+            let path = media(file);
+            let dur = frames as f64 / 30.0 * rate + 0.5;
+            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, frames, w, h), w, h).unwrap();
+            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, w, h).unwrap();
+            let row = padded_row(w);
+            let shared = SharedBuffer::new(c.device(), &cuda, (row * h * 3 / 2) as u64).unwrap();
+            for f in 0..frames {
+                let want = cli.next_frame().unwrap();
+                let got = dec.next(&shared, row).unwrap().then(|| {
+                    let mut out = Vec::with_capacity(nv12_size(w, h));
+                    strip_rows(&shared.read((row * h * 3 / 2) as usize), w as usize, row as usize, (h * 3 / 2) as usize, &mut out);
+                    out
+                });
+                assert_eq!(got.is_some(), want.is_some(), "{file} {start}s x{rate}: longitud distinta en el fotograma {f}");
+                if want.is_none() {
+                    break;
+                }
+                assert!(got == want, "{file} {start}s x{rate}: el fotograma {f} es distinto");
+            }
+        }
+    }
+
+    /// Huella de cada fotograma decodificado de un mp4.
+    fn frame_md5(path: &str) -> String {
+        let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-i", path, "-f", "framemd5", "-"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y media/ (tools/make-sample-media.sh)"]
+    fn da_el_mismo_video_que_las_tuberias() {
+        // Dos planos solapados, uno de ellos más corto que su hueco y acelerado, y fotogramas sin vídeo al final.
+        let video = |id: &str, x: f32| format!(r#"{{"kind":"video","source":"{id}","quad":[{x},20,200,300],"rect":[{x},20,200,300],"radius":12,"softness":1,"opacity":1}}"#);
+        let frames: Vec<String> = (0..150)
+            .map(|f| {
+                let mut d = Vec::new();
+                if f < 100 {
+                    d.push(video("a", 20.0 + f as f32));
+                }
+                if (30..120).contains(&f) {
+                    d.push(video("b", 400.0));
+                }
+                format!(r#"{{"draws":[{}]}}"#, d.join(","))
+            })
+            .collect();
+        let json = format!(
+            r##"{{"scene":{{"width":642,"height":360,"fps":30,"background":"#F4F1EC","texts":[]}},"audio":null,"streams":[
+                {{"id":"a","file":"phone.mp4","srcStartSec":3.3,"rate":1,"from":0,"frames":100,"w":202,"h":436}},
+                {{"id":"b","file":"tablet.mp4","srcStartSec":98.5,"rate":1.5,"from":30,"frames":90,"w":432,"h":300}}],"frames":[{}]}}"##,
+            frames.join(",")
+        );
+        let layout = Layout::parse(&json).unwrap();
+        let md5 = [false, true].map(|zero| {
+            let out = format!("{}/target/test-zerocopy-{zero}.mp4", env!("CARGO_MANIFEST_DIR"));
+            let mut comp = Compositor::new(642, 360, "#F4F1EC").unwrap();
+            let stats = crate::render_video(&mut comp, &layout, &media(""), &out, zero).unwrap();
+            assert_eq!((stats.zero_copy, stats.max_active), (zero, 2));
+            frame_md5(&out)
+        });
+        assert_eq!(md5[0].lines().filter(|l| !l.starts_with('#')).count(), 150);
+        assert!(md5[0] == md5[1], "las dos rutas dan vídeos distintos");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y media/ (tools/make-sample-media.sh)"]
+    fn al_terminar_ningun_hilo_sigue_usando_cuda() {
+        // El plano dura mucho más que el vídeo: su hilo sigue decodificando cuando acaba el render. Si no se le espera,
+        // toca CUDA mientras el proceso se cierra (segfault).
+        let frames = vec![r#"{"draws":[]}"#; 10].join(",");
+        let layout = Layout::parse(&format!(
+            r##"{{"scene":{{"width":320,"height":180,"fps":30,"background":"#000000","texts":[]}},"audio":null,"streams":[
+                {{"id":"a","file":"phone.mp4","srcStartSec":0,"rate":1,"from":0,"frames":600,"w":1080,"h":2340}}],"frames":[{frames}]}}"##
+        ))
+        .unwrap();
+        let mut comp = Compositor::new(320, 180, "#000000").unwrap();
+        let out = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-hilos.mp4");
+        let session = Session::open(&comp, &layout.scene, out).unwrap();
+        let cuda = session.cuda.clone();
+        session.render(&mut comp, &layout, &media(""), &HashMap::from([("phone.mp4", false)])).unwrap();
+        assert_eq!(Arc::strong_count(&cuda), 1);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_archivo_que_no_existe_da_un_error_legible() {
+        let c = Compositor::new(64, 32, "#000000").unwrap();
+        let cuda = Cuda::open(c.device()).unwrap();
+        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, 64, 32).err().unwrap().to_string();
+        assert!(e.contains("No such file"), "{e}");
+    }
+}

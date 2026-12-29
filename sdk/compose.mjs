@@ -120,9 +120,10 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const radius = round(node, r);
         if (node.shadow) {
           const sh = [r[0] + (node.shadow.x ?? 0) * ctx.s, r[1] + (node.shadow.y ?? 0) * ctx.s, r[2], r[3]];
-          const m = (node.shadow.blur ?? 0) * ctx.s;
+          const blur = (node.shadow.blur ?? 0) * ctx.s;
+          const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
           const quad = [sh[0] - m, sh[1] - m, sh[2] + 2 * m, sh[3] + 2 * m];
-          const d = { kind: "shape", rect: sh, quad, radius, softness: Math.max(1, m), color: rgba(node.shadow.color ?? "rgba(0,0,0,0.3)"), opacity };
+          const d = { kind: "shape", rect: sh, quad, radius, softness: Math.max(1, blur), color: rgba(node.shadow.color ?? "rgba(0,0,0,0.3)"), opacity };
           // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
           // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
           if (node.shadow.clip) d.cutout = r;

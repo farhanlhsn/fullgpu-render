@@ -103,7 +103,7 @@ pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(crate::text::TextImage { w, h, rgba })
+    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
 }
 
 /// true si la fuente es de rango completo (color_range=pc, p. ej. yuvj420p).

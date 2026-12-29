@@ -24,7 +24,7 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
 | `sdk/react/` | Remotion compatibility: `runtime.mjs` (JSX + hooks, pure per-frame evaluation), `remotion.mjs`, `react.mjs`, `css.mjs` (CSS values), `layout.mjs` (Yoga → SDK nodes), `project.mjs` (esbuild), `measure.mjs` |
-| `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `gpu.rs` (wgpu compositor), `text.rs` (cosmic-text), `ffmpeg.rs`, `layout.rs` (JSON schema) |
+| `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `gpu.rs` (wgpu compositor), `text.rs` (cosmic-text), `sharp.rs` (raster sizes of enlarged texts), `ffmpeg.rs`, `layout.rs` (JSON schema) |
 | `shaders/` | WGSL used by both engines; `compose.wgsl` is the compositor |
 | `browser/` | WebGPU + WebCodecs engine (same shader) and its local server |
 | `scene/`, `tools/bench.mjs` | Benchmark scene and measurement tooling |
