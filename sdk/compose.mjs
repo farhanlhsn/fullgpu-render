@@ -6,13 +6,20 @@
 //     text({ text: "Hola", x: 960, y: 540, size: 120, opacity: interpolate(frame, [0, 20], [0, 1]) }),
 //   ]);
 import { execFileSync } from "node:child_process";
-import { parseColor } from "./animation.mjs";
+import { parseColor } from "./color.mjs";
+import { sizeReader } from "./media-size.mjs";
+import { borderDraw, borderOf, cornersOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
 /**
- * Rectángulo redondeado: { x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { y, blur, color, clip },
- * border: { width, color }, opacity }. Con border y sin color ni degradado solo se pinta el borde.
+ * Rectángulo redondeado: { x, y, width, height, radius, color | gradient, shadow, border, opacity }. Con border y sin color ni
+ * degradado solo se pinta el borde.
+ * radius: un número, o uno por esquina [arriba-izda., arriba-dcha., abajo-dcha., abajo-izda.], cada uno px o [x, y].
+ * gradient: { from, to, angle }, o { type: "linear" | "radial" | "conic", stops: [[0, "#f00"], [0.5, "#0f0"], ...] (o solo colores),
+ * angle, center, radius, repeat }. tile: { x, y, width, height, stepX, stepY } lo repite en baldosas.
+ * shadow: { x, y, blur, spread, color, clip, inset } o una lista (la primera, encima).
+ * border: { width, color, style: "solid" | "dashed" | "dotted" | "double" }; cada uno puede ser una lista [arriba, derecha, abajo, izquierda].
  */
 export const rect = (props) => ({ type: "rect", ...props });
 /**
@@ -26,7 +33,11 @@ export const rect = (props) => ({ type: "rect", ...props });
  * animarlo no mueve a los demás ni crea textos nuevos. No se parte entre líneas, y compile() necesita `measure`.
  */
 export const text = (props) => ({ type: "text", ...props });
-/** Imagen: { src, x, y, width, height, radius, opacity }. Un `.svg` (o un `data:image/svg+xml`) se dibuja como svg(). */
+/**
+ * Imagen: { src, x, y, width, height, radius, fit, position, opacity }. fit: "fill" (por defecto, la estira), "cover", "contain",
+ * "none" o "scale-down"; position: [x, y] en px o en % ("50%"), como object-position. Un `.svg` (o un `data:image/svg+xml`) se
+ * dibuja como svg(). tile: { x, y, width, height, stepX, stepY } la repite en baldosas.
+ */
 export const image = (props) => ({ type: "image", ...props });
 /**
  * SVG: { svg: "<svg ...>" | src: "icono.svg", x, y, width, height, opacity, overflow }. Se rasteriza (en la CPU) al tamaño con
@@ -52,10 +63,6 @@ export const group = (props, children) => ({ type: "group", ...props, children }
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
 export const sequence = ({ from = 0, durationInFrames = Infinity }, render) => ({ type: "sequence", from, durationInFrames, render });
 
-const rgba = (css) => {
-  const [r, g, b, a] = parseColor(css);
-  return [r / 255, g / 255, b / 255, a];
-};
 const byte = (v) => Math.round(v).toString(16).padStart(2, "0");
 const hex = (css) => "#" + parseColor(css).slice(0, 3).map(byte).join("");
 /** Color con su alfa, si lo tiene: "#rrggbb" o "#rrggbbaa". */
@@ -317,6 +324,50 @@ export function probeDuration(file) {
   }
 }
 
+/** Dibujos de un rect en la caja `r` del lienzo: sus sombras, su relleno, las sombras interiores y su borde, de atrás adelante. */
+function rectDraws(node, r, s, opacity) {
+  const draws = [];
+  const corners = cornersOf(node.radius, r, s);
+  const { radius } = corners;
+  const plain = corners.radii == null;
+  const shadows = listOf(node.shadow).toReversed(); // la primera va encima
+  for (const sh of shadows.filter((sh) => !sh.inset)) {
+    if (!plain || sh.spread) {
+      const d = outerShadow(sh, r, corners, s, opacity);
+      if (d) draws.push(d);
+      continue;
+    }
+    const at = [r[0] + (sh.x ?? 0) * s, r[1] + (sh.y ?? 0) * s, r[2], r[3]];
+    const blur = (sh.blur ?? 0) * s;
+    const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
+    const quad = [at[0] - m, at[1] - m, at[2] + 2 * m, at[3] + 2 * m];
+    const d = { kind: "shape", rect: at, quad, radius, softness: Math.max(1, blur), color: rgba(sh.color ?? "rgba(0,0,0,0.3)"), opacity };
+    // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
+    // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
+    if (sh.clip) d.cutout = r;
+    draws.push(d);
+  }
+  const { gradient } = node;
+  const border = borderOf(node.border, s);
+  if (!node.border || node.color || gradient) {
+    if (!plain || node.tile || (gradient && !isPlainGradient(gradient))) draws.push(fillDraw(node, r, corners, s, opacity));
+    else {
+      const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(gradient?.from ?? node.color ?? "#ffffff"), opacity };
+      if (gradient) {
+        // Ángulo CSS: 0deg hacia arriba, 90deg hacia la derecha.
+        const a = ((gradient.angle ?? 180) * Math.PI) / 180;
+        d.gradient = { to: rgba(gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
+      }
+      draws.push(d);
+    }
+  }
+  const widths = border?.sides?.widths ?? Array(4).fill(border?.plain?.width ?? 0);
+  for (const sh of shadows.filter((sh) => sh.inset)) draws.push(innerShadow(sh, r, corners, widths, s, opacity));
+  if (border?.plain && plain) draws.push({ kind: "shape", rect: r, quad: r, radius, softness: 1, color: border.plain.color, opacity, stroke: border.plain.width });
+  else if (border) draws.push(borderDraw(border, r, corners, opacity));
+  return draws;
+}
+
 /**
  * Dibujos que gasta el motor en una lista (su límite es por fotograma). Un group difuminado añade sus pasadas: una por cada
  * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla. Una opacidad, una máscara o
@@ -346,13 +397,13 @@ function oneClip(a, b) {
 
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
- * de un vídeo (por defecto ffprobe). `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
+ * de un vídeo (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure, sink } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), sizeOf = sizeReader(mediaRoot, (src) => probeSize(`${mediaRoot}/${src}`)), range, measure, sink } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
@@ -387,6 +438,27 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       svgs.push({ id: `svg${svgs.length}`, ...spec });
     }
     return svgIds.get(key);
+  };
+
+  /** Dibujos de una imagen o un SVG (`source`) en la caja `q` del lienzo. */
+  const pictureDraws = (node, source, q, s, opacity) => {
+    const corners = cornersOf(node.radius, q, s);
+    const { width: w, height: h, fit = "fill" } = node;
+    // Donde cae dentro de su caja, si no la llena estirada.
+    const natural = fit === "fill" || node.tile ? null : sizeOf(node.src);
+    const tile = node.tile ?? (natural && fitted(fit, node.position, w, h, natural));
+    const whole = !tile || (tile.x === 0 && tile.y === 0 && tile.width === w && tile.height === h && !tile.stepX && !tile.stepY);
+    if (!source) {
+      if (whole && !corners.radii) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
+      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity)];
+    }
+    const [width, height] = tile ? [tile.width, tile.height] : [w, h];
+    if (!(width > 0 && height > 0)) return [];
+    const id = svgId({ ...source, width, height, ...(node.overflow && { overflow: true }) });
+    if (corners.radii || tile?.stepX || tile?.stepY) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity)];
+    const d = { kind: "svg", id, x: q[0] + (tile?.x ?? 0) * s, y: q[1] + (tile?.y ?? 0) * s, scale: s, opacity };
+    const sticksOut = tile && (tile.x < 0 || tile.y < 0 || tile.x + width > w + 1e-6 || tile.y + height > h + 1e-6);
+    return [node.radius > 0 || sticksOut ? { kind: "group", clip: { rect: q, radius: corners.radius }, draws: [d] } : d];
   };
 
   /** Anota que un sonido está en este fotograma y con qué volumen. */
@@ -512,31 +584,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "rect": {
-        const r = box(node);
-        const radius = round(node, r);
-        if (node.shadow) {
-          const sh = [r[0] + (node.shadow.x ?? 0) * ctx.s, r[1] + (node.shadow.y ?? 0) * ctx.s, r[2], r[3]];
-          const blur = (node.shadow.blur ?? 0) * ctx.s;
-          const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
-          const quad = [sh[0] - m, sh[1] - m, sh[2] + 2 * m, sh[3] + 2 * m];
-          const d = { kind: "shape", rect: sh, quad, radius, softness: Math.max(1, blur), color: rgba(node.shadow.color ?? "rgba(0,0,0,0.3)"), opacity };
-          // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
-          // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
-          if (node.shadow.clip) d.cutout = r;
-          draws.push(d);
-        }
-        if (!node.border || node.color || node.gradient) {
-          const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(node.gradient?.from ?? node.color ?? "#ffffff"), opacity };
-          if (node.gradient) {
-            // Ángulo CSS: 0deg hacia arriba, 90deg hacia la derecha.
-            const a = ((node.gradient.angle ?? 180) * Math.PI) / 180;
-            d.gradient = { to: rgba(node.gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
-          }
-          draws.push(d);
-        }
-        if (node.border?.width > 0) {
-          draws.push({ kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(node.border.color ?? "#000000"), opacity, stroke: node.border.width * ctx.s });
-        }
+        draws.push(...rectDraws(node, box(node), ctx.s, opacity));
         return;
       }
       case "text": {
@@ -570,14 +618,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const q = box(node);
         const source = svgSource(node);
         if (node.type === "svg" && !source) throw new Error(`svg() needs svg: "<svg ...>" or the src of an .svg file (got ${node.src ?? "nothing"})`);
-        if (source) {
-          if (!(q[2] > 0 && q[3] > 0)) return;
-          const id = svgId({ ...source, width: node.width, height: node.height, ...(node.overflow && { overflow: true }) });
-          const d = { kind: "svg", id, x: q[0], y: q[1], scale: ctx.s, opacity };
-          draws.push(node.radius > 0 ? { kind: "group", clip: { rect: q, radius: round(node, q) }, draws: [d] } : d);
-          return;
-        }
-        draws.push({ kind: "image", id: imageId(node.src), quad: q, radius: round(node, q), opacity });
+        if (source && !(q[2] > 0 && q[3] > 0)) return;
+        draws.push(...pictureDraws(node, source, q, ctx.s, opacity));
         return;
       }
       case "video": {
@@ -595,7 +637,18 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];
-        if (node.fit === "contain") {
+        const corners = cornersOf(node.radius, r, ctx.s);
+        const outer = r;
+        if (node.position != null || node.fit === "none" || node.fit === "scale-down") {
+          // Se ve lo que cae dentro de la caja.
+          const [w, h] = [node.width, node.height];
+          const t = fitted(node.fit ?? "cover", node.position, w, h, src);
+          const [x0, y0, x1, y1] = [Math.max(0, t.x), Math.max(0, t.y), Math.min(w, t.x + t.width), Math.min(h, t.y + t.height)];
+          if (x1 <= x0 || y1 <= y0) return;
+          uv = [(x0 - t.x) / t.width, (y0 - t.y) / t.height, (x1 - t.x) / t.width, (y1 - t.y) / t.height];
+          visible = [uv[2] - uv[0], uv[3] - uv[1]];
+          r = [r[0] + x0 * ctx.s, r[1] + y0 * ctx.s, (x1 - x0) * ctx.s, (y1 - y0) * ctx.s];
+        } else if (node.fit === "contain") {
           const scale = Math.min(r[2] / src.w, r[3] / src.h);
           const [w, h] = [src.w * scale, src.h * scale];
           r = [r[0] + (r[2] - w) / 2, r[1] + (r[3] - h) / 2, w, h];
@@ -615,7 +668,9 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           s.h = even((s.w * src.h) / src.w);
         }
         used.add(s.id);
-        draws.push({ kind: "video", source: s.id, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv });
+        const d = { kind: "video", source: s.id, rect: r, quad: r, radius: corners.radii ? 0 : round(node, r), softness: 1, opacity, uv };
+        // Con esquinas distintas se recorta como una capa.
+        draws.push(corners.radii ? { kind: "group", mask: { kind: "box", rect: outer, radii: corners.radii }, draws: [d] } : d);
         return;
       }
       default:
