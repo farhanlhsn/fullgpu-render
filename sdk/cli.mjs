@@ -177,7 +177,7 @@ async function findBinary({ download = true } = {}) {
 }
 
 /** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. */
-async function loadEntry(entry) {
+async function loadEntry(entry, mediaRoot) {
   const file = resolve(entry);
   if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
   if (/\.m?js$/.test(file)) {
@@ -193,7 +193,7 @@ async function loadEntry(entry) {
     }
   }
   const { loadProject } = await import("./react/project.mjs");
-  return { kind: "react", comps: await loadProject(file) };
+  return { kind: "react", comps: await loadProject(file, { mediaRoot: defaultMediaRoot({ mediaRoot, react: true, cwd: process.cwd(), exists: existsSync }) }) };
 }
 
 const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
@@ -217,7 +217,7 @@ async function textMeasurer({ download, warnings }) {
  * con los textos estimados en lugar de fallar.
  */
 async function prepare(args, { download }) {
-  const { kind, comps } = await loadEntry(args.entry);
+  const { kind, comps } = await loadEntry(args.entry, args.mediaRoot);
   const info = pickComposition(comps, args.compositionId);
   const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
   const warnings = new Set();

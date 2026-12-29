@@ -8,7 +8,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { composition } from "../compose.mjs";
 import { createElement, renderFrame, getCompositions, setRoot } from "./runtime.mjs";
+import { bundledCss, cssBundle } from "./css-bundle.mjs";
 import { layoutFrame } from "./layout.mjs";
+import { frameStyles } from "./styles.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIMS = {
@@ -38,8 +40,11 @@ const shims = {
   },
 };
 
-/** Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra. */
-export async function loadProject(entry) {
+/**
+ * Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra, cada una con las hojas de estilos del
+ * proyecto en `css`. `mediaRoot`: la carpeta de staticFile().
+ */
+export async function loadProject(entry, { mediaRoot } = {}) {
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
@@ -50,13 +55,13 @@ export async function loadProject(entry) {
     platform: "node",
     format: "esm",
     jsx: "automatic",
-    plugins: [shims],
-    loader: { ".css": "empty" },
+    plugins: [shims, cssBundle],
     logLevel: "silent",
   });
   setRoot(null);
+  const css = bundledCss(outfile, mediaRoot);
   await import(pathToFileURL(outfile).href);
-  return getCompositions();
+  return getCompositions().map((c) => ({ ...c, css }));
 }
 
 /**
@@ -71,8 +76,10 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     if (!known.has(src)) known.set(src, sourceDuration(src));
     return known.get(src);
   };
+  const styled = frameStyles({ css: info.css, width, height, warn });
   return composition({ width, height, fps, durationInFrames, background: "#000000" }, async ({ frame }) => {
-    const host = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
-    return layoutFrame(host, { width, height, fps, measure, warn });
+    const tree = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
+    const { host, text } = await styled(tree);
+    return layoutFrame(host, { width, height, fps, measure, warn, text });
   });
 }
