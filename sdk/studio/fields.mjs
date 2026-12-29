@@ -1,5 +1,6 @@
 // Formulario de props a partir del `schema` (zod) de una <Composition>: { type, help?, optional?, ... } por campo. zod es del proyecto,
 // así que solo se mira la forma de sus objetos, en las versiones 3 (_def.typeName) y 4 (_zod.def.type).
+import { variantOf } from "./ui/props.js";
 
 const defOf = (s) => s?._zod?.def ?? s?._def ?? {};
 const typeOf = (s) => String(defOf(s).type?.constructor === String ? defOf(s).type : (defOf(s).typeName ?? "")).replace(/^Zod/, "").toLowerCase();
@@ -20,7 +21,8 @@ function describe(s) {
     case "string":
       return { type: "string", ...help };
     case "boolean":
-      return { type: "boolean", ...help };
+    case "date":
+      return { type, ...help };
     case "number": {
       const check = (kind) => def.checks?.find((c) => c.kind === kind);
       const [min, max] = [s.minValue ?? check("min")?.value, s.maxValue ?? check("max")?.value];
@@ -32,8 +34,11 @@ function describe(s) {
       return { type: "enum", options: Array.isArray(def.values) ? def.values : Object.values(def.entries ?? def.values ?? {}), ...help };
     case "literal":
       return { type: "enum", options: def.values ?? [def.value], ...help };
-    case "union": {
+    case "union":
+    case "discriminatedunion": {
       const all = def.options.map(describe);
+      const key = def.discriminator;
+      if (key && all.every((o) => o.fields?.[key]?.type === "enum")) return { type: "union", key, options: all, ...help };
       return all.every((o) => o.type === "enum") ? { type: "enum", options: all.flatMap((o) => o.options), ...help } : { type: "json", ...help };
     }
     case "array":
@@ -54,4 +59,19 @@ export function describeFields(schema) {
   } catch {
     return null;
   }
+}
+
+/** Las props llegan en JSON (el Studio, --props), que no tiene fechas: vuelven a serlo donde `base` (las de partida) o el esquema tienen una. */
+export function reviveDates(value, base, spec) {
+  if (typeof value === "string") return (base instanceof Date || spec?.type === "date") && !Number.isNaN(Date.parse(value)) ? new Date(value) : value;
+  if (value === null || typeof value !== "object" || !(base || spec)) return value;
+  if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) return value;
+  const list = Array.isArray(value);
+  const fields = !list && (spec?.type === "union" ? variantOf(spec, value) : spec)?.fields;
+  let other = null;
+  for (const [k, v] of Object.entries(value)) {
+    const now = list ? reviveDates(v, base?.[k] ?? base?.[0], spec?.item) : reviveDates(v, base?.[k], fields?.[k]);
+    if (now !== v) (other ??= list ? [...value] : { ...value })[k] = now;
+  }
+  return other ?? value;
 }
