@@ -10,6 +10,8 @@ mod feed;
 mod ffmpeg;
 mod gpu;
 mod layout;
+mod matrix;
+mod paint;
 mod rasters;
 mod sharp;
 mod svg;

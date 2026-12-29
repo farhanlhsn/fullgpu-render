@@ -15,14 +15,13 @@ import { mediaPath } from "./media-cache.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
-const MAX_DRAWS = 512;
 export const USAGE = `Usage:
   fullgpu render <entry> [CompositionId] <out.mp4>         render a video
   fullgpu still <entry> [CompositionId] <out.png> [--frame N[,N...]]
                                                            render single frames as PNG (default: frame 0)
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
-                                                           features, missing media, draw limits
+                                                           features, missing media
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -144,18 +143,12 @@ export function pickComposition(comps, id) {
   return found;
 }
 
-/** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
+/** Revisión de un layout compilado: medios que no existen y los dibujos del fotograma que más lleva. */
 export function checkLayout(layout, { exists, mediaRoot }) {
   const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
   const missing = [...new Set(files)].filter((f) => !exists(mediaPath(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
-  let maxDraws = 0;
-  let worst = 0;
-  layout.frames.forEach((f, i) => {
-    const n = drawCount(f.draws);
-    if (n > maxDraws) [maxDraws, worst] = [n, i];
-  });
-  if (maxDraws > MAX_DRAWS) errors.push(`${maxDraws} draws in frame ${worst}: the engine draws at most ${MAX_DRAWS} per frame`);
+  const maxDraws = layout.frames.reduce((n, f) => Math.max(n, drawCount(f.draws)), 0);
   return { missing, maxDraws, errors };
 }
 
@@ -234,7 +227,8 @@ async function prepare(args, { download }) {
 
   const { reactComposition } = await import("./react/project.mjs");
   const { setMeasurer } = await import("./react/env.mjs");
-  const { probeDuration } = await import("./compose.mjs");
+  const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const { measure, measureNow, close } = await textMeasurer({ download, warnings });
   setMeasurer(measureNow); // calculateMetadata también puede medir textos
   let props = args.props;
@@ -246,7 +240,7 @@ async function prepare(args, { download }) {
     await close();
     throw e;
   }
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)) });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))) });
   const done = async () => {
     comp.close();
     await close();

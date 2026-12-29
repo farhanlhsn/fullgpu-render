@@ -17,6 +17,9 @@ struct Draw {
   clip_turn: vec4f, // su giro, como turn
   clip_extra: vec4f, // su radio y 1 si hay recorte (0: no se recorta)
   points: array<vec4f, 16>, // paradas (posición, opacidad) o vértices de la máscara de una capa, de dos en dos
+  // Homografías por filas (en xyz) de los grupos que hacen algo más que girar; en w de la primera fila, si la hay.
+  mat: array<vec4f, 3>,      // 1: la de lo dibujado, en vez de turn, y en las otras w lo que crece el quad; 2: la inversa de la máscara
+  clip_mat: array<vec4f, 3>, // 1: la inversa del recorte, en vez de clip_turn
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -28,9 +31,23 @@ struct VOut {
   @location(1) uv: vec2f,
 };
 
+fn by_rows(m: array<vec4f, 3>, p: vec2f) -> vec3f {
+  let q = vec3f(p, 1.0);
+  return vec3f(dot(m[0].xyz, q), dot(m[1].xyz, q), dot(m[2].xyz, q));
+}
+
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> VOut {
   var corners = array<vec2f, 6>(vec2f(0, 0), vec2f(1, 0), vec2f(0, 1), vec2f(0, 1), vec2f(1, 0), vec2f(1, 1));
+  if (d.mat[0].w == 1.0) {
+    var m: VOut;
+    m.uv = corners[i] + (corners[i] * 2.0 - 1.0) * vec2f(d.mat[1].w, d.mat[2].w) / max(d.quad.zw, vec2f(1e-3));
+    m.px = d.quad.xy + m.uv * d.quad.zw;
+    let h = by_rows(d.mat, m.px);
+    let at = (h.xy - d.canvas.zw * h.z) / d.canvas.xy * 2.0;
+    m.pos = vec4f(at.x - h.z, h.z - at.y, 0.0, h.z);
+    return m;
+  }
   // Girado, el borde cruza los píxeles en diagonal: el quad crece 1 px para que quepa el suavizado.
   let grow = select(0.0, 1.0, d.turn.y != 0.0);
   let uv = corners[i] + (corners[i] * 2.0 - 1.0) * grow / max(d.quad.zw, vec2f(1e-3));
@@ -48,6 +65,25 @@ fn sd_round_rect(p: vec2f, r: vec4f, radius: f32) -> f32 {
   return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// Hacia dónde se sale antes del rectángulo redondeado desde `p`.
+fn round_rect_normal(p: vec2f, r: vec4f, radius: f32) -> vec2f {
+  let c = p - (r.xy + r.zw * 0.5);
+  let q = abs(c) - r.zw * 0.5 + vec2f(radius);
+  let side = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), q.x > q.y);
+  return select(side, normalize(max(q, vec2f(1e-6))), min(q.x, q.y) > 0.0) * select(vec2f(-1.0), vec2f(1.0), c >= vec2f(0.0));
+}
+
+// Lo que avanza un píxel de pantalla en la dirección `n`, en las coordenadas de lo dibujado (1 si solo gira).
+fn pixel(px: vec2f, n: vec2f) -> f32 {
+  if (d.mat[0].w != 1.0) {
+    return 1.0;
+  }
+  let h = by_rows(d.mat, px);
+  let x = (d.mat[0].xy - h.x / h.z * d.mat[2].xy) / h.z;
+  let y = (d.mat[1].xy - h.y / h.z * d.mat[2].xy) / h.z;
+  return length(vec2f(n.x * y.y - n.y * y.x, n.y * x.x - n.x * x.y)) / max(abs(x.x * y.y - x.y * y.x), 1e-9);
+}
+
 // Punto del lienzo en las coordenadas sin girar de un grupo.
 fn unturned(p: vec2f, turn: vec4f) -> vec2f {
   let q = p - turn.zw;
@@ -59,14 +95,40 @@ fn clip_coverage(pos: vec4f) -> f32 {
   if (d.clip_extra.y < 0.5) {
     return 1.0;
   }
+  if (d.clip_mat[0].w == 1.0) {
+    let h = by_rows(d.clip_mat, pos.xy + d.canvas.zw);
+    if (h.z <= 0.0) {
+      return 0.0; // detrás de la cámara
+    }
+    let q = h.xy / h.z;
+    // Lo que cambia cada coordenada por píxel de pantalla.
+    let x = (d.clip_mat[0].xy - q.x * d.clip_mat[2].xy) / h.z;
+    let y = (d.clip_mat[1].xy - q.y * d.clip_mat[2].xy) / h.z;
+    let n = round_rect_normal(q, d.clip, d.clip_extra.x);
+    let sd = sd_round_rect(q, d.clip, d.clip_extra.x) / max(length(n.x * x + n.y * y), 1e-9);
+    return clamp(0.5 - sd, 0.0, min(1.0, min(d.clip.z / max(length(x), 1e-9), d.clip.w / max(length(y), 1e-9))));
+  }
   let q = unturned(pos.xy + d.canvas.zw, d.clip_turn);
   // Uno más estrecho que un píxel no lo cubre entero.
   return clamp(0.5 - sd_round_rect(q, d.clip, d.clip_extra.x), 0.0, min(1.0, min(d.clip.z, d.clip.w)));
 }
 
+// Ancho del suavizado del borde de un rectángulo redondeado: un píxel de pantalla.
+fn edge_width(px: vec2f, r: vec4f, radius: f32) -> f32 {
+  return max(d.params.y, 1.0) * pixel(px, round_rect_normal(px, r, radius));
+}
+
+// Un rectángulo que en pantalla es más estrecho que un píxel no lo cubre entero.
+fn thin(px: vec2f, r: vec4f) -> f32 {
+  if (d.mat[0].w != 1.0) {
+    return 1.0;
+  }
+  return min(1.0, r.z / pixel(px, vec2f(1.0, 0.0))) * min(1.0, r.w / pixel(px, vec2f(0.0, 1.0)));
+}
+
 fn coverage(px: vec2f) -> f32 {
-  let s = max(d.params.y, 1.0);
-  return 1.0 - smoothstep(-s * 0.5, s * 0.5, sd_round_rect(px, d.rect, d.params.x));
+  let s = edge_width(px, d.rect, d.params.x);
+  return (1.0 - smoothstep(-s * 0.5, s * 0.5, sd_round_rect(px, d.rect, d.params.x))) * thin(px, d.rect);
 }
 
 // Color de la forma: liso o degradado lineal a lo largo de d.extra.xy (de borde a borde del rectángulo).
@@ -118,9 +180,9 @@ fn shape_coverage(px: vec2f) -> f32 {
     }
     return coverage(px);
   }
-  let s = max(d.params.y, 1.0);
   let inner = vec4f(d.rect.xy + vec2f(w), max(d.rect.zw - vec2f(2.0 * w), vec2f(0.0)));
-  let hole = 1.0 - smoothstep(-s * 0.5, s * 0.5, sd_round_rect(px, inner, max(d.params.x - w, 0.0)));
+  let s = edge_width(px, inner, max(d.params.x - w, 0.0));
+  let hole = (1.0 - smoothstep(-s * 0.5, s * 0.5, sd_round_rect(px, inner, max(d.params.x - w, 0.0)))) * thin(px, inner);
   return clamp(coverage(px) - hole, 0.0, 1.0);
 }
 
@@ -129,16 +191,37 @@ fn fs_shape(v: VOut) -> @location(0) vec4f {
   let c = fill(v.px);
   var a = c.a * d.params.z * shape_coverage(v.px) * clip_coverage(v.pos);
   if (d.extra.z > 1.5) {
-    a *= 1.0 - clamp(0.5 - sd_round_rect(v.px, d.color2, d.params.x), 0.0, 1.0);
+    a *= 1.0 - clamp(0.5 - sd_round_rect(v.px, d.color2, d.params.x) / pixel(v.px, round_rect_normal(v.px, d.color2, d.params.x)), 0.0, 1.0);
   }
   return vec4f(c.rgb * a, a);
 }
 
 @group(0) @binding(2) var img: texture_2d<f32>;
 
+// Una transformación puede encoger mucho una textura en una dirección: cada píxel hace la media de los texels que le tocan
+// con varias lecturas. `size`: texels de la textura en todo el quad.
+fn taps(px: vec2f, size: vec2f) -> vec2i {
+  let texels = vec2f(pixel(px, vec2f(1.0, 0.0)), pixel(px, vec2f(0.0, 1.0))) / max(d.quad.zw, vec2f(1e-3)) * size;
+  return vec2i(clamp(ceil(texels - 0.5), vec2f(1.0), vec2f(16.0)));
+}
+
+// Desplazamiento de la lectura `i` de las n.x * n.y, en uv del quad.
+fn tap(px: vec2f, n: vec2i, i: i32) -> vec2f {
+  let step = vec2f(pixel(px, vec2f(1.0, 0.0)), pixel(px, vec2f(0.0, 1.0))) / max(d.quad.zw, vec2f(1e-3));
+  return ((vec2f(f32(i % n.x), f32(i / n.x)) + 0.5) / vec2f(n) - 0.5) * step;
+}
+
 // Texto o imagen ya rasterizados (premultiplicados) en una textura que cubre el quad; d.params.x redondea esquinas.
 @fragment
 fn fs_image(v: VOut) -> @location(0) vec4f {
+  if (d.mat[0].w == 1.0) {
+    let n = taps(v.px, vec2f(textureDimensions(img)));
+    var sum = vec4f(0.0);
+    for (var i = 0; i < n.x * n.y; i++) {
+      sum += textureSampleLevel(img, samp, v.uv + tap(v.px, n, i), 0.0);
+    }
+    return sum / f32(n.x * n.y) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  }
   return textureSample(img, samp, v.uv) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
 }
 
@@ -172,7 +255,27 @@ fn stop_opacity(t: f32, n: i32) -> f32 {
 }
 
 fn inside(sd: f32) -> f32 {
+  if (d.mat[0].w > 0.0) {
+    return clamp(0.5 - sd / max(length(vec2f(dpdx(sd), dpdy(sd))), 1e-6), 0.0, 1.0);
+  }
   return clamp(0.5 - sd, 0.0, 1.0);
+}
+
+// Distancia a una caja con un radio por esquina (d.points), circular o elíptico.
+fn sd_corners(p: vec2f, r: vec4f) -> f32 {
+  let half = r.zw * 0.5;
+  let c = p - (r.xy + half);
+  let a = abs(c) - half;
+  var sd = -1e9;
+  for (var i = 0; i < 4; i++) {
+    let k = point(i);
+    let e = c * vec2f(select(1.0, -1.0, i == 0 || i == 3), select(1.0, -1.0, i < 2)) - half + k;
+    if (e.x > 0.0 && e.y > 0.0 && k.x > 0.0 && k.y > 0.0) {
+      let f = length(e / k);
+      sd = max(sd, (f - 1.0) * f / max(length(e / (k * k)), 1e-6));
+    }
+  }
+  return select(max(a.x, a.y), sd, sd > -1e8);
 }
 
 // Distancia a un polígono, negativa dentro (con la regla nonzero de CSS).
@@ -196,14 +299,20 @@ fn sd_polygon(p: vec2f, n: i32) -> f32 {
 }
 
 // Máscara de una capa: d.extra.x es la clase (0, ninguna) y d.extra.y, cuántos puntos lleva; d.color es el giro del grupo y
-// d.rect, los dos extremos del degradado lineal o el centro y los radios.
-fn mask_opacity(pos: vec4f) -> f32 {
+// d.rect, los dos extremos del degradado lineal, el centro y los radios, o una caja.
+fn mask_opacity(pos: vec4f, px: vec2f) -> f32 {
   let kind = i32(d.extra.x);
   if (kind == 0) {
     return 1.0;
   }
   let n = i32(d.extra.y);
-  let p = unturned(pos.xy + d.canvas.zw, d.color);
+  var p = unturned(pos.xy + d.canvas.zw, d.color);
+  if (d.mat[0].w == 1.0) {
+    p = px;
+  } else if (d.mat[0].w == 2.0) {
+    let h = by_rows(d.mat, pos.xy + d.canvas.zw);
+    p = h.xy / h.z;
+  }
   let axis = d.rect.zw - d.rect.xy;
   let q = p - d.rect.xy;
   switch (kind) {
@@ -215,6 +324,9 @@ fn mask_opacity(pos: vec4f) -> f32 {
       let f = length(q / r);
       return inside((f - 1.0) * f / max(length(q / (r * r)), 1e-6));
     }
+    case 5: {
+      return inside(sd_corners(p, d.rect));
+    }
     default: { return inside(sd_polygon(p, n)); }
   }
 }
@@ -223,7 +335,7 @@ fn mask_opacity(pos: vec4f) -> f32 {
 // el muestreo lineal en la esquina de cuatro texels es su media.
 @fragment
 fn fs_layer(v: VOut) -> @location(0) vec4f {
-  return textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * d.params.z * mask_opacity(v.pos) * clip_coverage(v.pos);
+  return textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * d.params.z * mask_opacity(v.pos, v.px) * clip_coverage(v.pos);
 }
 
 // Una pasada de gaussiana separable: d.params.xy es el paso de un texel y d.params.w, sigma en texels. Cada muestra

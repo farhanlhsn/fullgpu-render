@@ -83,8 +83,9 @@ test("lo que no se puede dibujar se avisa y se salta", () => {
 test("un color que SVG no entiende se convierte", () => {
   assert.equal(inner(h("rect", { fill: "transparent", stroke: "#12345678", style: { fill: "hsl(120, 100%, 50%)" } })), '<rect fill="transparent" stroke="#12345678" style="fill:hsl(120, 100%, 50%)"></rect>');
   const warnings = [];
-  inner(h("rect", { fill: "oklch(0.7 0.1 200)" }), { warnings });
-  assert.deepEqual(warnings, ["the color oklch(0.7 0.1 200) on <rect> inside <svg> is not supported yet"]);
+  assert.equal(inner(h("rect", { fill: "color-mix(in srgb, red, blue)" }), { warnings }), '<rect fill="rgba(128, 0, 128, 1)"></rect>');
+  assert.equal(inner(h("rect", { fill: "var(--x)", style: { stroke: "oklch(0 0 0)" } }), { warnings }), '<rect style="stroke:rgba(0, 0, 0, 1)"></rect>');
+  assert.deepEqual(warnings, ["the color var(--x) on <rect> inside <svg> is not supported yet"]);
 });
 
 test("tamaño: el estilo manda sobre los atributos; lo que falta sale del viewBox", () => {

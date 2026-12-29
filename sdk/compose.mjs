@@ -7,18 +7,31 @@
 //   ]);
 import { dataFile, download, fromRoot, isData, isRemote, mediaPath } from "./media-cache.mjs";
 import { execFileSync } from "node:child_process";
-import { parseColor } from "./animation.mjs";
+import { parseColor } from "./color.mjs";
+import { extentOf, overlaps, turnAbout } from "./extent.mjs";
+import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
+import * as mat from "./matrix.mjs";
+import { sizeReader } from "./media-size.mjs";
+import { borderDraw, borderOf, cornersOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
 /**
- * Rectángulo redondeado: { x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { y, blur, color, clip },
- * border: { width, color }, opacity }. Con border y sin color ni degradado solo se pinta el borde.
+ * Rectángulo redondeado: { x, y, width, height, radius, color | gradient, shadow, border, opacity }. Con border y sin color ni
+ * degradado solo se pinta el borde.
+ * radius: un número, o uno por esquina [arriba-izda., arriba-dcha., abajo-dcha., abajo-izda.], cada uno px o [x, y].
+ * gradient: { from, to, angle }, o { type: "linear" | "radial" | "conic", stops: [[0, "#f00"], [0.5, "#0f0"], ...] (o solo colores),
+ * angle, center, radius, repeat }. tile: { x, y, width, height, stepX, stepY } lo repite en baldosas.
+ * shadow: { x, y, blur, spread, color, clip, inset } o una lista (la primera, encima).
+ * border: { width, color, style: "solid" | "dashed" | "dotted" | "double" }; cada uno puede ser una lista [arriba, derecha, abajo, izquierda].
  */
 export const rect = (props) => ({ type: "rect", ...props });
 /**
  * Texto centrado en (x, y): { text, x, y, size, weight, color, font, align: "center" | "left", maxWidth, anchor: "center" | "bottom",
  * background, scale, opacity, lineHeight (px, o "normal": la de la fuente), textAlign (líneas partidas: "left" | "center" | "right"),
+ * gradient (como el de rect, visto a través de las letras), stroke: { width, color, under } (trazo del contorno; under: por debajo
+ * del relleno), features: { tnum: 1 } o ["tnum"] (OpenType), wordSpacing, indent, wrap: "word" | "glyph" (por defecto, entre palabras
+ * y, si una no cabe, por dentro), maxLines y ellipsis (con maxWidth: lo que no cabe acaba en "…"), balance (líneas parecidas),
  * italic, letterSpacing (px), shadow: { x, y, blur, color } o una lista (como `text-shadow`), decoration: "underline" |
  * "overline" | "line-through" | { line, color, thickness, offset } o una lista }. `text` también puede ser una lista de trozos,
  * cada uno un string o { text, ...estilo propio } con size, weight, color, font, italic, letterSpacing, lineHeight, opacity,
@@ -27,7 +40,11 @@ export const rect = (props) => ({ type: "rect", ...props });
  * animarlo no mueve a los demás ni crea textos nuevos. No se parte entre líneas, y compile() necesita `measure`.
  */
 export const text = (props) => ({ type: "text", ...props });
-/** Imagen: { src, x, y, width, height, radius, opacity }. Un `.svg` (o un `data:image/svg+xml`) se dibuja como svg(). */
+/**
+ * Imagen: { src, x, y, width, height, radius, fit, position, opacity }. fit: "fill" (por defecto, la estira), "cover", "contain",
+ * "none" o "scale-down"; position: [x, y] en px o en % ("50%"), como object-position. Un `.svg` (o un `data:image/svg+xml`) se
+ * dibuja como svg(). tile: { x, y, width, height, stepX, stepY } la repite en baldosas.
+ */
 export const image = (props) => ({ type: "image", ...props });
 /**
  * SVG: { svg: "<svg ...>" | src: "icono.svg", x, y, width, height, opacity, overflow }. Se rasteriza (en la CPU) al tamaño con
@@ -47,16 +64,18 @@ export const audio = (props) => ({ type: "audio", ...props });
 /**
  * Grupo: desplaza ({ x, y }), escala y gira desde su origen ({ scale, rotate: grados en sentido horario }) y multiplica la
  * opacidad de sus hijos. blur (px, como `filter: blur()` de CSS) los difumina juntos, como una sola capa.
- * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
+ * Otras transformaciones: scale: [x, y], skew: [x, y], rotateX, rotateY, z, perspective (grados y px) y matrix (6 o 16 números,
+ * como en CSS); preserve3d pone a los hijos en su mismo espacio y backface: "hidden" lo oculta de espaldas.
+ * filter: "brightness(1.2) drop-shadow(0 4px 8px #000)"; backdrop: { filter, x, y, width, height, radius } filtra lo que hay
+ * detrás; blend: "multiply"...; clip: { x, y, width, height, radius }; mask (ver placeMask). isolate: true lo compone siempre como
+ * una capa: con opacity, lo que se solapa dentro no se transparenta entre sí, y lo que se mezcla no ve lo de fuera.
+ * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto), blur y todo lo demás
+ * menos clip, mask e isolate.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
 export const sequence = ({ from = 0, durationInFrames = Infinity }, render) => ({ type: "sequence", from, durationInFrames, render });
 
-const rgba = (css) => {
-  const [r, g, b, a] = parseColor(css);
-  return [r / 255, g / 255, b / 255, a];
-};
 const byte = (v) => Math.round(v).toString(16).padStart(2, "0");
 const hex = (css) => "#" + parseColor(css).slice(0, 3).map(byte).join("");
 /** Color con su alfa, si lo tiene: "#rrggbb" o "#rrggbbaa". */
@@ -77,6 +96,15 @@ function svgSource({ svg, src = "" }) {
   }
 }
 
+/** Un group cuyo recorte tiene esquinas distintas: el motor las recorta con una máscara. */
+function boxed({ clip, mask, blur, filter, ...node }) {
+  const { x, y, width, height } = clip;
+  const { radius, radii } = cornersOf(clip.radius, [0, 0, width ?? 0, height ?? 0]);
+  if (!radii) return { ...node, mask, blur, filter, clip: { ...clip, radius } };
+  const box = { kind: "box", x, y, width, height, radii };
+  return mask ? { ...node, mask, children: group({ blur, filter, mask: box }, node.children) } : { ...node, blur, filter, mask: box };
+}
+
 const listOf = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
 /** decoration de un texto o de un trozo -> líneas del motor; `size`: tamaño de letra de quien la lleva, si no es el suyo. */
@@ -92,8 +120,16 @@ const decorations = (v) =>
 /** Carácter que ocupa el sitio de una caja en una línea de texto; permite partir la línea antes y después, como CSS. */
 export const HOLE = "\uFFFC";
 
-/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. */
-function textSpan(piece) {
+/** Trazo de un texto o de un trozo -> el del motor; `opacity`: la del trozo. */
+const strokeOf = ({ width, color, under }, opacity = 1) => {
+  const [r, g, b, a] = parseColor(color ?? "#000000");
+  return { width, color: hexa(`rgba(${r}, ${g}, ${b}, ${a * opacity})`), ...(under && { under: true }) };
+};
+/** Funciones OpenType -> { etiqueta: valor }. */
+const tagsOf = (v) => (Array.isArray(v) ? Object.fromEntries(v.map((t) => [t, 1])) : v);
+
+/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. `stroke`: el trazo del texto. */
+function textSpan(piece, stroke) {
   if (typeof piece !== "object") return { text: String(piece) };
   const span = { text: String(piece.text ?? "") };
   if (piece.size != null) span.fontSize = piece.size;
@@ -105,6 +141,11 @@ function textSpan(piece) {
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
   if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
   if (piece.decoration != null) span.decorations = decorations(piece.decoration);
+  // El color de un tramo lleva dentro su opacidad: la del trazo va en el suyo.
+  if (piece.stroke != null || (stroke && piece.opacity != null)) span.stroke = strokeOf(piece.stroke ?? stroke, piece.opacity);
+  if (piece.features) span.features = tagsOf(piece.features);
+  if (piece.wordSpacing != null) span.wordSpacing = piece.wordSpacing;
+  if (piece.rise) span.rise = piece.rise;
   return span;
 }
 
@@ -114,7 +155,7 @@ const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 export function textSpec(node) {
   // En una lista, como React: null, false, true y "" no pintan nada.
   const pieces = Array.isArray(node.text) ? node.text.filter((p) => p != null && typeof p !== "boolean" && p !== "") : [String(node.text)];
-  const spans = pieces.map(textSpan);
+  const spans = pieces.map((p) => textSpan(p, node.stroke));
   const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
@@ -124,6 +165,10 @@ export function textSpec(node) {
   if (node.letterSpacing) spec.letterSpacing = node.letterSpacing;
   if (node.decoration != null) spec.decorations = decorations(node.decoration);
   if (node.flat && EMOJI.test(spec.text)) spec.flat = true;
+  if (node.stroke?.width > 0) spec.stroke = strokeOf(node.stroke);
+  if (node.features) spec.features = tagsOf(node.features);
+  for (const k of ["wordSpacing", "indent", "maxLines", "ellipsis", "balance"]) if (node[k]) spec[k] = node[k];
+  if (node.wrap) spec.wrap = node.wrap;
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
@@ -137,8 +182,8 @@ export function textSpec(node) {
 
 /** TextSpec para medir: la de pintar sin colores ni líneas, que no cambian el tamaño. */
 export function measureSpec(node) {
-  const { color, decorations, flat, ...spec } = textSpec(node);
-  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, ...s }) => s);
+  const { color, decorations, flat, stroke, ...spec } = textSpec(node);
+  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, stroke, ...s }) => s);
   return spec;
 }
 
@@ -147,6 +192,7 @@ export function measureSpec(node) {
  * `only` guardan su sitio sin pintarse.
  */
 function tinted(node, color, only = () => true) {
+  const edge = (v) => (v == null || color == null ? v : { ...v, color });
   const paint = (v) => (v == null || color == null ? v : listOf(v).map((d) => (typeof d === "string" || !d.color ? d : { ...d, color })));
   const piece = (p) => {
     if (p == null || typeof p === "boolean" || p === "" || p.box) return p;
@@ -154,11 +200,13 @@ function tinted(node, color, only = () => true) {
     if (!only(p)) return { ...rest, opacity: 0 };
     if (own != null) rest.color = color ?? own;
     if (decoration != null) rest.decoration = paint(decoration);
+    if (rest.stroke) rest.stroke = edge(rest.stroke);
     return rest;
   };
-  const { shadow, decoration, ...rest } = node;
+  const { shadow, decoration, gradient, through, ...rest } = node;
   const out = { ...rest, flat: true, color: color ?? node.color, text: Array.isArray(node.text) ? node.text.map(piece) : node.text };
   if (decoration != null) out.decoration = paint(decoration);
+  if (out.stroke) out.stroke = edge(out.stroke);
   return out;
 }
 
@@ -176,6 +224,7 @@ function placeMask({ kind, ...m }, { tx, ty, s }) {
   if (kind === "radial") return { kind, center: at(m.center), radius: size(m.radius), stops: list(m.stops, "stops") };
   if (kind === "ellipse") return { kind, center: at(m.center), radius: size(m.radius) };
   if (kind === "polygon") return { kind, points: list(m.points, "points").map(at) };
+  if (kind === "box") return { kind, rect: [...at([m.x ?? 0, m.y ?? 0]), m.width * s, m.height * s], radii: m.radii.map(size) };
   throw new Error(`unknown mask kind: ${kind} (use linear, radial, ellipse or polygon)`);
 }
 
@@ -184,10 +233,14 @@ function shadowed(node) {
   const shadowOf = (p) => JSON.stringify(listOf(p?.shadow === undefined ? node.shadow : p.shadow));
   const pieces = listOf(node.text).filter((p) => p != null && typeof p !== "boolean" && p !== "" && !p.box);
   const { scale = 1 } = node;
+  const outlined = [node, ...pieces].some((p) => p.stroke?.width > 0);
   const layers = [];
   for (const key of new Set(pieces.map(shadowOf))) {
     for (const { x = 0, y = 0, blur = 0, color } of JSON.parse(key).reverse()) {
-      const copy = { ...tinted(node, color, (p) => shadowOf(p) === key), x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
+      // Con trazo, letra y trazo hacen una sola silueta: se pinta opaca y el alfa va en todo el texto.
+      const [r, g, b, a] = parseColor(color ?? "#000000");
+      const [ink, opacity] = outlined && color != null && a < 1 ? [`rgb(${r}, ${g}, ${b})`, { opacity: (node.opacity ?? 1) * a }] : [color, {}];
+      const copy = { ...tinted(node, ink, (p) => shadowOf(p) === key), ...opacity, x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
       layers.push(blur > 0 ? group({ blur: (blur / 2) * scale }, copy) : copy);
     }
   }
@@ -198,6 +251,20 @@ function shadowed(node) {
   const pill = { ...tinted(node, "transparent", () => false), decoration: undefined };
   const clear = (n) => (n.type === "group" ? { ...n, children: clear(n.children) } : { ...n, background: { ...node.background, color: "transparent" } });
   return [pill, ...layers.map(clear), clear(main)];
+}
+
+/** Texto con `gradient` -> su degradado visto a través de las letras y, encima, los trozos que llevan su propio color. */
+function gradientText({ gradient, background, ...node }) {
+  const own = (p) => p != null && typeof p === "object" && p.color != null && !p.box;
+  const mixed = Array.isArray(node.text) && node.text.some(own);
+  // Con fondo, una copia sin letras lo pinta debajo; las demás solo guardan su sitio.
+  const letters = background ? { ...node, background: { ...background, color: "transparent" } } : node;
+  const pick = (keep) => tinted(letters, null, keep);
+  return [
+    ...(background ? [{ ...tinted({ ...node, background }, "transparent", () => false), decoration: undefined }] : []),
+    { ...(mixed ? pick((p) => !own(p)) : letters), flat: undefined, through: { type: "rect", gradient } },
+    ...(mixed ? [{ ...pick(own), flat: undefined, decoration: undefined }] : []),
+  ];
 }
 
 const hasShadow = (node) => listOf(node.shadow).length > 0 || (Array.isArray(node.text) && node.text.some((p) => listOf(p?.shadow).length > 0));
@@ -217,7 +284,7 @@ async function splitText(node, measure) {
     const { x: dx, y: dy, scale: s, rotate, blur, opacity: o, ...own } = p;
     const size = own.size ?? base.size ?? 48;
     const lineHeight = own.lineHeight ?? base.lineHeight ?? Math.ceil(size * (base.maxWidth ? 1.3 : 1.6)); // la de por defecto del motor
-    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration"].map((k) => [k, own[k] ?? base[k]]));
+    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration", "stroke", "features", "wordSpacing"].map((k) => [k, own[k] ?? base[k]]));
     const word = { type: "text", ...style, text: String(own.text ?? ""), lineHeight, exact: true, x: 0, y: 0 };
     const m = await measure(measureSpec(word));
     words.set(p, { word, m, move: { x: dx ?? 0, y: dy ?? 0, scale: s, rotate, blur, opacity: o } });
@@ -240,6 +307,76 @@ async function splitText(node, measure) {
     return group({ ...move, x: left + bx + Math.ceil(size.width) / 2 + move.x, y: top + by + Math.ceil(size.height) / 2 + move.y }, word);
   });
   return group({ x, y, scale, opacity }, [{ ...line, x: 0, y: 0 }, ...drawn]);
+}
+
+// ---------- Transformaciones de un group ----------
+
+/** Opciones de un group que hacen algo más que desplazar, escalar por igual y girar. */
+const WARPS = ["skew", "rotateX", "rotateY", "z", "perspective", "matrix"];
+const isPlain = (n) => !WARPS.some((k) => n[k] != null) && !Array.isArray(n.scale) && !(n.scale < 0);
+
+/** Opacidad desde la que lo de debajo no llega a verse a través: menos de medio nivel de 255 (un muelle tarda en llegar a 1). */
+const NEARLY_OPAQUE = 0.998;
+
+/** Lo que hace de un group una sola capa, que en CSS aplana lo que lleve dentro en 3D. */
+const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || n.isolate === true;
+
+// ---------- Filtros y mezclas de un group ----------
+
+/** `filter`: texto CSS o los pasos ya leídos. */
+function stepsOf(filter) {
+  if (Array.isArray(filter)) return filter;
+  const { steps, errors } = parseFilter(filter);
+  if (errors.length) throw new Error(errors[0]);
+  return steps;
+}
+
+function blendOf(blend) {
+  if (blend != null && !BLEND_MODES.includes(blend)) throw new Error(`blend "${blend}" is not supported (use ${BLEND_MODES.join(", ")})`);
+  return blend === "normal" ? undefined : blend;
+}
+
+/** Si entre unos dibujos hay algo que mira lo que tiene detrás: { blend, backdrop }. Lo de dentro de otra capa no cuenta. */
+function looksBehind(draws) {
+  const out = { blend: false, backdrop: false };
+  for (const d of draws) {
+    if (d.kind !== "group") continue;
+    if (d.blend) out.blend = true;
+    if (d.backdrop) out.backdrop = true;
+    if (d.isolate || d.blend || d.blur || d.filters || d.mask || (d.opacity ?? 1) < 1) continue;
+    const inner = looksBehind(d.draws);
+    out.blend ||= inner.blend;
+    out.backdrop ||= inner.backdrop;
+  }
+  return out;
+}
+
+/** Matriz 4x4 de un group: translate(x, y) perspective translateZ(z) rotateX rotateY rotate skew scale matrix, en ese orden. */
+function matrixOf(n) {
+  const all = [mat.translation(n.x ?? 0, n.y ?? 0)];
+  if (n.perspective != null) all.push(mat.perspective(n.perspective));
+  if (n.z) all.push(mat.translation(0, 0, n.z));
+  if (n.rotateX) all.push(mat.rotation(n.rotateX, 1, 0, 0));
+  if (n.rotateY) all.push(mat.rotation(n.rotateY, 0, 1, 0));
+  if (n.rotate) all.push(mat.rotation(n.rotate));
+  if (n.skew != null) all.push(mat.skewing(...listOf(n.skew)));
+  if (n.scale != null) all.push(mat.scaling(...listOf(n.scale)));
+  if (n.matrix) all.push(mat.matrix4(n.matrix));
+  return mat.multiply(...all);
+}
+
+/** Un nodo suelto con efectos -> un group con el nodo dentro, en torno a su centro (text, en torno a su punto). */
+const LEAF_FX = ["rotate", "blur", ...WARPS, "backface", "filter", "backdrop", "blend"];
+function asGroup(node) {
+  const array = node.type === "text" ? Array.isArray(node.scale) || node.scale < 0 : node.scale != null && node.scale !== 1;
+  if (!["rect", "text", "image", "svg", "video"].includes(node.type) || !(array || LEAF_FX.some((k) => node[k]))) return node;
+  const fx = Object.fromEntries([...LEAF_FX, ...(array ? ["scale"] : [])].filter((k) => node[k] != null).map((k) => [k, node[k]]));
+  const leaf = Object.fromEntries(Object.entries(node).filter(([k]) => !(k in fx) && k !== "opacity"));
+  const { x = 0, y = 0, opacity } = node;
+  const [w, h] = [node.width ?? 0, node.height ?? 0];
+  // Lo de detrás se ve filtrado a través de la caja del nodo, con sus esquinas.
+  if (typeof fx.backdrop === "string") fx.backdrop = { filter: fx.backdrop, x: -w / 2, y: -h / 2, width: w, height: h, radius: node.radius };
+  return group({ x: x + w / 2, y: y + h / 2, ...fx, opacity, ...(w && h && { box: [-w / 2, -h / 2, w, h] }) }, { ...leaf, x: -w / 2, y: -h / 2 });
 }
 
 const round5 = (v) => Math.round(v * 1e5) / 1e5;
@@ -318,20 +455,80 @@ export function probeDuration(file) {
   }
 }
 
+/** Dibujos de un rect en la caja `r` del lienzo: sus sombras, su relleno, las sombras interiores y su borde, de atrás adelante. */
+function rectDraws(node, r, s, opacity) {
+  const draws = [];
+  const corners = cornersOf(node.radius, r, s);
+  const { radius } = corners;
+  const plain = corners.radii == null;
+  const shadows = listOf(node.shadow).toReversed(); // la primera va encima
+  for (const sh of shadows.filter((sh) => !sh.inset)) {
+    if (!plain || sh.spread) {
+      const d = outerShadow(sh, r, corners, s, opacity);
+      if (d) draws.push(d);
+      continue;
+    }
+    const at = [r[0] + (sh.x ?? 0) * s, r[1] + (sh.y ?? 0) * s, r[2], r[3]];
+    const blur = (sh.blur ?? 0) * s;
+    const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
+    const quad = [at[0] - m, at[1] - m, at[2] + 2 * m, at[3] + 2 * m];
+    const d = { kind: "shape", rect: at, quad, radius, softness: Math.max(1, blur), color: rgba(sh.color ?? "rgba(0,0,0,0.3)"), opacity };
+    // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
+    // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
+    if (sh.clip) d.cutout = r;
+    draws.push(d);
+  }
+  const { gradient } = node;
+  const border = borderOf(node.border, s);
+  if (!node.border || node.color || gradient) {
+    if (!plain || node.tile || (gradient && !isPlainGradient(gradient))) draws.push(fillDraw(node, r, corners, s, opacity));
+    else {
+      const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(gradient?.from ?? node.color ?? "#ffffff"), opacity };
+      if (gradient) {
+        // Ángulo CSS: 0deg hacia arriba, 90deg hacia la derecha.
+        const a = ((gradient.angle ?? 180) * Math.PI) / 180;
+        d.gradient = { to: rgba(gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
+      }
+      draws.push(d);
+    }
+  }
+  const widths = border?.sides?.widths ?? Array(4).fill(border?.plain?.width ?? 0);
+  for (const sh of shadows.filter((sh) => sh.inset)) draws.push(innerShadow(sh, r, corners, widths, s, opacity));
+  if (border?.plain && plain) draws.push({ kind: "shape", rect: r, quad: r, radius, softness: 1, color: border.plain.color, opacity, stroke: border.plain.width });
+  else if (border) draws.push(borderDraw(border, r, corners, opacity));
+  return draws;
+}
+
+/** Pasadas de unos filtros: un desenfoque, una por cada reducción a la mitad (hasta que sigma <= 6, como en gpu.rs) y dos más. */
+const passes = (filters) => {
+  const blurred = (sigma) => (sigma > 0.05 ? 2 + Math.max(0, Math.ceil(Math.log2(sigma / 6))) : 0);
+  // Hasta cinco colores seguidos van en una.
+  let colors = 0;
+  return filters.reduce((n, f) => {
+    if (f.kind === "color") return n + (colors++ % 5 === 0 ? 1 : 0);
+    colors = 0;
+    return n + (f.kind === "blur" ? blurred(f.sigma) : f.kind === "shadow" ? blurred(f.sigma) + 1 : 0);
+  }, 0);
+};
+
 /**
- * Dibujos que gasta el motor en una lista (su límite es por fotograma). Un group difuminado añade sus pasadas: una por cada
- * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla. Una opacidad, una máscara o
- * un clip que no se puede juntar con el de fuera (`outer`) son una capa: un dibujo más.
+ * Dibujos que gasta el motor en una lista, como medida de lo que cuesta un fotograma. Una capa (un group con filtros, opacidad,
+ * máscara o mezcla, o con un clip que no se puede juntar con el de fuera, `outer`) añade sus pasadas y la de mezclarla; lo de
+ * detrás de un group, las suyas, una copia y pintarlo.
  */
 export const drawCount = (draws, outer = null) =>
   draws.reduce((n, d) => {
     if (d.kind === "text") return n + (d.bg ? 2 : 1);
     if (d.kind !== "group") return n + 1;
-    const blend = d.blur ? 3 + Math.max(0, Math.ceil(Math.log2(d.blur / 6))) : (d.opacity ?? 1) < 1 || d.mask ? 1 : 0;
-    const clip = d.clip ? { ...d.clip, turned: d.rotate != null } : outer && { ...outer, turned: outer.turned || d.rotate != null };
-    const apart = d.clip && outer && !oneClip({ ...outer, turned: outer.turned || d.rotate != null }, d.clip) ? 1 : 0;
+    const steps = [...(d.blur ? [{ kind: "blur", sigma: d.blur }] : []), ...(d.filters ?? [])];
+    const layer = steps.length || (d.opacity ?? 1) < 1 || d.mask || d.blend || d.isolate;
+    const blend = layer ? passes(steps) + 1 + (d.blend && !["screen", "plus-lighter"].includes(d.blend) ? 1 : 0) : 0;
+    const behind = d.backdrop ? passes(d.backdrop.filters) + 2 : 0;
+    const turned = d.rotate != null || d.matrix != null;
+    const clip = d.clip ? { ...d.clip, turned } : outer && { ...outer, turned: outer.turned || turned };
+    const apart = d.clip && outer && !oneClip({ ...outer, turned: outer.turned || turned }, d.clip) ? 1 : 0;
     // Dentro de una capa se empieza sin recorte.
-    return n + drawCount(d.draws, blend ? null : clip) + blend + apart;
+    return n + drawCount(d.draws, layer ? null : clip) + blend + behind + apart;
   }, 0);
 
 /** Si el motor puede hacer dos recortes con uno solo (Clip::and en gpu.rs). */
@@ -347,13 +544,13 @@ function oneClip(a, b) {
 
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
- * de un vídeo (por defecto ffprobe). `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
+ * de un vídeo (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), range, measure, sink } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, measure, sink } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
@@ -373,6 +570,14 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     }
     return textIds.get(key);
   };
+  const textSizes = new Map(); // de los que se sabe: { id: [ancho, alto] }
+  /** Lo que mide un texto o un SVG, para extentOf y overlaps. */
+  const find = (id) => {
+    const i = Number(/\d+$/.exec(id)[0]);
+    return id[0] === "t" ? { ...texts[i], size: textSizes.get(id) } : svgs[i];
+  };
+  // Los group translúcidos en los que algo se pisa: al volver a pasar por ellos ya se sabe.
+  const solid = new WeakSet();
   const imageId = (src) => {
     if (!imageIds.has(src)) {
       imageIds.set(src, `img${images.length}`);
@@ -388,6 +593,38 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       svgs.push({ id: `svg${svgs.length}`, ...spec });
     }
     return svgIds.get(key);
+  };
+
+  /** Relleno de un rect o de una imagen, siempre como dibujos "paint": los que se pueden ver a través de un texto. */
+  const fillDraws = (node, q, s, opacity) => {
+    const corners = cornersOf(node.radius, q, s);
+    if (node.type !== "image") return [fillDraw(node, q, corners, s, opacity)];
+    const natural = node.tile ? null : sizeOf(node.src);
+    const tile = node.tile ?? fitted(natural ? node.fit : "fill", node.position, node.width, node.height, natural);
+    const source = svgSource(node);
+    const art = source ? { svg: { id: svgId({ ...source, width: tile.width, height: tile.height }), scale: s } } : { image: imageId(node.src) };
+    return [pictureDraw(art, tile, q, corners, s, opacity)];
+  };
+
+  /** Dibujos de una imagen o un SVG (`source`) en la caja `q` del lienzo. */
+  const pictureDraws = (node, source, q, s, opacity) => {
+    const corners = cornersOf(node.radius, q, s);
+    const { width: w, height: h, fit = "fill" } = node;
+    // Donde cae dentro de su caja, si no la llena estirada.
+    const natural = fit === "fill" || node.tile ? null : sizeOf(node.src);
+    const tile = node.tile ?? (natural && fitted(fit, node.position, w, h, natural));
+    const whole = !tile || (tile.x === 0 && tile.y === 0 && tile.width === w && tile.height === h && !tile.stepX && !tile.stepY);
+    if (!source) {
+      if (whole && !corners.radii) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
+      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity)];
+    }
+    const [width, height] = tile ? [tile.width, tile.height] : [w, h];
+    if (!(width > 0 && height > 0)) return [];
+    const id = svgId({ ...source, width, height, ...(node.overflow && { overflow: true }) });
+    if (corners.radii || tile?.stepX || tile?.stepY) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity)];
+    const d = { kind: "svg", id, x: q[0] + (tile?.x ?? 0) * s, y: q[1] + (tile?.y ?? 0) * s, scale: s, opacity };
+    const sticksOut = tile && (tile.x < 0 || tile.y < 0 || tile.x + width > w + 1e-6 || tile.y + height > h + 1e-6);
+    return [node.radius > 0 || sticksOut ? { kind: "group", clip: { rect: q, radius: corners.radius }, draws: [d] } : d];
   };
 
   /** Anota que un sonido está en este fotograma y con qué volumen. */
@@ -444,7 +681,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   if (sink) await sink({ scene });
   for (let f = Math.max(0, first); f < Math.min(last, durationInFrames); f++) {
     const draws = [];
-    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1 };
+    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1, m: mat.FLAT };
     const tree = await render({ frame: f, fps, width, height, durationInFrames });
     await walk(tree, ctx, draws);
     frames.push(sink ? { draws, used } : { draws });
@@ -469,31 +706,12 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "group": {
-        const [tx, ty] = pt(node.x ?? 0, node.y ?? 0);
-        const s = ctx.s * (node.scale ?? 1);
-        const angle = (((node.rotate ?? 0) % 360) * Math.PI) / 180;
-        const blur = opacity > 0 ? (node.blur ?? 0) * s : 0;
-        const { clip, mask } = node;
-        const layer = blur > 0 || (mask != null && opacity > 0);
-        if (!angle && !layer && !clip) return walk(node.children, { ...ctx, tx, ty, s, o: opacity }, draws);
-        // Los hijos se describen sin girar; el motor gira el grupo entero en torno a (tx, ty). Difuminado, la opacidad se
-        // aplica a la capa ya compuesta y no a cada hijo.
-        const inner = [];
-        await walk(node.children, { ...ctx, tx, ty, s, o: layer ? 1 : opacity }, inner);
-        if (!inner.length) return;
-        const g = { kind: "group", draws: inner };
-        if (angle) g.rotate = [angle, tx, ty];
-        if (blur > 0) g.blur = blur;
-        if (layer) g.opacity = opacity;
-        // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
-        const own = { ...ctx, tx, ty, s };
-        if (clip) {
-          const rect = [tx + (clip.x ?? 0) * s, ty + (clip.y ?? 0) * s, (clip.width ?? 0) * s, (clip.height ?? 0) * s];
-          g.clip = { rect, radius: Math.min((clip.radius ?? 0) * s, rect[2] / 2, rect[3] / 2) };
-        }
-        if (layer && mask) g.mask = placeMask(mask, own);
-        draws.push(g);
-        return;
+        if (Array.isArray(node.clip?.radius)) return walk(boxed(node), ctx, draws);
+        if (node.preserve3d && !flattens(node)) return space(node, ctx, draws);
+        if (isPlain(node) && !node.backface) return plain(node, node, ctx, draws);
+        const m = matrixOf(node);
+        if (node.backface === "hidden" && mat.facesAway(m)) return unseen(node.children, ctx);
+        return warped(node, mat.flatten(m), ctx, draws);
       }
       case "sequence": {
         const local = ctx.frame - node.from;
@@ -507,39 +725,12 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     // Lo que no se ve se sigue oyendo, como en un navegador.
     const heard = node.type === "audio" || (node.type === "video" && node.volume != null);
     if (opacity <= 0 && !heard) return;
-    if (node.rotate || node.blur) {
-      const { rotate, blur, opacity: o, x = 0, y = 0, ...leaf } = node;
-      const [dx, dy] = [(node.width ?? 0) / 2, (node.height ?? 0) / 2];
-      return walk(group({ x: x + dx, y: y + dy, rotate, blur, opacity: o }, { ...leaf, x: -dx, y: -dy }), ctx, draws);
-    }
+    const fx = asGroup(node);
+    if (fx !== node) return walk(fx, ctx, draws);
 
     switch (node.type) {
       case "rect": {
-        const r = box(node);
-        const radius = round(node, r);
-        if (node.shadow) {
-          const sh = [r[0] + (node.shadow.x ?? 0) * ctx.s, r[1] + (node.shadow.y ?? 0) * ctx.s, r[2], r[3]];
-          const blur = (node.shadow.blur ?? 0) * ctx.s;
-          const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
-          const quad = [sh[0] - m, sh[1] - m, sh[2] + 2 * m, sh[3] + 2 * m];
-          const d = { kind: "shape", rect: sh, quad, radius, softness: Math.max(1, blur), color: rgba(node.shadow.color ?? "rgba(0,0,0,0.3)"), opacity };
-          // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
-          // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
-          if (node.shadow.clip) d.cutout = r;
-          draws.push(d);
-        }
-        if (!node.border || node.color || node.gradient) {
-          const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(node.gradient?.from ?? node.color ?? "#ffffff"), opacity };
-          if (node.gradient) {
-            // Ángulo CSS: 0deg hacia arriba, 90deg hacia la derecha.
-            const a = ((node.gradient.angle ?? 180) * Math.PI) / 180;
-            d.gradient = { to: rgba(node.gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
-          }
-          draws.push(d);
-        }
-        if (node.border?.width > 0) {
-          draws.push({ kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(node.border.color ?? "#000000"), opacity, stroke: node.border.width * ctx.s });
-        }
+        draws.push(...rectDraws(node, box(node), ctx.s, opacity));
         return;
       }
       case "text": {
@@ -552,10 +743,20 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           draws.push({ kind: "group", draws: inner, opacity });
           return;
         }
+        if (node.gradient) return walk(gradientText(node), ctx, draws);
         const [cx, cy] = pt(node.x ?? 0, node.y ?? 0);
-        const d = { kind: "text", id: textId(textSpec(node)), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
+        const { through } = node;
+        const spec = textSpec(through ? tinted(node, "#000000") : node);
+        const d = { kind: "text", id: textId(spec), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
+        if (node.measured) textSizes.set(d.id, node.measured);
         if (node.anchor === "bottom") d.anchorBottom = true;
         if (node.align === "left") d.align = "left";
+        if (through) {
+          // Solo se ve el fondo, y solo a través de las letras. Sin caja propia ocupa la del texto.
+          const fill = through.width == null ? [{ ...fillDraw(through, null, { radius: 0 }, ctx.s, opacity) }] : fillDraws(through, box(through), ctx.s, opacity);
+          draws.push(...fill.map((f) => ({ ...f, text: { ...d, opacity: 1 } })));
+          return;
+        }
         if (node.background) {
           const b = node.background;
           d.bg = { color: rgba(b.color ?? "#000000"), padX: (b.padX ?? 0) * ctx.s, padY: (b.padY ?? 0) * ctx.s, radius: (b.radius ?? 0) * ctx.s };
@@ -573,14 +774,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const q = box(node);
         const source = svgSource(node);
         if (node.type === "svg" && !source) throw new Error(`svg() needs svg: "<svg ...>" or the src of an .svg file (got ${node.src ?? "nothing"})`);
-        if (source) {
-          if (!(q[2] > 0 && q[3] > 0)) return;
-          const id = svgId({ ...source, width: node.width, height: node.height, ...(node.overflow && { overflow: true }) });
-          const d = { kind: "svg", id, x: q[0], y: q[1], scale: ctx.s, opacity };
-          draws.push(node.radius > 0 ? { kind: "group", clip: { rect: q, radius: round(node, q) }, draws: [d] } : d);
-          return;
-        }
-        draws.push({ kind: "image", id: imageId(node.src), quad: q, radius: round(node, q), opacity });
+        if (source && !(q[2] > 0 && q[3] > 0)) return;
+        draws.push(...pictureDraws(node, source, q, ctx.s, opacity));
         return;
       }
       case "video": {
@@ -598,7 +793,18 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];
-        if (node.fit === "contain") {
+        const corners = cornersOf(node.radius, r, ctx.s);
+        const outer = r;
+        if (node.position != null || node.fit === "none" || node.fit === "scale-down") {
+          // Se ve lo que cae dentro de la caja.
+          const [w, h] = [node.width, node.height];
+          const t = fitted(node.fit ?? "cover", node.position, w, h, src);
+          const [x0, y0, x1, y1] = [Math.max(0, t.x), Math.max(0, t.y), Math.min(w, t.x + t.width), Math.min(h, t.y + t.height)];
+          if (x1 <= x0 || y1 <= y0) return;
+          uv = [(x0 - t.x) / t.width, (y0 - t.y) / t.height, (x1 - t.x) / t.width, (y1 - t.y) / t.height];
+          visible = [uv[2] - uv[0], uv[3] - uv[1]];
+          r = [r[0] + x0 * ctx.s, r[1] + y0 * ctx.s, (x1 - x0) * ctx.s, (y1 - y0) * ctx.s];
+        } else if (node.fit === "contain") {
           const scale = Math.min(r[2] / src.w, r[3] / src.h);
           const [w, h] = [src.w * scale, src.h * scale];
           r = [r[0] + (r[2] - w) / 2, r[1] + (r[3] - h) / 2, w, h];
@@ -618,12 +824,160 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           s.h = even((s.w * src.h) / src.w);
         }
         used.add(s.id);
-        draws.push({ kind: "video", source: s.id, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv });
+        const d = { kind: "video", source: s.id, rect: r, quad: r, radius: corners.radii ? 0 : round(node, r), softness: 1, opacity, uv };
+        // Con esquinas distintas se recorta como una capa.
+        draws.push(corners.radii ? { kind: "group", mask: { kind: "box", rect: outer, radii: corners.radii }, draws: [d] } : d);
         return;
       }
       default:
         throw new Error(`nodo desconocido: ${node.type}`);
     }
+  }
+
+  /** Lo que no se ve se sigue oyendo. */
+  function unseen(node, ctx) {
+    return walk(node, { ...ctx, o: 0 }, []);
+  }
+
+  /** Un group que solo desplaza, escala y gira ({ x, y, scale, rotate } de `place`). */
+  function plain(node, place, ctx, draws) {
+    const [tx, ty] = [ctx.tx + (place.x ?? 0) * ctx.s, ctx.ty + (place.y ?? 0) * ctx.s];
+    const angle = (((place.rotate ?? 0) % 360) * Math.PI) / 180;
+    // Los hijos se describen sin girar; el motor gira el grupo entero en torno a (tx, ty).
+    const turn = angle ? { rotate: [angle, tx, ty] } : null;
+    return grouped(node, { ...ctx, tx, ty, s: ctx.s * (place.scale ?? 1), m: turn ? mat.compose(ctx.m, turnAbout(...turn.rotate)) : ctx.m }, turn, ctx, draws);
+  }
+
+  /** Pinta los hijos de un group en las coordenadas `own` y con su efecto; `turn`: lo que el motor hace luego con ellas. */
+  async function grouped(node, own, turn, ctx, draws) {
+    const { tx, ty, s } = own;
+    const opacity = ctx.o * (node.opacity ?? 1);
+    const { clip, mask, backdrop } = node;
+    const place = ({ x = 0, y = 0, width = 0, height = 0, radius }) => {
+      const rect = [tx + x * s, ty + y * s, width * s, height * s];
+      return { rect, ...cornersOf(radius, rect, s) };
+    };
+    const fx = {};
+    if (opacity > 0) {
+      const steps = node.filter == null ? [] : stepsOf(node.filter);
+      const only = onlyBlur(steps);
+      const blur = Math.hypot(node.blur ?? 0, only ?? 0) * s;
+      if (blur > 0) fx.blur = blur;
+      if (only == null) fx.filters = scaleSteps(steps, s);
+      if (backdrop) fx.backdrop = { filters: scaleSteps(stepsOf(backdrop.filter), s), ...place(backdrop) };
+      const blend = blendOf(node.blend);
+      if (blend) fx.blend = blend;
+      if (node.isolate === true) fx.isolate = true;
+      if (mask) fx.mask = true;
+    }
+    let layer = Object.keys(fx).length > 0 || solid.has(node);
+    // Como una capa, la opacidad se aplica a lo ya compuesto y no a cada hijo.
+    let inner = [];
+    await walk(node.children, { ...own, o: layer ? 1 : opacity }, inner);
+    if (!layer && (opacity < 1 || node.isolate)) {
+      const { blend, backdrop } = looksBehind(inner);
+      // isolate: "auto" (interno, de React): como en un navegador, lo que se solapa en una caja translúcida no se transparenta
+      // entre sí. Si nada se solapa da lo mismo, y sale más barato multiplicar.
+      const shows = () => node.isolate === "auto" && (node.opacity ?? 1) < NEARLY_OPAQUE && overlaps(inner, find);
+      if (opacity > 0 && opacity < 1 && (blend || backdrop || shows())) {
+        layer = true;
+        solid.add(node);
+        inner = [];
+        await walk(node.children, { ...own, o: 1 }, inner);
+      } else if (node.isolate && blend) layer = fx.isolate = true;
+    }
+    if (!turn && !layer && !clip) return void draws.push(...inner);
+    if (!inner.length && !fx.backdrop) return;
+    const g = { kind: "group", draws: inner, ...turn };
+    if (layer) Object.assign(g, fx, { mask: undefined, opacity });
+    // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
+    if (clip) g.clip = place(clip);
+    delete g.mask;
+    if (fx.mask) g.mask = placeMask(mask, own);
+    if (fx.backdrop) {
+      // Lo de detrás no pasa por el filtro del propio group, y lo de dentro no lo ve.
+      const { blur, filters } = fx;
+      const behind = looksBehind(inner);
+      delete g.blur;
+      delete g.filters;
+      if (blur || filters || behind.blend || behind.backdrop) g.draws = [{ kind: "group", draws: inner, ...(blur && { blur }), ...(filters && { filters }), ...(!blur && !filters && { isolate: true }) }];
+    }
+    draws.push(g);
+  }
+
+  /** Caja [x, y, w, h] de lo que hay en un nodo, en sus coordenadas; null si no pinta nada. */
+  async function boxOf(node, ctx) {
+    if (node.box) return node.box;
+    const list = [];
+    await walk(node.children, { ...ctx, tx: 0, ty: 0, s: 1, o: 1, m: mat.FLAT }, list);
+    const b = extentOf(list, find);
+    return b && b[2] > b[0] && b[3] > b[1] ? [b[0], b[1], b[2] - b[0], b[3] - b[1]] : null;
+  }
+
+  /**
+   * Un group que ve sus hijos a través de una homografía `h` (de sus coordenadas a las de fuera). Los hijos se describen al
+   * tamaño con que se ven, que es del que depende la nitidez de textos, SVG y vídeos, y el motor los deforma al pintarlos.
+   */
+  async function warped(node, h, ctx, draws) {
+    const same = mat.similarity(h);
+    if (same) return plain(node, same, ctx, draws);
+    const frame = mat.compose([ctx.s, 0, ctx.tx, 0, ctx.s, ctx.ty, 0, 0, 1], h);
+    const total = mat.compose(ctx.m, frame);
+    let s = 0;
+    if (Math.abs(mat.determinant(h)) > 1e-9) {
+      if (total[6] === 0 && total[7] === 0) s = mat.stretch(total);
+      else {
+        const box = await boxOf(node, ctx);
+        if (box) s = mat.seenScale(total, box, width, height);
+      }
+    }
+    if (!(s > 1e-4)) return unseen(node.children, ctx); // de canto o detrás de la cámara
+    s = Math.min(s, 64);
+    const own = [1 / s, 0, 0, 0, 1 / s, 0, 0, 0, 1];
+    const m = mat.compose(frame, own);
+    const matrix = m[6] === 0 && m[7] === 0 ? [m[0], m[3], m[1], m[4], m[2], m[5]].map((v) => v / m[8]) : m;
+    return grouped(node, { ...ctx, tx: 0, ty: 0, s, m: mat.compose(total, own) }, { matrix }, ctx, draws);
+  }
+
+  /** Un group con `preserve3d`: sus hijos están en el mismo espacio y se pintan de atrás adelante. */
+  async function space(node, ctx, draws) {
+    const planes = [];
+    await gather(node.children, matrixOf(node), ctx, node.backface, planes);
+    const seen = [];
+    for (const p of planes) {
+      const box = p.backface === "hidden" && mat.facesAway(p.m) ? null : await boxOf(p.node, p.ctx);
+      if (box) seen.push({ ...p, node: { ...p.node, box }, points: mat.corners(p.m, box) });
+      else await unseen(p.node.children, p.ctx);
+    }
+    for (const i of mat.paintOrder(seen.map((p) => p.points))) {
+      const p = seen[i];
+      await warped(p.node, mat.flatten(p.m), p.ctx, draws);
+    }
+  }
+
+  /** Planos de un espacio 3D: { m: su matriz, node: el group que lo pinta }. Lo que no es un group está en el plano del padre. */
+  async function gather(node, m, ctx, backface, planes) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (const n of node) await gather(n, m, ctx, backface, planes);
+      return;
+    }
+    if (node.type === "sequence") {
+      const local = ctx.frame - node.from;
+      if (local < 0 || local >= node.durationInFrames) return;
+      const start = ctx.start + node.from;
+      return gather(node.render(local), m, { ...ctx, frame: local, start, end: Math.min(ctx.end, start + node.durationInFrames) }, backface, planes);
+    }
+    const n = asGroup(node);
+    if (n.type === "group") {
+      const own = mat.multiply(m, matrixOf(n));
+      if (n.preserve3d && !flattens(n)) return gather(n.children, own, ctx, n.backface, planes);
+      planes.push({ m: own, node: n, ctx, backface: n.backface });
+      return;
+    }
+    const last = planes.at(-1);
+    if (last?.shared && last.m === m && last.ctx === ctx) last.node.children.push(n);
+    else planes.push({ m, node: group({}, [n]), ctx, backface, shared: true });
   }
 
   const sounds = [...clips.values()].map((c) => soundClip(c, { first, fps })).filter(Boolean);

@@ -1,6 +1,7 @@
 // Núcleo de animación con la misma API que Remotion (interpolate, spring, measureSpring, Easing, interpolateColors),
 // implementado de cero: muelle amortiguado con solución analítica avanzada fotograma a fotograma y las curvas de
 // easing clásicas (cuadrática, cúbica, bezier, elástica, rebote...). Los tests lo comparan con Remotion.
+import { parseColor } from "./color.mjs";
 
 // ── interpolate ────────────────────────────────────────────────────────────────────────────────
 
@@ -286,27 +287,10 @@ export const Easing = {
 
 // ── Colores ────────────────────────────────────────────────────────────────────────────────────
 
-const NAMED = {
-  black: "#000000", white: "#ffffff", red: "#ff0000", green: "#008000", blue: "#0000ff", yellow: "#ffff00",
-  orange: "#ffa500", purple: "#800080", gray: "#808080", grey: "#808080", transparent: "#00000000",
-};
-
-/** Color CSS (#rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), nombres básicos) -> [r, g, b, a] con r,g,b en 0..255 y a en 0..1. */
-export function parseColor(css) {
-  const s = (NAMED[css.trim().toLowerCase()] ?? css).trim();
-  if (s.startsWith("#")) {
-    const h = s.length <= 5 ? [...s.slice(1)].map((c) => c + c).join("") : s.slice(1);
-    const n = (i) => parseInt(h.slice(i, i + 2), 16);
-    return [n(0), n(2), n(4), h.length >= 8 ? n(6) / 255 : 1];
-  }
-  const m = s.match(/^rgba?\(([^)]+)\)$/i);
-  if (!m) throw new Error(`color no soportado: ${css}`);
-  const parts = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
-  return [parts[0], parts[1], parts[2], parts[3] ?? 1];
-}
+export { parseColor };
 
 export function interpolateColors(input, inputRange, outputRange, { easing, posterize } = {}) {
-  const colors = outputRange.map(parseColor);
+  const colors = outputRange.map((c) => parseColor(c));
   const ch = (k) => interpolate(input, inputRange, colors.map((c) => c[k]), { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing, posterize });
   const [r, g, b] = [0, 1, 2].map((k) => Math.round(ch(k)));
   const a = ch(3);

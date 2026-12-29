@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, color, background, boxShadow, transform, angle, filter, font, fontWeight, border, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
+import { length, resolve, Mixed, setViewport, color, transform, angle, filter, font, fontWeight, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -12,7 +12,32 @@ test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length("1.5rem"), 24);
   assert.equal(length("auto"), "auto");
   assert.equal(length(undefined), undefined);
-  assert.throws(() => length("calc(100% - 10px)"), /calc/);
+  assert.throws(() => length("12foo"), /12foo/);
+});
+
+test("length: unidades absolutas y las del tamaño de la composición", () => {
+  setViewport(1000, 500);
+  assert.deepEqual(["10vw", "10vh", "10vmin", "10vmax", "1dvh"].map((v) => length(v)), [100, 50, 50, 100, 5]);
+  assert.deepEqual(["1in", "72pt", "1pc", "+3px", ".5px"].map((v) => length(v)), [96, 96, 16, 3, 0.5]);
+  assert.ok(Math.abs(length("2.54cm") - 96) < 1e-9 && Math.abs(length("25.4mm") - 96) < 1e-9);
+  setViewport(1920, 1080);
+});
+
+test("length: calc(), min(), max() y clamp(), con su precedencia y sus paréntesis", () => {
+  assert.equal(length("calc(10px + 2 * 3px)"), 16);
+  assert.equal(length("calc((10px + 2px) * 3 / 2)"), 18);
+  assert.equal(length("calc(2em - -4px)", { fontSize: 20 }), 44);
+  assert.equal(length("min(10vw, 50px)"), 50);
+  assert.equal(length("clamp(1rem, 5vw, 48px)"), 48);
+  assert.equal(length("calc(1px * max(2, 3) + abs(-1px))"), 4);
+  assert.equal(length("round(up, 13px, 5px)"), 15);
+  assert.ok(Math.abs(length("calc(100px * cos(60deg))") - 50) < 1e-9);
+  // Con porcentajes no se sabe hasta conocer la caja.
+  const l = length("calc(100% - 20px)");
+  assert.ok(l instanceof Mixed);
+  assert.deepEqual([resolve(l, 200), resolve(length("min(50%, 80px)"), 100), resolve(length("50%"), 60), resolve(7, 1)], [180, 50, 30, 7]);
+  assert.throws(() => length("calc(10px +)"), /not supported/);
+  assert.throws(() => length("calc(100% - 1foo)"), /not supported/);
 });
 
 test("color: hex, rgb(a), hsl(a) y nombres -> [r, g, b, a] (0..255, alfa 0..1)", () => {
@@ -23,35 +48,16 @@ test("color: hex, rgb(a), hsl(a) y nombres -> [r, g, b, a] (0..255, alfa 0..1)",
   assert.deepEqual(color("transparent"), [0, 0, 0, 0]);
 });
 
-test("background: color sólido o linear-gradient de dos paradas con ángulo o dirección", () => {
-  assert.deepEqual(background("#112233"), { color: "#112233" });
-  assert.deepEqual(background("linear-gradient(135deg, #000 0%, #fff 100%)"), { gradient: { from: "#000", to: "#fff", angle: 135 } });
-  assert.deepEqual(background("linear-gradient(to right, rgba(0,0,0,0.5), red)"), { gradient: { from: "rgba(0,0,0,0.5)", to: "red", angle: 90 } });
-  assert.deepEqual(background("linear-gradient(#000, #fff)").gradient.angle, 180);
-  const multi = background("linear-gradient(90deg, red, green, blue)");
-  assert.deepEqual([multi.gradient.from, multi.gradient.to], ["red", "blue"]);
-  assert.equal(background("none"), null);
-});
-
-test("boxShadow: desplazamiento, desenfoque y color (la primera sombra si hay varias)", () => {
-  assert.deepEqual(boxShadow("0 40px 80px rgba(31,31,31,0.28)"), { x: 0, y: 40, blur: 80, spread: 0, color: "rgba(31,31,31,0.28)" });
-  assert.deepEqual(boxShadow("rgba(0,0,0,.5) 2px 4px 6px 1px, 0 0 2px red"), { x: 2, y: 4, blur: 6, spread: 1, color: "rgba(0,0,0,.5)" });
-  assert.equal(boxShadow("none"), null);
-  assert.throws(() => boxShadow("inset 0 0 4px red"), /inset/);
-});
-
 test("transform: compone translate (px y %), scale y rotate en orden", () => {
   assert.deepEqual(transform("translateY(-50%)", 200, 100), { tx: 0, ty: -50, scale: 1, rotate: 0 });
   assert.deepEqual(transform("translate(10px, 20px) scale(2)", 0, 0), { tx: 10, ty: 20, scale: 2, rotate: 0 });
   assert.deepEqual(transform("scale(2) translateX(10px)", 0, 0), { tx: 20, ty: 0, scale: 2, rotate: 0 });
   assert.deepEqual(transform("scale(0.5, 0.5) translate3d(4px, 0, 0)", 0, 0), { tx: 2, ty: 0, scale: 0.5, rotate: 0 });
-  assert.throws(() => transform("scale(1, 2)", 0, 0), /scale/);
   assert.deepEqual(transform(undefined, 0, 0), { tx: 0, ty: 0, scale: 1, rotate: 0 });
   assert.equal(transform("rotate(10deg) rotateZ(-30deg)", 0, 0).rotate, -20);
   // Tras girar 90°, el eje x del elemento apunta hacia abajo.
   const t = transform("translateX(5px) rotate(90deg) scale(2) translateX(10px)", 0, 0);
   assert.deepEqual([t.tx, t.ty, t.scale, t.rotate].map((v) => Math.round(v * 1e6) / 1e6), [5, 20, 2, 90]);
-  assert.throws(() => transform("rotateX(10deg)", 0, 0), /rotateX/);
 });
 
 test("angle: deg, rad, turn y grad -> grados", () => {
@@ -60,11 +66,15 @@ test("angle: deg, rad, turn y grad -> grados", () => {
   assert.throws(() => angle("10px"), /angle/);
 });
 
-test("filter: suma los blur() en px y devuelve aparte lo que no se soporta", () => {
-  assert.deepEqual(filter("blur(8px)"), { blur: 8, unsupported: [] });
-  assert.deepEqual(filter("brightness(1.2) blur(4px) drop-shadow(0 0 2px rgba(0,0,0,.5))"), { blur: 4, unsupported: ["brightness", "drop-shadow"] });
-  assert.equal(filter("blur(3px) blur(4px)").blur, 5, "dos gaussianas seguidas suman varianzas");
-  for (const none of [undefined, "none", "blur()", "blur(0)"]) assert.deepEqual(filter(none), { blur: 0, unsupported: [] });
+test("filter: solo con blur() da su sigma en px; con algo más, todos los pasos en orden", () => {
+  assert.deepEqual(filter("blur(8px)"), { blur: 8, steps: [], unsupported: [] });
+  assert.deepEqual(filter("blur(3px) blur(4px)").blur, 5, "dos gaussianas seguidas suman varianzas");
+  assert.deepEqual(filter("blur(1.5em)", { fontSize: 20 }).blur, 30);
+  for (const none of [undefined, "none", "blur()", "blur(0)"]) assert.deepEqual(filter(none), { blur: 0, steps: [], unsupported: [] });
+  const { blur, steps, unsupported } = filter("blur(2px) opacity(50%) url(#x) drop-shadow(1em 0 2px)", { fontSize: 10, color: "#ff0000" });
+  assert.equal(blur, 0);
+  assert.deepEqual(steps, [{ kind: "blur", sigma: 2 }, { kind: "opacity", amount: 0.5 }, { kind: "shadow", offset: [10, 0], sigma: 2, color: [1, 0, 0, 1] }]);
+  assert.deepEqual(unsupported, ["filter url(#x): it is not supported"]);
 });
 
 test("font: el atajo CSS se reparte en peso, tamaño, altura de línea y familia", () => {
@@ -80,10 +90,9 @@ test("fontWeight acepta números y palabras clave", () => {
   assert.equal(fontWeight("300"), 300);
 });
 
-test("border: atajo con ancho, estilo y color", () => {
-  assert.deepEqual(border("2px solid #fff"), { width: 2, color: "#fff" });
-  assert.deepEqual(border("1px solid rgba(0, 0, 0, 0.1)"), { width: 1, color: "rgba(0, 0, 0, 0.1)" });
-  assert.equal(border("none"), null);
+test("clip-path inset con un radio por esquina", () => {
+  assert.equal(clipPath("inset(10px round 5px)", 100, 50).clip.radius, 5);
+  assert.deepEqual(clipPath("inset(0 round 10px 0 20% 0 / 5px)", 100, 50).clip.radius, [[10, 5], [0, 5], [20, 5], [0, 5]]);
 });
 
 test("textShadow: todas las sombras, con em y sin color si no lo dicen", () => {
