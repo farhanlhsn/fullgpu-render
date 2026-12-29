@@ -142,7 +142,8 @@ npx fullgpu studio src/index.tsx
 A live preview in the browser, drawn by the same engine as the final video: timeline, props form, sound, reload on save, and a Render button.
 
 To put a composition in a web page, `npx fullgpu bundle src/index.tsx --out public/promo` writes a `<fullgpu-player>` that draws it with WebGPU in the
-visitor's browser, with its stylesheets, fonts, media, effects and canvases (Three.js, Skia, Rive, 2D). React apps can use `Player` from `fullgpu-render/player`.
+visitor's browser, with its stylesheets, fonts, media, effects and canvases (Three.js, Skia, Rive, 2D). React apps can use `Player` from `fullgpu-render/player`. It is tested in Chrome and Firefox on Linux;
+Firefox there needs `dom.webgpu.enabled` in `about:config`.
 
 ## Any format
 

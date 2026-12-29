@@ -47,6 +47,7 @@ Remotion entry (.tsx) ──┘    ▲
 ```bash
 npm install
 npm test                                   # all JS tests (no GPU needed); a new test file has to be added to the `test` script
+FULLGPU_CHROME=/path/to/chrome npm test    # also the tests of the web player and the Studio, in a real browser; FULLGPU_FIREFOX does it in Firefox
 npm run build                              # cargo build --release of the engine
 cd native && cargo test --release          # Rust tests; on a machine with an NVIDIA GPU add `-- --include-ignored --test-threads=1`
 npm run shaders                            # regenerate browser/player/shaders.mjs after changing shaders/

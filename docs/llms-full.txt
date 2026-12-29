@@ -464,8 +464,9 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
 - Media and fonts from other sites need CORS. If the props choose the media, bundle with `--all-assets`. In browsers without `ImageDecoder` a GIF shows its first
   frame and warns. A composition without a background is shown on black, like in an MP4.
 - What the page cannot show gives a `warning` event and a line in the console, once.
-- It needs WebGPU: Chrome and Edge, Safari 26, and Firefox on Windows and Apple silicon; on Linux, only recent Chrome with some GPUs. Elsewhere it shows the
-  element's own children. Serve the page over HTTP, not `file://`.
+- It needs WebGPU: Chrome and Edge, Safari 26, and Firefox on Windows and Apple silicon; on Linux, recent Chrome with some GPUs, and Firefox with
+  `dom.webgpu.enabled` on in `about:config`. Elsewhere it shows the element's own children. Tested in Chrome and Firefox on Linux, not in Safari. Firefox cannot
+  read video frames directly in WebGPU, so they are copied and big videos may skip frames. Serve the page over HTTP, not `file://`.
 
 In a React app, `import { Player, Thumbnail } from "fullgpu-render/player"` takes the props and `ref` methods of `@remotion/player` (`component`, `inputProps`,
 `durationInFrames`, `fps`, `compositionWidth`, `compositionHeight`, `controls`...), and `base`, the URL of the media folder. The app's bundler must resolve
