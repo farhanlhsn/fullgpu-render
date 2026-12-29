@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, resolve, Mixed, setViewport, color, background, boxShadow, transform, angle, filter, font, fontWeight, border, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
+import { length, resolve, Mixed, setViewport, color, transform, angle, filter, font, fontWeight, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -48,23 +48,6 @@ test("color: hex, rgb(a), hsl(a) y nombres -> [r, g, b, a] (0..255, alfa 0..1)",
   assert.deepEqual(color("transparent"), [0, 0, 0, 0]);
 });
 
-test("background: color sólido o linear-gradient de dos paradas con ángulo o dirección", () => {
-  assert.deepEqual(background("#112233"), { color: "#112233" });
-  assert.deepEqual(background("linear-gradient(135deg, #000 0%, #fff 100%)"), { gradient: { from: "#000", to: "#fff", angle: 135 } });
-  assert.deepEqual(background("linear-gradient(to right, rgba(0,0,0,0.5), red)"), { gradient: { from: "rgba(0,0,0,0.5)", to: "red", angle: 90 } });
-  assert.deepEqual(background("linear-gradient(#000, #fff)").gradient.angle, 180);
-  const multi = background("linear-gradient(90deg, red, green, blue)");
-  assert.deepEqual([multi.gradient.from, multi.gradient.to], ["red", "blue"]);
-  assert.equal(background("none"), null);
-});
-
-test("boxShadow: desplazamiento, desenfoque y color (la primera sombra si hay varias)", () => {
-  assert.deepEqual(boxShadow("0 40px 80px rgba(31,31,31,0.28)"), { x: 0, y: 40, blur: 80, spread: 0, color: "rgba(31,31,31,0.28)" });
-  assert.deepEqual(boxShadow("rgba(0,0,0,.5) 2px 4px 6px 1px, 0 0 2px red"), { x: 2, y: 4, blur: 6, spread: 1, color: "rgba(0,0,0,.5)" });
-  assert.equal(boxShadow("none"), null);
-  assert.throws(() => boxShadow("inset 0 0 4px red"), /inset/);
-});
-
 test("transform: compone translate (px y %), scale y rotate en orden", () => {
   assert.deepEqual(transform("translateY(-50%)", 200, 100), { tx: 0, ty: -50, scale: 1, rotate: 0 });
   assert.deepEqual(transform("translate(10px, 20px) scale(2)", 0, 0), { tx: 10, ty: 20, scale: 2, rotate: 0 });
@@ -105,10 +88,9 @@ test("fontWeight acepta números y palabras clave", () => {
   assert.equal(fontWeight("300"), 300);
 });
 
-test("border: atajo con ancho, estilo y color", () => {
-  assert.deepEqual(border("2px solid #fff"), { width: 2, color: "#fff" });
-  assert.deepEqual(border("1px solid rgba(0, 0, 0, 0.1)"), { width: 1, color: "rgba(0, 0, 0, 0.1)" });
-  assert.equal(border("none"), null);
+test("clip-path inset con un radio por esquina", () => {
+  assert.equal(clipPath("inset(10px round 5px)", 100, 50).clip.radius, 5);
+  assert.deepEqual(clipPath("inset(0 round 10px 0 20% 0 / 5px)", 100, 50).clip.radius, [[10, 5], [0, 5], [20, 5], [0, 5]]);
 });
 
 test("textShadow: todas las sombras, con em y sin color si no lo dicen", () => {

@@ -33,7 +33,7 @@ function resolve(nodes, ctx = { x: 0, y: 0, s: 1, o: 1 }, out = []) {
     const r = { ...n, opacity: ctx.o * (n.opacity ?? 1) };
     if ("x" in n) r.x = ctx.x + n.x * ctx.s;
     if ("y" in n) r.y = ctx.y + n.y * ctx.s;
-    for (const k of ["width", "height", "radius", "size"]) if (k in n) r[k] = n[k] * ctx.s;
+    for (const k of ["width", "height", "radius", "size"]) if (k in n) r[k] = Array.isArray(n[k]) ? n[k] : n[k] * ctx.s;
     out.push(r);
   }
   return out;
@@ -149,7 +149,7 @@ test("cursiva y espacio entre letras de una caja: se heredan y el em se calcula 
   assert.deepEqual([a.text, a.italic, a.letterSpacing], ["a", true, 5]);
   assert.deepEqual([b.text, b.italic, b.letterSpacing], ["b", undefined, undefined]);
   assert.deepEqual(warnings, []);
-  await draw(h("div", { style: { letterSpacing: "1ch" } }, "a"), { warnings });
+  await draw(h("div", { style: { letterSpacing: "1foo" } }, "a"), { warnings });
   assert.match(warnings.join(), /letterSpacing/);
 });
 
@@ -646,4 +646,79 @@ test("la posición de un <svg> se ajusta al píxel, como en Chrome, salvo la que
   const at = async (el) => (await draw(h(AbsoluteFill, null, el))).map((n) => [n.x, n.y])[0];
   assert.deepEqual(await at(h("div", { style: { marginLeft: 10.3, marginTop: 0.4 } }, h("div", { style: { marginLeft: 0.3 } }, icon))), [11, 0]);
   assert.deepEqual((await at(h("div", { style: { transform: "translate(0.25px, 0.5px)" } }, icon))), [0.25, 0.5]);
+});
+
+// ---------- Aspecto de las cajas: fondos, bordes, sombras, imágenes ----------
+
+const SIZES = { "photo.png": { w: 240, h: 160, ratio: 1.5 }, "logo.svg": { w: null, h: null, ratio: 2 } };
+const looks = async (el, warnings = []) => resolve(await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: fakeMeasure, sizeOf: (src) => SIZES[src] ?? null, warn: (m) => warnings.push(m) }));
+const BOX = { position: "absolute", left: 10, top: 20, width: 100, height: 60 };
+
+test("caja con varias sombras, borde por lados y esquinas distintas: sombras de fuera, fondo, las de dentro y el borde", async () => {
+  const out = await looks(h("div", { style: { ...BOX, background: "linear-gradient(red, lime, blue), white", borderRadius: "10px 0", borderBottom: "3px dashed red", boxShadow: "0 2px 4px black, inset 0 0 5px red", outline: "1px solid blue", outlineOffset: 2 } }));
+  assert.deepEqual(out.map((n) => n.type), ["rect", "rect", "rect", "rect"]);
+  const [base, gradient, over, ring] = out;
+  assert.deepEqual([base.color, base.radius, base.shadow], ["white", [[10, 10], [0, 0], [10, 10], [0, 0]], { x: 0, y: 2, blur: 4, color: "black", clip: true }]);
+  assert.equal(gradient.gradient.stops.length, 3);
+  assert.deepEqual([over.shadow.inset, over.border.width, over.border.style[2]], [true, [0, 0, 3, 0], "dashed"]);
+  assert.deepEqual([ring.x, ring.y, ring.width, ring.height, ring.border.width], [7, 17, 106, 66, 1]);
+  const [one] = await looks(h("div", { style: { ...BOX, background: "red", border: "2px solid blue", boxShadow: "0 1px 2px 3px black, 0 0 1px red" } }));
+  assert.deepEqual([one.color, one.border, one.shadow.length, one.shadow[0].spread], ["red", { width: 2, color: "blue" }, 2, 3], "lo de siempre cabe en un solo nodo");
+});
+
+test("un borde solo por un lado ocupa solo ese lado", async () => {
+  const [, inner] = await looks(h("div", { style: { ...BOX, boxSizing: "border-box", border: "0 solid red", borderLeftWidth: 8, background: "white" } }, h("div", { style: { height: 10, background: "red" } })));
+  assert.deepEqual([inner.x, inner.width], [18, 92]);
+});
+
+test("un color que no existe avisa y no para el render; currentColor es el del texto", async () => {
+  const warnings = [];
+  const out = await looks(h("div", { style: { ...BOX, color: "nope", background: "pinkk" } }, h("div", { style: { color: "red" } }, h("div", { style: { width: 5, height: 5, background: "currentColor", border: "1px solid" } }), "a")), warnings);
+  assert.match(warnings.join("\n"), /color: unknown color: "nope"/);
+  assert.match(warnings.join("\n"), /background: unknown color: "pinkk"/);
+  assert.deepEqual([out[0].color, out[0].border.color], ["rgba(255, 0, 0, 1)", "rgba(255, 0, 0, 1)"]);
+});
+
+test("inherit, initial y unset", async () => {
+  const [, r, t] = await looks(h("div", { style: { ...BOX, color: "#ff0000", background: "#00ff00", borderRadius: 7 } }, h("div", { style: { width: 5, height: 5, background: "inherit", borderRadius: "inherit", color: "unset" } }), h("p", { style: { color: "inherit", margin: "initial" } }, "a")));
+  assert.deepEqual([r.color, r.radius, t.color], ["#00ff00", 2.5, "#ff0000"]);
+});
+
+test("<Img> sin ancho o sin alto mide lo que su archivo, sin deformarse", async () => {
+  const img = async (style, parent, props = {}) => {
+    const [n] = await looks(h("div", { style: { position: "absolute", left: 0, top: 0, ...parent } }, h(Img, { src: "photo.png", ...props, style })));
+    return [n.width, n.height];
+  };
+  assert.deepEqual(await img({}, { width: 500 }), [240, 160]);
+  assert.deepEqual(await img({ width: 90 }, { width: 500 }), [90, 60]);
+  assert.deepEqual(await img({ height: 80 }, { width: 500 }), [120, 80]);
+  assert.deepEqual(await img({ maxWidth: "100%" }, { width: 60 }), [60, 40]);
+  assert.deepEqual(await img({ width: "100%", height: "auto" }, { width: 300 }), [300, 200]);
+  assert.deepEqual(await img({}, { width: 300, height: 80, display: "flex" }), [120, 80], "estirado en una fila");
+  assert.deepEqual(await img({}, { width: 300, height: 80, display: "flex", alignItems: "center" }), [240, 160]);
+  assert.deepEqual(await img({ width: 40 }, {}, { src: "logo.svg" }), [40, 20]);
+});
+
+test("objectFit y objectPosition de <Img>, en píxeles enteros; <Video> con none", async () => {
+  const [a] = await looks(h(Img, { src: "photo.png", style: { ...BOX, objectFit: "contain" } }));
+  assert.deepEqual(a.tile, { x: 5, y: 0, width: 90, height: 60 });
+  const [b] = await looks(h(Img, { src: "photo.png", style: { ...BOX, objectFit: "none", objectPosition: "right 0" } }));
+  assert.deepEqual(b.tile, { x: -140, y: 0, width: 240, height: 160 });
+  const warnings = [];
+  const [c] = await looks(h(Video, { src: "a.mp4", style: { ...BOX, objectFit: "scale-down", objectPosition: "left top" } }), warnings);
+  assert.deepEqual([c.fit, c.position.length, warnings], ["scale-down", 2, []]);
+});
+
+test("una etiqueta que no se dibuja avisa", async () => {
+  const warnings = [];
+  await looks(h("div", null, h("canvas", { width: 10, height: 10 }), h("button", null, "a"), h("table", null)), warnings);
+  assert.match(warnings.join("\n"), /<canvas> is not drawn yet/);
+  assert.match(warnings.join("\n"), /<button> is laid out like a plain <div>/);
+});
+
+test("backgroundClip: text -> el fondo se ve a través de las letras, también en un trozo de una línea", async () => {
+  const out = await looks(h("div", { style: { ...BOX, background: "linear-gradient(90deg, red, blue)", WebkitBackgroundClip: "text", color: "transparent", textShadow: "0 1px red" } }, "ab"));
+  const [clip, plain] = out;
+  assert.deepEqual([clip.type, clip.through.gradient.angle, clip.through.width, clip.shadow, clip.opacity], ["text", 90, 100, undefined, 1]);
+  assert.equal(plain.through, undefined);
 });

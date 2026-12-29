@@ -1,14 +1,20 @@
-// Traductor de valores CSS de `style={{...}}` a números y estructuras que entiende el layout. Lo que el motor no sabe
-// pintar (rotaciones, sombras interiores, calc()...) lanza un error con el nombre de la propiedad: el layout lo convierte
-// en un aviso y sigue sin ese efecto.
+// Traductor de valores CSS de `style={{...}}` a números y estructuras que entiende el layout (fondos, bordes y sombras, en
+// paint.mjs). Lo que el motor no sabe pintar lanza un error con el nombre de la propiedad: el layout lo convierte en un aviso
+// y sigue sin ese efecto.
 import { parseColor } from "../color.mjs";
 
-/** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis. */
+/** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis o de comillas. */
 export function splitTop(s, sep = ",") {
   const out = [];
   let depth = 0;
+  let quote = "";
   let cur = "";
   for (const ch of s) {
+    if (quote || ch === '"' || ch === "'") {
+      quote = quote === ch ? "" : quote || ch;
+      cur += ch;
+      continue;
+    }
     if (ch === "(") depth++;
     if (ch === ")") depth--;
     const isSep = sep === " " ? /\s/.test(ch) : ch === sep;
@@ -66,7 +72,7 @@ function unitPx(unit, fontSize) {
 
 const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
 const MATH = /(?:^|[^\w-])(?:calc|min|max|clamp|abs|sign|round|mod|rem|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)\(/i;
-const isMath = (s) => MATH.test(s);
+export const isMath = (s) => MATH.test(s);
 const steps = { nearest: (v, s) => Math.floor(v / s + 0.5) * s, up: (v, s) => Math.ceil(v / s) * s, down: (v, s) => Math.floor(v / s) * s, "to-zero": (v, s) => Math.trunc(v / s) * s };
 const FUNCS = {
   calc: (v) => v, min: Math.min, max: Math.max, clamp: (lo, v, hi) => Math.max(lo, Math.min(v, hi)), abs: Math.abs, sign: Math.sign,
@@ -177,6 +183,19 @@ export const along = (v, size, opts) => {
   return resolve(l, size);
 };
 
+/** De un valor de 1 a 4 partes, la de cada lado (o esquina): arriba, derecha, abajo e izquierda. */
+export function four(v) {
+  const [t, r = t, b = t, l = r] = typeof v === "number" ? [v] : splitTop(String(v), " ");
+  return [t, r, b, l];
+}
+
+/** Valor de border-radius en una caja de w x h -> [x, y] de cada esquina, desde la de arriba a la izquierda y en sentido horario. */
+export function corners(v, w, h, opts) {
+  const [x, y = x] = typeof v === "number" ? [v] : splitTop(String(v), "/");
+  const [xs, ys] = [four(x), four(y)];
+  return xs.map((c, i) => [along(c, w, opts), along(ys[i], h, opts)].map((n) => Math.max(0, n)));
+}
+
 /** Un <position> de CSS ("left 20%", "center", "10px 50%") en una caja -> [x, y]. */
 function position(v, w, h, opts) {
   const at = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
@@ -205,7 +224,8 @@ export function clipPath(v, w, h, opts) {
     const [sides, round] = args.split(/\s*\bround\b\s*/);
     const [t, r = t, b = t, l = r] = splitTop(sides, " ");
     const [top, right, bottom, left] = [along(t, h, opts), along(r, w, opts), along(b, h, opts), along(l, w, opts)];
-    const radius = round ? along(splitTop(round, " ")[0], Math.min(w, h), opts) : 0;
+    const all = round ? corners(round, w, h, opts) : [[0, 0]];
+    const radius = all.every((c) => c[0] === all[0][0] && c[1] === all[0][0]) ? all[0][0] : all;
     return { clip: { x: left, y: top, width: Math.max(0, w - left - right), height: Math.max(0, h - top - bottom), radius } };
   }
   if (name === "circle") {
@@ -291,54 +311,14 @@ export function maskImage(v, w, h, opts) {
   throw new Error(`maskImage "${s.slice(0, 40)}" is not supported (use one linear-gradient or radial-gradient)`);
 }
 
-/** background / backgroundColor / backgroundImage -> { color } o { gradient: { from, to, angle } } o null. */
-export function background(v) {
-  if (v == null) return null;
-  const s = String(v).trim();
-  if (s === "none" || s === "") return null;
-  const g = s.match(/^linear-gradient\((.*)\)$/i);
-  if (!g) {
-    if (/gradient\(|url\(/i.test(s)) throw new Error(`background "${s.slice(0, 40)}" is not supported (only colors and linear-gradient)`);
-    return { color: s };
-  }
-  const parts = splitTop(g[1]);
-  let angle = 180;
-  const first = parts[0];
-  if (/^-?[\d.]+(deg|turn)$/.test(first)) {
-    angle = first.endsWith("turn") ? parseFloat(first) * 360 : parseFloat(first);
-    parts.shift();
-  } else if (first.startsWith("to ")) {
-    const dirs = first.slice(3).trim().split(/\s+/).map((d) => SIDES[d]);
-    angle = dirs.length === 2 ? (dirs.includes(0) && dirs.includes(270) ? 315 : (dirs[0] + dirs[1]) / 2) : dirs[0];
-    parts.shift();
-  }
-  const stop = (p) => splitTop(p, " ")[0];
-  return { gradient: { from: stop(parts[0]), to: stop(parts.at(-1)), angle } };
-}
-
-/** box-shadow -> { x, y, blur, spread, color } (solo la primera sombra) o null. */
-export function boxShadow(v) {
-  if (v == null || String(v).trim() === "none") return null;
-  const first = splitTop(String(v))[0];
-  if (/\binset\b/.test(first)) throw new Error("boxShadow inset is not supported");
-  const tokens = splitTop(first, " ");
-  const nums = [];
-  let col = "rgba(0,0,0,1)";
-  for (const t of tokens) {
-    if (/^-?[\d.]+(px)?$/.test(t)) nums.push(parseFloat(t));
-    else col = t;
-  }
-  const [x = 0, y = 0, blur = 0, spread = 0] = nums;
-  return { x, y, blur, spread, color: col };
-}
-
 /** Longitud en px, o un error si es un porcentaje. */
 const px = (v, opts) => {
   const l = length(v, opts);
   if (typeof l !== "number") throw new Error(`length "${v}" is not supported here (no percentages)`);
   return l;
 };
-const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || isMath(t);
+/** Si un trozo de un valor es un largo (y no un color ni una palabra). */
+export const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || isMath(t);
 
 /** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
 export function textShadow(v, opts) {
@@ -460,16 +440,5 @@ export function font(v) {
   out.fontSize = length(size);
   if (lh) out.lineHeight = /^[\d.]+$/.test(lh) ? Number(lh) : lh;
   out.fontFamily = tokens.slice(i + 1).join(" ");
-  return out;
-}
-
-/** Atajo `border: width style color` -> { width, color } o null. */
-export function border(v) {
-  if (v == null || String(v).trim() === "none" || String(v).trim() === "0") return null;
-  const out = { width: 3, color: "#000000" };
-  for (const t of splitTop(String(v), " ")) {
-    if (/^-?[\d.]+(px)?$/.test(t)) out.width = parseFloat(t);
-    else if (!/^(solid|dashed|dotted|double|none|hidden)$/.test(t)) out.color = t;
-  }
   return out;
 }

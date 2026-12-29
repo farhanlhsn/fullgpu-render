@@ -28,10 +28,10 @@ struct Paint {
 
 const TAU = 6.28318530718;
 
-// Radios de la esquina del cuadrante en el que está q (respecto al centro).
-fn corner(q: vec2f, rx: vec4f, ry: vec4f) -> vec2f {
-  let i = select(select(3, 0, q.y < 0.0), select(2, 1, q.y < 0.0), q.x >= 0.0);
-  return vec2f(rx[i], ry[i]);
+// Punto visto desde el centro del arco de la esquina i, hacia fuera; dentro de ella si los dos son positivos.
+fn from_arc(q: vec2f, half: vec2f, c: vec2f, i: i32) -> vec2f {
+  let side = vec2f(select(1.0, -1.0, i == 0 || i == 3), select(1.0, -1.0, i < 2));
+  return q * side - half + c;
 }
 
 // Distancia a un cuarto de elipse de radios c: la función partida por lo que crece por píxel.
@@ -46,11 +46,19 @@ fn sd_corner(e: vec2f, c: vec2f) -> f32 {
 fn sd_box(px: vec2f, r: vec4f, rx: vec4f, ry: vec4f) -> f32 {
   let half = r.zw * 0.5;
   let q = px - (r.xy + half);
-  let c = corner(q, rx, ry);
-  let a = abs(q) - half;
-  if (c.x > 0.0 && c.y > 0.0 && a.x > -c.x && a.y > -c.y) {
-    return sd_corner(a + c, c);
+  // Dos esquinas opuestas grandes se pisan: manda la que más recorta.
+  var sd = -1e9;
+  for (var i = 0; i < 4; i++) {
+    let c = vec2f(rx[i], ry[i]);
+    let e = from_arc(q, half, c, i);
+    if (e.x > 0.0 && e.y > 0.0 && c.x > 0.0 && c.y > 0.0) {
+      sd = max(sd, sd_corner(e, c));
+    }
   }
+  if (sd > -1e8) {
+    return sd;
+  }
+  let a = abs(q) - half;
   return length(max(a, vec2f(0.0))) + min(max(a.x, a.y), 0.0);
 }
 
@@ -58,9 +66,9 @@ fn soft(sd: f32) -> f32 {
   return 1.0 - smoothstep(-0.5, 0.5, sd);
 }
 
-// Cuánto se mete el borde de la caja a la altura y (respecto al centro) por una esquina.
-fn inset_at(y: f32, half: f32, c: vec2f) -> f32 {
-  let k = max(abs(y) - (half - c.y), 0.0) / max(c.y, 1e-6);
+// Cuánto se mete el lado de la caja por una esquina, a `y` px de su borde de arriba o de abajo.
+fn inset_at(y: f32, c: vec2f) -> f32 {
+  let k = max(c.y - y, 0.0) / max(c.y, 1e-6);
   return c.x * (1.0 - sqrt(max(1.0 - k * k, 0.0)));
 }
 
@@ -76,8 +84,10 @@ fn blurred_box(px: vec2f, r: vec4f, rx: vec4f, ry: vec4f, sigma: f32) -> f32 {
   var sum = 0.0;
   for (var i = 0; i < 16; i++) {
     let y = lo + (f32(i) + 0.5) * step;
-    let left = half.x - inset_at(y, half.y, corner(vec2f(-1.0, y), rx, ry));
-    let right = half.x - inset_at(y, half.y, corner(vec2f(1.0, y), rx, ry));
+    let above = half.y + y;
+    let below = half.y - y;
+    let left = half.x - max(inset_at(above, vec2f(rx.x, ry.x)), inset_at(below, vec2f(rx.w, ry.w)));
+    let right = half.x - max(inset_at(above, vec2f(rx.y, ry.y)), inset_at(below, vec2f(rx.z, ry.z)));
     let g = (y - q.y) / sigma;
     sum += exp(-0.5 * g * g) * (gauss_cdf((q.x + left) / sigma) - gauss_cdf((q.x - right) / sigma));
   }
@@ -181,18 +191,21 @@ fn around(px: vec2f, r: vec4f, rx: vec4f, ry: vec4f) -> f32 {
   let right = r.w - ry.y - ry.z;
   let bottom = r.z - rx.z - rx.w;
   let left = r.w - ry.w - ry.x;
-  let c = corner(q, rx, ry);
-  let e = abs(q) - half + c;
-  let turned = e.x > 0.0 && e.y > 0.0;
-  let k = atan2(e.y * c.x, e.x * c.y) / (TAU / 4.0); // 0 en el lado vertical, 1 en el horizontal
   let from_top = top + arcs.y;
   let from_right = from_top + right + arcs.z;
   let from_bottom = from_right + bottom + arcs.w;
-  if (turned) {
-    if (q.x >= 0.0) {
-      return select(from_top + right + arcs.z * k, top + arcs.y * (1.0 - k), q.y < 0.0);
+  for (var i = 0; i < 4; i++) {
+    let c = vec2f(rx[i], ry[i]);
+    let e = from_arc(q, half, c, i);
+    if (e.x > 0.0 && e.y > 0.0) {
+      let k = atan2(e.y * c.x, e.x * c.y) / (TAU / 4.0); // 0 en el lado vertical, 1 en el horizontal
+      switch (i) {
+        case 0: { return from_bottom + left + arcs.x * k; }
+        case 1: { return top + arcs.y * (1.0 - k); }
+        case 2: { return from_top + right + arcs.z * k; }
+        default: { return from_right + bottom + arcs.w * (1.0 - k); }
+      }
     }
-    return select(from_right + bottom + arcs.w * (1.0 - k), from_bottom + left + arcs.x * k, q.y < 0.0);
   }
   let gap = half - abs(q);
   if (gap.y < gap.x) {
@@ -215,7 +228,12 @@ fn border(px: vec2f) -> vec4f {
     let rx = max(p.radii_x - vec4f(w * 0.5), vec4f(0.0));
     let ry = max(p.radii_y - vec4f(w * 0.5), vec4f(0.0));
     let c = dash(around(px, mid, rx, ry), sd_box(px, mid, rx, ry), w, p.styles.x, p.ring.x, p.ring.y);
-    return p.sides[0] * c * select(ring, 1.0, p.styles.x > 1.5);
+    // El color, el del lado que tiene más cerca su orilla.
+    var side = 0;
+    for (var i = 1; i < 4; i++) {
+      side = select(side, i, depth[i] < depth[side]);
+    }
+    return p.sides[side] * c * select(ring, 1.0, p.styles.x > 1.5);
   }
   // Los lados se juntan en la diagonal que va de la esquina de fuera a la de dentro: manda el que tiene más cerca su orilla.
   let share = depth / max(p.widths, vec4f(1e-6));

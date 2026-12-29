@@ -219,13 +219,19 @@ fn mask_opacity(pos: vec4f) -> f32 {
       // Caja con un radio por esquina (d.points), circular o elíptico.
       let half = d.rect.zw * 0.5;
       let c = q - half;
-      let i = select(select(3, 0, c.y < 0.0), select(2, 1, c.y < 0.0), c.x >= 0.0);
-      let r = point(i);
-      let a = abs(c) - half;
-      if (r.x > 0.0 && r.y > 0.0 && a.x > -r.x && a.y > -r.y) {
-        let f = length((a + r) / r);
-        return inside((f - 1.0) * f / max(length((a + r) / (r * r)), 1e-6));
+      var sd = -1e9;
+      for (var i = 0; i < 4; i++) {
+        let r = point(i);
+        let e = c * vec2f(select(1.0, -1.0, i == 0 || i == 3), select(1.0, -1.0, i < 2)) - half + r;
+        if (e.x > 0.0 && e.y > 0.0 && r.x > 0.0 && r.y > 0.0) {
+          let f = length(e / r);
+          sd = max(sd, (f - 1.0) * f / max(length(e / (r * r)), 1e-6));
+        }
       }
+      if (sd > -1e8) {
+        return inside(sd);
+      }
+      let a = abs(c) - half;
       return inside(max(a.x, a.y));
     }
     default: { return inside(sd_polygon(p, n)); }

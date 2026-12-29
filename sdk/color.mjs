@@ -170,7 +170,8 @@ export function mix(a, b, t, space = "srgb", route = "shorter") {
     if (vague(a, x)) x[h] = y[h];
     else if (vague(b, y)) y[h] = x[h];
     let d = y[h] - x[h];
-    if (route === "shorter") d -= Math.round(d / 360) * 360;
+    // A media vuelta justa se va en el sentido en el que están escritos.
+    if (route === "shorter") d = Math.abs(d) > 180.01 ? d - Math.sign(d) * 360 : d;
     else if (route === "longer") d += d > 0 && d < 180 ? -360 : d > -180 && d <= 0 ? 360 : 0;
     else if (route === "increasing") d = turn(d);
     else d = -turn(-d);
@@ -209,6 +210,12 @@ function read(css, current) {
     rgb = FUNCTIONS[fn] && SPACES[fn].to(FUNCTIONS[fn].map((f, i) => f(parts[i])));
   }
   return rgb && [...rgb, alpha].every(Number.isFinite) ? [...rgb, alpha] : null;
+}
+
+/** Como toColor pero sin recortar lo que se sale de sRGB (de 0 a 255 lo que cabe): para mezclarlo en otro espacio. */
+export function wideColor(css, current) {
+  const c = read(String(css ?? ""), current);
+  return c && [...c.slice(0, 3).map((v) => v * 255), c[3]];
 }
 
 const known = new Map();

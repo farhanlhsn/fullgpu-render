@@ -83,6 +83,15 @@ function svgSource({ svg, src = "" }) {
   }
 }
 
+/** Un group cuyo recorte tiene esquinas distintas: el motor las recorta con una máscara. */
+function boxed({ clip, mask, blur, ...node }) {
+  const { x, y, width, height } = clip;
+  const { radius, radii } = cornersOf(clip.radius, [0, 0, width ?? 0, height ?? 0]);
+  if (!radii) return { ...node, mask, blur, clip: { ...clip, radius } };
+  const box = { kind: "box", x, y, width, height, radii };
+  return mask ? { ...node, mask, children: group({ blur, mask: box }, node.children) } : { ...node, blur, mask: box };
+}
+
 const listOf = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
 /** decoration de un texto o de un trozo -> líneas del motor; `size`: tamaño de letra de quien la lleva, si no es el suyo. */
@@ -162,7 +171,7 @@ function tinted(node, color, only = () => true) {
     if (decoration != null) rest.decoration = paint(decoration);
     return rest;
   };
-  const { shadow, decoration, ...rest } = node;
+  const { shadow, decoration, gradient, through, ...rest } = node;
   const out = { ...rest, flat: true, color: color ?? node.color, text: Array.isArray(node.text) ? node.text.map(piece) : node.text };
   if (decoration != null) out.decoration = paint(decoration);
   return out;
@@ -182,6 +191,7 @@ function placeMask({ kind, ...m }, { tx, ty, s }) {
   if (kind === "radial") return { kind, center: at(m.center), radius: size(m.radius), stops: list(m.stops, "stops") };
   if (kind === "ellipse") return { kind, center: at(m.center), radius: size(m.radius) };
   if (kind === "polygon") return { kind, points: list(m.points, "points").map(at) };
+  if (kind === "box") return { kind, rect: [...at([m.x ?? 0, m.y ?? 0]), m.width * s, m.height * s], radii: m.radii.map(size) };
   throw new Error(`unknown mask kind: ${kind} (use linear, radial, ellipse or polygon)`);
 }
 
@@ -204,6 +214,20 @@ function shadowed(node) {
   const pill = { ...tinted(node, "transparent", () => false), decoration: undefined };
   const clear = (n) => (n.type === "group" ? { ...n, children: clear(n.children) } : { ...n, background: { ...node.background, color: "transparent" } });
   return [pill, ...layers.map(clear), clear(main)];
+}
+
+/** Texto con `gradient` -> su degradado visto a través de las letras y, encima, los trozos que llevan su propio color. */
+function gradientText({ gradient, background, ...node }) {
+  const own = (p) => p != null && typeof p === "object" && p.color != null && !p.box;
+  const mixed = Array.isArray(node.text) && node.text.some(own);
+  // Con fondo, una copia sin letras lo pinta debajo; las demás solo guardan su sitio.
+  const letters = background ? { ...node, background: { ...background, color: "transparent" } } : node;
+  const pick = (keep) => tinted(letters, null, keep);
+  return [
+    ...(background ? [{ ...tinted({ ...node, background }, "transparent", () => false), decoration: undefined }] : []),
+    { ...(mixed ? pick((p) => !own(p)) : letters), flat: undefined, through: { type: "rect", gradient } },
+    ...(mixed ? [{ ...pick(own), flat: undefined, decoration: undefined }] : []),
+  ];
 }
 
 const hasShadow = (node) => listOf(node.shadow).length > 0 || (Array.isArray(node.text) && node.text.some((p) => listOf(p?.shadow).length > 0));
@@ -440,6 +464,17 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     return svgIds.get(key);
   };
 
+  /** Relleno de un rect o de una imagen, siempre como dibujos "paint": los que se pueden ver a través de un texto. */
+  const fillDraws = (node, q, s, opacity) => {
+    const corners = cornersOf(node.radius, q, s);
+    if (node.type !== "image") return [fillDraw(node, q, corners, s, opacity)];
+    const natural = node.tile ? null : sizeOf(node.src);
+    const tile = node.tile ?? fitted(natural ? node.fit : "fill", node.position, node.width, node.height, natural);
+    const source = svgSource(node);
+    const art = source ? { svg: { id: svgId({ ...source, width: tile.width, height: tile.height }), scale: s } } : { image: imageId(node.src) };
+    return [pictureDraw(art, tile, q, corners, s, opacity)];
+  };
+
   /** Dibujos de una imagen o un SVG (`source`) en la caja `q` del lienzo. */
   const pictureDraws = (node, source, q, s, opacity) => {
     const corners = cornersOf(node.radius, q, s);
@@ -538,6 +573,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "group": {
+        if (Array.isArray(node.clip?.radius)) return walk(boxed(node), ctx, draws);
         const [tx, ty] = pt(node.x ?? 0, node.y ?? 0);
         const s = ctx.s * (node.scale ?? 1);
         const angle = (((node.rotate ?? 0) % 360) * Math.PI) / 180;
@@ -597,10 +633,19 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           draws.push({ kind: "group", draws: inner, opacity });
           return;
         }
+        if (node.gradient) return walk(gradientText(node), ctx, draws);
         const [cx, cy] = pt(node.x ?? 0, node.y ?? 0);
-        const d = { kind: "text", id: textId(textSpec(node)), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
+        const { through } = node;
+        const spec = textSpec(through ? tinted(node, "#000000") : node);
+        const d = { kind: "text", id: textId(spec), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
         if (node.anchor === "bottom") d.anchorBottom = true;
         if (node.align === "left") d.align = "left";
+        if (through) {
+          // Solo se ve el fondo, y solo a través de las letras. Sin caja propia ocupa la del texto.
+          const fill = through.width == null ? [{ ...fillDraw(through, null, { radius: 0 }, ctx.s, opacity) }] : fillDraws(through, box(through), ctx.s, opacity);
+          draws.push(...fill.map((f) => ({ ...f, text: { ...d, opacity: 1 } })));
+          return;
+        }
         if (node.background) {
           const b = node.background;
           d.bg = { color: rgba(b.color ?? "#000000"), padX: (b.padX ?? 0) * ctx.s, padY: (b.padY ?? 0) * ctx.s, radius: (b.radius ?? 0) * ctx.s };

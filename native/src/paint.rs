@@ -248,7 +248,7 @@ impl PaintUniform {
             let [dash, period] = dashes(b.styles[i], w, len, false);
             self.dashes[i] = [dash, period, 0.0, 0.0];
         }
-        let same = |i: usize| b.widths[i] == b.widths[0] && b.styles[i] == b.styles[0] && b.colors[i] == b.colors[0];
+        let same = |i: usize| b.widths[i] == b.widths[0] && b.styles[i] == b.styles[0];
         let round = radii.iter().any(|r| r[0] > 0.0 && r[1] > 0.0);
         if round && matches!(b.styles[0], Style::Dashed | Style::Dotted) && (1..4).all(same) {
             let mid = radii.map(|r| r.map(|v| (v - top / 2.0).max(0.0)));

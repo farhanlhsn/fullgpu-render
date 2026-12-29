@@ -4,8 +4,10 @@
 // Lo que el motor no sabe pintar se avisa una vez por `warn` y se omite.
 import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, MeasureMode, PositionType, Wrap } from "yoga-layout";
 import * as css from "./css.mjs";
+import * as look from "./paint.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
+import { fitted } from "../paint.mjs";
 
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
@@ -38,16 +40,24 @@ const LAYOUT_PROPS = new Set([
   "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign",
 ]);
 const DECORATION = ["textDecoration", "textDecorationLine", "textDecorationColor", "textDecorationStyle", "textDecorationThickness"];
+const sidesOf = (...names) => names.flatMap((n) => ["", "Width", "Style", "Color"].map((w) => `border${n}${w}`));
+const BACKGROUND = ["", "Color", "Image", "Position", "PositionX", "PositionY", "Size", "Repeat", "Origin", "Clip", "Attachment"].map((k) => `background${k}`);
 const PAINT_PROPS = new Set([
-  "background", "backgroundColor", "backgroundImage", "borderRadius", "boxShadow", "border", "borderWidth", "borderColor", "borderStyle",
-  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", ...DECORATION, ...INHERITED,
+  ...BACKGROUND, "WebkitBackgroundClip", "WebkitBackgroundSize", "boxShadow", "outline", "outlineWidth", "outlineStyle", "outlineColor", "outlineOffset",
+  ...sidesOf("", "Top", "Right", "Bottom", "Left", "Inline", "InlineStart", "InlineEnd", "Block", "BlockStart", "BlockEnd"),
+  "borderRadius", ...["TopLeft", "TopRight", "BottomRight", "BottomLeft", "StartStart", "StartEnd", "EndEnd", "EndStart"].map((c) => `border${c}Radius`),
+  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", ...DECORATION, ...INHERITED,
 ]);
 
 // Lo que se aplica a un trozo dentro de una línea de texto, y lo que ahí no cambia nada.
 const INLINE_PROPS = new Set(["font", "opacity", "display", "position", "textAlign", "zIndex", "pointerEvents", "userSelect", "willChange", ...DECORATION, ...INHERITED]);
 // Lo que da una caja a un elemento en línea: su fondo y su borde van detrás de sus letras, y sus huecos las separan de las demás.
-const INLINE_BOX = [/^(margin|padding)(Top|Right|Bottom|Left|Inline|Block)?$/, /^background(Color|Image)?$/, /^border(Radius|Width|Color|Style)?$/, /^boxShadow$/];
+const INLINE_BOX = [/^(margin|padding)(Top|Right|Bottom|Left|Inline|Block)?$/, /^(background|WebkitBackground)/, /^border/, /^boxShadow$/, /^outline/];
 const isBoxProp = (k) => INLINE_BOX.some((r) => r.test(k));
+
+// Etiquetas que un navegador pinta de una manera que aquí no se sabe: sin avisar faltaría algo en el vídeo.
+const UNDRAWN = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "button", "progress", "meter", "math", "picture", "details", "dialog", "fieldset", "table", "ruby"]);
+const EMPTY = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "progress", "meter"]); // ni su contenido
 
 const TRANSFORMS = new Set(["transform", "transformOrigin", "rotate"]);
 
@@ -61,11 +71,13 @@ const ROUNDS = 20;
  * Calcula el layout de un fotograma y devuelve nodos del SDK.
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight }]> para specs { text, fontSize, weight, font, maxWidth? }.
  * Con cursiva, espaciado o trozos, la spec es la de `textSpec` (sin colores) y la respuesta trae además `height`,
- * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco).
+ * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco). `sizeOf(src)` da el tamaño natural de una imagen
+ * ({ w, h, ratio }), o null.
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {} }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null }) {
+  css.setViewport(width, height);
   if (!caches.has(measure)) caches.set(measure, new Map());
-  const texts = new TextCache(measure, caches.get(measure), warn);
+  const texts = new TextCache(measure, caches.get(measure), warn, sizeOf);
   const root = { kind: "element", tag: "#root", style: { width, height }, ts: { ...ROOT_TEXT }, children: [] };
   root.children = host.flatMap((n) => box(n, root, warn));
   // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
@@ -73,7 +85,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
     texts.round++;
     const node = yogaTree(root, texts, warn);
     node.calculateLayout(width, height, Direction.LTR);
-    const out = root.children.flatMap((b) => emit(b, 0, texts, { fps, warn }));
+    const out = root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf }));
     for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
     if (!(await texts.flush())) return out;
   }
@@ -81,9 +93,9 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
 }
 
 class TextCache {
-  constructor(measure, cache, warn) {
+  constructor(measure, cache, warn, sizeOf) {
     // inline: árboles de Yoga de las cajas en línea de esta ronda, para liberarlos.
-    Object.assign(this, { measure, cache, warn, pending: new Map(), round: 0, inline: [] });
+    Object.assign(this, { measure, cache, warn, sizeOf, pending: new Map(), round: 0, inline: [] });
   }
   static guess = (spec) => ({ width: spec.text.length * spec.fontSize * 0.55, lines: 1, normalLineHeight: spec.fontSize * 1.2 });
   static key = (s) => JSON.stringify(s);
@@ -105,7 +117,10 @@ class TextCache {
 
 // ---------- 1. Árbol de cajas: estilos normalizados, herencia de texto y textos en línea juntados ----------
 
-function normalize(style = {}, tag) {
+const KEYWORDS = /^(inherit|initial|unset|revert|revert-layer)$/;
+
+/** `parent`: el estilo de la caja que lo contiene, para lo que dice "inherit". */
+function normalize(style = {}, tag, parent = {}) {
   const out = { ...UA[tag] };
   // Un atajo del autor (margin: 0) anula los longhands de la hoja del navegador (marginTop de h1).
   for (const k of ["margin", "padding"]) {
@@ -113,7 +128,15 @@ function normalize(style = {}, tag) {
   }
   if (style.textDecoration != null) delete out.textDecorationLine;
   for (const [k, v] of Object.entries(style)) {
-    if (v == null) continue;
+    if (v == null || v === "") continue;
+    if (typeof v === "string" && KEYWORDS.test(v)) {
+      // Lo que se hereda solo ya lo hace al no decirlo.
+      if (v === "revert" || v === "revert-layer") continue;
+      delete out[k];
+      if (v === "initial" ? k in ROOT_TEXT : !(k in ROOT_TEXT) && v === "inherit") out[k] = v === "initial" ? ROOT_TEXT[k] : parent[k];
+      if (out[k] == null) delete out[k];
+      continue;
+    }
     if (k === "font") Object.assign(out, css.font(v));
     else if (k === "inset") Object.assign(out, { top: v, right: v, bottom: v, left: v });
     else out[k] = v;
@@ -125,7 +148,15 @@ function inherit(parentTs, style, warn) {
   const ts = { ...parentTs };
   for (const k of INHERITED) {
     if (style[k] == null) continue;
-    if (k === "fontSize") {
+    if (k === "color") {
+      if (/^currentcolor$/i.test(style.color)) continue;
+      try {
+        // currentColor dentro de otro color es el que se hereda.
+        ts.color = /currentcolor/i.test(style.color) ? `rgba(${css.color(style.color, parentTs.color).join(", ")})` : (css.color(style.color), style.color);
+      } catch (e) {
+        warn(`color: ${e.message}`);
+      }
+    } else if (k === "fontSize") {
       const v = css.length(style.fontSize, { fontSize: parentTs.fontSize });
       ts.fontSize = typeof v === "object" ? (parentTs.fontSize * v.percent) / 100 : v;
     } else if (k === "fontWeight") ts.fontWeight = css.fontWeight(style.fontWeight);
@@ -163,6 +194,7 @@ function decorate(parentTs, ts, style, warn) {
     if (!d.lines.length) return lines;
     if (d.style !== "solid") warn(`textDecoration ${d.style} is drawn as a solid line`);
     const offset = ts.textUnderlineOffset == null || ts.textUnderlineOffset === "auto" ? null : css.length(ts.textUnderlineOffset, { fontSize: ts.fontSize });
+    if (d.color) css.color(d.color, ts.color);
     const own = { color: d.color ?? ts.color, size: ts.fontSize, ...(d.thickness != null && { thickness: d.thickness }) };
     return [...lines, ...d.lines.map((line) => ({ line, ...own, ...(line === "underline" && typeof offset === "number" && { offset }) }))];
   } catch (e) {
@@ -187,7 +219,7 @@ const BR = " ";
  * Trozos { text, ts, opacity, box?, wraps } de unos nodos en línea, en orden y sin tocar los espacios. `box`: caja en línea;
  * `wraps`: los elementos en línea con fondo, borde o huecos que lo envuelven, de fuera adentro.
  */
-function collectRuns(nodes, ts, opacity, warn, wraps = [], out = []) {
+function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
   for (const n of nodes) {
     if (n.type === "#text" || n.type === "br") {
       out.push({ text: n.type === "br" ? BR : n.text, ts, opacity, wraps });
@@ -195,13 +227,13 @@ function collectRuns(nodes, ts, opacity, warn, wraps = [], out = []) {
     }
     let style = {};
     try {
-      style = normalize(n.props?.style, n.type);
+      style = normalize(n.props?.style, n.type, parent);
     } catch (e) {
       warn(e.message);
     }
     if (style.display === "none") continue;
     if (isInlineBox(style) || isInlineSvg(n)) {
-      const [b] = box(n, { ts, exact: true }, warn);
+      const [b] = box(n, { ts, style: parent, exact: true }, warn);
       out.push({ text: HOLE, ts, opacity, box: b, wraps });
       continue;
     }
@@ -216,7 +248,7 @@ function collectRuns(nodes, ts, opacity, warn, wraps = [], out = []) {
     }
     const [own, o] = [{ ...inherit(ts, style, warn), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
     const wrap = Object.keys(style).some(isBoxProp) ? [...wraps, inlineBox(style, own, o, warn)] : wraps;
-    collectRuns(n.children, own, o, warn, wrap, out);
+    collectRuns(n.children, own, o, warn, style, wrap, out);
   }
   return out;
 }
@@ -239,13 +271,8 @@ function inlineBox(style, ts, opacity, warn) {
     return out;
   };
   const [margin, padding] = [sides("margin"), sides("padding")];
-  let border = 0;
-  try {
-    border = borderOf(style)?.width ?? 0;
-  } catch {
-    // paint() avisa
-  }
-  const inset = Object.fromEntries(Object.entries(padding).map(([k, v]) => [k, v + border]));
+  const border = borderWidths({ style, ts });
+  const inset = Object.fromEntries(Object.entries(padding).map(([k, v]) => [k, v + border[k]]));
   return { id: wrapId++, style, ts, opacity, margin, inset };
 }
 
@@ -293,8 +320,8 @@ function caseOf(text, transform) {
 }
 
 /** Texto de unos nodos en línea: `text` entero y, si algún trozo no es como la caja, `runs` con el estilo de cada uno. */
-function inlineText(nodes, ts, warn) {
-  let runs = mergeRuns(collectRuns(nodes, ts, 1, warn), (r) => lookOf(r) + r.ts.textTransform);
+function inlineText(nodes, ts, warn, parent) {
+  let runs = mergeRuns(collectRuns(nodes, ts, 1, warn, parent), (r) => lookOf(r) + r.ts.textTransform);
   if (ts.whiteSpace === "pre" || ts.whiteSpace === "pre-wrap") runs = runs.map((r) => ({ ...r, text: r.text.split(BR).join("\n") }));
   else runs = collapse(runs);
   runs = mergeRuns(runs.map((r) => ({ ...r, text: caseOf(r.text, r.ts.textTransform) })), lookOf);
@@ -311,17 +338,18 @@ function inlineText(nodes, ts, warn) {
 
 function box(n, parent, warn) {
   if (n.type === "#text") {
-    const { text } = inlineText([n], parent.ts, warn);
+    const { text } = inlineText([n], parent.ts, warn, parent.style);
     return text ? [{ kind: "text", text, ts: parent.ts, exact: parent.exact, style: {}, children: [] }] : [];
   }
   let style;
   try {
-    style = normalize(n.props.style, n.type);
+    style = normalize(n.props.style, n.type, parent.style);
   } catch (e) {
     warn(e.message);
     style = {};
   }
   if (style.display === "none") return [];
+  if (UNDRAWN.has(n.type)) warn(EMPTY.has(n.type) ? `<${n.type}> is not drawn yet: only its box is` : `<${n.type}> is laid out like a plain <div>: its default look is not supported yet`);
   if (n.type === "audio") return [{ kind: "audio", host: n, style, children: [] }];
   const isSvg = n.type === "svg";
   for (const k of Object.keys(style)) if (!LAYOUT_PROPS.has(k) && !PAINT_PROPS.has(k) && !(isSvg && SVG_STYLE.has(k))) warn(`style.${k} is not supported yet`);
@@ -330,10 +358,10 @@ function box(n, parent, warn) {
     style = { ...svgSize(n.props, style), ...rest };
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
-  if (n.type === "img" || n.type === "video" || isSvg) return [b];
+  if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
   if (!flex && n.children.length && n.children.every(isInlineText)) {
-    Object.assign(b, inlineText(n.children, b.ts, warn));
+    Object.assign(b, inlineText(n.children, b.ts, warn, style));
     return [b];
   }
   b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
@@ -347,7 +375,7 @@ function flow(nodes, b, warn) {
   const out = [];
   let line = [];
   const close = () => {
-    if (line.some(hasSvg)) out.push({ kind: "element", tag: "#line", host: { props: {} }, style: {}, ts: b.ts, exact: b.exact, children: [], ...inlineText(line, b.ts, warn) });
+    if (line.some(hasSvg)) out.push({ kind: "element", tag: "#line", host: { props: {} }, style: {}, ts: b.ts, exact: b.exact, children: [], ...inlineText(line, b.ts, warn, b.style) });
     else out.push(...line.flatMap((n) => box(n, b, warn)));
     line = [];
   };
@@ -392,13 +420,12 @@ function boxSides(style, prop) {
   return sides;
 }
 
-function borderOf(style) {
-  const b = css.border(style.border) ?? { width: 0, color: "#000000" };
-  if (style.borderWidth != null) b.width = css.length(style.borderWidth);
-  if (style.borderColor != null) b.color = style.borderColor;
-  if (style.borderStyle === "none") b.width = 0;
-  return b.width > 0 ? b : null;
+/** Lados del borde de una caja (ver bordersOf); se leen una vez. */
+function borderOf(b, warn) {
+  if (b.border === undefined) b.border = Object.keys(b.style).some((k) => k.startsWith("border")) ? look.bordersOf(b.style, b.ts, warn) : null;
+  return b.border;
 }
+const borderWidths = (b, warn) => Object.fromEntries(Object.keys(EDGES).map((side, i) => [side, borderOf(b, warn)?.[i].width ?? 0]));
 
 function applyStyle(node, b, warn) {
   const s = b.style;
@@ -429,10 +456,7 @@ function applyStyle(node, b, warn) {
     set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : node.setMargin(EDGES[side], yLen(v, b.ts))));
   }
   for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => node.setPadding(EDGES[side], yLen(v, b.ts)));
-  set("border", () => {
-    const br = borderOf(s);
-    if (br) node.setBorder(Edge.All, br.width);
-  });
+  if (borderOf(b, warn)) for (const [side, w] of Object.entries(borderWidths(b, warn))) node.setBorder(EDGES[side], w);
   if (s.flex != null) {
     set("flex", () => {
       const parts = typeof s.flex === "number" ? [s.flex] : String(s.flex).trim().split(/\s+/);
@@ -453,6 +477,29 @@ function applyStyle(node, b, warn) {
     const [w, h = 1] = String(s.aspectRatio).split("/").map(Number);
     node.setAspectRatio(w / h);
   }
+}
+
+/** Un <img> o un <video> sin ancho o sin alto: lo que falta sale del tamaño de su archivo, sin deformarlo. */
+function naturalSize(node, b, sizeOf) {
+  const s = b.style;
+  const auto = (k) => s[k] == null || s[k] === "auto";
+  if ((!auto("width") && !auto("height")) || s.aspectRatio != null) return;
+  const size = sizeOf(b.host.props.src);
+  if (!size?.ratio) return;
+  const { ratio } = size;
+  node.setMeasureFunc((w, wMode, h, hMode) => {
+    const [wide, high] = [wMode === MeasureMode.Exactly, hMode === MeasureMode.Exactly];
+    if (wide) return { width: w, height: high ? h : w / ratio };
+    if (high) return { width: h * ratio, height: h };
+    // Solo un max-width (o max-height) lo encoge: sin él se sale de su caja, como en CSS. Un SVG sin medidas la llena.
+    let width = size.w ?? (wMode === MeasureMode.Undefined ? 300 : w);
+    if (s.maxWidth != null && wMode === MeasureMode.AtMost) width = Math.min(width, w);
+    if (s.maxHeight != null && hMode === MeasureMode.AtMost) width = Math.min(width, h * ratio);
+    return { width, height: width / ratio };
+  });
+  // En flex no encoge por debajo de su tamaño; en un bloque no se estira.
+  if (s.flexShrink == null && s.flex == null) node.setFlexShrink(0);
+  if (!b.parentFlex && s.alignSelf == null) node.setAlignSelf(Align.FlexStart);
 }
 
 function lineHeightPx(ts, normal) {
@@ -573,7 +620,10 @@ function yogaTree(b, texts, warn) {
     return node;
   } else if (b.kind === "text") {
     node.setFlexShrink(b.parentFlex ? 1 : 0);
-  } else applyStyle(node, b, warn);
+  } else {
+    applyStyle(node, b, warn);
+    if (b.tag === "img" || b.tag === "video") naturalSize(node, b, texts.sizeOf);
+  }
 
   if (b.kind === "text" || b.text != null) {
     node.setMeasureFunc((w, wMode) => {
@@ -604,12 +654,9 @@ function origin(v, w, h) {
   return [at(parts[0], w), at(parts[1], h)];
 }
 
-function radiusOf(style, w, h, warn) {
-  if (style.borderRadius == null) return 0;
+function radiusOf({ style, ts }, w, h, warn) {
   try {
-    const first = typeof style.borderRadius === "number" ? style.borderRadius : css.splitTop(String(style.borderRadius), " ")[0];
-    const r = css.length(first);
-    return typeof r === "object" ? (Math.min(w, h) * r.percent) / 100 : r;
+    return look.radiusOf(style, w, h, ts);
   } catch (e) {
     warn(`borderRadius: ${e.message}`);
     return 0;
@@ -624,7 +671,8 @@ function filled(b, { x, y, width, height, radius }) {
     if (c.kind === "text") return false;
     const [n, s] = [c.node, c.style];
     const near = [[n.getComputedLeft(), x], [n.getComputedTop(), y], [n.getComputedWidth(), width], [n.getComputedHeight(), height]].every(([a, b]) => Math.abs(a - b) < 0.5);
-    const own = s.borderRadius == null || radiusOf(s, width, height, () => {}) >= radius;
+    const round = radiusOf(c, width, height, () => {});
+    const own = !look.isRound(round) || look.atLeast(round, radius);
     const still = ["transform", "rotate", "boxShadow", "filter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
     return near && own && still && filled(c, { x: 0, y: 0, width, height, radius });
   });
@@ -689,64 +737,109 @@ function emit(b, corners, texts, opts) {
 
   const kids = masked(group, s, W, H, b.ts, warn);
 
-  const radius = radiusOf(s, W, H, warn) || corners;
+  const radius = radiusOf(b, W, H, warn) || corners;
   const bw = [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom].map((e) => n.getComputedPadding(e) + n.getComputedBorder(e));
   const content = [bw[0], bw[1], W - bw[0] - bw[2], H - bw[1] - bw[3]];
+  const { behind, front, through } = paint(b, W, H, radius, opts);
+  kids.push(...behind);
 
-  if (b.tag === "video" || b.tag === "img") {
-    kids.push(b.tag === "video" ? videoNode(b, content, radius, opts) : imageNode(b, content, radius, warn));
-    return [group];
-  }
-  kids.push(...paint(b, W, H, radius, warn));
-  if (b.tag === "svg") {
-    kids.push(...svgNode(b, content, Math.max(0, radius - Math.max(...bw)), warn));
+  if (b.tag === "video" || b.tag === "img" || b.tag === "svg") {
+    const inner = bw.some((v) => v) ? look.insetRadius(radius, W, H, [bw[1], bw[2], bw[3], bw[0]]) : radius;
+    if (b.tag === "svg") kids.push(...svgNode(b, content, inner, warn));
+    else kids.push(b.tag === "video" ? videoNode(b, content, inner, opts) : imageNode(b, content, inner, opts));
+    kids.push(...front);
     return [group];
   }
   const hides = ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
   const [bl, bt, br, bb] = [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom].map((e) => n.getComputedBorder(e));
-  const pad = { x: bl, y: bt, width: W - bl - br, height: H - bt - bb, radius: Math.max(0, radius - Math.max(bl, bt, br, bb)) };
+  const pad = { x: bl, y: bt, width: W - bl - br, height: H - bt - bb, radius: look.insetRadius(radius, W, H, [bt, br, bb, bl]) };
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
-  const inherits = hides ? filled(b, pad) : corners > 0;
+  const inherits = hides ? filled(b, pad) : look.isRound(corners);
   const inner = [];
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
   for (const c of b.children) c.at = b.here;
   for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts));
+  // El fondo que solo se ve a través del texto va justo detrás de él.
+  for (const fill of through) kids.push(...throughText(inner, fill));
   if (hides && !inherits && inner.length) kids.push({ type: "group", clip: pad, children: inner });
   else kids.push(...inner);
+  kids.push(...front);
   return [group];
 }
 
-function paint(b, W, H, radius, warn) {
-  const s = b.style;
-  const out = [];
-  let bg = null;
-  let shadow = null;
-  let border = null;
-  try {
-    bg = css.background(s.background ?? s.backgroundImage ?? s.backgroundColor);
-    if (bg?.color && css.color(bg.color)[3] === 0) bg = null;
-  } catch (e) {
-    warn(e.message);
+/**
+ * Lo que pinta una caja además de su contenido, en nodos del SDK: `behind` va detrás (sombras, fondos y borde), `front` encima
+ * (el contorno) y `through` son los fondos que solo se ven a través de su texto (`background-clip: text`).
+ */
+function paint(b, W, H, radius, { warn, sizeOf }) {
+  const { style: s, ts } = b;
+  const read = (what, fn, or) => {
+    try {
+      return fn();
+    } catch (e) {
+      warn(`${what}: ${e.message}`);
+      return or;
+    }
+  };
+  const border = borderOf(b, warn);
+  const widths = border ? border.map((e) => e.width) : [0, 0, 0, 0];
+  const bg = look.backgroundOf(s);
+  let fills = [];
+  if (bg) {
+    const padding = bg.layers.length && b.node ? [Edge.Top, Edge.Right, Edge.Bottom, Edge.Left].map((e) => b.node.getComputedPadding(e)) : [0, 0, 0, 0];
+    fills = look.backgroundNodes(bg, { w: W, h: H, at: b.here ?? [0, 0], radius, border: widths, padding, ts, sizeOf, warn });
   }
-  try {
-    shadow = css.boxShadow(s.boxShadow);
-    if (shadow?.spread) warn("boxShadow spread is not supported yet");
-  } catch (e) {
-    warn(e.message);
+  const through = fills.filter((f) => f.clip === "text").map((f) => f.node);
+  fills = fills.filter((f) => f.clip !== "text");
+  const shadows = read("boxShadow", () => look.boxShadows(s.boxShadow, ts), []);
+  const outline = read("outline", () => look.outlineOf(s, ts), null);
+
+  const behind = [];
+  const box = { type: "rect", x: 0, y: 0, width: W, height: H, radius: typeof radius === "number" ? Math.min(radius, W / 2, H / 2) : radius };
+  // El borde es un trazo encima del fondo y la sombra se recorta bajo la caja, así que también vale sin fondo.
+  const [outer, inner] = [shadows.filter((e) => !e.inset).map((e) => ({ ...e, clip: true })), shadows.filter((e) => e.inset)];
+  const list = (all) => (all.length === 1 ? all[0] : all);
+  const first = fills[0];
+  const plain = first && first.node.type === "rect" && first.clip === "border-box";
+  const last = fills.length <= (plain ? 1 : 0); // todo cabe en un solo nodo
+  const base = { ...box, ...(plain ? { ...first.node, radius: box.radius } : { color: "transparent" }) };
+  const over = { ...(border && { border: look.borderNode(border) }) };
+  if (outer.length || (last && inner.length)) base.shadow = list(last ? [...outer, ...inner] : outer);
+  if (last && border) {
+    Object.assign(base, over);
+    if (!plain) delete base.color;
   }
-  try {
-    border = borderOf(s);
-  } catch (e) {
-    warn(`border: ${e.message}`);
+  if (plain || base.shadow || (last && border)) behind.push(base);
+  if (!last) {
+    behind.push(...fills.slice(plain ? 1 : 0).map((f) => f.node));
+    if (inner.length || border) behind.push({ ...box, ...(inner.length && { shadow: list(inner), color: "transparent" }), ...over });
   }
-  if (!bg && !border && !shadow) return out;
-  // El fondo ocupa la caja del borde (background-clip: border-box) y el borde es un trazo encima, como en CSS. La sombra
-  // se recorta bajo la caja, así que también vale sin fondo.
-  const node = { type: "rect", x: 0, y: 0, width: W, height: H, radius: Math.min(radius, W / 2, H / 2), ...(bg ?? (border ? {} : { color: "transparent" })) };
-  if (shadow) node.shadow = { x: shadow.x, y: shadow.y, blur: shadow.blur, color: shadow.color, clip: true };
-  if (border) node.border = border;
-  out.push(node);
-  return out;
+  const front = [];
+  if (outline) {
+    const by = outline.offset + outline.width;
+    const round = look.isRound(radius) ? look.outset(radius, W, H, by) : 0;
+    front.push({ type: "rect", x: -by, y: -by, width: W + 2 * by, height: H + 2 * by, radius: round, border: { width: outline.width, color: outline.color, ...(outline.style !== "solid" && { style: outline.style }) } });
+  }
+  return { behind, front, through };
+}
+
+/** Un texto como hueco por el que se ve `fill`: cuentan sus letras y sus líneas enteras, sean del color que sean, y no sus sombras. */
+function seenThrough({ shadow, ...n }, fill) {
+  const text = Array.isArray(n.text) ? n.text.map((p) => (p?.shadow ? (({ shadow, ...rest }) => rest)(p) : p)) : n.text;
+  return { ...n, text, opacity: 1, through: fill };
+}
+
+/** Un fondo visto a través de los textos de unos nodos: una copia de cada uno que solo deja pasar `fill` por sus letras. */
+function throughText(nodes, fill, dx = 0, dy = 0) {
+  return nodes.flatMap((n) => {
+    if (n.type === "text") return [seenThrough(n, { ...fill, x: fill.x - dx, y: fill.y - dy })];
+    // Lo que se mueve o se funde por su cuenta no cuenta, como en Chrome.
+    const still = n.type === "group" && !n.rotate && (n.scale ?? 1) === 1 && !n.blur && !n.mask && (n.opacity ?? 1) === 1;
+    if (!still) return [];
+    const [x, y] = [n.x ?? 0, n.y ?? 0];
+    const children = throughText([].concat(n.children), fill, dx + x, dy + y);
+    return children.length ? [{ ...n, children }] : [];
+  });
 }
 
 function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
@@ -789,10 +882,10 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
     r.box.at = [b.here[0] + hx, b.here[1] + hy];
     boxes.push({ type: "group", x: hx, y: hy, opacity: r.opacity, children: emit(r.box, 0, texts, opts) });
   }
-  boxes.unshift(...inlineBoxes(b, m.parts, x0, y0, opts.warn));
-  if (boxes.length && !b.runs.some((r) => !r.box && r.text.trim())) return boxes;
   if (m.wraps) Object.assign(node, { maxWidth: round2(W), textAlign: align });
   else if (b.text.includes("\n")) node.textAlign = align; // líneas por saltos explícitos: se alinean entre sí
+  boxes.unshift(...inlineBoxes(b, m.parts, x0, y0, node, opts));
+  if (boxes.length && !b.runs.some((r) => !r.box && r.text.trim())) return boxes;
   const behind = boxes.filter((n) => n.behind);
   return [...behind, node, ...boxes.filter((n) => !n.behind)];
 }
@@ -803,9 +896,11 @@ const linesOf = (lines, ts) =>
 
 /**
  * Fondo, borde y sombra de los elementos en línea con caja, detrás del texto: del ascendente al descendente de su letra. Uno
- * partido en líneas es una sola caja cortada (`box-decoration-break: slice`), así que cada línea enseña su parte.
+ * partido en líneas es una sola caja cortada (`box-decoration-break: slice`), así que cada línea enseña su parte. `text`: el
+ * nodo del texto, para los fondos que solo se ven a través de sus letras.
  */
-function inlineBoxes(b, parts, x0, y0, warn) {
+function inlineBoxes(b, parts, x0, y0, text, opts) {
+  const { warn } = opts;
   const runs = b.runs ?? [];
   const wraps = [...new Set(runs.flatMap((r) => r.wraps))];
   const sum = (list, side) => list.reduce((n, w) => n + w.margin[side] + w.inset[side], 0);
@@ -825,13 +920,19 @@ function inlineBoxes(b, parts, x0, y0, warn) {
     });
     const total = rows.reduce((n, r) => n + r.right - r.left, 0);
     const height = up + down + w.inset.Top + w.inset.Bottom;
-    const drawn = paint(w, total, height, radiusOf(w.style, total, height, warn), warn);
-    if (!drawn.length) return [];
+    const { behind, front, through } = paint(w, total, height, radiusOf(w, total, height, warn), opts);
+    const drawn = [...behind, ...front];
+    if (!drawn.length && !through.length) return [];
     let used = 0;
     return rows.map((r, k) => {
       const [x, y] = [r.left - used, Math.round(y0 + r.base - up - w.inset.Top)];
       used += r.right - r.left;
-      const nodes = drawn.map((n) => ({ ...n, x, y }));
+      const nodes = drawn.map((n) => ({ ...n, x: x + n.x, y: y + n.y }));
+      if (through.length) {
+        // Solo cuentan sus letras; los demás trozos guardan el sitio.
+        const own = text.text.map((p, i) => (runs[i].box || runs[i].wraps.includes(w) ? p : { ...(typeof p === "string" ? { text: p } : p), opacity: 0 }));
+        nodes.push(...through.map((fill) => seenThrough({ ...text, text: own }, { ...fill, x: x + fill.x, y: y + fill.y })));
+      }
       if (rows.length === 1) return { type: "group", behind: true, opacity: w.opacity, children: nodes };
       // Lo que sobresale (la sombra) solo se ve por los extremos de verdad.
       const far = 1e4;
@@ -841,18 +942,40 @@ function inlineBoxes(b, parts, x0, y0, warn) {
   });
 }
 
-function videoNode(b, [x, y, w, h], radius, { warn }) {
-  const { media, props } = b.host;
-  const fit = b.style.objectFit ?? "contain";
-  if (!["cover", "fill", "contain"].includes(fit)) warn(`objectFit ${fit} is not supported`);
-  if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, fit, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+/** object-fit y object-position -> { fit, position } de un nodo del SDK. */
+function fitOf(b, fallback, warn) {
+  const s = b.style;
+  const out = {};
+  if (s.objectFit == null || /^(fill|cover|contain|none|scale-down)$/.test(s.objectFit)) out.fit = s.objectFit ?? fallback;
+  else {
+    warn(`objectFit ${s.objectFit} is not supported`);
+    out.fit = fallback;
+  }
+  if (s.objectPosition != null && out.fit !== "fill") {
+    try {
+      out.position = look.positionOf(s.objectPosition, b.ts);
+    } catch (e) {
+      warn(`objectPosition: ${e.message}`);
+    }
+  }
+  return out;
 }
 
-function imageNode(b, [x, y, w, h], radius, warn) {
-  if (b.style.objectFit && b.style.objectFit !== "fill") warn(`objectFit ${b.style.objectFit} on <Img> is not supported yet: the image is stretched`);
+function videoNode(b, [x, y, w, h], radius, { warn }) {
+  const { media, props } = b.host;
+  if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
+  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+}
+
+function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
   if (!w || !h) warn("<Img> needs a width and height");
-  return { type: "image", src: b.host.props.src, x, y, width: w, height: h, radius };
+  const { fit, position } = fitOf(b, "fill", warn);
+  const { src } = b.host.props;
+  const node = { type: "image", src, x, y, width: w, height: h, radius };
+  if (fit === "fill" || !w || !h) return node;
+  const natural = sizeOf(src);
+  if (!natural) return { ...node, fit, ...(position && { position }) };
+  return { ...node, tile: look.snapped(fitted(fit, position, w, h, natural), b.here[0] + x, b.here[1] + y) };
 }
 
 /** Un <svg>: Chrome pinta su contenido desde un píxel entero. */
