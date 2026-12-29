@@ -20,11 +20,12 @@ pub fn strip_rows(src: &[u8], row: usize, padded: usize, rows: usize, dst: &mut 
     }
 }
 
-/// Decodifica un plano: `frames` fotogramas a 30 fps desde `start` a velocidad `rate` (setpts + fps), escalado
-/// en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
-pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usize, w: u32, h: u32) -> Vec<String> {
+/// Decodifica un plano: `frames` fotogramas a `fps` (los del vídeo que se renderiza) desde `start` a velocidad `rate`
+/// (setpts + fps), escalado en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usize, w: u32, h: u32, fps: u32) -> Vec<String> {
     let vf = format!(
-        "setpts=(PTS-STARTPTS)/{rate},fps=30,scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
+        "setpts=(PTS-STARTPTS)/{rate},fps={fps},scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
     );
     [
         "-v", "error", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
@@ -185,12 +186,14 @@ mod tests {
 
     #[test]
     fn decodifica_un_plano_a_su_velocidad_y_escala_en_la_gpu_nvidia() {
-        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, 162, 360, 796).join(" ");
+        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, 162, 360, 796, 30).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda"));
         assert!(a.contains("-ss 2 -t 7.55 -i in.mp4"));
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
         assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30,scale_cuda=w=360:h=796:interp_algo=bicubic"));
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
+        // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
+        assert!(decode_args("in.mp4", 0.0, 1.0, 1.0, 60, 360, 796, 60).join(" ").contains(",fps=60,"));
     }
 
     #[test]
