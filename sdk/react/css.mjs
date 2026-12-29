@@ -1,7 +1,7 @@
 // Traductor de valores CSS de `style={{...}}` a números y estructuras que entiende el layout. Lo que el motor no sabe
 // pintar (rotaciones, sombras interiores, calc()...) lanza un error con el nombre de la propiedad: el layout lo convierte
 // en un aviso y sigue sin ese efecto.
-import { parseColor } from "../animation.mjs";
+import { parseColor } from "../color.mjs";
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis. */
 export function splitTop(s, sep = ",") {
@@ -21,47 +21,160 @@ export function splitTop(s, sep = ",") {
   return out;
 }
 
-/** Longitud CSS -> px (número), { percent }, "auto" o undefined. `fontSize` para em. */
-export function length(v, { fontSize = 16 } = {}) {
-  if (v == null || v === "") return undefined;
-  if (typeof v === "number") return v;
-  const s = String(v).trim();
-  if (s === "auto") return "auto";
-  const m = s.match(/^(-?[\d.]+)(px|%|em|rem)?$/);
-  if (!m) throw new Error(`length "${s}" is not supported (use px, %, em or rem)`);
-  const n = Number(m[1]);
-  switch (m[2]) {
-    case "%":
-      return { percent: n };
+// Tamaño de la composición, para vw, vh...: lo pone layoutFrame antes de leer estilos.
+let view = [1920, 1080];
+export const setViewport = (w, h) => {
+  view = [w, h];
+};
+
+/** px que mide una unidad de longitud, o undefined si no se conoce. */
+function unitPx(unit, fontSize) {
+  switch (unit) {
+    case "px":
+      return 1;
     case "em":
-      return n * fontSize;
+      return fontSize;
     case "rem":
-      return n * 16;
-    default:
-      return n;
+      return 16;
+    case "vw":
+      return view[0] / 100;
+    case "vh":
+      return view[1] / 100;
+    case "vmin":
+      return Math.min(...view) / 100;
+    case "vmax":
+      return Math.max(...view) / 100;
+    case "pt":
+      return 4 / 3;
+    case "pc":
+      return 16;
+    case "in":
+      return 96;
+    case "cm":
+      return 96 / 2.54;
+    case "mm":
+      return 9.6 / 2.54;
+    case "q":
+      return 2.4 / 2.54;
+    // Lo que miden en casi todas las letras; Chrome lo lee de la fuente.
+    case "ex":
+    case "ch":
+      return fontSize / 2;
+  }
+  return /^[sld]v(w|h|min|max)$/.test(unit) ? unitPx(unit.slice(1), fontSize) : undefined;
+}
+
+const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
+const MATH = /(?:^|[^\w-])(?:calc|min|max|clamp|abs|sign|round|mod|rem|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)\(/i;
+const isMath = (s) => MATH.test(s);
+const steps = { nearest: (v, s) => Math.floor(v / s + 0.5) * s, up: (v, s) => Math.ceil(v / s) * s, down: (v, s) => Math.floor(v / s) * s, "to-zero": (v, s) => Math.trunc(v / s) * s };
+const FUNCS = {
+  calc: (v) => v, min: Math.min, max: Math.max, clamp: (lo, v, hi) => Math.max(lo, Math.min(v, hi)), abs: Math.abs, sign: Math.sign,
+  mod: (a, b) => a - b * Math.floor(a / b), rem: (a, b) => a % b, pow: Math.pow, sqrt: Math.sqrt, hypot: Math.hypot, exp: Math.exp,
+  log: (v, base) => (base == null ? Math.log(v) : Math.log(v) / Math.log(base)),
+  // Los ángulos se cuentan en grados; un número suelto son radianes, y eso no se distingue: ver `angles`.
+  asin: (v) => (Math.asin(v) * 180) / Math.PI, acos: (v) => (Math.acos(v) * 180) / Math.PI, atan: (v) => (Math.atan(v) * 180) / Math.PI, atan2: (y, x) => (Math.atan2(y, x) * 180) / Math.PI,
+};
+
+/** Valor de una expresión de CSS (calc, min, clamp...) en px o en grados. `size`: lo que mide el 100 %. */
+function calculate(s, { fontSize = 16 } = {}, size = 0) {
+  const tokens = s.toLowerCase().match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:%|[a-z]+)?|[a-z][\w-]*\(?|[-+*/(),]|\S/g) ?? [];
+  let at = 0;
+  let angles = false;
+  const fail = () => {
+    throw new Error(`"${s}" is not supported`);
+  };
+  const expect = (t) => (tokens[at++] === t ? null : fail());
+  const args = () => {
+    const out = [sum()];
+    while (tokens[at] === ",") at++, out.push(sum());
+    expect(")");
+    return out;
+  };
+  const value = () => {
+    const t = tokens[at++] ?? fail();
+    if (t === "(") return args()[0];
+    if (t === "-") return -value();
+    if (t.endsWith("(")) {
+      const name = t.slice(0, -1);
+      if (name === "round") {
+        const how = steps[tokens[at]] && tokens[at + 1] === "," ? steps[tokens[at]] : null;
+        if (how) at += 2;
+        const [v, step = 1] = args();
+        return (how ?? steps.nearest)(v, step);
+      }
+      if (/^(sin|cos|tan)$/.test(name)) {
+        angles = false;
+        const [v] = args();
+        return Math[name](angles ? (v * Math.PI) / 180 : v);
+      }
+      return FUNCS[name] ? FUNCS[name](...args()) : fail();
+    }
+    if (t === "pi") return Math.PI;
+    if (t === "e") return Math.E;
+    if (t === "infinity") return Infinity;
+    const [, n, unit] = t.match(/^([-+]?[\d.]+(?:e[-+]?\d+(?![a-z]))?)(%|[a-z]*)$/) ?? fail();
+    if (unit === "%") return (Number(n) * size) / 100;
+    if (TURN[unit]) angles = true;
+    return Number(n) * (unit ? TURN[unit] ?? unitPx(unit, fontSize) ?? fail() : 1);
+  };
+  const product = () => {
+    let v = value();
+    while (tokens[at] === "*" || tokens[at] === "/") v = tokens[at++] === "*" ? v * value() : v / value();
+    return v;
+  };
+  const sum = () => {
+    let v = product();
+    for (;;) {
+      if (tokens[at] === "+" || tokens[at] === "-") v = tokens[at++] === "+" ? v + product() : v - product();
+      else return v;
+    }
+  };
+  const v = sum();
+  if (at < tokens.length || Number.isNaN(v)) fail();
+  return v;
+}
+
+/** Longitud que mezcla px con el tamaño de otra caja ("calc(100% - 20px)"): solo se sabe al colocarla. */
+export class Mixed {
+  constructor(at) {
+    /** px, si el 100 % mide `size`. */
+    this.at = at;
   }
 }
 
-/** Color CSS -> [r, g, b, a] (0..255, alfa 0..1). Añade hsl()/hsla() a lo que entiende parseColor. */
-export function color(css) {
-  const m = String(css).trim().match(/^hsla?\(([^)]+)\)$/i);
-  if (!m) return parseColor(String(css));
-  const [h, s, l, a = 1] = m[1].split(/[\s,/]+/).filter(Boolean).map((p) => (p.endsWith("%") ? Number(p.slice(0, -1)) / 100 : Number(p.replace("deg", ""))));
-  const c = (1 - Math.abs(2 * l - 1)) * s;
-  const hp = (((h % 360) + 360) % 360) / 60;
-  const x = c * (1 - Math.abs((hp % 2) - 1));
-  const [r, g, b] = hp < 1 ? [c, x, 0] : hp < 2 ? [x, c, 0] : hp < 3 ? [0, c, x] : hp < 4 ? [0, x, c] : hp < 5 ? [x, 0, c] : [c, 0, x];
-  const k = l - c / 2;
-  return [r, g, b].map((v) => Math.round((v + k) * 255)).concat(a);
+/** Longitud CSS -> px (número), { percent }, un Mixed, "auto" o undefined. `fontSize` para em. */
+export function length(v, opts = {}) {
+  if (v == null || v === "") return undefined;
+  if (typeof v === "number") return v;
+  const { fontSize = 16 } = opts;
+  const s = String(v).trim();
+  if (s === "auto") return "auto";
+  const m = s.match(/^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/i);
+  if (m) {
+    if (m[2] === "%") return { percent: Number(m[1]) };
+    const px = m[2] ? unitPx(m[2].toLowerCase(), fontSize) : 1;
+    if (px != null) return Number(m[1]) * px;
+  }
+  if (!isMath(s)) throw new Error(`length "${s}" is not supported`);
+  if (!s.includes("%")) return calculate(s, opts);
+  calculate(s, opts, 1); // si está mal escrita, que se diga ya
+  return new Mixed((size) => calculate(s, opts, size));
 }
+
+/** px de una longitud ya leída, si el 100 % mide `size`. */
+export const resolve = (l, size) => (typeof l === "number" ? l : l instanceof Mixed ? l.at(size) : (size * l.percent) / 100);
+
+/** Color CSS -> [r, g, b, a] (0..255, alfa 0..1). `current`: el valor de currentColor. */
+export const color = (css, current) => parseColor(css, current);
 
 const SIDES = { top: 0, right: 90, bottom: 180, left: 270 };
 
 /** Longitud en px de un lado que mide `size` (para los porcentajes). */
 export const along = (v, size, opts) => {
   const l = length(v, opts);
-  if (l === "auto") throw new Error(`length "${v}" is not supported here`);
-  return typeof l === "object" ? (size * l.percent) / 100 : l;
+  if (l == null || l === "auto") throw new Error(`length "${v}" is not supported here`);
+  return resolve(l, size);
 };
 
 /** Un <position> de CSS ("left 20%", "center", "10px 50%") en una caja -> [x, y]. */
@@ -222,10 +335,10 @@ export function boxShadow(v) {
 /** Longitud en px, o un error si es un porcentaje. */
 const px = (v, opts) => {
   const l = length(v, opts);
-  if (typeof l !== "number") throw new Error(`length "${v}" is not supported here (use px, em or rem)`);
+  if (typeof l !== "number") throw new Error(`length "${v}" is not supported here (no percentages)`);
   return l;
 };
-const isLength = (t) => /^[-+]?[\d.]+(px|em|rem)?$/.test(t);
+const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || isMath(t);
 
 /** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
 export function textShadow(v, opts) {
@@ -262,10 +375,9 @@ const num = (s, size) => {
   return parseFloat(t);
 };
 
-const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
-
 /** Ángulo CSS -> grados. */
 export function angle(v) {
+  if (isMath(String(v))) return calculate(String(v));
   const m = String(v).trim().match(/^([-+]?[\d.]+(?:e[-+]?\d+)?)(deg|rad|turn|grad)?$/i);
   if (!m || (!m[2] && Number(m[1]) !== 0)) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
   return Number(m[1]) * (m[2] ? TURN[m[2].toLowerCase()] : 1);

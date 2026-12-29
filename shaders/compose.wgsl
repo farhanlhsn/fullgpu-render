@@ -196,7 +196,7 @@ fn sd_polygon(p: vec2f, n: i32) -> f32 {
 }
 
 // Máscara de una capa: d.extra.x es la clase (0, ninguna) y d.extra.y, cuántos puntos lleva; d.color es el giro del grupo y
-// d.rect, los dos extremos del degradado lineal o el centro y los radios.
+// d.rect, los dos extremos del degradado lineal, el centro y los radios, o una caja.
 fn mask_opacity(pos: vec4f) -> f32 {
   let kind = i32(d.extra.x);
   if (kind == 0) {
@@ -214,6 +214,19 @@ fn mask_opacity(pos: vec4f) -> f32 {
       let r = max(d.rect.zw, vec2f(1e-3));
       let f = length(q / r);
       return inside((f - 1.0) * f / max(length(q / (r * r)), 1e-6));
+    }
+    case 5: {
+      // Caja con un radio por esquina (d.points), circular o elíptico.
+      let half = d.rect.zw * 0.5;
+      let c = q - half;
+      let i = select(select(3, 0, c.y < 0.0), select(2, 1, c.y < 0.0), c.x >= 0.0);
+      let r = point(i);
+      let a = abs(c) - half;
+      if (r.x > 0.0 && r.y > 0.0 && a.x > -r.x && a.y > -r.y) {
+        let f = length((a + r) / r);
+        return inside((f - 1.0) * f / max(length((a + r) / (r * r)), 1e-6));
+      }
+      return inside(max(a.x, a.y));
     }
     default: { return inside(sd_polygon(p, n)); }
   }

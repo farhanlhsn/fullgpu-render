@@ -3,19 +3,21 @@
 
 use crate::ffmpeg::{padded_row, strip_rows};
 use crate::layout::{hex_color, ClipRect, Draw, Mask};
+use crate::paint::{self, Paint, PaintUniform};
 use crate::rasters::{Gpu, Key, Raster};
 use crate::sharp;
 use crate::svg;
 use crate::text::TextImage;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
+pub const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
 const SLOT: u64 = 512;
-const MAX_DRAWS: u64 = 512;
+pub const MAX_DRAWS: u64 = 512;
 pub const RING: usize = 3;
 
 #[repr(C)]
@@ -49,6 +51,7 @@ impl DrawUniform {
             Mask::Radial { center, radius, stops } => (2.0, two(*center, *radius), stops),
             Mask::Ellipse { center, radius } => (3.0, two(*center, *radius), &[]),
             Mask::Polygon { points } => (4.0, [0.0; 4], points),
+            Mask::Box { rect, radii } => (5.0, *rect, radii),
         };
         let n = points.len().min(Mask::MAX_POINTS);
         self.points[..n].copy_from_slice(&points[..n]);
@@ -203,6 +206,7 @@ struct Pass {
 struct Recording<'a> {
     videos: HashMap<&'a str, (wgpu::TextureView, wgpu::TextureView)>,
     uniforms: Vec<DrawUniform>,
+    paints: Vec<PaintUniform>,
     passes: Vec<Pass>,
     layers: LayerPool,
 }
@@ -242,6 +246,8 @@ pub struct Compositor {
     to_y: wgpu::RenderPipeline,
     to_uv: wgpu::RenderPipeline,
     ubuf: wgpu::Buffer,
+    /// Lo que hace falta para los `Draw::Paint`, desde el primero que aparece.
+    paint: OnceCell<paint::Pipelines>,
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
@@ -312,7 +318,7 @@ impl Gpu for Compositor {
     }
 }
 
-fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, blend: bool) -> wgpu::RenderPipeline {
+pub fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, blend: bool) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs),
         layout: None,
@@ -395,6 +401,7 @@ impl Compositor {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            paint: OnceCell::new(),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
@@ -562,6 +569,7 @@ impl Compositor {
             .filter_map(|d| match d {
                 Draw::Shape { quad, .. } | Draw::Video { quad, .. } | Draw::Image { quad, .. } => Some(turned(*quad)),
                 Draw::Svg { .. } => Some(turned(self.svg(d).1)),
+                Draw::Paint(p) => Some(turned(self.paint_quad(p))),
                 Draw::Text { .. } => {
                     let (quad, pill) = self.text_quads(d);
                     Some(pill.map_or(turned(quad), |p| union(turned(quad), turned(p))))
@@ -639,6 +647,7 @@ impl Compositor {
                     let u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, *opacity, 0.0]);
                     self.push(rec, &self.image, u, turn, to, &[(1, samp.clone()), (2, wgpu::BindingResource::TextureView(view))]);
                 }
+                Draw::Paint(p) => self.record_paint(rec, p, turn, to),
                 Draw::Group { draws, rotate, blur, opacity, clip, mask } => {
                     let inner = rotate.map_or(turn, |r| turn.around(r));
                     let own = clip.as_ref().map(|c| Clip::new(c, inner));
@@ -662,6 +671,52 @@ impl Compositor {
                 }
             }
         }
+    }
+
+    /// Área de un `Draw::Paint`: la de su texto, si solo se ve a través de él, o la suya.
+    fn paint_quad(&self, p: &Paint) -> [f32; 4] {
+        p.text.as_ref().map_or_else(|| p.quad(), |t| self.text_quads(t).0)
+    }
+
+    fn record_paint(&self, rec: &mut Recording, p: &Paint, turn: Turn, to: &Target) {
+        let pipes = self.paint.get_or_init(|| paint::Pipelines::new(&self.device));
+        // Sin caja propia, el fondo ocupa la del texto.
+        let around = p.text.as_ref().and_then(|t| if let Draw::Text { id, scale, .. } = &**t { Some((self.text_quads(t).0, self.text(id, *scale), *scale)) } else { None });
+        let rect = match (p.rect, &around) {
+            (Some(r), _) => r,
+            (None, Some(([x, y, w, h], text, scale))) => {
+                let [bx, by] = text.bleed.map(|v| v as f32 * scale);
+                [x + bx, y + by, w - 2.0 * bx, h - 2.0 * by]
+            }
+            (None, None) => return,
+        };
+        let mut quad = around.as_ref().map_or_else(|| p.quad(), |(q, ..)| *q);
+        if let Some((_, text, scale)) = around.as_ref().filter(|(_, t, _)| t.k != 1.0) {
+            [quad[2], quad[3]] = text.raster.map(|v| v as f32 / text.k * scale);
+        }
+        let tile = p.tile.unwrap_or(rect);
+        let art = match (&p.image, &p.svg) {
+            (Some(id), _) => Some((&self.images[id].2, [0.0, 0.0, tile[2], tile[3]])),
+            (_, Some(s)) => {
+                let Svg { view, rect } = self.svgs.get(&(s.id.clone(), svg::step(s.scale))).expect("SVG sin raster");
+                Some((view, rect.map(|v| v * s.scale)))
+            }
+            _ => None,
+        };
+        let u = DrawUniform::new(quad, rect, p.color, [0.0, 1.0, p.opacity, 0.0]);
+        let slot = rec.paints.len() as u64;
+        rec.paints.push(PaintUniform::new(p, rect, tile, art.as_ref().map_or([0.0; 4], |a| a.1)));
+        let mut extra = vec![(6, pipes.uniform(slot))];
+        if art.is_some() || around.is_some() {
+            extra.push((1, wgpu::BindingResource::Sampler(&self.sampler)));
+        }
+        if let Some((view, _)) = &art {
+            extra.push((2, wgpu::BindingResource::TextureView(view)));
+        }
+        if let Some((_, text, _)) = &around {
+            extra.push((7, wgpu::BindingResource::TextureView(&text.view)));
+        }
+        self.push(rec, pipes.pick(art.is_some(), around.is_some()), u, turn, to, &extra);
     }
 
     /// Pinta `draws` en su propia textura, la difumina y la mezcla sobre `to` con su máscara y su recorte. Todo en px del
@@ -758,11 +813,11 @@ impl Compositor {
             .map(|(k, s)| (k.as_str(), (s.y.create_view(&Default::default()), s.uv.create_view(&Default::default()))))
             .collect();
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
-        let mut rec = Recording { videos, uniforms: Vec::new(), passes: vec![background], layers };
+        let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers };
         let (w, h) = (self.w as f32, self.h as f32);
         let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None };
         self.record(&mut rec, draws, Turn::NONE, &to, 0);
-        let Recording { uniforms, passes, layers, .. } = rec;
+        let Recording { uniforms, paints, passes, layers, .. } = rec;
         assert!(uniforms.len() as u64 <= MAX_DRAWS, "demasiadas primitivas en un fotograma: {}", uniforms.len());
         let mut padded = vec![0u8; uniforms.len() * SLOT as usize];
         for (i, u) in uniforms.iter().enumerate() {
@@ -770,6 +825,9 @@ impl Compositor {
             padded[i * SLOT as usize..i * SLOT as usize + b.len()].copy_from_slice(b);
         }
         self.queue.write_buffer(&self.ubuf, 0, &padded);
+        if let Some(p) = self.paint.get() {
+            p.write(&self.queue, &paints);
+        }
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {

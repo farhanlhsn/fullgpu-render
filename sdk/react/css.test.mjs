@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, color, background, boxShadow, transform, angle, filter, font, fontWeight, border, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
+import { length, resolve, Mixed, setViewport, color, background, boxShadow, transform, angle, filter, font, fontWeight, border, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -12,7 +12,32 @@ test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length("1.5rem"), 24);
   assert.equal(length("auto"), "auto");
   assert.equal(length(undefined), undefined);
-  assert.throws(() => length("calc(100% - 10px)"), /calc/);
+  assert.throws(() => length("12foo"), /12foo/);
+});
+
+test("length: unidades absolutas y las del tamaño de la composición", () => {
+  setViewport(1000, 500);
+  assert.deepEqual(["10vw", "10vh", "10vmin", "10vmax", "1dvh"].map((v) => length(v)), [100, 50, 50, 100, 5]);
+  assert.deepEqual(["1in", "72pt", "1pc", "+3px", ".5px"].map((v) => length(v)), [96, 96, 16, 3, 0.5]);
+  assert.ok(Math.abs(length("2.54cm") - 96) < 1e-9 && Math.abs(length("25.4mm") - 96) < 1e-9);
+  setViewport(1920, 1080);
+});
+
+test("length: calc(), min(), max() y clamp(), con su precedencia y sus paréntesis", () => {
+  assert.equal(length("calc(10px + 2 * 3px)"), 16);
+  assert.equal(length("calc((10px + 2px) * 3 / 2)"), 18);
+  assert.equal(length("calc(2em - -4px)", { fontSize: 20 }), 44);
+  assert.equal(length("min(10vw, 50px)"), 50);
+  assert.equal(length("clamp(1rem, 5vw, 48px)"), 48);
+  assert.equal(length("calc(1px * max(2, 3) + abs(-1px))"), 4);
+  assert.equal(length("round(up, 13px, 5px)"), 15);
+  assert.ok(Math.abs(length("calc(100px * cos(60deg))") - 50) < 1e-9);
+  // Con porcentajes no se sabe hasta conocer la caja.
+  const l = length("calc(100% - 20px)");
+  assert.ok(l instanceof Mixed);
+  assert.deepEqual([resolve(l, 200), resolve(length("min(50%, 80px)"), 100), resolve(length("50%"), 60), resolve(7, 1)], [180, 50, 30, 7]);
+  assert.throws(() => length("calc(10px +)"), /not supported/);
+  assert.throws(() => length("calc(100% - 1foo)"), /not supported/);
 });
 
 test("color: hex, rgb(a), hsl(a) y nombres -> [r, g, b, a] (0..255, alfa 0..1)", () => {

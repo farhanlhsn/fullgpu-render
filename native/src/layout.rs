@@ -1,6 +1,7 @@
 //! Formato de entrada del motor (lo generan `scene/scene.mjs` y `timeline/compile.mjs`):
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
+use crate::paint::Paint;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -335,6 +336,8 @@ pub enum Draw {
         #[serde(default)]
         mask: Option<Mask>,
     },
+    /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
+    Paint(Box<Paint>),
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -354,6 +357,8 @@ pub enum Mask {
     /// Formas: se ve lo de dentro.
     Ellipse { center: [f32; 2], radius: [f32; 2] },
     Polygon { points: Vec<[f32; 2]> },
+    /// Caja con un radio [x, y] por esquina, desde la de arriba a la izquierda y en sentido horario.
+    Box { rect: [f32; 4], radii: [[f32; 2]; 4] },
 }
 
 impl Mask {
