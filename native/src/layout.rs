@@ -61,6 +61,9 @@ pub struct Scene {
     pub height: u32,
     pub fps: f64,
     pub background: String,
+    /// Ampliación de toda la salida (`--scale`), que ya va en los dibujos: los textos se rasterizan a ese tamaño y no al normal.
+    #[serde(default = "unit")]
+    pub scale: f32,
     #[serde(default)]
     pub texts: Vec<TextSpec>,
 }
@@ -200,6 +203,14 @@ pub fn rational(fps: f64) -> (i32, i32) {
     (n / a, d / a)
 }
 
+fn unit() -> f32 {
+    1.0
+}
+
+fn every_frame() -> usize {
+    1
+}
+
 /// Un tramo de una fuente: el fotograma `from + k` muestra el segundo `src_start_sec + k * rate / fps`.
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -212,6 +223,10 @@ pub struct Stream {
     pub frames: usize,
     pub w: u32,
     pub h: u32,
+    /// Si solo sale uno de cada `step` fotogramas de la composición: la fuente se muestrea a todos sus fps y se queda uno de
+    /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
+    #[serde(default = "every_frame")]
+    pub step: usize,
     /// Si la fuente es de rango completo; lo averigua el motor.
     #[serde(skip)]
     pub full_range: bool,

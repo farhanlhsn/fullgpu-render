@@ -31,7 +31,7 @@ extern "C" {
     fn fg_enc_frame(enc: *mut c_void, src: u64, offsets: *const u64, pitches: *const u64, err: *mut c_char, len: c_int) -> c_int;
     fn fg_enc_finish(enc: *mut c_void, err: *mut c_char, len: c_int) -> c_int;
     fn fg_enc_free(enc: *mut c_void);
-    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, fps_num: c_int, fps_den: c_int, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
+    fn fg_dec_open(hw: *mut c_void, path: *const c_char, start: f64, dur: f64, rate: f64, fps: *const c_char, w: c_int, h: c_int, err: *mut c_char, len: c_int) -> *mut c_void;
     fn fg_dec_next(dec: *mut c_void, dst: u64, pitch: u64, err: *mut c_char, len: c_int) -> c_int;
     fn fg_dec_free(dec: *mut c_void);
     fn close(fd: c_int) -> c_int;
@@ -237,10 +237,9 @@ unsafe impl Send for Decoder {}
 
 impl Decoder {
     #[allow(clippy::too_many_arguments)]
-    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, fps: f64, w: u32, h: u32) -> anyhow::Result<Self> {
-        let path = CString::new(path)?;
-        let (num, den) = rational(fps);
-        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, num, den, w as c_int, h as c_int, e, n) });
+    pub fn open(cuda: &Cuda, path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, w: u32, h: u32) -> anyhow::Result<Self> {
+        let (path, fps) = (CString::new(path)?, CString::new(fps)?);
+        let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), start, src_dur, rate, fps.as_ptr(), w as c_int, h as c_int, e, n) });
         ensure!(!p.is_null(), "{err}");
         Ok(Self(p))
     }
@@ -293,11 +292,12 @@ struct Job {
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
     let (row, dur) = (padded_row(s.w), s.src_duration(fps));
-    let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, fps, s.w, s.h) {
+    let fps = ffmpeg::sampling(fps, s.step);
+    let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, &fps, s.w, s.h) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{path}: decoding through a pipe: {e:#}");
-            let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, fps, s.frames, s.w, s.h);
+            let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, &fps, s.frames, s.w, s.h);
             let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h).expect("lanzar ffmpeg (NVDEC)");
             while let Ok(Some(frame)) = dec.next_frame() {
                 if tx.send(Decoded::Bytes(frame)).is_err() {
@@ -470,8 +470,8 @@ mod tests {
         ] {
             let path = media(file);
             let dur = frames as f64 / 30.0 * rate + 0.5;
-            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, 30.0, frames, w, h), w, h).unwrap();
-            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, 30.0, w, h).unwrap();
+            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, "fps=30/1", frames, w, h), w, h).unwrap();
+            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, "fps=30/1", w, h).unwrap();
             let row = padded_row(w);
             let shared = SharedBuffer::new(c.device(), &cuda, (row * h * 3 / 2) as u64).unwrap();
             for f in 0..frames {
@@ -560,7 +560,7 @@ mod tests {
     fn un_archivo_que_no_existe_da_un_error_legible() {
         let c = Compositor::new(64, 32, "#000000").unwrap();
         let cuda = Cuda::open(c.device()).unwrap();
-        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, 30.0, 64, 32).err().unwrap().to_string();
+        let e = Decoder::open(&cuda, "/no/existe.mp4", 0.0, 1.0, 1.0, "fps=30/1", 64, 32).err().unwrap().to_string();
         assert!(e.contains("No such file"), "{e}");
     }
 }

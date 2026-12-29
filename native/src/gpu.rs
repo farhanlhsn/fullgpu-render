@@ -252,6 +252,8 @@ pub struct Compositor {
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
+    /// Ampliación de toda la salida.
+    pub scale: f32,
     /// Por id, con cada ampliación (sharp::step) que esté en uso.
     texts: HashMap<String, Vec<(u32, Text)>>,
     images: HashMap<String, (u32, u32, wgpu::TextureView)>,
@@ -417,6 +419,7 @@ impl Compositor {
             }),
             frame: Output { canvas: texture(&device, 2, 2, F::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING), planes: vec![], ring: vec![] },
             sources: HashMap::new(),
+            scale: 1.0,
             texts: HashMap::new(),
             images: HashMap::new(),
             svgs: HashMap::new(),
@@ -533,7 +536,7 @@ impl Compositor {
     }
 
     fn text(&self, id: &str, scale: f32) -> &Text {
-        let step = sharp::step(scale);
+        let step = sharp::step(scale / self.scale);
         self.texts.get(id).and_then(|all| all.iter().find(|(s, _)| *s == step)).map(|(_, t)| t).expect("texto sin raster")
     }
 

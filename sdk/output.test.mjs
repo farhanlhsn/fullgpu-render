@@ -1,7 +1,7 @@
 // Tests de las opciones de salida: qué se le pide al motor con cada combinación, y qué combinaciones se rechazan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { videoOutput, stillOutput, parseFrames, frameList, sequenceFiles, outputSize, jpegScale, CODECS } from "./output.mjs";
+import { videoOutput, stillOutput, parseFrames, frameList, sequenceFiles, outputSize, jpegScale, nvencQuality, CODECS } from "./output.mjs";
 
 const spec = (options, out, ctx = {}) => videoOutput(options, out).engine({ fps: 30, seconds: 2, transparent: "implicit", ...ctx });
 const opts = (s) => Object.fromEntries(s.video.options);
@@ -57,8 +57,13 @@ test("parejas imposibles: el error dice qué se puede", () => {
 
 test("calidad de NVENC: --crf es calidad constante sin tope, y las demás opciones pasan con su nombre", () => {
   const q = opts(spec({ crf: "18" }, "a.mp4"));
-  assert.deepEqual([q.rc, q.b, q.preset], ["vbr", "0", "p4"]);
-  assert.ok(Number(q.cq) > 0);
+  assert.deepEqual([q.rc, q.cq, q.b, q.preset], ["vbr", "23.5", "0", "p4"]);
+  for (const [codec, max] of [["h264", 51], ["h265", 51], ["av1", 63]]) {
+    const all = Array.from({ length: max }, (_, i) => nvencQuality(codec, i + 1));
+    assert.ok(all.every((v, i) => v >= 1 && (!i || v > all[i - 1])), codec);
+    assert.equal(all.at(-1), max);
+  }
+  assert.equal(nvencQuality("h265", 0), 1);
   const o = opts(spec({ codec: "h265", videoBitrate: "12m", maxRate: "15M", bufferSize: "20M", preset: "p7", gop: "15" }, "a.mp4"));
   assert.deepEqual(o, { preset: "p7", tune: "hq", b: "12M", maxrate: "15M", bufsize: "20M", g: "15" });
   assert.equal(opts(spec({ x264Preset: "veryslow" }, "a.mp4")).preset, "p7");
@@ -84,7 +89,7 @@ test("alfa: prores 4444 y los formatos yuva lo guardan; vp8 y vp9 solo si se pid
   assert.equal(alpha({ pixelFormat: "yuv420p" }, "a.webm", "explicit"), false);
   const s = spec({ codec: "vp9" }, "a.webm", { transparent: "explicit" });
   assert.deepEqual([s.pixels, opts(s)["auto-alt-ref"], opts(s).pix_fmt], ["yuva420p", "0", undefined]);
-  assert.equal(videoOutput({}, "a.gif").alpha, true);
+  assert.deepEqual([alpha({}, "a.gif"), alpha({ imageFormat: "png" }, "a.gif"), alpha({}, "a.gif", "explicit"), alpha({ imageFormat: "jpeg" }, "a.gif", "explicit")], [false, true, true, false]);
 });
 
 test("sonido: el códec de cada contenedor, y cuánto dura", () => {

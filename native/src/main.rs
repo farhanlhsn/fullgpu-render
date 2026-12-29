@@ -44,6 +44,7 @@ fn main() -> anyhow::Result<()> {
             let export = std::mem::take(&mut layout.output);
             let mut comp = open_gpu()?;
             comp.output(export.pixels, export.color);
+            comp.scale = layout.scene.scale;
             comp.resize(layout.scene.width, layout.scene.height, &layout.scene.background);
             let feed = Feed::whole(layout, &args[2], comp.max_side(), rasters::BUDGET);
             render(comp, feed, &export, &args[3], t)
@@ -94,6 +95,7 @@ fn stream() -> anyhow::Result<()> {
     let mut header = read_header(&mut input)?;
     let export = std::mem::take(&mut header.output);
     comp.output(export.pixels, export.color);
+    comp.scale = header.scene.scale;
     comp.resize(header.scene.width, header.scene.height, &header.scene.background);
     let out = header.out.clone();
     let feed = Feed::lines(input, header, comp.max_side(), rasters::BUDGET);
@@ -204,7 +206,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, s.full_range);
-                let dargs = ffmpeg::decode_args(&format!("{}/{}", feed.root, s.file), s.src_start_sec, s.src_duration(fps), s.rate, fps, s.frames, s.w, s.h);
+                let dargs = ffmpeg::decode_args(&format!("{}/{}", feed.root, s.file), s.src_start_sec, s.src_duration(fps), s.rate, &ffmpeg::sampling(fps, s.step), s.frames, s.w, s.h);
                 let (w, h) = (s.w, s.h);
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || {

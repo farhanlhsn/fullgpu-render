@@ -529,7 +529,7 @@ static int pull(Dec *d, Err e) {
 
 /// Mismo resultado que `decode_args` en ffmpeg.rs: -ss/-t de entrada (con su trim) y los mismos filtros, sin hwdownload.
 /// Decodifica ya el primer fotograma, para que un códec sin NVDEC falle aquí y no a mitad del render.
-Dec *fg_dec_open(AVBufferRef *base, const char *path, double start, double dur, double rate, int fps_num, int fps_den, int w, int h, char *err, int errlen) {
+Dec *fg_dec_open(AVBufferRef *base, const char *path, double start, double dur, double rate, const char *fps, int w, int h, char *err, int errlen) {
     Err e = {err, errlen};
     int ret;
     Dec *d = av_mallocz(sizeof *d);
@@ -562,8 +562,8 @@ Dec *fg_dec_open(AVBufferRef *base, const char *path, double start, double dur, 
     d->dec->get_format = pick_cuda;
     if ((ret = avcodec_open2(d->dec, codec, NULL)) < 0) goto bad;
     snprintf(d->filters, sizeof d->filters,
-             "trim=starti=0:durationi=%lldus,setpts=(PTS-STARTPTS)/%.17g,fps=%d/%d,scale_cuda=w=%d:h=%d:interp_algo=bicubic:format=nv12",
-             (long long)llrint(dur * AV_TIME_BASE), rate, fps_num, fps_den, w, h);
+             "trim=starti=0:durationi=%lldus,setpts=(PTS-STARTPTS)/%.17g,%s,scale_cuda=w=%d:h=%d:interp_algo=bicubic:format=nv12",
+             (long long)llrint(dur * AV_TIME_BASE), rate, fps, w, h);
     if ((ret = pull(d, e)) < 0) goto done;
     if (!ret) {
         fail(e, 0, "no frames in %s", path);

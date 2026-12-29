@@ -59,11 +59,20 @@ const rate = (value, option) => {
 };
 
 /**
- * Calidad constante de NVENC (-cq) que da más o menos la misma calidad que un --crf de x264, x265 o SVT-AV1.
+ * Calidad constante de NVENC (-cq, preset p4) que da la misma calidad que un --crf de x264 y x265 (medium) y de SVT-AV1 (8):
+ * medido con SSIM y VMAF en cuatro vídeos (textos, móviles y capturas de pantalla), con los puntos de en medio interpolados.
+ * Depende de lo que se vea: en H.264 y H.265 varía unos ±3, y en AV1, ±6.
  */
+const NVENC_QUALITY = {
+  h264: [[1, 1], [14, 20], [18, 23.5], [23, 29], [28, 34.5], [33, 40.5], [51, 51]],
+  h265: [[0, 1], [14, 22], [18, 26], [23, 30], [28, 34.5], [33, 39], [51, 51]],
+  av1: [[0, 1], [15, 31], [23, 35], [30, 38], [40, 42.5], [50, 47], [63, 63]],
+};
 export function nvencQuality(codec, crf) {
-  const max = codec === "av1" ? 63 : 51;
-  return Math.min(max, Math.max(1, crf));
+  const t = NVENC_QUALITY[codec];
+  const i = Math.max(1, t.findIndex(([c]) => crf <= c));
+  const [[a, qa], [b, qb]] = [t[i - 1], t[i]];
+  return Math.round((qa + ((crf - a) / (b - a)) * (qb - qa)) * 10) / 10; // el 0 de -cq no es la mejor calidad: es "automático"
 }
 
 /** Tasa y calidad de NVENC. Sin nada, 8 Mbit/s. */
@@ -178,6 +187,8 @@ export function videoOutput(options, out) {
   ]);
   if (o.crf != null) o.crf = number(o.crf, `--crf for ${codec}`, { min: v.crf[0], max: v.crf[1] });
   if ((o.maxRate || o.bufferSize) && !nvenc && !o.videoBitrate) throw new Error(`--max-rate and --buffer-size with ${codec} also need --video-bitrate`);
+  // En Remotion es el formato de los fotogramas intermedios, que aquí no existen: solo dice si un GIF es transparente.
+  if (o.imageFormat != null) oneOf(o.imageFormat, ["png", "jpeg", "none"], "--image-format for a video");
   const audio = soundOutput(o, codec, container);
   const common = { codec, container, warnings, sound: audio.any };
   const shared = { metadata: o.metadata, audio: undefined };
@@ -187,7 +198,8 @@ export function videoOutput(options, out) {
   }
   if (codec === "gif") {
     const loops = o.numberOfGifLoops == null ? 0 : o.numberOfGifLoops === 0 ? -1 : o.numberOfGifLoops; // ffmpeg: 0 es sin fin
-    return { ...common, kind: "gif", alpha: true, engine: () => ({ ...shared, kind: "gif", pixels: "rgba", loops }) };
+    // Un GIF no tiene medias tintas (un píxel se ve o no), así que solo es transparente si se pide, como en Remotion.
+    return { ...common, kind: "gif", alpha: (transparent) => o.imageFormat === "png" || (transparent === "explicit" && o.imageFormat == null), engine: () => ({ ...shared, kind: "gif", pixels: "rgba", loops }) };
   }
 
   const profile = o.proResProfile ?? "hq";

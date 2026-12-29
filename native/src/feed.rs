@@ -215,7 +215,7 @@ impl Feed {
         let (step_tx, steps) = sync_channel(WINDOW);
         let rasters = Rasters::new(max_side, budget);
         let texts = Arc::new(AtomicUsize::new(0));
-        let mut planner = Planner { root: root.into(), rasters: rasters.clone(), count: texts.clone(), texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 };
+        let mut planner = Planner { root: root.into(), scale: scene.scale, rasters: rasters.clone(), count: texts.clone(), texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 };
         thread::spawn(move || {
             for part in part_rx {
                 let sent = part.and_then(|p| planner.plan(p, |step| step_tx.send(Ok(step)).is_ok()));
@@ -293,6 +293,8 @@ impl Drop for Feed {
 /// Convierte partes en fotogramas con las texturas ya pedidas.
 struct Planner {
     root: String,
+    /// Ampliación de la salida.
+    scale: f32,
     rasters: Arc<Rasters>,
     count: Arc<AtomicUsize>,
     texts: HashMap<String, Arc<TextSpec>>,
@@ -309,10 +311,10 @@ impl Planner {
         self.images.extend(part.images.into_iter().map(|i| (i.id, format!("{}/{}", self.root, i.file))));
         self.svgs.extend(part.svgs.into_iter().map(|s| (s.id.clone(), Arc::new(s))));
         for frame in part.frames {
-            let needs = needs(&frame.draws);
+            let needs = needs(&frame.draws, self.scale);
             let job = |key: &Key| {
                 let found = match key {
-                    Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step)),
+                    Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step, self.scale)),
                     Key::Image(id) => self.images.get(id).map(|p| Job::Image(p.clone())),
                     Key::Svg(id, step) => self.svgs.get(id).map(|s| Job::Svg(s.clone(), *step, self.root.clone())),
                 };

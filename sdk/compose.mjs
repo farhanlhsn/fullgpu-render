@@ -423,7 +423,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   let span = parts[0]; // el que se está compilando
   const paint = alpha ? hexa : hex;
   const out = size ?? { width: Math.floor(width * scale + 1e-6), height: Math.floor(height * scale + 1e-6) };
-  const scene = { width: out.width, height: out.height, fps: fps / every, background: paint(background) };
+  const scene = { width: out.width, height: out.height, fps: fps / every, background: paint(background), ...(scale !== 1 && { scale }) };
   let used = new Set(); // planos del fotograma que se está compilando
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
@@ -432,7 +432,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     const start = first + skipped * every;
     const end = Math.min(Math.ceil(s.from + s.frames - 1e-6), parts.length > 1 ? last : Infinity);
     const srcStartSec = start > s.from ? s.srcStartSec + ((start - s.from) / fps) * s.rate : s.srcStartSec;
-    return { ...s, srcStartSec, from: at + skipped, frames: Math.ceil((end - start) / every) };
+    return { ...s, srcStartSec, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
   };
 
   const frames = [];
