@@ -1,8 +1,9 @@
 // HTML que pasa por un lienzo: <HtmlInCanvas>, y las transiciones que son un shader del proyecto o que llevan `effects`. En un navegador lo
 // hace una API que Chrome tiene detrás de una opción; aquí el motor pinta lo de dentro (nodos "painted" de compose.mjs), y con esos
 // píxeles se llama al código del proyecto, que pinta los que se ven.
-import { canvasReady, Chain, createCanvas, elementImage, openCanvas, readCanvas } from "#canvas";
-import { blurSlideFrame } from "./blur-slide.mjs";
+import { canvasReady, Chain, createCanvas, elementImage, glReady, openCanvas, readCanvas } from "#canvas";
+import { blurSlideApart } from "#platform";
+import { blurSlideFrame, blurSlideShader } from "./blur-slide.mjs";
 import { activeEffects } from "./effect-chain.mjs";
 import { HOST } from "./element-image.mjs";
 import { authored, currentAuthor, outputScale, warn } from "./env.mjs";
@@ -15,18 +16,21 @@ export class Painter {
     Object.assign(this, { turn: Promise.resolve(), canvas: null, chain: null, made: null, cleanup: null, refused: false });
   }
 
-  /** `paint(este)` da los píxeles, que luego pasan por los efectos. Van de uno en uno y en orden, que un lienzo guarda lo del anterior. */
+  /**
+   * `paint(este)` da { pixels }, que luego pasan por los efectos. Van de uno en uno y en orden, que un lienzo guarda lo del anterior; pero si
+   * `pixels` es una promesa, el siguiente no la espera.
+   */
   run(paint, { effects = [], effectsOutputSize } = {}) {
     const who = currentAuthor();
-    const done = this.turn.then(async () => {
-      const pixels = await authored(who, () => paint(this));
-      if (!effects.length) return pixels;
+    const done = this.turn.then(() => authored(who, () => paint(this)));
+    this.turn = done.catch(() => {});
+    const painted = done.then(({ pixels }) => pixels);
+    if (!effects.length) return painted;
+    return painted.then((pixels) => {
       const { width, height } = pixels;
       this.chain ??= new Chain();
       return authored(who, () => this.chain.run({ effects, width: effectsOutputSize?.width ?? width, height: effectsOutputSize?.height ?? height, outputWidth: width, outputHeight: height, source: { width, height, pixels } }));
     });
-    this.turn = done.catch(() => {});
-    return done;
   }
 
   /** Su lienzo, de `width` x `height`. */
@@ -65,8 +69,8 @@ export function Sheet({ painted, width, height, children, style, effects, effect
   const [w, hh] = [width + 2 * growBounds, height + 2 * growBounds];
   const paint = ([picture]) =>
     painter.current.run(async (own) => {
+      if (!onPaint && !onInit) return { pixels: picture };
       const pixels = await picture;
-      if (!onPaint && !onInit) return pixels;
       const canvas = await own.sheet(pixels.width, pixels.height);
       const image = elementImage(pixels);
       const given = { canvas, element: box(w, hh, image), elementImage: image, pixelDensity };
@@ -74,9 +78,9 @@ export function Sheet({ painted, width, height, children, style, effects, effect
         own.made = true;
         own.cleanup = await onInit(given);
       }
-      if (!onPaint) return pixels;
+      if (!onPaint) return { pixels };
       await onPaint(given);
-      return readCanvas(canvas);
+      return { pixels: readCanvas(canvas) };
     }, { effects, effectsOutputSize });
   // `now`: lo que haga el proyecto puede leer sus refs, así que no se pasa al fotograma siguiente hasta que acabe.
   const media = painted ? { paint, around: { density: pixelDensity, now: !!(onPaint || onInit) } } : undefined;
@@ -114,12 +118,23 @@ export function paintedTransition({ shader, whip, effect, effects, effectsOutput
     },
   });
   const both = ({ before, after }) => [before, after];
-  if (!pair && !shader) return on.length ? { ...run((_own, [picture]) => picture), around: { side, shots: ({ before, after }) => [before ?? after] } } : null;
-  if (whip) return { ...run((_own, [before, after]) => blurSlideFrame(before, after, { progress, direction: props.direction ?? "from-left" })), around: { pair, side, shots: both } };
+  if (!pair && !shader) return on.length ? { ...run((_own, [pixels]) => ({ pixels })), around: { side, shots: ({ before, after }) => [before ?? after] } } : null;
+  if (whip) {
+    const how = { progress, direction: props.direction ?? "from-left" };
+    const sweep = async (own, [before, after]) => {
+      if (!glReady()) return { pixels: (blurSlideApart ?? blurSlideFrame)(before, after, how) };
+      const { width, height } = before ?? after;
+      const canvas = await own.sheet(width, height);
+      own.made ??= blurSlideShader(canvas);
+      own.made.draw(...[before, after].map((pixels) => pixels && elementImage(pixels)), how);
+      return { pixels: readCanvas(canvas) };
+    };
+    return { ...run(sweep), around: { pair, side, shots: both } };
+  }
   if (effect) {
     if (!on.length) return null;
     const shots = (scenes, size) => [[{ type: "transition", ...props, ...scenes, ...size, effect, progress }]];
-    return { ...run((_own, [picture]) => picture), around: { pair, side, shots } };
+    return { ...run((_own, [pixels]) => ({ pixels })), around: { pair, side, shots } };
   }
   if (!shader) return null;
   const draw = async (own, [before, after], pixelRatio) => {
@@ -132,13 +147,13 @@ export function paintedTransition({ shader, whip, effect, effects, effectsOutput
       warn("a custom HTML-in-canvas transition cannot be drawn without that context: the scenes cross-fade instead");
       own.made = { faded: true };
     }
-    if (own.made.faded) return faded(before, after, progress);
+    if (own.made.faded) return { pixels: faded(before, after, progress) };
     own.cleanup ??= () => own.made.cleanup?.();
     // Como en Remotion 4.0.552: `prevImage` es la escena que entra, y si falta una de las dos el tiempo no corre.
     const [prevImage, nextImage] = [after, before].map((pixels) => pixels && elementImage(pixels));
     own.made.clear();
     own.made.draw({ prevImage, nextImage, width, height, time: before && after ? progress : 0, pixelRatio, presentationDurationInFrames: length, passedProps: props });
-    return readCanvas(canvas);
+    return { pixels: readCanvas(canvas) };
   };
   return { ...run(draw), around: { pair, side, shots: both } };
 }

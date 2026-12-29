@@ -21,6 +21,9 @@ export const snapshot = {
   take: async (...args) => (await import("./react/snapshot.mjs")).take(...args),
 };
 
+/** Un fotograma de blurSlide(), en otro hilo. */
+export const blurSlideApart = async (...args) => (await import("./react/blur-slide-threads.mjs")).blurSlideApart(...args);
+
 /** Los bytes de un archivo, sin promesas. */
 export const readNow = (file) => readFileSync(file);
 

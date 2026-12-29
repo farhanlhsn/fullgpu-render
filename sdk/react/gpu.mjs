@@ -78,18 +78,30 @@ function withImages(device) {
     }
     const image = pixelsOfImage(source);
     if (!image) throw new Error(`a texture cannot be made from ${source?.constructor?.name ?? source}`);
-    const out = new Uint8Array(w * h * 4);
-    for (let y = 0; y < h; y++) {
-      const from = ((flipY ? y0 + h - 1 - y : y0 + y) * image.width + x0) * 4;
-      out.set(image.data.subarray(from, from + w * 4), y * w * 4);
+    let out = image.data.subarray(0, w * h * 4);
+    const asIs = !flipY && !x0 && !y0 && w === image.width && /^rgba8/.test(to.texture.format) && (!!image.premultiplied === !!to.premultipliedAlpha || isOpaque(out));
+    if (!asIs) {
+      out = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        const from = ((flipY ? y0 + h - 1 - y : y0 + y) * image.width + x0) * 4;
+        out.set(image.data.subarray(from, from + w * 4), y * w * 4);
+      }
+      convertAlpha(out, !!image.premultiplied, !!to.premultipliedAlpha);
     }
-    convertAlpha(out, !!image.premultiplied, !!to.premultipliedAlpha);
     if (/^bgra8/.test(to.texture.format)) for (let i = 0; i < out.length; i += 4) [out[i], out[i + 2]] = [out[i + 2], out[i]];
     else if (!/^rgba8/.test(to.texture.format)) throw new Error(`an image cannot be copied to a ${to.texture.format} texture`);
     const { texture, mipLevel, origin: at, aspect } = to;
     queue.writeTexture({ texture, mipLevel, origin: at, aspect }, out, { bytesPerRow: w * 4 }, [w, h]);
   };
   return device;
+}
+
+/** Sin nada transparente, premultiplicar no cambia nada. */
+export function isOpaque(px) {
+  if (px.byteOffset % 4) return false;
+  const all = new Uint32Array(px.buffer, px.byteOffset, px.length >> 2);
+  for (let i = 0; i < all.length; i++) if (all[i] < 0xff000000) return false;
+  return true;
 }
 
 function convertAlpha(px, from, to) {

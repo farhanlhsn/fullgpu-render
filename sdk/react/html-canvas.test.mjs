@@ -8,11 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
-import { blurSlideFrame } from "./blur-slide.mjs";
+import { blurSlideFrame, blurSlideShader } from "./blur-slide.mjs";
 import { drawElement } from "./element-image.mjs";
 import { resetEnv } from "./env.mjs";
 import { glMissing, hasGl } from "./gl.mjs";
-import { useRef } from "./hooks.mjs";
+import { createCanvas, elementImage, openCanvas, pixelsOfImage } from "./image.mjs";
 import { findPackage, setProjectDir } from "./optional.mjs";
 import { reactComposition } from "./project.mjs";
 import { AbsoluteFill, createEffect, HtmlInCanvas, useCurrentFrame } from "./remotion.mjs";
@@ -247,6 +247,35 @@ test("blurSlideFrame(): al empezar es la escena que sale y al acabar la que entr
   assert.ok(center("from-left") < 32 && center("from-right") > 32, `${center("from-left")} ${center("from-right")}`);
   const alone = blurSlideFrame(null, blue, { progress: 0.9, direction: "from-top" });
   assert.deepEqual([alone.width, alone.height], [width, height]);
+});
+
+/** Una imagen con algo distinto en cada píxel, también en su alfa. */
+const noisy = (width, height, seed) => ({ width, height, data: Uint8Array.from({ length: width * height * 4 }, (_, i) => (i % 4 === 3 && i % 28 > 12 ? 255 : (Math.sin(i * 12.9898 + seed) * 43758.5453) & 255)) });
+
+test("blurSlideShader() pinta lo mismo en la GPU", webgl, async () => {
+  await openCanvas("pruebas");
+  const [before, after] = [noisy(150, 90, 1), noisy(150, 90, 2)];
+  const canvas = createCanvas(150, 90);
+  const shader = blurSlideShader(canvas);
+  for (const direction of ["from-left", "from-right", "from-top", "from-bottom"]) {
+    for (const progress of [0, 0.1, 0.45, 0.5, 0.7, 1]) {
+      const want = blurSlideFrame(before, after, { progress, direction }).data;
+      shader.draw(elementImage(before), elementImage(after), { progress, direction });
+      const got = pixelsOfImage(canvas).data;
+      const most = want.reduce((m, v, i) => Math.max(m, Math.abs(v - got[i])), 0);
+      assert.ok(most <= 3, `${direction} ${progress}: ${most}`);
+    }
+  }
+  shader.draw(null, elementImage(after), { progress: 0.5, direction: "from-top" });
+  near([...pixelsOfImage(canvas).data.subarray(0, 4)], [...blurSlideFrame(null, after, { progress: 0.5, direction: "from-top" }).data.subarray(0, 4)]);
+});
+
+test("en otros hilos sale lo mismo, también varios a la vez, y un error vuelve", async () => {
+  const { blurSlideApart } = await import("./blur-slide-threads.mjs");
+  const how = (n) => ({ progress: n / 10, direction: "from-right" });
+  const all = await Promise.all([1, 2, 3, 4, 5, 6].map((n) => blurSlideApart(noisy(60, 30, n), n % 2 ? noisy(60, 30, -n) : null, how(n))));
+  all.forEach((got, i) => assert.deepEqual(Buffer.from(got.data).compare(Buffer.from(blurSlideFrame(noisy(60, 30, i + 1), i % 2 ? null : noisy(60, 30, -i - 1), how(i + 1)).data)), 0));
+  await assert.rejects(blurSlideApart(noisy(4, 4, 1), null, { progress: 0.5, direction: "up" }), /"up" is not a direction of blurSlide\(\): use from-left/);
 });
 
 test("drawElementImage() admite 2, 4, 6 u 8 números, como drawImage(), y unas opciones detrás", () => {

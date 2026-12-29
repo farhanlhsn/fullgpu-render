@@ -94,9 +94,9 @@ export function startFrames(exe, root, { litter = null, warned = () => {}, quiet
     },
     bytes: (json) =>
       new Promise((ok, bad) => {
-        const parts = [];
-        let head;
-        api.render(json, { head: (h) => (head = h), data: (b) => parts.push(Buffer.from(b)), end: () => ok({ head, data: Buffer.concat(parts) }), fail: (e) => (e ? bad(e) : ok(api.bytes(json))) });
+        let [head, data, at] = [null, null, 0];
+        const got = (h) => ([head, data] = [h, Buffer.allocUnsafeSlow(h.bytes)]); // con su memoria para él solo: se puede pasar a otro hilo
+        api.render(json, { head: got, data: (b) => (at += b.copy(data, at)), end: () => ok({ head, data }), fail: (e) => (e ? bad(e) : ok(api.bytes(json))) });
       }),
     /** Si el proceso tiene que seguir abierto por él. */
     hold(on) {

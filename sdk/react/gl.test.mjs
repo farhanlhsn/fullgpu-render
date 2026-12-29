@@ -405,12 +405,13 @@ const swapped = createEffect({ type: "test/swapped", label: "swapped()", backend
     const px = ctx.getImageData(0, 0, width, height); for (let i = 0; i < px.data.length; i += 4) [px.data[i + 1], px.data[i + 2]] = [px.data[i + 2], px.data[i + 1]]; ctx.putImageData(px, 0, 0);
   } });`;
 
+// La mitad de arriba a la izquierda, verde; lo demás, transparente.
+const PICTURE = `const [src, setSrc] = useState(null);
+  useLayoutEffect(() => { const c = document.createElement("canvas"); c.width = 40; c.height = 20; const x = c.getContext("2d"); x.fillStyle = "rgb(0,200,0)"; x.fillRect(0, 0, 20, 10); setSrc(c.toDataURL()); }, []);`;
+
 test("los efectos que solo tienen versión de WebGL se pintan, también entre otros de 2D", needs(), async () => {
   globalThis.glLog = [];
-  // La mitad de arriba a la izquierda, verde; lo demás, transparente.
-  const picture = `const ref = useRef(null); const [src, setSrc] = useState(null);
-    useLayoutEffect(() => { const c = document.createElement("canvas"); c.width = 40; c.height = 20; const x = c.getContext("2d"); x.fillStyle = "rgb(0,200,0)"; x.fillRect(0, 0, 20, 10); setSrc(c.toDataURL()); }, []);`;
-  const { frames, told } = await project(`${picture} return src && <><Img src={src} style={{ width: 40, height: 20 }} effects={[redder({ k: frame / 4 }), mirrored()]} /><Img src={src} style={{ width: 40, height: 20 }} effects={[mirrored(), swapped(), redder({ k: 1 })]} /></>;`, { imports: EFFECTS });
+  const { frames, told } = await project(`${PICTURE} return src && <><Img src={src} style={{ width: 40, height: 20 }} effects={[redder({ k: frame / 4 }), mirrored()]} /><Img src={src} style={{ width: 40, height: 20 }} effects={[mirrored(), swapped(), redder({ k: 1 })]} /></>;`, { imports: EFFECTS });
   assert.deepEqual(told, []);
   for (const [f, red] of [[0, 0], [1, 64], [2, 128]]) near(frames[f][0].at(30, 5), [red, 200, 0, 255]);
   near(frames[2][1].at(30, 5), [255, 0, 200, 255]);
@@ -419,9 +420,10 @@ test("los efectos que solo tienen versión de WebGL se pintan, también entre ot
 });
 
 test("los efectos de WebGL se encadenan con los de @remotion/effects, que van en WebGPU", needs("@remotion/effects", "webgpu"), async () => {
-  const { frames, told } = await project(`return <Solid width={40} height={20} color="rgb(0, 200, 40)" effects={[redder({ k: 0.5 }), invert(), redder({ k: 1 })]} />;`, { imports: `${EFFECTS} import { invert } from "@remotion/effects/invert";` });
+  const { frames, told } = await project(`${PICTURE} return src && <><Solid width={40} height={20} color="rgb(0, 200, 40)" effects={[redder({ k: 0.5 }), invert(), redder({ k: 1 })]} /><Img src={src} style={{ width: 40, height: 20 }} effects={[invert(), mirrored()]} /></>;`, { imports: `${EFFECTS} import { invert } from "@remotion/effects/invert";` });
   assert.deepEqual(told, []);
   near(frames[1][0].at(20, 10), [255, 55, 215, 255]);
+  assert.deepEqual([[30, 5], [30, 15], [10, 5]].map(([x, y]) => frames[1][1].at(x, y)[3]), [255, 0, 0], "de uno a otro, del derecho");
 });
 
 test("las texturas de vídeo en un shader tienen los valores del vídeo, y en `map`, sus colores", needs(...THREE), async () => {

@@ -19,17 +19,18 @@ export class Chain {
     Object.assign(this, { stages: [], turn: Promise.resolve(), input: null });
   }
 
-  /** @param job { source, effects, width, height, outputWidth, outputHeight, fit }; los trabajos van uno detrás de otro. */
+  /** @param job { source, effects, width, height, outputWidth, outputHeight, fit }; los trabajos van uno detrás de otro, pero no esperan a leer los píxeles del anterior. */
   run(job) {
     const who = currentAuthor();
     const done = this.turn.then(() => this.apply(job, who));
     this.turn = done.catch(() => {});
-    return done;
+    return done.then(({ pixels }) => pixels);
   }
 
+  /** Da { pixels }, que puede ser una promesa. */
   async apply({ source, effects, width, height, outputWidth = width, outputHeight = height, fit = "fill" }, who) {
     let image = await source;
-    if (!(await orWarn(openCanvas("the effects prop"), who, UNTIL))) return pixelsOfImage(image); // también los de WebGPU usan alguno, para leer colores
+    if (!(await orWarn(openCanvas("the effects prop"), who, UNTIL))) return { pixels: pixelsOfImage(image) }; // también los de WebGPU usan alguno, para leer colores
     if (image.width !== width || image.height !== height) {
       const { from, to } = this.sized ?? {}; // la misma imagen en fotogramas seguidos no se vuelve a escalar
       if (from !== image || to.width !== width || to.height !== height || this.sized.fit !== fit) this.sized = { from: image, fit, to: resized(image, width, height, fit) };
@@ -63,7 +64,7 @@ export class Chain {
       }
       image = target;
     }
-    return image instanceof GpuCanvas ? image.read() : (image.gpu?.show?.() ?? pixelsOfImage(image));
+    return { pixels: image instanceof GpuCanvas ? image.read() : (image.gpu?.show?.() ?? pixelsOfImage(image)) };
   }
 
   /** La imagen en una textura; la misma en fotogramas seguidos no se vuelve a subir. */

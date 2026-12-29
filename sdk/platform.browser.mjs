@@ -42,6 +42,7 @@ const here = {
   bitmapStore: () => null,
   // También lo que pinta un fotograma y da sus píxeles.
   snapshot: null,
+  blurSlideApart: null, // con WebGL no hace falta
   /**
    * El sizeReader de media-size.mjs, que aquí no puede leer sin esperar: `load(src)` lo hace antes. `probe(src)`: { w, h } de un vídeo.
    */
@@ -120,5 +121,5 @@ const here = {
 // El player.js de un paquete también se renderiza en un servidor: api.mjs deja aquí antes las funciones de platform.mjs.
 export const {
   animation, audioInfo, bitmapStore, dataFile, decodeAudio, decodeBase64, download, fetchFile, fetchUrl, FontFiles, fromRoot, isData, isRemote, listFiles, mediaPath,
-  onRejection, pictureInfo, probeFile, probeLater, readNow, readText, rootOf, sizeReader, snapshot, tick, toFile, videoStill, vouch,
+  onRejection, pictureInfo, probeFile, probeLater, readNow, readText, rootOf, sizeReader, snapshot, blurSlideApart, tick, toFile, videoStill, vouch,
 } = { ...here, ...globalThis[Symbol.for("fullgpu.platform")] };

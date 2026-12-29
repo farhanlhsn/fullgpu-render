@@ -5,7 +5,7 @@ import { withFonts } from "./canvas-fonts.mjs";
 import { drawElement } from "./element-image.mjs";
 import { currentAuthor, fetch, outputScale, track, warn } from "./env.mjs";
 import { GL_KIND, GlCanvas, glMissing, hasGl, openGl } from "./gl.mjs";
-import { GpuCanvas, webgpuOnDemand } from "./gpu.mjs";
+import { GpuCanvas, isOpaque, webgpuOnDemand } from "./gpu.mjs";
 import { findPackage, loadPackage } from "./optional.mjs";
 
 /** Los píxeles de un lienzo en el que no se ha pintado nada. */
@@ -186,8 +186,10 @@ export function elementImage(pixels) {
   elements.add(el);
   return el;
 }
+/** Si hay WebGL. */
+export const glReady = () => hasGl() && !glMissing();
 /** Por qué no se puede pintar en un lienzo, o null si se puede: con 2D o, al menos, con WebGL. */
-export const canvasReady = () => (napi || findPackage("@napi-rs/canvas") || (hasGl() && !glMissing()) ? null : `needs the npm package "@napi-rs/canvas": npm install @napi-rs/canvas`);
+export const canvasReady = () => (napi || findPackage("@napi-rs/canvas") || glReady() ? null : `needs the npm package "@napi-rs/canvas": npm install @napi-rs/canvas`);
 
 /** Copia de una imagen o de un lienzo que se puede pintar y que no cambia si cambia el original. */
 export function bitmapOf(source, x = 0, y = 0, width = source.width, height = source.height, options = {}) {
@@ -207,10 +209,16 @@ export function bitmapOf(source, x = 0, y = 0, width = source.width, height = so
 }
 /** Unos píxeles (los de una imagen o un vídeo, o lo leído de la GPU) en un lienzo 2D. */
 export function canvasFrom({ data, width, height, stride = width * 4, premultiplied, release }) {
-  const flat = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) flat.set(data.subarray(y * stride, y * stride + width * 4), y * width * 4);
+  let flat = new Uint8ClampedArray(data.buffer, data.byteOffset, Math.min(data.byteLength, width * height * 4));
+  if (stride !== width * 4 || (premultiplied && !isOpaque(flat))) {
+    flat = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) flat.set(data.subarray(y * stride, y * stride + width * 4), y * width * 4);
+    if (premultiplied) straight(flat);
+  }
+  const canvas = Object.assign(createCanvas(width, height), { close() {} });
+  canvas.getContext("2d").putImageData(new napi.ImageData(flat, width, height), 0, 0);
   release?.();
-  return bitmapOf({ data: premultiplied ? straight(flat) : flat, width, height });
+  return canvas;
 }
 /** Deshace, en el sitio, la multiplicación del color de cada píxel por su alfa. */
 export function straight(px) {

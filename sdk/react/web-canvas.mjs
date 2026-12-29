@@ -78,6 +78,7 @@ function contextOf(el, native, kind, options) {
 /** Lo que ha pintado el reproductor de un HTML, para los shaders del proyecto (html-canvas.mjs). */
 export const elementImage = ({ source }) => Object.assign(source, { close() {} });
 export const canvasReady = () => null;
+export const glReady = () => true;
 function resampled(image, crop, width, height) {
   const canvas = createCanvas(width, height);
   canvas.getContext("2d").drawImage(image, ...crop, 0, 0, width, height);
