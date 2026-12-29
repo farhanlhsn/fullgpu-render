@@ -46,6 +46,9 @@ pub struct Paint {
     /// Solo se pinta el borde.
     #[serde(default)]
     pub border: Option<Border>,
+    /// El borde que irá encima de este relleno: los dos se recortan a la vez y el relleno no asoma por fuera.
+    #[serde(default)]
+    pub under: Option<Border>,
     /// Solo se pinta la sombra que da la caja.
     #[serde(default)]
     pub shadow: Option<Shadow>,
@@ -220,6 +223,11 @@ impl PaintUniform {
         }
         if let Some(b) = &p.border {
             u.border(b, rect, p.radii);
+            u.mode[0] = 1.0;
+        }
+        if let Some(b) = &p.under {
+            u.border(b, rect, p.radii);
+            u.mode[0] = 4.0;
         }
         if let Some(s) = &p.shadow {
             u.mode[0] = if s.inset { 3.0 } else { 2.0 };
@@ -231,7 +239,6 @@ impl PaintUniform {
     fn border(&mut self, b: &Border, rect: [f32; 4], radii: Radii) {
         let [x, y, w, h] = rect;
         let [top, right, bottom, left] = b.widths;
-        self.mode[0] = 1.0;
         self.hole = [x + left, y + top, w - left - right, h - top - bottom];
         // Cada esquina de dentro pierde el ancho de los dos lados que junta.
         let cut = [[left, top], [right, top], [right, bottom], [left, bottom]];

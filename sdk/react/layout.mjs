@@ -1272,8 +1272,10 @@ function paint(b, W, H, radius, { warn, sizeOf }) {
   const first = fills[0];
   const plain = first && first.node.type === "rect" && first.clip === "border-box";
   const last = fills.length <= (plain ? 1 : 0); // todo cabe en un solo nodo
-  const base = { ...box, ...(plain ? { ...first.node, radius: box.radius } : { color: "transparent" }) };
   const over = { ...(border && { border: look.borderNode(border) }) };
+  // El borde se pinta aparte, encima de todos los fondos: los que llegan a su canto tienen que saberlo.
+  if (border && !last && look.isRound(radius)) for (const f of fills) if (f.clip === "border-box") f.node.under = over.border;
+  const base = { ...box, ...(plain ? { ...first.node, radius: box.radius } : { color: "transparent" }) };
   if (outer.length || (last && inner.length)) base.shadow = list(last ? [...outer, ...inner] : outer);
   if (last && border) {
     Object.assign(base, over);

@@ -679,13 +679,14 @@ impl Compositor {
         let samp = wgpu::BindingResource::Sampler(&self.sampler);
         for d in draws {
             match d {
-                Draw::Shape { quad, rect, radius, softness, color, opacity, gradient, stroke, cutout } => {
+                Draw::Shape { quad, rect, radius, softness, color, opacity, gradient, stroke, cutout, under } => {
                     let mut u = DrawUniform::new(*quad, *rect, *color, [*radius, *softness, *opacity, 0.0]);
                     if let Some(g) = gradient {
                         u.color2 = g.to;
                         u.extra = [g.dir[0], g.dir[1], 1.0, 0.0];
                     }
                     u.extra[3] = *stroke;
+                    u.points[0] = under.unwrap_or_default();
                     if let Some(c) = cutout {
                         u.color2 = *c;
                         u.extra[2] = 2.0;
@@ -1111,6 +1112,7 @@ mod tests {
             gradient: None,
             stroke: 0.0,
             cutout: None,
+            under: None,
         };
         c.render(&[black], 0);
         let nv12 = c.read(0).unwrap();
@@ -1136,6 +1138,7 @@ mod tests {
             gradient: None,
             stroke: 3.0,
             cutout: None,
+            under: None,
         };
         c.render(&[ring], 0);
         let nv12 = c.read(0).unwrap();
@@ -1143,6 +1146,39 @@ mod tests {
         assert!((y(9, 16) - 16).abs() <= 2, "borde izquierdo negro Y={}", y(9, 16));
         assert!((y(16, 16) - 223).abs() <= 1, "dentro se ve el fondo Y={}", y(16, 16));
         assert!((y(40, 16) - 223).abs() <= 1, "fuera, fondo Y={}", y(40, 16));
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn el_fondo_de_una_caja_redonda_no_asoma_por_fuera_de_su_borde() {
+        let r = "[4,4,40,40]";
+        let radii = "[[20,20],[20,20],[20,20],[20,20]]";
+        let four = |v: &str| format!("[{v},{v},{v},{v}]");
+        // Las dos formas de decir lo mismo: con dibujos "shape" y con "paint".
+        let boxes = |fill: &str, line: &str, alpha: f32| {
+            let shape = |more: &str| format!(r#"{{"kind":"shape","quad":{r},"rect":{r},"radius":20,"softness":1,"opacity":1,{more}}}"#);
+            let paint = |more: &str| format!(r#"{{"kind":"paint","rect":{r},"radii":{radii},{more}}}"#);
+            let edge = format!(r#"{{"widths":[3,3,3,3],"colors":{}}}"#, four(line));
+            [
+                format!("[{},{}]", shape(&format!(r#""color":{fill},"under":[3,{alpha}]"#)), shape(&format!(r#""color":{line},"stroke":3"#))),
+                format!("[{},{}]", paint(&format!(r#""color":{fill},"under":{edge}"#)), paint(&format!(r#""border":{edge}"#))),
+            ]
+        };
+        let far = |i: usize| ((i % 48) as f32 + 0.5 - 24.0).hypot((i / 48) as f32 + 0.5 - 24.0);
+        for draws in boxes("[1,0,0,1]", "[1,1,1,1]", 1.0) {
+            let rgba = frame_in(Pixels::Rgba, Color::Bt709, 48, 48, "#ffffff", &draws);
+            let worst = rgba.chunks(4).enumerate().filter(|(i, _)| far(*i) > 18.6).map(|(_, p)| p[1]).min();
+            assert_eq!(worst, Some(255), "un borde blanco sobre blanco no deja ver el rojo");
+            assert_eq!(&rgba[(24 * 48 + 24) * 4..][..3], [255, 0, 0]);
+        }
+        // Con uno translúcido, la mezcla de los dos es la misma en el canto que dentro.
+        for draws in boxes("[0,0,1,1]", "[1,1,1,0.5]", 0.5) {
+            let rgba = frame_in(Pixels::Rgba, Color::Bt709, 48, 48, "#000000", &draws);
+            for (i, p) in rgba.chunks(4).enumerate().filter(|(i, _)| far(*i) > 18.6) {
+                assert!((p[0] as i32 * 2 - p[2] as i32).abs() <= 4, "{} {:?}", far(i), p);
+            }
+            assert!((rgba[(24 * 48 + 5) * 4] as i32 - 128).abs() <= 1);
+        }
     }
 
     #[test]
@@ -1159,6 +1195,7 @@ mod tests {
             gradient: None,
             stroke: 0.0,
             cutout: Some([12.0, 12.0, 8.0, 8.0]),
+            under: None,
         };
         c.render(&[shadow], 0);
         let nv12 = c.read(0).unwrap();
@@ -1224,6 +1261,7 @@ mod tests {
             gradient: Some(crate::layout::Gradient { to: [1.0, 1.0, 1.0, 1.0], dir: [1.0, 0.0] }),
             stroke: 0.0,
             cutout: None,
+            under: None,
         };
         c.render(&[g], 0);
         let nv12 = c.read(0).unwrap();
@@ -1350,6 +1388,7 @@ mod tests {
                 gradient: None,
                 stroke: 0.0,
                 cutout: None,
+                under: None,
             };
             c.render(&[shadow], 0);
             let nv12 = c.read(0).unwrap();

@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { parseColor } from "./color.mjs";
 import { FontBook } from "./fonts.mjs";
 import { sizeReader } from "./media-size.mjs";
-import { borderDraw, borderOf, cornersOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
+import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
@@ -404,7 +404,8 @@ function rectDraws(node, r, s, opacity) {
   const { gradient } = node;
   const border = borderOf(node.border, s);
   if (!node.border || node.color || gradient) {
-    if (!plain || node.tile || (gradient && !isPlainGradient(gradient))) draws.push(fillDraw(node, r, corners, s, opacity));
+    const above = coverOf(node, corners, s);
+    if (!plain || node.tile || (gradient && !isPlainGradient(gradient)) || above?.sides) draws.push(fillDraw(node, r, corners, s, opacity, above));
     else {
       const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(gradient?.from ?? node.color ?? "#ffffff"), opacity };
       if (gradient) {
@@ -412,6 +413,7 @@ function rectDraws(node, r, s, opacity) {
         const a = ((gradient.angle ?? 180) * Math.PI) / 180;
         d.gradient = { to: rgba(gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
       }
+      if (above) d.under = [above.plain.width, above.plain.color[3]];
       draws.push(d);
     }
   }
@@ -524,15 +526,16 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     // Donde cae dentro de su caja, si no la llena estirada.
     const natural = fit === "fill" || node.tile ? null : sizeOf(node.src);
     const tile = node.tile ?? (natural && fitted(fit, node.position, w, h, natural));
+    const above = coverOf(node, corners, s);
     const whole = !tile || (tile.x === 0 && tile.y === 0 && tile.width === w && tile.height === h && !tile.stepX && !tile.stepY);
     if (!source) {
-      if (whole && !corners.radii) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
-      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity)];
+      if (whole && !corners.radii && !above) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
+      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity, above)];
     }
     const [width, height] = tile ? [tile.width, tile.height] : [w, h];
     if (!(width > 0 && height > 0)) return [];
     const id = svgId({ ...source, width, height, ...(node.overflow && { overflow: true }) });
-    if (corners.radii || tile?.stepX || tile?.stepY) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity)];
+    if (corners.radii || tile?.stepX || tile?.stepY || above) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity, above)];
     const d = { kind: "svg", id, x: q[0] + (tile?.x ?? 0) * s, y: q[1] + (tile?.y ?? 0) * s, scale: s, opacity };
     const sticksOut = tile && (tile.x < 0 || tile.y < 0 || tile.x + width > w + 1e-6 || tile.y + height > h + 1e-6);
     return [node.radius > 0 || sticksOut ? { kind: "group", clip: { rect: q, radius: corners.radius }, draws: [d] } : d];

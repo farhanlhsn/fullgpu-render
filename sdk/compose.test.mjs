@@ -275,6 +275,22 @@ test("rect: el radio no pasa de la mitad del lado corto (como CSS)", async () =>
   assert.equal(r.radius, 10);
 });
 
+test("un relleno redondo sabe qué borde lleva encima, para no asomar por fuera de él", async () => {
+  const box = { x: 0, y: 0, width: 50, height: 30, radius: 8 };
+  const under = async (node) => (await draws(() => node))[0].under;
+  assert.deepEqual(await under(rect({ ...box, color: "red", border: { width: 2, color: "rgba(0,0,0,0.5)" } })), [2, 0.5]);
+  const sides = { widths: [0, 0, 3, 0], colors: Array(4).fill([1, 0, 0, 1]), styles: Array(4).fill("solid") };
+  assert.deepEqual(await under(rect({ ...box, color: "blue", border: { width: [0, 0, 3, 0], color: "red" } })), sides);
+  assert.deepEqual((await under(rect({ ...box, gradient: { type: "radial", stops: ["red", "blue"] }, border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  assert.deepEqual((await under(rect({ ...box, radius: [8, 0, 0, 0], color: "blue", border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  // En una caja cuadrada Chrome los pinta uno detrás de otro, como hasta ahora.
+  assert.equal(await under(rect({ ...box, radius: 0, color: "red", border: { width: 2 } })), undefined);
+  assert.equal(await under(rect({ ...box, radius: [0, 0, 0, 0], color: "red", border: { width: [1, 2, 1, 2] } })), undefined);
+  // Uno que se pinta aparte (varios fondos en React).
+  assert.deepEqual(await under(rect({ ...box, color: "red", under: { width: 2, color: "#000" } })), [2, 1]);
+  assert.deepEqual((await under(image({ ...box, src: "a.png", under: { width: 2, color: "#000" } }))).widths, [2, 2, 2, 2]);
+});
+
 test("rect: border dibuja un trazo encima del relleno; sin color ni degradado solo el trazo", async () => {
   const [fill, ring] = await draws(() => rect({ x: 0, y: 0, width: 50, height: 30, radius: 8, color: "rgba(255,255,255,0.1)", border: { width: 2, color: "#ffffff" } }));
   assert.deepEqual([fill.stroke, fill.color[3]], [undefined, 0.1]);
