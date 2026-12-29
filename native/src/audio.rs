@@ -70,7 +70,7 @@ fn length(sources: &[Source]) -> usize {
 /// Mezcla el audio de un layout en `out`, con el códec y la duración de `sound`; false si no hay nada que suene (vídeos sin
 /// pista de sonido) y no se ha pedido silencio. `extra`: más argumentos de salida.
 pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &[String], cancel: &Cancel) -> anyhow::Result<bool> {
-    let sources = audio.map_or(Ok(vec![]), |a| sources(a, |file| probe_channels(&crate::ffmpeg::media_path(root, file))))?;
+    let sources = audio.map_or(Ok(vec![]), |a| sources(a, |file| probe_channels(&ffmpeg::media_path(root, file))))?;
     let heard = length(&sources);
     if heard == 0 && !sound.silence {
         return Ok(false);
@@ -95,7 +95,7 @@ pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &
 /// Muestras [start, start + samples) de la mezcla de un layout, en estéreo f32 de 48 kHz (la vista previa la pide por tramos).
 pub fn window(root: &str, audio: &Audio, start: usize, samples: usize) -> anyhow::Result<Vec<f32>> {
     let mut pcm = vec![0f32; samples * 2];
-    for s in &sources(audio, |file| probe_channels(&crate::ffmpeg::media_path(root, file)))? {
+    for s in &sources(audio, |file| probe_channels(&ffmpeg::media_path(root, file)))? {
         s.add_to(&mut pcm, start, root, &Cancel::default())?;
     }
     Ok(pcm)

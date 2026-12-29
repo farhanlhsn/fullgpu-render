@@ -1,6 +1,9 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy, passThrough } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy, passThrough } from "./runtime.mjs";
+import { useContext } from "./hooks.mjs";
+import { color as parseCss } from "./css.mjs";
+import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effect-chain.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as env from "./env.mjs";
@@ -250,27 +253,26 @@ export function Freeze({ frame, active = true, children }) {
 
 // ---------- Imágenes, vídeo y sonido ----------
 
-/** Avisa de los efectos de Remotion (`effects`), que aún no se pintan. */
-const noEffects = (effects, tag) => {
-  if (effects?.length) warn(`effects on <${tag}> are not supported yet: it is drawn without them`);
-};
-
 export const Img = (props) =>
   timed(props, ({ src, effects, effectsOutputSize, onError, onImageError, onImageFrame, maxRetries, delayRenderRetries, delayRenderTimeoutInMilliseconds, crossOrigin, style, ...rest }, crop) => {
-    noEffects(effects, "Img");
     if (src == null) throw new Error("<Img> needs a src");
+    if (activeEffects(effects).length) {
+      const { objectFit: fit = rest.fit, ...look } = { ...style, ...crop?.(style) };
+      return h(EffectImage, { ...rest, src, fit, effects, effectsOutputSize, style: look });
+    }
     return h(LocalImg, { ...rest, src, style: crop ? { ...style, ...crop(style) } : style });
   });
 const LocalImg = ({ src, style, ...rest }) => h("img", { ...rest, ...(style && { style }), src: localMedia(src) });
+LocalImg.displayName = "Img";
 
 /** Una imagen en un <canvas>, para ponerle efectos: aquí, una imagen con su `fit`. */
 export const CanvasImage = ({ fit = "fill", width, height, style, ...rest }) =>
-  h(Img, { ...rest, style: { ...(width != null && { width }), ...(height != null && { height }), ...(fit !== "fill" && { objectFit: fit }), ...style } });
+  activeEffects(rest.effects).length ? h(Img, { ...rest, fit, width, height, style }) : h(Img, { ...rest, style: { ...(width != null && { width }), ...(height != null && { height }), ...(fit !== "fill" && { objectFit: fit }), ...style } });
 
 /** Rectángulo de un color. */
 export const Solid = (props) =>
   timed(props, ({ width, height, color = "transparent", effects, effectsOutputSize, pixelDensity, style, ref, ...rest }, crop) => {
-    noEffects(effects, "Solid");
+    if (activeEffects(effects).length) return h(EffectSolid, { ...rest, width, height, color, effects, effectsOutputSize, pixelDensity, style: { ...style, ...crop?.(style) } });
     return h("div", { ...rest, style: { width, height, backgroundColor: color, ...style, ...crop?.(style) } });
   });
 
@@ -357,7 +359,7 @@ export const Html5Video = Video;
 export const OffthreadVideo = ({ transparent = false, ...props }) => media("video", { ...props, transparent });
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
-passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, Audio);
+passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, OffthreadVideo, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
 export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {
@@ -419,9 +421,19 @@ export const Interactive = {
 };
 passThrough(...TAGS.map((name) => Interactive[name]));
 
+passThrough(...TAGS.map((name) => Interactive[name]));
+
 export const Internals = {
   useUnsafeVideoConfig: () => (useContext(Timeline) ? useVideoConfig() : null),
   useMemoizedEffectDefinitions: (effects) => effects,
+  createEffect: (definition) => createEffect(definition),
+  createEffectImplementation: (implementation) => implementation,
+  createCurveSampler,
+  getEffectChainLink: () => null, // los efectos no se pasan texturas entre ellos: cada uno pinta en su lienzo
+  processColor(value) {
+    const [r, g, b, a] = parseCss(value);
+    return ((Math.round(a * 255) << 24) | (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b)) >>> 0;
+  },
   resolveSequenceDuration: ({ durationInFrames = Infinity, playbackRate = 1, loop }) => (loop ? Infinity : durationInFrames / playbackRate),
   usePremounting: ({ style }) => ({ effectivePremountFor: 0, effectivePostmountFor: 0, freezeFrame: 0, isPremountingOrPostmounting: false, premountingActive: false, postmountingActive: false, premountingStyle: style }),
   useVideoEnabled: () => true,
@@ -435,20 +447,28 @@ export const Internals = {
   Log: { trace() {}, verbose() {}, info() {}, warn: (_options, ...args) => warn(args.join(" ")), error: (_options, ...args) => warn(args.join(" ")) },
 };
 
-/** Los efectos de Remotion no están: el contenido sale sin ellos, y el layout avisa de `effects` como de cualquier estilo. */
-export const HtmlInCanvas = (props) => {
-  if (props.effects && isValidElement(props.children)) return cloneElement(props.children, { style: { ...props.children.props.style, ...props.style, effects: true } });
-  return timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
-    noEffects(effects, "HtmlInCanvas");
-    if (onPaint) warn("onPaint on <HtmlInCanvas> is not supported yet: its content is drawn as it is");
+// Pinta HTML en un <canvas> para pasarle efectos o lo que haga su onPaint, con una API que Chrome solo tiene detrás de una opción.
+// Aquí el HTML va directo al motor y no hay píxeles que darles: sale como fuera de él.
+const NOT_IN_CANVAS = "paints HTML into a <canvas> so that shaders can read it, which is not supported: its content is drawn as normal HTML";
+export const HtmlInCanvas = (props) =>
+  timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
+    const names = (effects ?? []).filter((e) => e && !e.params?.disabled).map((e) => e.definition?.label ?? `${e.effect ?? "?"}()`);
+    if (names.length) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, without its effects (${[...new Set(names)].join(", ")}). Images, videos and solids do support effects: <CanvasImage>, <Img>, <Video> and <Solid>`);
+    if (onPaint) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, and its onPaint is not called`);
     return h("div", { ...rest, style: { position: "relative", width, height, overflow: "hidden", ...style, ...crop?.(style) } }, children);
   });
-};
 passThrough(HtmlInCanvas);
 export const isHtmlInCanvasSupported = () => false;
 export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = "HTML in canvas is not supported by fullgpu-render.";
 export const getHtmlInCanvasUnsupportedMessage = () => HTML_IN_CANVAS_UNSUPPORTED_MESSAGE;
-export const createEffect = (definition) => Object.assign((params = {}) => ({ definition, params }), { definition });
+/** Fábrica de un efecto para `effects`; sus parámetros se comprueban al crearlo. */
+export const createEffect = (definition) => {
+  const make = (params = {}) => {
+    definition.validateParams?.(params);
+    return { definition, params, effectKey: `${definition.type}-${definition.calculateKey?.(params) ?? ""}`, memoized: false };
+  };
+  return Object.assign(make, { definition });
+};
 export const createEffectImplementation = (implementation) => implementation;
 
 export const Experimental = {

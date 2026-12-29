@@ -1,4 +1,5 @@
 // El proyecto cargado en su hilo (worker.mjs), visto desde el servidor: pide cosas y recibe promesas. Si se atasca, se le corta.
+import { rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
@@ -17,11 +18,15 @@ export class ProjectError extends Error {
 /**
  * Empieza a cargar `entry`. `mediaRoot`: la carpeta de los medios, { sdk, react } según de qué tipo sea.
  * `measure(specs, { key, fonts })` mide textos con las fuentes del proyecto: `key` las identifica y `fonts` son las que hacen falta;
- * `exe`, el motor para los que no pueden esperar. `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con
- * { kind, comps } o falla con un ProjectError.
+ * `exe`, el motor para los que no pueden esperar. `bitmaps`: { dir, bytes }, una carpeta por hacer para los píxeles de los lienzos, que
+ * se borra al acabar, y cuántos se guardan. `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con { kind, comps } o falla con un ProjectError.
  */
-export function startCompiler({ entry, mediaRoot, props, measure, exe, on, patience = PATIENCE }) {
-  const worker = new Worker(WORKER, { workerData: { entry, mediaRoot, props, exe, patience }, stdout: false, stderr: false });
+export function startCompiler({ entry, mediaRoot, props, measure, exe, bitmaps, on, patience = PATIENCE }) {
+  const worker = new Worker(WORKER, { workerData: { entry, mediaRoot, props, exe, bitmaps, patience }, stdout: false, stderr: false });
+  const stop = async () => {
+    await worker.terminate();
+    if (bitmaps) rmSync(bitmaps.dir, { recursive: true, force: true, maxRetries: 3 });
+  };
   const waiting = new Map();
   let ids = 0;
   let gone = null;
@@ -48,7 +53,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, exe, on, patie
     const silent = now - Math.max(heard, since) >= patience;
     if (!silent && now - since < 3 * patience) return;
     end(`the project has not answered for ${Math.round((silent ? patience : 3 * patience) / 1000)} s: ${silent ? "is there an endless loop in a component?" : "is it waiting for something that never comes?"}`);
-    worker.terminate();
+    stop();
   }, Math.min(1000, patience / 4));
   watchdog.unref();
 
@@ -74,7 +79,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, exe, on, patie
     }
   });
   worker.on("error", (e) => end(`the project stopped: ${e.message}`));
-  worker.on("exit", (code) => end(`the project closed its thread (process.exit(${code})?)`));
+  worker.on("exit", (code) => (end(`the project closed its thread (process.exit(${code})?)`), stop()));
 
   return {
     ready: loaded,
@@ -90,7 +95,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, exe, on, patie
       clearInterval(watchdog);
       for (const w of waiting.values()) w.bad(gone);
       waiting.clear();
-      await worker.terminate();
+      await stop();
     },
   };
 }

@@ -20,14 +20,20 @@ Remotion entry (.tsx) ──┘    ▲
 
 | Path | What |
 |---|---|
-| `sdk/cli.mjs` | `fullgpu` CLI: render, still, compositions, check, doctor, `--json`; finds or downloads the engine |
-| `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON |
+| `sdk/cli.mjs`, `api.mjs`, `output.mjs` | The `fullgpu` CLI on top of the JavaScript API (`render`, `still`, `getCompositions`), and what each output format means |
+| `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON. Helpers: `paint.mjs` (backgrounds, borders, shadows), `color.mjs`, `filters.mjs`, `matrix.mjs` and `extent.mjs` (3D, what a layer covers), `bitmap.mjs` (pixels made in JS) |
 | `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
-| `sdk/react/` | Remotion compatibility: `runtime.mjs` (JSX + hooks, pure per-frame evaluation), `remotion.mjs`, `react.mjs`, `css.mjs` (CSS values), `layout.mjs` (Yoga → SDK nodes), `svg.mjs` (`<svg>` → markup), `project.mjs` (esbuild), `measure.mjs` |
-| `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `gpu.rs` (wgpu compositor), `text.rs` (cosmic-text), `sharp.rs` (raster sizes of enlarged texts), `svg.rs` (resvg), `rasters.rs` (which textures each frame needs, drawing and evicting them), `feed.rs` (layout from a file or, in parts, from stdin), `audio.rs` (sound mixing), `ffmpeg.rs`, `layout.rs` (JSON schema) |
-| `shaders/` | WGSL used by both engines; `compose.wgsl` is the compositor |
-| `browser/` | WebGPU + WebCodecs engine (same shader) and its local server |
+| `sdk/fonts.mjs`, `media-cache.mjs`, `media-size.mjs` | Project fonts, downloads and their cache in the user's folder, natural sizes |
+| `sdk/react/` | Remotion compatibility. Core: `project.mjs` (esbuild, which package maps to what), `runtime.mjs` (JSX + hooks), `remotion.mjs`, `react.mjs`, `layout.mjs` (Yoga → SDK nodes), `grid.mjs` + `cells.mjs` (CSS grid), `measure.mjs` |
+| `sdk/react/`, CSS | `values.mjs` (`calc()`, units), `css.mjs`, `paint.mjs`, `effects.mjs` (transforms), `lists.mjs`, `svg.mjs`; stylesheets: `stylesheet.mjs`, `styles.mjs`, `css-bundle.mjs`, `tailwind.mjs` |
+| `sdk/react/`, packages | One file per `@remotion/*` package that needs its own version (`transitions.mjs`, `lottie.mjs`, `gif.mjs`...); canvases: `canvases.mjs`, `three.mjs`, `skia.mjs`, `rive.mjs`, `image.mjs` (2D), `effect-chain.mjs` |
+| `sdk/studio/` | `fullgpu studio`: server, project thread (`worker.mjs`), props form, timeline, and the page in `ui/` |
+| `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `serve.rs` (`--serve`, the Studio), `layout.rs` (JSON schema), `feed.rs` (layout from a file or, in parts, from stdin) |
+| `native/src/`, pictures | `gpu.rs` (wgpu compositor), `paint.rs` (CSS boxes), `matrix.rs`, `text.rs` (cosmic-text), `fonts.rs`, `fontconfig.rs`, `emoji.rs`, `svg.rs` (resvg), `sharp.rs` (raster sizes), `rasters.rs` (which textures each frame needs) |
+| `native/src/`, media | `source.rs` (what an input video is), `develop.rs` (color, rotation, HDR), `ffmpeg.rs`, `zerocopy.rs` (feature), `audio.rs` (sound mixing), `export.rs` + `pixels.rs` (output formats) |
+| `shaders/` | WGSL. `compose.wgsl` is the compositor, `paint.wgsl` the CSS boxes, `effects.wgsl` filters and blends |
+| `browser/` | WebGPU + WebCodecs engine (same shaders) and its local server |
 | `scene/`, `tools/bench.mjs` | Benchmark scene and measurement tooling |
 | `remotion-baseline/` | The same benchmark scene as a real Remotion project (reference and acceptance test) |
 | `examples/` | SDK examples and `examples/remotion-project` (rendered GIFs in `docs/examples/`) |
@@ -38,9 +44,9 @@ Remotion entry (.tsx) ──┘    ▲
 
 ```bash
 npm install
-npm test                                   # all JS tests (no GPU needed)
+npm test                                   # all JS tests (no GPU needed); a new test file has to be added to the `test` script
 npm run build                              # cargo build --release of the engine
-cd native && cargo test --release          # Rust tests; add `-- --include-ignored` on a machine with an NVIDIA GPU
+cd native && cargo test --release          # Rust tests; on a machine with an NVIDIA GPU add `-- --include-ignored --test-threads=1`
 npm run llms                               # regenerate docs/llms-full.txt after changing the CLI, the API or CSS support
 claude plugin validate .                   # after touching .claude-plugin/ or the skill
 npm run media                              # synthetic inputs in media/ (needs ffmpeg)

@@ -7,23 +7,27 @@ import { fileURLToPath } from "node:url";
 import { fromRoot as relativeTo } from "../media-cache.mjs";
 
 const TIMEOUT = 30_000; // el de delayRender() en Remotion
-const state = { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null };
+const state = { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null, fonts: null, scale: 1 };
 let ids = 0;
 let lastRejection = null;
 let broken = false; // algo del proyecto ha fallado: puede que nadie llame ya a continueRender()
 
 /** Prepara el entorno de un proyecto: olvida lo del anterior. */
 export function resetEnv({ mediaRoot = ".", inputProps = {}, measurer = null } = {}) {
-  Object.assign(state, { mediaRoot: resolve(mediaRoot), inputProps, measurer, warn: null, notes: [], failure: null });
+  Object.assign(state, { mediaRoot: resolve(mediaRoot), inputProps, measurer, fonts: null, scale: 1, warn: null, notes: [], failure: null });
   state.handles.clear();
   state.jobs.clear();
   [lastRejection, broken] = [null, false];
 }
 export const inputProps = () => state.inputProps;
 export const mediaRoot = () => state.mediaRoot;
+/** Cuánto se amplía la salida (--scale): para el proyecto es window.devicePixelRatio, como en Remotion. */
+export const outputScale = () => state.scale;
+export const setOutputScale = (scale) => (state.scale = scale);
 
-// Componente al que se le apuntan los avisos: el que se está evaluando, o aquel cuyo efecto corre ahora.
+// Componente al que se le apuntan los avisos: el que se está evaluando, o aquel cuyo efecto o cuyo lienzo corre ahora.
 let author;
+export const currentAuthor = () => author;
 /** Lo que devuelve `fn`; los avisos que dé, hasta su primera espera, son del componente `name`. */
 export function authored(name, fn) {
   const last = author;
@@ -44,8 +48,12 @@ export function setWarn(fn) {
   for (const note of state.notes.splice(0)) fn(...note);
 }
 
-/** Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. */
-export const setMeasurer = (measurer) => (state.measurer = measurer);
+/**
+ * Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. `fonts`: las fuentes del proyecto para los lienzos
+ * que pinta él (canvas-fonts.mjs): { faces(), files(specs), note(spec, component) }, como en FontBook pero sin promesas.
+ */
+export const setMeasurer = (measurer, fonts = null) => Object.assign(state, { measurer, fonts });
+export const projectFonts = () => state.fonts;
 export function measureNow(specs) {
   if (!state.measurer) throw new Error("text can only be measured while fullgpu-render renders a composition");
   return state.measurer(specs);
@@ -91,6 +99,8 @@ const tick = () => new Promise((r) => setImmediate(r));
 
 /** Un efecto ha fallado (casi siempre porque aquí no hay DOM). */
 export const effectFailed = () => (broken = true);
+/** El último error de una promesa del proyecto que nadie ha capturado. */
+export const rejection = () => lastRejection;
 const GRACE = 1000;
 
 /** Espera a que no quede nada pendiente o a que `woken()` diga que ya hay algo que hacer (`subscribe` avisa cuando puede haberlo). */

@@ -4,9 +4,9 @@ import { warn } from "./env.mjs";
 import { createElement as h } from "./react.mjs";
 import { interpolateColors, Sequence, timeline, useVideoConfig } from "./remotion.mjs";
 
-const descriptor = (name) => () => ({ effect: name });
+const descriptor = (name, needs) => () => ({ effect: name, needs });
 /** Módulo con cualquier nombre que se le pida: los efectos son muchos, y quien los recibe en `effects` ya avisa. */
-globalThis[Symbol.for("fullgpu.effects")] = new Proxy({}, { get: (_, name) => (typeof name === "string" && name !== "__esModule" && name !== "default" ? descriptor(name) : undefined) });
+globalThis[Symbol.for("fullgpu.effects")] = new Proxy({}, { get: (_, name) => (typeof name === "string" && name !== "__esModule" && name !== "default" ? descriptor(name, "@remotion/effects") : undefined) });
 
 export const [starburst, lightLeak] = [descriptor("starburst"), descriptor("lightLeak")];
 export const [starburstEffectSchema, lightLeakEffectSchema] = [{}, {}];

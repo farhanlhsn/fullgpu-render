@@ -17,15 +17,15 @@ export function syncMeasurer(exe) {
   const { port1: port, port2 } = new MessageChannel();
   let told = null; // las caras que ya conoce el hilo
   return {
-    /** Mide unos textos con las fuentes de `book`, el FontBook del proyecto. */
-    ask(specs, book) {
+    /** `what`: { specs } para medirlos, o { need: specs } para saber dónde están sus fuentes. `book`: el FontBook del proyecto. */
+    ask(what, book) {
       const faces = book?.faces();
       const fonts = faces && faces !== told ? { faces, mediaRoot: book.mediaRoot, cache: book.cache, timeout: book.timeout } : undefined;
       told = faces ?? told;
       worker ??= new Worker(new URL(import.meta.url), { workerData: { measure: exe, port: port2, signal }, transferList: [port2] });
       worker.unref();
       Atomics.store(signal, 0, 0);
-      port.postMessage({ specs, fonts });
+      port.postMessage({ ...what, fonts });
       if (Atomics.wait(signal, 0, 0, TIMEOUT) === "timed-out") throw new Error(`the text measurer did not answer in ${TIMEOUT / 1000} s`);
       const { error, res, warnings = [] } = receiveMessageOnPort(port).message;
       warnings.forEach((m) => book?.warn(m));
@@ -43,14 +43,15 @@ if (!isMainThread && workerData?.measure) {
   const { measure: exe, port, signal } = workerData;
   const { measure } = startMeasurer(exe);
   let warnings = [];
-  let own = measure;
-  port.on("message", async ({ specs, fonts }) => {
+  let [book, own] = [null, measure];
+  port.on("message", async ({ specs, need, fonts }) => {
     if (fonts) {
-      const book = new FontBook({ ...fonts, warn: (m) => warnings.push(m) });
+      book = new FontBook({ ...fonts, warn: (m) => warnings.push(m) });
       for (const f of fonts.faces) book.add(f);
       own = book.wrap(measure);
     }
-    const said = await own(specs).then((res) => ({ res }), (e) => ({ error: e.message }));
+    const answer = need ? (book?.files(need) ?? Promise.resolve([])) : own(specs);
+    const said = await answer.then((res) => ({ res }), (e) => ({ error: e.message }));
     port.postMessage({ ...said, warnings });
     warnings = [];
     Atomics.store(signal, 0, 1);
@@ -84,7 +85,9 @@ export function startMeasurer(exe) {
   return {
     measure: (specs) => Promise.all(specs.map(one)),
     /** Lo mismo sin promesas, con las fuentes de `book` (un FontBook). */
-    measureNow: sync.ask,
+    measureNow: (specs, book) => sync.ask({ specs }, book),
+    /** Las fuentes de `book` que piden unos textos, con la ruta de cada archivo (ver FontBook.files), también sin promesas. */
+    fontsNow: (specs, book) => sync.ask({ need: specs }, book),
     close: async () => {
       await sync.close();
       if (failure) return; // ya se ha cerrado solo

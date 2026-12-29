@@ -6,7 +6,7 @@ import * as css from "./css.mjs";
 import { isGrid, parse, solve } from "./grid.mjs";
 
 const isOut = (c) => c.kind === "audio" || /^(absolute|fixed)$/.test(c.style.position);
-const isReplaced = (c) => ["img", "video", "svg"].includes(c.tag);
+const isReplaced = (c) => ["img", "video", "canvas", "svg"].includes(c.tag);
 const clips = (s) => ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
 const edges = (n, a, b) => [a, b].reduce((v, e) => v + n.getComputedPadding(e) + n.getComputedBorder(e), 0);
 const margins = (n, a, b) => n.getComputedMargin(a) + n.getComputedMargin(b);

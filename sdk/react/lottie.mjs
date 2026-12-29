@@ -3,7 +3,7 @@
 import { createDom } from "./dom.mjs";
 import { track, warn } from "./env.mjs";
 import { timed, timeline } from "./remotion.mjs";
-import { createElement as h, read, useState } from "./runtime.mjs";
+import { createElement as h, passThrough, read, useState } from "./runtime.mjs";
 
 /** Donde el bundle busca `document`, `window` y `navigator` para lottie-web, que los lee al cargarse. */
 globalThis[Symbol.for("fullgpu.dom")] ??= createDom();
@@ -83,3 +83,5 @@ export function Lottie({ animationData, ...props }) {
   const whole = props.loop && props.durationInFrames == null ? { durationInFrames: frames(animationData) - (props.trimBefore ?? 0) } : null;
   return timed({ ...props, ...whole }, (rest, crop) => h(Animation, { ...rest, crop, animationData }));
 }
+
+passThrough(Lottie, Animation);

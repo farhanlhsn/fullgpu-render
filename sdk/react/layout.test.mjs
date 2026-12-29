@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createElement as h } from "./react.mjs";
 import { AbsoluteFill, Sequence, Video, Audio, Img, useCurrentFrame } from "./remotion.mjs";
 import { renderFrame } from "./runtime.mjs";
-import { layoutFrame, SUPPORTED_STYLE } from "./layout.mjs";
+import { elementSize, layoutFrame, SUPPORTED_STYLE } from "./layout.mjs";
 import { compile, composition } from "../compose.mjs";
 
 const CONFIG = { id: "T", width: 1920, height: 1080, fps: 30, durationInFrames: 300 };
@@ -743,8 +743,8 @@ test("objectFit y objectPosition de <Img>, en píxeles enteros; <Video> con none
 
 test("una etiqueta que no se dibuja avisa", async () => {
   const warnings = [];
-  await looks(h("div", null, h("canvas", { width: 10, height: 10 }), h("button", null, "a"), h("table", null)), warnings);
-  assert.match(warnings.join("\n"), /<canvas> is not drawn yet/);
+  await looks(h("div", null, h("iframe", { width: 10, height: 10 }), h("button", null, "a"), h("table", null)), warnings);
+  assert.match(warnings.join("\n"), /<iframe> is not drawn yet/);
   assert.match(warnings.join("\n"), /<button> is laid out like a plain <div>/);
 });
 
@@ -1050,6 +1050,34 @@ test("<Img> en una línea se apoya en la línea base, y sola en su caja deja deb
   assert.deepEqual(await at(R({ ...PAGE, height: 90 }, img({ width: "100%", height: "100%" }))), [0, 0, 400, 90], "llena su caja, como siempre");
   assert.deepEqual(await place(R({ ...PAGE, fontSize: 20, height: 200, display: "flex", flexDirection: "column" }, R({}, img({ width: 60 })))), [[0, 0, 400, 200], [0, 0, 400, 47], [0, 0, 60, 40]], "también en una columna con alto");
   assert.deepEqual(await boxes({}, R({ height: 10 }), img({ width: 60, height: "50%" }), R({ height: 10 })), [[0, 0, 400, 67], [0, 0, 400, 10], [0, 10, 60, 40], [0, 57, 400, 10]]);
+});
+
+test("un <canvas> se apoya en la línea base como una imagen, entre texto o solo en su caja", async () => {
+  const canvas = (style) => h("canvas", { width: 60, height: 40, style });
+  const at = async (el) => {
+    const [host] = renderFrame(el, { ...CONFIG, frame: 0 });
+    const live = (n) => (n.type === "canvas" && (n.media = { paint: () => null }), n.children?.forEach(live));
+    live(host);
+    return resolve(await layoutFrame([host], { ...CONFIG, measure: fakeMeasure })).filter((n) => ["rect", "bitmap"].includes(n.type)).map((n) => [n.x, n.y, n.width, n.height]);
+  };
+  const box = (style, ...kids) => at(R({ ...PAGE, fontSize: 20, ...style }, ...kids));
+  assert.deepEqual(await box({}, canvas()), [[0, 0, 400, 47], [0, 0, 60, 40]]);
+  assert.deepEqual(await box({}, canvas({ height: 6 })), [[0, 0, 400, 25], [0, 12, 9, 6]]);
+  assert.deepEqual(await box({}, canvas({ display: "block" })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
+  assert.deepEqual(await box({ display: "flex" }, canvas({ alignSelf: "center" })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
+});
+
+test("el tamaño de un elemento suelto cuenta sus mínimos, y los márgenes de dentro pero no los suyos", () => {
+  const size = (el) => {
+    const { width, height } = elementSize(renderFrame(el, { ...CONFIG, frame: 0 })[0], { measure: (specs) => specs.map((s) => ({ width: s.text.length * 10, lines: 1, normalLineHeight: 25, height: 25 })) });
+    return [width, height];
+  };
+  const p = (m) => h("div", { style: { margin: m } }, "abc");
+  assert.deepEqual(size(h("div", { style: { margin: 20, padding: 5 } }, "abc")), [40, 35]);
+  assert.deepEqual(size(h("div", { style: { minWidth: 80, minHeight: 60 } }, "abc")), [80, 60]);
+  assert.deepEqual(size(h("div", null, p("16px 4px"), p("30px 0"))), [38, 126], "los de en medio se funden, y los de los extremos se quedan dentro");
+  assert.deepEqual(size(h("div", { style: { padding: 1 } }, p("16px 4px"), p("30px 0"))), [40, 128]);
+  assert.deepEqual(size(h("div", { style: { height: "50%" } }, "abc")), [30, 25], "un % de un alto que no hay es como auto");
 });
 
 test("lo que va seguido en línea entre bloques comparte su línea", async () => {

@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bitmapStore } from "./bitmap.mjs";
 import { drawCount } from "./compose.mjs";
 import { mediaPath } from "./media-cache.mjs";
 import * as api from "./api.mjs";
@@ -192,7 +193,7 @@ export function missingOutputs(encoders) {
 
 /** Revisión de un layout compilado: medios que no existen y los dibujos del fotograma que más lleva. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).filter((i) => !i.raw).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
   const fonts = (layout.fonts ?? []).flatMap((f) => f.file ?? []); // las descargadas están en la caché, con su ruta entera
   const missing = [...new Set(files)].filter((f) => !exists(mediaPath(mediaRoot, f)));
   missing.push(...[...new Set(fonts)].filter((f) => !exists(isAbsolute(f) ? f : mediaPath(mediaRoot, f))));
@@ -251,7 +252,7 @@ async function compositions(args) {
 
 async function check(args) {
   const p = await prepare(args, { download: false });
-  const layout = await compileWith(p, { tolerant: true });
+  const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }) });
   const r = checkLayout(layout, { exists: existsSync, mediaRoot: p.mediaRoot });
   const warnings = [...p.warnings];
   const lines = [

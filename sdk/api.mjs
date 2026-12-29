@@ -5,6 +5,7 @@ import { resolve, dirname, join, basename, extname } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
+import { bitmapStore } from "./bitmap.mjs";
 import { startEngine } from "./engine.mjs";
 import { mediaPath } from "./media-cache.mjs";
 import { describeFields, reviveDates } from "./studio/fields.mjs";
@@ -133,7 +134,7 @@ export async function textMeasurer({ download, warnings }) {
   } catch (e) {
     if (download) throw e;
     warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
-    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, close: async () => {} };
+    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, fontsNow: () => [], close: async () => {} };
   }
   const { startMeasurer } = await import("./react/measure.mjs");
   return startMeasurer(exe);
@@ -183,10 +184,11 @@ export async function prepare(args, { download, loadFonts = true }) {
   const { probeDuration, probeSize } = await import("./compose.mjs");
   const { sizeReader } = await import("./media-size.mjs");
   const warn = (msg) => warnings.add(msg);
-  const { measure, measureNow, close } = await textMeasurer({ download, warnings });
+  const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
   try {
     const fonts = await projectFonts(picked, { warn, signal: args.signal, loadFonts });
-    setMeasurer((specs) => measureNow(specs, fonts)); // calculateMetadata también puede medir textos
+    // calculateMetadata también puede medir textos.
+    setMeasurer((specs) => measureNow(specs, fonts), { faces: () => fonts.faces(), files: (specs) => fontsNow(specs, fonts), note: (...drawn) => fonts.note(...drawn) });
     const { info, props } = await withMetadata(picked, args.props, args.signal);
     override(info, args);
     const comp = reactComposition(info, { props, measure, warn, sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), fonts });
@@ -250,6 +252,7 @@ async function run(options, plan, out, choose) {
   const soundOnly = plan.kind === "audio";
   // El motor se abre ya: prepara la GPU mientras se carga el proyecto y pinta mientras se calcula el resto.
   const engine = startEngine(await findBinary(), { mode: soundOnly ? "--audio" : "--stream", attended: true, onLog, onFrames: told.at });
+  const bitmaps = soundOnly ? null : bitmapStore();
   const abort = () => void engine.abort();
   signal?.addEventListener("abort", abort, { once: true });
   let release = () => {};
@@ -292,7 +295,7 @@ async function run(options, plan, out, choose) {
       return part.end && engine.write({ audio: part.audio, end: true });
     };
     const whole = !options.frames && every === 1 && spans.length === 1 && !config.partial && spans[0][0] === 0 && spans[0][1] === p.comp.durationInFrames - 1;
-    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(!whole && { frames: spans }) });
+    await compileWith(p, { sink, bitmaps, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(!whole && { frames: spans }) });
     release();
     const compileMs = performance.now() - t0;
     const stats = await engine.finish();
@@ -305,6 +308,7 @@ async function run(options, plan, out, choose) {
     throw e;
   } finally {
     release();
+    bitmaps?.dispose();
     signal?.removeEventListener("abort", abort);
   }
 }

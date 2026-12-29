@@ -8,15 +8,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { composition } from "../compose.mjs";
 import { FontBook } from "../fonts.mjs";
+import { canvases, prepareCanvases } from "./canvases.mjs";
 import { isForeign, resolveMedia } from "./assets.mjs";
 import { bundledCss, cssBundle } from "./css-bundle.mjs";
-import { resetEnv, setWarn, warn as note, watchRejections } from "./env.mjs";
+import { rejection, resetEnv, setOutputScale, setWarn, warn as note, watchRejections } from "./env.mjs";
 import { FONT_PACKAGES, fontBundle } from "./font-bundle.mjs";
 import { declaredFonts, resetFonts } from "./fonts.mjs";
 import { playTimelines } from "./gsap.mjs";
 import { urlOf } from "./paint.mjs";
-import { createElement, getCompositions, Root, setRoot } from "./runtime.mjs";
+import { createElement, getCompositions, Root, rootRegistered, setRoot } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
+import { setProjectDir } from "./optional.mjs";
 import "./stubs.mjs";
 import { frameStyles } from "./styles.mjs";
 
@@ -42,7 +44,7 @@ const SHIMS = {
   "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animation-utils", "captions", "effects", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
 
@@ -81,18 +83,21 @@ const ASSETS = /\.(png|jpe?g|gif|webp|avif|bmp|apng|svg|mp4|webm|mov|mkv|mp3|wav
 const shims = {
   name: "fullgpu-react",
   setup(b) {
-    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, (a) => {
+    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, async (a) => {
       const own = SHIMS[a.path] ?? SHIMS[a.path.match(/^@remotion\/transitions(?=\/)/)?.[0]];
       if (own) return { path: pathToFileURL(join(HERE, own)).href, external: true };
       if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
-      if (name === "@remotion/effects") return { path: name, namespace: "fullgpu-effects" };
+      if (name === "@remotion/effects" && a.pluginData !== "real") {
+        const found = await b.resolve(a.path, { importer: a.importer, resolveDir: a.resolveDir, kind: a.kind, pluginData: "real" });
+        return found.errors.length ? { path: name, namespace: "fullgpu-effects" } : found;
+      }
       if (!name || BUNDLED.has(name) || FONT_PACKAGES.test(a.path) || a.pluginData === "real") return null;
       if (SERVER.test(a.path)) return { errors: [{ text: `${name} is not supported by fullgpu-render: it runs on a server or in the terminal, not in a composition` }] };
       if (!a.importer.includes("node_modules")) note(`${name} is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else`);
       return null;
     });
-    // Los efectos que nombra el proyecto existen, pero no hacen nada (stubs.mjs).
+    // Sin el paquete instalado, los efectos que nombra el proyecto existen, pero no hacen nada (stubs.mjs).
     b.onLoad({ filter: /./, namespace: "fullgpu-effects" }, () => ({ contents: `module.exports = Object.create(globalThis[Symbol.for("fullgpu.effects")]);`, loader: "js" }));
     b.onResolve({ filter: /^file:/, namespace: "fullgpu" }, (a) => ({ path: a.path, external: true }));
     b.onLoad({ filter: /./, namespace: "fullgpu" }, async ({ path, pluginData: { importer, resolveDir } }) => {
@@ -116,6 +121,9 @@ const shims = {
     b.onLoad({ filter: ASSETS }, (a) => ({ contents: `export default ${JSON.stringify(pathToFileURL(a.path).href)};`, loader: "js" }));
   },
 };
+
+/** Lo que se espera a registerRoot(), en ms. */
+const REGISTER = 20_000;
 
 /** De qué archivo o paquete viene un error del bundle, según su pila y los comentarios que pone esbuild delante de cada módulo. */
 function origin(error) {
@@ -145,6 +153,7 @@ function explain(error) {
 export async function loadProject(entry, { mediaRoot, inputProps, onBuild, sourcemap = false } = {}) {
   resetEnv({ mediaRoot, inputProps });
   watchRejections();
+  setProjectDir(dirname(resolve(entry)));
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
@@ -156,7 +165,7 @@ export async function loadProject(entry, { mediaRoot, inputProps, onBuild, sourc
     platform: "node",
     format: "esm",
     jsx: "automatic",
-    plugins: [fontBundle, shims, cssBundle((file) => more.add(file))],
+    plugins: [fontBundle, canvases, shims, cssBundle((file) => more.add(file))],
     inject: [join(HERE, "globals.mjs")],
     define: { "process.env.NODE_ENV": '"production"' },
     // Los paquetes que se empaquetan pueden pedir módulos de Node con require().
@@ -174,7 +183,10 @@ export async function loadProject(entry, { mediaRoot, inputProps, onBuild, sourc
   resetFonts();
   const css = bundledCss(outfile, mediaRoot);
   try {
+    await prepareCanvases();
     await import(pathToFileURL(outfile).href);
+    // El punto de entrada puede cargar algo antes de registrar la raíz (LoadSkia()): solo se espera si la registra en algún sitio.
+    if (/\bregisterRoot\(/.test(readFileSync(outfile, "utf8"))) await rootRegistered(REGISTER, rejection);
     return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
   } catch (e) {
     throw explain(e);
@@ -235,12 +247,13 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   const root = new Root();
   const element = createElement(info.component, all);
   // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
-  const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame }) => {
+  const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame, scale }) => {
+    setOutputScale(scale);
     const tree = await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }).catch((e) => Promise.reject(explain(e)));
     const { host, text } = await styled(tree);
     playTimelines(host); // detrás de las hojas: anima desde lo que ellas dicen
     await localize(host);
-    return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize });
+    return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale });
   });
   /** Desmonta los componentes: limpia sus efectos, que podrían dejar temporizadores en marcha. */
   return { ...comp, close: () => root.unmount() };

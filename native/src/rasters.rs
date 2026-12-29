@@ -7,7 +7,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::ffmpeg;
-use crate::layout::{Draw, SvgSpec, TextSpec};
+use crate::layout::{Draw, RawSpec, SvgSpec, TextSpec};
+use crate::p3;
 use crate::sharp;
 use crate::svg;
 use crate::text::{TextImage, TextRasterizer};
@@ -83,11 +84,42 @@ pub enum Job {
     /// Con su ampliación y la de toda la salida.
     Text(Arc<TextSpec>, u32, f32),
     Image(String),
+    /// Píxeles de un archivo sin cabecera; con `true`, se borra al leerlo (ver ImageSpec::temp).
+    Raw(String, RawSpec, bool),
     /// Con su escalón y la carpeta de los medios.
     Svg(Arc<SvgSpec>, i32, String),
 }
 
+/// Lee un archivo de píxeles RGBA y lo deja premultiplicado y sin relleno entre filas.
+fn read_raw(path: &str, raw: RawSpec, temp: bool) -> anyhow::Result<TextImage> {
+    let mut rgba = std::fs::read(path).map_err(|e| anyhow::anyhow!("could not read the bitmap {path}: {e}"))?;
+    if temp {
+        let _ = std::fs::remove_file(path);
+    }
+    let (row, rows) = (raw.width as usize * 4, raw.height as usize);
+    let stride = raw.stride.map_or(row, |s| s as usize);
+    anyhow::ensure!(row > 0 && rows > 0 && stride >= row && rgba.len() >= stride * (rows - 1) + row, "the bitmap {path} has {} bytes, too few for {}x{}", rgba.len(), raw.width, raw.height);
+    if stride > row {
+        for y in 1..rows {
+            rgba.copy_within(y * stride..y * stride + row, y * row);
+        }
+    }
+    rgba.truncate(row * rows);
+    if !raw.premultiplied {
+        ffmpeg::premultiply(&mut rgba);
+    }
+    if raw.p3 {
+        p3::to_srgb(&mut rgba);
+    }
+    Ok(TextImage { w: raw.width, h: raw.height, rgba, bleed: [0, 0] })
+}
+
 impl Job {
+    /// Si lo que hace no se puede volver a hacer.
+    fn once(&self) -> bool {
+        matches!(self, Self::Raw(.., true))
+    }
+
     fn run(self, fonts: &mut Option<TextRasterizer>, max_side: u32) -> anyhow::Result<Raster> {
         match self {
             Self::Text(spec, step, base) => {
@@ -98,6 +130,10 @@ impl Job {
             }
             Self::Svg(spec, step, root) => svg::raster(&spec, step, &root, fonts.get_or_insert_with(TextRasterizer::new), max_side),
             Self::Image(path) => Ok(ffmpeg::load_image(&path)?.into()),
+            Self::Raw(path, raw, temp) => {
+                anyhow::ensure!(raw.width.max(raw.height) <= max_side, "a bitmap of {}x{} px is larger than the GPU allows ({max_side} px)", raw.width, raw.height);
+                Ok(read_raw(&path, raw, temp)?.into())
+            }
         }
     }
 }
@@ -118,6 +154,8 @@ struct Entry {
     /// Último fotograma previsto que la usa.
     last: usize,
     bytes: u64,
+    /// No se puede rehacer, y no va a volver: se suelta en cuanto un fotograma no la usa.
+    once: bool,
     what: What,
 }
 
@@ -207,7 +245,7 @@ impl Rasters {
                 continue;
             }
             let job = job(key)?;
-            s.entries.insert(key.clone(), Entry { last: f, bytes: 0, what: What::Pending });
+            s.entries.insert(key.clone(), Entry { last: f, bytes: 0, once: job.once(), what: What::Pending });
             s.queue.push_back((key.clone(), job));
             s.pending += 1;
         }
@@ -218,9 +256,10 @@ impl Rasters {
     /// Deja en la GPU lo que usa el fotograma `f`, ya previsto, y suelta lo que sobre.
     pub fn show(&self, gpu: &mut impl Gpu, f: usize, needs: &[Key]) -> anyhow::Result<()> {
         let mut s = self.lock();
-        while s.bytes > self.budget {
+        loop {
+            let full = s.bytes > self.budget;
             // Lo rasterizado para un fotograma que al final no se pintó (serve.rs) tampoco se queda.
-            let old = s.entries.iter().filter(|(_, e)| e.last < f && !matches!(e.what, What::Pending)).min_by_key(|(_, e)| e.last);
+            let old = s.entries.iter().filter(|(_, e)| (full || e.once) && e.last < f && !matches!(e.what, What::Pending)).min_by_key(|(_, e)| e.last);
             let Some(key) = old.map(|(k, _)| k.clone()) else { break };
             let Some(e) = s.entries.remove(&key) else { break };
             s.bytes -= e.bytes;
@@ -406,6 +445,52 @@ mod tests {
         let [one, four] = [1, 4].map(|step| job(&Key::Text("Ab".into(), step)).unwrap().run(&mut None, 8192).unwrap());
         assert_eq!((one.k, four.k, one.size), (1.0, 4.0, four.size));
         assert_eq!([four.image.w, four.image.h], [one.image.w * 4, one.image.h * 4]);
+    }
+
+    fn raw(width: u32, height: u32) -> RawSpec {
+        RawSpec { width, height, stride: None, premultiplied: false, p3: false }
+    }
+
+    fn scratch(name: &str, bytes: &[u8]) -> String {
+        let path = std::env::temp_dir().join(format!("fullgpu-raw-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().into()
+    }
+
+    #[test]
+    fn los_pixeles_sin_cabecera_se_premultiplican_se_les_quita_el_relleno_y_se_borran_si_son_temporales() {
+        let path = scratch("a", &[200, 100, 0, 128, 9, 9, 9, 9, 10, 20, 30, 255]);
+        let padded = RawSpec { stride: Some(8), ..raw(1, 2) };
+        assert_eq!(read_raw(&path, padded, false).unwrap().rgba, [100, 50, 0, 128, 10, 20, 30, 255]);
+        assert_eq!(read_raw(&path, RawSpec { premultiplied: true, ..raw(3, 1) }, true).unwrap().rgba[..4], [200, 100, 0, 128]);
+        assert!(!std::path::Path::new(&path).exists(), "temporal: se borra al leerlo");
+        assert!(read_raw(&path, raw(1, 1), true).err().unwrap().to_string().contains("could not read the bitmap"));
+        let short = scratch("b", &[0; 8]);
+        assert!(read_raw(&short, raw(2, 2), true).err().unwrap().to_string().contains("too few for 2x2"));
+    }
+
+    #[test]
+    fn los_pixeles_en_display_p3_pasan_a_srgb() {
+        let path = scratch("p3", &[0x22, 0xc5, 0x5e, 255]);
+        assert_eq!(read_raw(&path, RawSpec { p3: true, ..raw(1, 1) }, true).unwrap().rgba, [0, 201, 79, 255]);
+    }
+
+    #[test]
+    fn un_mapa_de_bits_por_fotograma_no_se_acumula_en_la_gpu() {
+        let files: Vec<String> = (0..60).map(|i| scratch(&format!("f{i}"), &[i as u8; 64 * 64 * 4])).collect();
+        let rasters = Rasters::new(8192, BUDGET);
+        let mut gpu = Fake::default();
+        for f in 0..60 {
+            // Cada uno se usa en dos fotogramas seguidos.
+            let needs = [Key::Image(files[f / 2].clone())];
+            rasters.plan(f, &needs, |k| if let Key::Image(p) = k { Ok(Job::Raw(p.clone(), raw(64, 64), true)) } else { unreachable!() }).unwrap();
+            rasters.show(&mut gpu, f, &needs).unwrap();
+            rasters.painted(f + 1);
+            assert_eq!(gpu.now.len(), 1);
+        }
+        assert_eq!(gpu.added.len(), 30, "el mismo en fotogramas seguidos no se sube otra vez");
+        rasters.close();
+        files.iter().for_each(|p| drop(std::fs::remove_file(p)));
     }
 
     #[test]

@@ -7,12 +7,13 @@ import * as css from "./css.mjs";
 import * as look from "./paint.mjs";
 import * as lists from "./lists.mjs";
 import * as margins from "./margins.mjs";
+import { authored } from "./env.mjs";
 import { share } from "./flex.mjs";
 import { SVG_STYLE, svgMarkup, svgNatural, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
 import { Cells } from "./cells.mjs";
-import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, viewOf } from "./effects.mjs";
+import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } from "./effects.mjs";
 import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
 
 /** Estilo de texto inicial, y con él las propiedades que se heredan. */
@@ -113,10 +114,10 @@ const INLINE_BOX = [/^(margin|padding)(Top|Right|Bottom|Left|Inline|Block)?$/, /
 const isBoxProp = (k) => INLINE_BOX.some((r) => r.test(k));
 
 // Etiquetas que un navegador pinta de una manera que aquí no se sabe: sin avisar faltaría algo en el vídeo.
-const UNDRAWN = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "button", "progress", "meter", "math", "picture", "details", "dialog", "fieldset", "table", "ruby"]);
-const EMPTY = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "progress", "meter"]); // ni su contenido
+const UNDRAWN = new Set(["iframe", "object", "embed", "input", "textarea", "select", "button", "progress", "meter", "math", "picture", "details", "dialog", "fieldset", "table", "ruby"]);
+const EMPTY = new Set(["iframe", "object", "embed", "input", "textarea", "select", "progress", "meter"]); // ni su contenido
 
-const MEDIA = new Set(["img", "video", "svg"]);
+const MEDIA = new Set(["img", "video", "canvas", "svg"]);
 
 /** Propiedades de `style` que el layout lee; el resto se avisa como no soportado. */
 export const SUPPORTED_STYLE = [...LAYOUT_PROPS, ...PAINT_PROPS];
@@ -131,9 +132,9 @@ let author;
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight, height, baseline, boxes }]> para specs como las de `textSpec`, sin
  * colores: `baseline` es la de la última línea y `boxes`, dónde queda cada hueco.
  * `sizeOf(src)` da el tamaño natural de una imagen ({ w, h, ratio }), o null. `text`: estilo de texto que la página da a la
- * composición (letra, color...). `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
+ * composición (letra, color...). `scale`: cuánto se amplía la salida. `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text, scale = 1 }) {
   const tell = warn;
   warn = (m) => tell(m, author);
   css.setViewport(width, height);
@@ -150,7 +151,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
     author = undefined;
     calculate(node, late, width, height);
     const stack = shuffled(root) ? [] : null;
-    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf, turn: 0 }, stack)));
+    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf, scale, turn: 0 }, stack)));
     for (const n of texts.nodes.splice(0)) n.free();
     if (!(await texts.flush())) return out;
   }
@@ -390,12 +391,12 @@ function decorate(parentTs, ts, style, warn) {
 // Como en CSS: inline-block (o inline-flex) es una caja dentro de la línea; display: block, flex... o fuera del flujo, una
 // caja aparte; y lo demás, un trozo del texto.
 const isInlineBox = (style) => /^inline-/.test(style?.display) && !isOut(style);
-const isOut = (style) => /^(absolute|fixed)$/.test(style?.position);
+const isOut = (style) => style?.position === "absolute" || style?.position === "fixed";
 const isBlock = (style) => isOut(style) || (style?.display != null && !/^(inline|none)/.test(style.display));
 // Un <svg> es como una letra grande: va en la línea salvo que su display diga otra cosa.
 const isInlineSvg = (n) => n.type === "svg" && !isBlock(n.props.style);
-// Una imagen o un vídeo, también, apoyado en la línea base.
-const isPicture = (n) => (n.type === "img" || n.type === "video" || (n.type === "svg" && /%/.test(n.props.style?.height ?? n.props.height))) && !isBlock(n.props.style);
+// Una imagen, un vídeo o un <canvas>, también, apoyado en la línea base; un <svg>, si su alto depende de su caja.
+const isPicture = (n) => MEDIA.has(n.type) && (n.type !== "svg" || /%/.test(n.props.style?.height ?? n.props.height)) && !isBlock(n.props.style);
 const isInlineText = (n) => n.type === "#text" || isInlineBox(n.props?.style) || isInlineSvg(n) || isPicture(n) || (INLINE.has(n.type) && !isBlock(n.props?.style) && n.children.every(isInlineText));
 
 // <br> se marca aparte: con white-space normal los saltos del texto son espacios, pero un <br> siempre parte la línea.
@@ -602,12 +603,14 @@ function box(n, parent, warn) {
     style = { ...svgSize(n.props, style), ...rest };
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: langOf(n, inherit(parent.ts, style, warn)), children: [] };
+  // Una caja en línea es su propia raíz, y lo de una rejilla se calcula aparte.
+  if (parent.kind && !isGrid(parent.style)) Object.assign(b, { parent, parentFlex: isFlex(parent.style) });
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   b.layer = layerOf(style, parent, warn);
   if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
   if (n.type === "li" ? style.display == null || style.display === "list-item" : style.display === "list-item") b.marker = markerOf(b, warn);
-  if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
-  const flex = style.display === "flex" || style.display === "inline-flex" || isGrid(style);
+  if (n.type === "canvas" || n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
+  const flex = isFlex(style) || isGrid(style);
   const inside = quoted(n, b.ts);
   if (!flex && inside.length && inside.every(isInlineText)) {
     line(b, inside, warn);
@@ -618,6 +621,13 @@ function box(n, parent, warn) {
   if (flex) b.children = ordered(b.children, warn);
   return [b];
 }
+
+/** Tamaño de un <canvas> en píxeles: es también el que tiene en la página si el CSS no dice otro. */
+function canvasSize({ props: { width, height }, media }) {
+  const [w, h] = media?.size?.() ?? [Number(width ?? 300) || 300, Number(height ?? 150) || 150];
+  return { w, h, ratio: w / h };
+}
+const isFlex = (style) => style.display === "flex" || style.display === "inline-flex";
 
 /** Los hijos de un flex o de una rejilla en el orden que dice su `order`: el de colocarse y el de pintarse. */
 function ordered(children, warn) {
@@ -754,7 +764,7 @@ function hang(c, b, texts, warn, i = b.node.getChildCount()) {
   const by = c.kind === "element" && isOut(c.style) ? holder(c) : b;
   const over = b.tag === "#over";
   let to = b;
-  Object.assign(c, { from: null, mark: null });
+  c.from = c.mark = null;
   if (by !== b && by.turns !== b.turns) to = by.grid ? by.grid.over : by;
   if (to !== b) {
     c.from = by;
@@ -851,8 +861,8 @@ function heightBy(b) {
   const { style: s, parent, parentFlex, area } = b;
   const said = s.height != null && s.height !== "auto" && !isHug(s.height);
   if (area && !isOut(s)) return !area.known || s.aspectRatio != null || (said ? !/%/.test(s.height) || area.size[1] != null : area.tall) || null;
-  // Sin padre: la raíz, o una caja en línea, que solo lo sabe si lo dice.
-  if (!parent) return b.tag.startsWith("#") || (said && !/%/.test(s.height)) || null;
+  // Sin padre: la raíz (sin alto al medir un elemento suelto), o una caja en línea, que solo lo sabe si lo dice.
+  if (!parent) return (b.tag === "#root" ? s.height != null : b.tag.startsWith("#")) || (said && !/%/.test(s.height)) || null;
   if (s.aspectRatio != null && s.aspectRatio !== "auto") return true;
   if (isOut(s)) return said || (s.top != null && s.bottom != null) || null;
   if (parentFlex && isColumn(parent.style)) {
@@ -1037,7 +1047,11 @@ const marginsOf = (b, i) => {
   return (sizeAt(m[SIDES[i][0]], b.ts) ?? 0) + (sizeAt(m[SIDES[i][1]], b.ts) ?? 0);
 };
 const SIDES = [["Left", "Right"], ["Top", "Bottom"]];
-const insetOf = ({ node }, i) => SIDES[i].reduce((v, k) => v + node.getComputedPadding(EDGES[k]) + node.getComputedBorder(EDGES[k]), 0);
+const insetOf = ({ node }, i) => {
+  // Cada lectura cruza a WebAssembly, y casi ninguna caja tiene los dos.
+  const { padded = true, border = true } = node.box ?? {};
+  return SIDES[i].reduce((v, k) => v + (padded ? node.getComputedPadding(EDGES[k]) : 0) + (border ? node.getComputedBorder(EDGES[k]) : 0), 0);
+};
 const inFlow = (b) => b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
 const isColumn = (s) => /^column/.test(s.flexDirection);
 
@@ -1220,7 +1234,7 @@ function keepContent(b, texts, late) {
     return other != null ? other * (i ? 1 / n.ratio : n.ratio) : ((i ? n.h : n.w) ?? 0);
   };
   const now = (c) => (i ? c.node.getComputedHeight() : c.node.getComputedWidth());
-  const isMedia = (c) => c.tag === "img" || c.tag === "video";
+  const isMedia = (c) => MEDIA.has(c.tag) && c.tag !== "svg";
   // Los que hay que medir aquí por lo que llevan dentro: Yoga contaría los % de otra manera, y no sabe de min-content.
   const inner = (c) => c.kind !== "text" && ((i ? c.tall : c.fit) || (!i && flexOf(c.style).basis === "min-content"));
   /** Tamaño del que parte una caja antes de repartir. */
@@ -1421,14 +1435,14 @@ function applyStyle(node, b, warn, late) {
   }
 }
 
-/** Un <img> o un <video> sin ancho o sin alto: lo que falta sale del tamaño de su archivo, sin deformarlo. */
-function naturalSize(node, b, sizeOf) {
+/** Un <img>, un <video> o un <canvas> sin ancho o sin alto: lo que falta sale del tamaño de su archivo o de sus píxeles, sin deformarlo. */
+function naturalSize(node, b, natural) {
   const s = b.style;
   const loose = b.parent != null && !isOut(s) && /%/.test(s.height) && !hasHeight(holder(b));
   const auto = (k) => s[k] == null || s[k] === "auto" || (loose && k === "height");
   const part = /%/.test(s.height);
   if ((!auto("width") && !auto("height") && !part) || s.aspectRatio != null) return;
-  const size = sizeOf(b.host.props.src);
+  const size = natural();
   if (!size?.ratio) return;
   const { ratio } = size;
   // Lo que mide de alto si su % cuenta como `auto`: ver contentHeight.
@@ -1624,6 +1638,11 @@ function layInline(b, avail, texts, around) {
   for (const e of b.late) e.reset?.();
   calculate(n, b.late, undefined, high);
   if (avail != null && (outer() > avail + 0.01 || /%/.test(`${b.style.width} ${b.style.maxWidth} ${b.style.minWidth}`))) calculate(n, b.late, avail, high);
+  // Yoga no aplica la proporción a una raíz, y aquí la caja lo es.
+  if (b.tag === "svg" && b.style.aspectRatio && (b.style.height ?? "auto") === "auto") {
+    n.setHeight(n.getComputedWidth() / b.style.aspectRatio);
+    calculate(n, b.late, avail ?? undefined, high);
+  }
   const top = n.getComputedMargin(Edge.Top);
   const h = top + n.getComputedHeight() + n.getComputedMargin(Edge.Bottom);
   const base = baselineOf(b, texts);
@@ -1739,7 +1758,8 @@ function yogaTree(b, texts, warn, late) {
   } else {
     measureUnits(b, texts);
     applyStyle(node, b, warn, late);
-    if (b.tag === "img" || b.tag === "video") naturalSize(node, b, texts.sizeOf);
+    if (b.tag === "img" || b.tag === "video") naturalSize(node, b, () => texts.sizeOf(b.host.props.src));
+    if (b.tag === "canvas") naturalSize(node, b, () => canvasSize(b.host));
     if (b.tag === "svg" && /%/.test(b.style.height)) naturalSize(node, b, () => svgNatural(b.host.props)); // si el % no vale, su proporción
     if (b.marker) roomForMarker(node, b, texts);
   }
@@ -1763,7 +1783,7 @@ function yogaTree(b, texts, warn, late) {
     node.setMeasureFunc((...given) => b.grid.measure(...given));
     return node;
   }
-  const flex = b.style.display === "flex" || b.style.display === "inline-flex";
+  const flex = isFlex(b.style);
   b.children.forEach((c, i) => {
     c.parentFlex = flex;
     c.parent = b;
@@ -1855,11 +1875,10 @@ function layerOf(s, parent, warn) {
   return own || placed ? { z: z ?? 0, own } : null;
 }
 
-const PAINTS = /^(background|border|boxShadow|outline)/;
+const PAINTS = /^(background|WebkitBackground|border|boxShadow|outline)/;
 function paints(b) {
   if (b.text != null || b.marker != null || MEDIA.has(b.tag)) return true;
-  for (const k in b.style) if (PAINTS.test(k)) return true;
-  return false;
+  return Boolean(familiesOf(b.style) & PAINTED);
 }
 
 /** Las cajas que van en las líneas de un texto. Las que están colocadas (`position`) son capas como las demás. */
@@ -1911,6 +1930,22 @@ function emit(b, corners, texts, opts, stack) {
   return emitBox(b, corners, texts, opts, stack);
 }
 
+// Familias de propiedades: si un estilo no tiene ninguna de una, no hace falta mirar lo que harían.
+const PAINTED = 1;
+const MOVED = 2;
+const SEEN = 4; // cómo se ve la caja entera, con lo que lleva dentro
+const families = new Map();
+const familyOf = (k) => (PAINTS.test(k) ? PAINTED : 0) | (TRANSFORMS.has(k) || k === "WebkitBackfaceVisibility" ? MOVED : 0) | (/^(filter|clipPath|mixBlendMode|(Webkit)?(Mask|mask|[bB]ackdropFilter))/.test(k) ? SEEN : 0);
+function familiesOf(style) {
+  let all = 0;
+  for (const k in style) {
+    let own = families.get(k);
+    if (own === undefined) families.set(k, (own = familyOf(k)));
+    all |= own;
+  }
+  return all;
+}
+
 function emitBox(b, corners, texts, opts, stack) {
   const { warn } = opts;
   const n = b.node;
@@ -1928,13 +1963,14 @@ function emitBox(b, corners, texts, opts, stack) {
 
   const s = b.style;
   const radius = radiusOf(b, W, H, warn) || corners;
-  const { moved, place, page } = placement(s, { L, T, W, H, from: b.page }, b.view, b.ts, warn);
-  const group = { type: "group", ...place, ...looks(s, W, H, radius, b.ts, warn, b.layer?.own), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
+  const has = familiesOf(s);
+  const { moved, place, page } = has & MOVED || b.view ? placement(s, { L, T, W, H, from: b.page }, b.view, b.ts, warn) : unmoved(L, T, W, H, b.page);
+  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, W, H, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
   b.here = moved ? [0, 0] : [at[0] + L, at[1] + T];
   b.page = page;
 
-  const kids = masked(group, s, W, H, b.ts, warn);
+  const kids = has & SEEN ? masked(group, s, W, H, b.ts, warn) : group.children;
 
   const edges = edgesOf(b);
   const bw = paddingOf(b).map((v, i) => v + edges[i]);
@@ -1942,13 +1978,13 @@ function emitBox(b, corners, texts, opts, stack) {
   // Una caja oculta no pinta lo suyo, pero guarda su sitio y se ven los hijos que digan `visible`.
   const hidden = b.ts.visibility !== "visible";
   if (hidden) delete group.backdrop;
-  const { behind, front, through } = hidden ? { behind: [], front: [], through: [] } : paint(b, W, H, radius, opts);
+  const { behind, front, through } = hidden || !(has & PAINTED) ? { behind: [], front: [], through: [] } : paint(b, W, H, radius, opts);
   kids.push(...behind);
 
-  if (b.tag === "video" || b.tag === "img" || b.tag === "svg") {
+  if (b.tag === "video" || b.tag === "img" || b.tag === "canvas" || b.tag === "svg") {
     const inner = bw.some((v) => v) ? look.insetRadius(radius, W, H, [bw[1], bw[2], bw[3], bw[0]]) : radius;
     if (b.tag === "video") kids.push({ ...videoNode(b, content, inner, opts), ...(hidden && { opacity: 0 }) }); // se sigue oyendo
-    else if (!hidden) kids.push(...(b.tag === "svg" ? svgNode(b, content, inner, warn) : [imageNode(b, content, inner, opts)]));
+    else if (!hidden) kids.push(...(b.tag === "svg" ? svgNode(b, content, inner, warn) : b.tag === "canvas" ? canvasNode(b, content, inner, opts) : [imageNode(b, content, inner, opts)]));
     kids.push(...front);
     return [group];
   }
@@ -1960,7 +1996,11 @@ function emitBox(b, corners, texts, opts, stack) {
   const inner = [];
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
   b.looks = viewOf(s, W, H, b.ts, warn);
-  for (const c of b.children) Object.assign(c, { at: b.here, pageAt: b.page, view: b.looks });
+  for (const c of b.children) {
+    c.at = b.here;
+    c.pageAt = b.page;
+    c.view = b.looks;
+  }
   const own = stack === undefined || b.layer?.own;
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
@@ -2232,6 +2272,21 @@ function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
   const natural = sizeOf(src);
   if (!natural) return { ...node, fit, ...(position && { position }) };
   return { ...node, tile: look.snapped(fitted(fit, position, w, h, natural), b.here[0] + x, b.here[1] + y) };
+}
+
+/** Un <canvas>: lo que han pintado los efectos del proyecto, o la biblioteca que lo lleva (`media.paint`), como un mapa de bits. */
+function canvasNode(b, [x, y, w, h], radius, { warn, scale }) {
+  const { paint, fluid } = b.host.media ?? {};
+  if (!paint || !(w > 0 && h > 0)) return [];
+  // `fluid`: tiene los píxeles que ocupa en la salida. Los demás, los suyos: si la salida es mayor, los amplía el motor.
+  const own = canvasSize(b.host);
+  const [pixelWidth, pixelHeight] = fluid ? [w, h].map((v) => Math.max(1, Math.round(v * scale))) : [own.w, own.h];
+  const { fit, position } = fitOf(b, "fill", warn);
+  // Se pinta al compilar el fotograma, no aquí: el layout puede dar varias vueltas.
+  const node = { type: "bitmap", data: () => authored(b.host.owner, () => paint(pixelWidth, pixelHeight, scale)), pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
+  if (fit === "fill" || fluid) return [node];
+  const inside = { ...node, ...fitted(fit, position, w, h, own), radius: 0 };
+  return [{ type: "group", x, y, clip: { x: 0, y: 0, width: w, height: h, radius }, children: [inside] }];
 }
 
 /** Un <svg>: Chrome pinta su contenido desde un píxel entero. */
