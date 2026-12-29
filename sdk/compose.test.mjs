@@ -629,6 +629,14 @@ test("dos vídeos de la misma fuente que cambian de velocidad no se mezclan con 
   assert.ok(frames.slice(4).every((fr) => fr.draws.map((d) => d.source).join() === "v0,v2,v1"));
 });
 
+test("dos vídeos de la misma fuente que solo se distinguen en su momento (`at`) son dos, también en lo que se oye", async () => {
+  const row = (at) => video({ src: "a.mp4", width: 10, height: 10, at, volume: 1 });
+  const { streams, frames, audio: { clips } } = await compile(composition({ width: 400, height: 200, fps: 10, durationInFrames: 4 }, ({ frame: f }) => [row((f * f) / 100), row(9 - f / 10)]), PROBE);
+  assert.deepEqual(streams.map((s) => s.times), [[0, 0.01, 0.04, 0.09], [9, 8.9, 8.8, 8.7]]);
+  assert.ok(frames.every((fr) => fr.draws.map((d) => d.source).join() === "v0,v1"));
+  assert.deepEqual(clips.map((c) => c.times.slice(0, 4).map(([, at]) => at)), [[0, 0.01, 0.04, 0.09], [9, 8.9, 8.8, 8.7]]);
+});
+
 test("un sonido que cambia de velocidad es un solo tramo que pasa por el momento de cada fotograma", async () => {
   const run = async (props, frames = 20) => (await compile(composition({ width: 10, height: 10, fps: 10, durationInFrames: frames }, ({ frame: f }) => props(f) && audio({ src: "a.mp3", whileShown: true, ...props(f) })))).audio.clips;
   assert.deepEqual(await run((f) => ({ from: f, at: 1 + (f * f) / 100, playbackRate: 1, preservePitch: false, volume: 0.5 }), 4), [

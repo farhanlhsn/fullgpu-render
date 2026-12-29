@@ -1059,7 +1059,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
       case "audio": {
         const from = ctx.start + (node.from ?? 0);
-        hear(`${span.at}|audio|${node.src}|${from}|${node.startFrom ?? 0}|${node.whileShown ? (node.playbackRate ?? 1) : ""}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
+        hear(`${span.at}|audio|${node.src}|${from}|${node.startFrom ?? 0}|${node.at ?? ""}|${node.whileShown ? (node.playbackRate ?? 1) : ""}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
         return;
       }
       case "svg":
@@ -1092,8 +1092,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
         const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }) };
-        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}|${Object.keys(look)}`}`;
-        if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
+        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${node.at ?? ""}|${rate}|${Object.keys(look)}`}`;
+        if (node.volume != null) hear(`video|${key}|${node.at ?? ""}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
         const src = await sizeOfVideo(node.src);
         if (!src) return warn(`${node.src} has no video track, so it shows nothing`, node.src);
