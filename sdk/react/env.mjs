@@ -5,7 +5,7 @@
 import * as platform from "#platform";
 
 const TIMEOUT = 30_000; // el de delayRender() en Remotion
-export const state = globalThis[Symbol.for("fullgpu.env")] ?? { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null, fonts: null, scale: 1, files: new Set(),
+export const state = globalThis[Symbol.for("fullgpu.env")] ?? { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null, fonts: null, scale: 1, density: null, files: new Set(),
   ids: 0,
   lastRejection: null,
   cancelled: null, // con qué se ha llamado a cancelRender()
@@ -16,19 +16,19 @@ export const state = globalThis[Symbol.for("fullgpu.env")] ?? { mediaRoot: ".", 
 
 /** Prepara el entorno de un proyecto: olvida lo del anterior. */
 export function resetEnv({ mediaRoot = ".", inputProps = {}, measurer = null } = {}) {
-  Object.assign(state, { mediaRoot: platform.rootOf(mediaRoot), inputProps, measurer, fonts: null, scale: 1, warn: null, notes: [], failure: null, files: new Set() });
+  Object.assign(state, { mediaRoot: platform.rootOf(mediaRoot), inputProps, measurer, fonts: null, scale: 1, density: null, warn: null, notes: [], failure: null, files: new Set() });
   clearPending();
   state.lastRejection = null;
 }
 /**
  * Lo que cambia de una composición a otra; se pone antes de cada fotograma, porque en una página puede haber varias a la vez.
- * `measurer` y `fonts`: ver setMeasurer(); `scale`: ver outputScale().
+ * `measurer` y `fonts`: ver setMeasurer(); `scale`: ver outputScale(); `density`: ver layoutScale().
  */
-export function enter({ mediaRoot, inputProps, measurer, fonts, scale, warn: fn }) {
+export function enter({ mediaRoot, inputProps, measurer, fonts, scale, density = null, warn: fn }) {
   if (mediaRoot != null) state.mediaRoot = platform.rootOf(mediaRoot);
   if (inputProps) state.inputProps = inputProps;
   if (measurer) setMeasurer(measurer, fonts);
-  if (scale) state.scale = scale;
+  if (scale) Object.assign(state, { scale, density });
   if (fn) setWarn(fn);
 }
 /** Olvida lo que deja a medias un fotograma que ha fallado: nadie va a terminarlo. */
@@ -48,7 +48,8 @@ export const inputProps = () => state.inputProps;
 export const mediaRoot = () => state.mediaRoot;
 /** Cuánto se amplía la salida (--scale): para el proyecto es window.devicePixelRatio, como en Remotion. */
 export const outputScale = () => state.scale;
-export const setOutputScale = (scale) => (state.scale = scale);
+/** Píxeles por px con los que el layout redondea lo que Chrome pone en píxeles enteros. */
+export const layoutScale = () => state.density ?? state.scale;
 
 export const currentAuthor = () => state.author;
 /** Lo que devuelve `fn`; los avisos que dé, hasta su primera espera, son del componente `name`. */

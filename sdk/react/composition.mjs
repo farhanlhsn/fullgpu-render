@@ -94,9 +94,9 @@ export async function projectFonts(info, options) {
  * vídeo (ver sizeReader), para los que no dicen el suyo. `sourceAhead(srcs, autores)`, antes, los vídeos nuevos de un fotograma, para mirarlos a
  * la vez, y el componente que ha escrito cada uno. `fonts`: las de projectFonts(). `measureNow(textos, fonts)`,
  * `fontsNow(textos, fonts)` y `mediaRoot`: ver enter() en env.mjs. `track`: ver frameContexts() en runtime.mjs; cada again() puede tener
- * el suyo. `around`: ver Root. `unstyled`: ver frameStyles(). `explained(error)`: el error que se da en lugar de uno del proyecto.
+ * el suyo. `density`: ver layoutFrame(). `around`: ver Root. `unstyled`: ver frameStyles(). `explained(error)`: el error que se da en lugar de uno del proyecto.
  */
-export function reactComposition(info, { props = {}, measure, measureNow, fontsNow, mediaRoot = info.mediaRoot, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, sourceAhead, signal, loadFonts, fonts = bookOf(info, { mediaRoot, warn, signal, loadFonts }), track, around, unstyled, explained = explain }) {
+export function reactComposition(info, { props = {}, measure, measureNow, fontsNow, mediaRoot = info.mediaRoot, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, sourceAhead, signal, loadFonts, fonts = bookOf(info, { mediaRoot, warn, signal, loadFonts }), track, density, around, unstyled, explained = explain }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -107,7 +107,7 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
   const element = createElement(info.component, all);
   if (measure) measure = fonts.wrap(measure);
   const styled = frameStyles({ css: info.css, width, height, warn, fonts, unstyled });
-  const own = { warn, mediaRoot, ...measurers({ measureNow, fontsNow }, fonts) };
+  const own = { warn, mediaRoot, density, ...measurers({ measureNow, fontsNow }, fonts) };
   let painted = false;
   const met = new Set();
   const meet = async (nodes) => {
@@ -137,7 +137,7 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
     // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
     const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure, softEdges: true }, async ({ frame, scale }) => {
       const { host, text } = await inTurn(() => evaluate(frame, scale));
-      return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale });
+      return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale, density });
     });
     // Al desmontar se limpian los efectos, que podrían dejar temporizadores en marcha.
     // paints(): si hasta ahora ha salido algún lienzo (de Three.js, 2D...), en esta copia o en otra.

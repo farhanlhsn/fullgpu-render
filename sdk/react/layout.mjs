@@ -132,13 +132,13 @@ let author;
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight, height, baseline, boxes }]> para specs como las de `textSpec`, sin
  * colores: `baseline` es la de la última línea y `boxes`, dónde queda cada hueco.
  * `sizeOf(src)` da el tamaño natural de una imagen ({ w, h, ratio }), o null. `text`: estilo de texto que la página da a la
- * composición (letra, color...). `scale`: cuánto se amplía la salida. `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
+ * composición (letra, color...). `scale`: cuánto se amplía la salida; `density`: los píxeles por px a los que se redondea. `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text, scale = 1 }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text, scale = 1, density = scale }) {
   const tell = warn;
   warn = (m) => tell(m, author);
   css.setViewport(width, height);
-  css.setDensity(scale);
+  css.setDensity(density);
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn, sizeOf);
   const root = { kind: "element", tag: "#root", style: { width, height }, tall: true, ts: text ? inherit(ROOT_TEXT, text, warn) : { ...ROOT_TEXT }, children: [] };
@@ -147,7 +147,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
   for (let round = 0; round < ROUNDS; round++) {
     texts.round++;
     css.setViewport(width, height); // mientras se medía puede haber empezado otro render
-    css.setDensity(scale);
+    css.setDensity(density);
     const late = [];
     const node = yogaTree(root, texts, warn, late);
     author = undefined;

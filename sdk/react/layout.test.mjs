@@ -1241,13 +1241,14 @@ test("con la salida ampliada, los bordes de CSS se redondean en sus píxeles", a
 test("con la salida ampliada, los textos se miden y se colocan en sus píxeles", async () => {
   const asked = [];
   const measure = async (specs) => (asked.push(...specs), specs.map(() => ({ width: 80, lines: 1, normalLineHeight: 20, height: 20 })));
-  const at = async (scale) => {
+  const at = async (scale, density) => {
     const host = renderFrame(h("div", { style: { position: "absolute", top: 10.3, width: 100 } }, "a"), { ...CONFIG, frame: 0 });
-    return resolve(await layoutFrame(host, { ...CONFIG, scale, measure }))[0];
+    return resolve(await layoutFrame(host, { ...CONFIG, scale, density, measure }))[0];
   };
   assert.deepEqual([(await at(1)).y - 10, (await at(2)).y - 10], [10, 10.5]);
   assert.deepEqual([asked[0].density, asked.at(-1).density], [undefined, 2]);
   assert.equal((await at(2)).density, 2);
+  assert.deepEqual(await at(2, 1), await at(1)); // el reproductor web: el tamaño de la página no mueve nada
 });
 
 test("dos renders de tamaños distintos a la vez no se cambian los vw", async () => {
