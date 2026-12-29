@@ -1035,6 +1035,49 @@ test("min-content, max-content y fit-content en ancho, alto, mínimos y máximos
   assert.deepEqual(await sized({ height: "fit-content" }, { display: "flex", height: 90 }), [160, 25], "no se estira");
 });
 
+test("% de alto dentro de lo que una fila sin alto estira: sale de lo que mide al final, sin hacerla crecer", async () => {
+  const row = (item, ...kids) => fits(R({ ...PAGE, fontSize: 20 }, R({ display: "flex" }, R({ height: 40, width: 10 }), R(item, ...kids))));
+  assert.deepEqual((await row({ width: 50 }, R({ height: "50%" }), R({ height: 10 }))).slice(3), [[10, 0, 50, 40], [10, 0, 50, 20], [10, 20, 50, 10]]);
+  // Al 100 % y con algo más dentro se sale por debajo; la fila mide lo que medía.
+  assert.deepEqual((await row({ width: 50 }, R({ height: 10 }), R({ height: "100%" }, "a"))).slice(1), [[0, 0, 400, 40], [0, 0, 10, 40], [10, 0, 50, 40], [10, 0, 50, 10], [10, 10, 50, 40]]);
+  assert.deepEqual((await row({ width: 50, marginTop: 10 }, R({ height: "100%", marginTop: 6 }, "a")))[4], [10, 16, 50, 31]);
+  // También a través de otra fila estirada, y con min-height.
+  assert.deepEqual((await row({ width: 50, display: "flex" }, R({ width: 20 }, R({ height: "25%" })))).slice(4), [[10, 0, 20, 40], [10, 0, 20, 10]]);
+  assert.deepEqual((await row({ width: 50 }, R({ minHeight: "50%" }))).slice(4), [[10, 0, 50, 20]]);
+});
+
+test("% de alto: en una caja absoluta siempre se sabe, y en una columna con alto vale para todos sus hijos", async () => {
+  const out = (await fits(R(PAGE, R({ height: 50 }), R({ position: "absolute", top: 0, width: 20, height: "50%" }, R({ height: "40%" })))));
+  assert.deepEqual(out.slice(2), [[0, 0, 20, 25], [0, 0, 20, 10]]);
+  assert.deepEqual((await fits(R({ ...PAGE, display: "flex", flexDirection: "column", height: 20 }, R({}, R({ height: 50 }), R({ height: "50%" }))))).slice(1), [[0, 0, 400, 50], [0, 0, 400, 50], [0, 50, 400, 25]]);
+  // `flex` no dice nada en una caja absoluta.
+  assert.deepEqual((await fits(R({ ...PAGE, display: "flex", flexDirection: "column" }, R({ position: "absolute", flex: 1, width: 20, height: 10 }, R({ height: 30 })))))[1], [0, 0, 20, 10]);
+});
+
+test("% de ancho dentro de una caja tan ancha como su contenido: cuenta como auto para medirla, y luego sale de ella", async () => {
+  const half = R({ width: "50%" }, "aaaa bb"); // 70 px de largo
+  const inside = async (outer, ...kids) => (await fits(R({ ...PAGE, fontSize: 20, ...outer }, ...kids))).slice(1);
+  assert.deepEqual(await inside({ display: "flex" }, R({}, half), R({ width: 10 })), [[0, 0, 70, 50], [0, 0, 35, 50], [70, 0, 10, 50]]);
+  assert.deepEqual(await inside({}, R({ position: "absolute" }, half)), [[0, 0, 70, 50], [0, 0, 35, 50]]);
+  assert.deepEqual(await inside({ display: "flex", flexDirection: "column", alignItems: "center" }, R({}, half)), [[165, 0, 70, 50], [165, 0, 35, 50]]);
+  assert.deepEqual(await inside({ display: "flex" }, R({ display: "flex" }, R({}, half))), [[0, 0, 70, 50], [0, 0, 70, 50], [0, 0, 35, 50]]);
+  // Si la caja dice su ancho, es de ella.
+  assert.deepEqual(await inside({ display: "flex" }, R({ width: 100 }, half)), [[0, 0, 100, 50], [0, 0, 50, 50]]);
+});
+
+test("flex-basis: content, max-content y min-content mandan sobre el ancho", async () => {
+  const widths = async (style) => (await fits(R({ ...PAGE, fontSize: 20, display: "flex" }, R(style, "aaaa bb"), R({ width: 10 })))).slice(1).map((r) => r[2]);
+  assert.deepEqual(await widths({ flexBasis: "max-content", width: 200 }), [70, 10]);
+  assert.deepEqual(await widths({ flexBasis: "content", width: 200 }), [70, 10]);
+  assert.deepEqual(await widths({ flexBasis: "min-content" }), [40, 10]);
+  assert.deepEqual(await widths({ flex: "1 1 min-content" }), [390, 10]);
+});
+
+test("al encoger, cada uno cede según lo que mide sin su padding", async () => {
+  const [a, b] = (await fits(R({ ...PAGE, width: 100, display: "flex" }, R({ width: 100, height: 5, minWidth: 0 }), R({ width: 100, height: 5, minWidth: 0, paddingLeft: 50 })))).slice(1);
+  assert.deepEqual([a[2], b[2]], [33, 67]);
+});
+
 test("lh y rlh: la altura de línea de la caja y la de la página", async () => {
   const high = async (style, outer) => (await place(R({ ...PAGE, ...outer }, R(style))))[1][3];
   assert.equal(await high({ height: "2lh" }, { fontSize: 20, lineHeight: 1.5 }), 60);
