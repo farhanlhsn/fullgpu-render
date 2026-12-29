@@ -101,7 +101,7 @@ const [BACKDROP, COPY, SUM, BEFORE, AFTER] = [10, 20, 21, 22, 23];
  * Pasadas de un fotograma: { passes: [{ target, clear, draws: [{ fs, mix, wide, slot, paint, bind }] }], uniforms, count, paints,
  * paintCount }. `target` y las texturas de `bind` ({ binding: textura }) son "canvas", una capa { w, h, wide } de `layers` (que se
  * conservan de un fotograma a otro) o lo que den `textures`: text(id, scale) -> { size, bleed, raster, k, view }, image(id) -> { view },
- * svg(id, scale) -> { view, rect } y video(source, dibujo, giro) -> { external | view, turn, mirror, rgba }; null si algo no se pudo
+ * svg(id, scale) -> { view, rect } y video(source, dibujo, giro) -> { external | view, turn, mirror, rgba, padding }; null si algo no se pudo
  * cargar (no se pinta). `mix`: "over", "screen", "add" o "replace". `wide`: se pinta en 16 bits por canal.
  */
 export function record(draws, { width, height, struct, paintStruct, slot, paintSlot = 1024, textures, layers = new Map(), maxSide = 8192, warn = () => {} }) {
@@ -220,7 +220,7 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
         case "video": {
           const video = textures.video(d.source, d, turn);
           if (!video) break;
-          const u = { quad: d.quad, rect: d.rect, color2: d.uv ?? [0, 0, 1, 1], params: [d.radius, d.softness, opacity, video.rgba ? 2 : 0], extra: [video.turn ?? 0, video.mirror ? 1 : 0] };
+          const u = { quad: d.quad, rect: d.rect, color2: d.uv ?? [0, 0, 1, 1], params: [d.radius, d.softness, opacity, video.rgba ? 2 : 0], extra: [video.turn ?? 0, video.mirror ? 1 : 0, ...(video.padding ?? [0, 0])] };
           push(video.external ? "fs_video" : "fs_frame", u, turn, to, video.external ? { 3: video } : { 2: video });
           break;
         }

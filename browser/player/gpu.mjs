@@ -126,7 +126,7 @@ export class Renderer {
       const { frame, turn: quarter = 0, mirror = false, alpha = false } = got;
       const key = needsCopy(d, turn, got) ? "copy" : "direct";
       const name = `${source}/${key}`;
-      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame }) });
+      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame, padding: paddingOf(frame) }) });
       return ready.get(name);
     };
     const { passes, uniforms, count, paints, paintCount } = record(draws, {
@@ -233,6 +233,15 @@ export class Renderer {
 
 /** Lo que importExternalTexture admite: lo demás (canvas, ImageBitmap) se copia. */
 const isVideo = (frame) => ["VideoFrame", "HTMLVideoElement"].some((name) => globalThis[name] && frame instanceof globalThis[name]);
+
+/**
+ * Lo que se aparta del borde la lectura de un fotograma que tiene relleno detrás, en partes de su tamaño. Chrome mezcla el relleno (verde)
+ * en el color de la última columna, así que no se lee: se llega hasta el centro de la anterior, a píxel y medio.
+ */
+function paddingOf({ format, codedWidth, codedHeight, visibleRect: r }) {
+  if (!r || format?.startsWith("I444")) return [0, 0];
+  return [codedWidth > r.x + r.width ? 1.5 / r.width : 0, codedHeight > r.y + r.height ? 1.5 / r.height : 0];
+}
 
 /**
  * Si un vídeo no se puede leer directamente del decodificador: tiene transparencia, un grupo lo deforma o se ve a menos de la mitad de

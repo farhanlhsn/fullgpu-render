@@ -14,7 +14,9 @@ fn stored(uv: vec2f) -> vec2f {
   }
 }
 
+// d.extra.zw: lo que hay que apartarse del borde derecho y del de abajo cuando detrás hay relleno (paddingOf en gpu.mjs).
 @fragment
 fn fs_video(v: VOut) -> @location(0) vec4f {
-  return screen_out(textureSampleBaseClampToEdge(vid, samp, stored(video_uv(v.uv))).rgb, v);
+  let uv = min(stored(video_uv(v.uv)), vec2f(1.0) - d.extra.zw);
+  return screen_out(textureSampleBaseClampToEdge(vid, samp, uv).rgb, v);
 }

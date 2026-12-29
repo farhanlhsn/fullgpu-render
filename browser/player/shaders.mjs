@@ -326,7 +326,8 @@ default: { return p; }\n\
 }\n\
 @fragment\n\
 fn fs_video(v: VOut) -> @location(0) vec4f {\n\
-return screen_out(textureSampleBaseClampToEdge(vid, samp, stored(video_uv(v.uv))).rgb, v);\n\
+let uv = min(stored(video_uv(v.uv)), vec2f(1.0) - d.extra.zw);\n\
+return screen_out(textureSampleBaseClampToEdge(vid, samp, uv).rgb, v);\n\
 }\n\
 ";
 

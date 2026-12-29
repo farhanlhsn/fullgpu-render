@@ -132,6 +132,21 @@ test("de cada vídeo se ve el fotograma que ya ha empezado, vaya a la velocidad 
     assert.ok((await page.evaluate("e.player.media.readers.size")) <= 6, "no abre uno por fotograma");
   }));
 
+// VP9 llega con relleno a la derecha (codedWidth 192 de 128): su color no se puede colar en el borde.
+test("el borde de un vídeo no se mezcla con el relleno de su fotograma", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
+  inBrowser({
+    video: `const v = (x, y, width, height) => ({ type: "video", src: "flat.webm", x, y, width, height, fit: "fill" });
+export default { width: 420, height: 40, fps: 25, durationInFrames: 10, background: "#000000", render: () => [v(0, 0, 128, 40), v(130, 0, 256, 40), v(388, 0, 32, 40)] };`,
+    width: 420, points: [[60, 20], [127, 20], [0, 20], [384, 20], [385, 20], [419, 20], [60, 39]], body: `<fullgpu-player src="player.js" style="width: 420px"></fullgpu-player>`,
+    make: (dir) => assert.equal(spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=0xe08060:s=128x40:r=25:d=0.4", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-colorspace", "bt709", join(dir, "flat.webm")], { encoding: "utf8" }).stderr, ""),
+  }, async (page) => {
+    await page.evaluate(`until(() => window.e && seen.length)`);
+    const [middle, ...edges] = await page.evaluate("pixels(3)");
+    assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
+    assert.ok(middle[0] > 200, `${middle}`);
+    assert.ok(near(edges, edges.map(() => middle)), JSON.stringify([middle, edges]));
+  }));
+
 test("los shaders valen también en un navegador, que es más estricto que el motor", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, async () => {
   const server = await serveFolders({ "/": import.meta.dirname });
   const chrome = await launchChrome();
