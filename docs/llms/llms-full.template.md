@@ -239,7 +239,7 @@ color tags of the file are honored.
   Dolby Vision profile 5 and HDR in a video with transparency are not converted: a warning says so.
 - **Problems.** A file that cannot be read stops the render, and is an error of `check`. A damaged file, one that is cut short (its last picture stays on screen) and one
   without a video track give a warning that names the file, and the render goes on.
-- Every video on screen has its own decoder: with 50 at once, the first frame takes about 2.5 s on an RTX 5060.
+- Every video on screen has its own decoder: with 50 at once, the first frame takes about 3 s on an RTX 5060.
 - **Differences from Remotion.** Mono sound is as loud as in a browser, 3 dB more than in a video exported by Remotion. A file without color tags is read as BT.709, like
   `<Video>` of `@remotion/media`; Remotion's `<OffthreadVideo>` reads the small ones (SD) as BT.601. If the colors of an old SD video look slightly wrong, tag it:
   `ffmpeg -i in.mp4 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.

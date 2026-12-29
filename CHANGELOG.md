@@ -71,7 +71,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `mask` on groups, and `decorations` on texts.
 
 ### Changed
-- Compositions with many videos start sooner: with 50 in the first frame, 2.5 s instead of more than 10 s on an RTX 5060.
+- Compositions with many videos start sooner: with 50 in the first frame, about 3 s instead of more than 10 s on an RTX 5060.
 - A `.mov` output is now ProRes, as in Remotion. Pass `--codec h264` for the old kind of file.
 - `still` writes the pixels without loss (they used to go through H.264), and a React composition without a background gives a transparent PNG.
 - There is no limit of 512 draws per frame.
