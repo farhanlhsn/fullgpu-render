@@ -258,7 +258,9 @@ fn around(px: vec2f, r: vec4f, rx: vec4f, ry: vec4f) -> f32 {
 
 // Borde: el anillo entre la forma y su interior, con el color y el estilo del lado en el que cae cada punto.
 fn border(px: vec2f) -> vec4f {
-  let outer = soft(sd_box(px, d.rect, p.radii_x, p.radii_y));
+  let far = sd_box(px, d.rect, p.radii_x, p.radii_y);
+  let outer = soft(far);
+  let round = any(p.radii_x > vec4f(0.0));
   let has_hole = min(p.hole.z, p.hole.w) > 0.0;
   let inner = select(0.0, soft(sd_box(px, p.hole, p.hole_x, p.hole_y)), has_hole);
   let ring = clamp(outer - inner, 0.0, 1.0);
@@ -307,7 +309,9 @@ fn border(px: vec2f) -> vec4f {
     if (style > 2.5) {
       // Doble: el tercio de fuera y el de dentro.
       let third = max(w / 3.0, 1.0);
-      mine *= clamp(max(third - depth[i], depth[i] - (w - third)) / across + 0.5, 0.0, 1.0);
+      // Con esquinas redondas se cuenta desde la curva de fuera y desde la de dentro.
+      let band = select(vec2f(depth[i], w - depth[i]), vec2f(-far, sd_box(px, p.hole, p.hole_x, p.hole_y)), round && has_hole);
+      mine *= clamp((third - min(band.x, band.y)) / across + 0.5, 0.0, 1.0);
     }
     out += p.sides[i] * mine * ring;
   }

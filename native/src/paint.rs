@@ -354,6 +354,17 @@ mod tests {
 
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
+    fn borde_doble_que_sigue_la_curva_de_las_esquinas() {
+        let border = |radius: f32| paint(serde_json::json!([{ "kind": "paint", "rect": [0, 0, 32, 32], "radii": vec![[radius; 2]; 4], "border": { "widths": [9, 9, 9, 9], "colors": [BLACK, BLACK, BLACK, BLACK], "styles": vec!["double"; 4] } }]));
+        let y = border(16.0);
+        assert!(y(16, 1) < 20 && y(16, 4) > 230 && y(16, 7) < 20 && y(16, 11) > 230, "recto por arriba");
+        assert!(y(5, 5) < 40 && y(7, 7) > 200 && y(9, 9) < 40 && y(12, 12) > 230, "y en la diagonal: {} {} {} {}", y(5, 5), y(7, 7), y(9, 9), y(12, 12));
+        let y = border(0.0);
+        assert!(y(1, 1) < 20 && y(4, 4) > 230 && y(7, 7) < 20 && y(4, 16) > 230 && y(1, 4) < 20, "en ángulo recto, como siempre");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
     fn sombra_interior_y_sombra_con_su_propio_hueco() {
         let y = paint(serde_json::json!([{ "kind": "paint", "rect": [8, 8, 16, 16], "color": BLACK, "shadow": { "inset": true, "hole": [0, 0, 32, 32] } }]));
         assert!(y(2, 16) < 20 && y(16, 16) > 230 && y(40, 16) > 230);
