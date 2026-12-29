@@ -8,8 +8,8 @@ import { isGrid, parse, solve } from "./grid.mjs";
 const isOut = (c) => c.kind === "audio" || /^(absolute|fixed)$/.test(c.style.position);
 const isReplaced = (c) => ["img", "video", "canvas", "svg"].includes(c.tag);
 const clips = (s) => ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
-const edges = (n, a, b) => [a, b].reduce((v, e) => v + n.getComputedPadding(e) + n.getComputedBorder(e), 0);
-const margins = (n, a, b) => n.getComputedMargin(a) + n.getComputedMargin(b);
+export const edges = (n, a, b) => [a, b].reduce((v, e) => v + n.getComputedPadding(e) + n.getComputedBorder(e), 0);
+export const margins = (n, a, b) => n.getComputedMargin(a) + n.getComputedMargin(b);
 const outer = (n) => [n.getComputedWidth() + margins(n, Edge.Left, Edge.Right), n.getComputedHeight() + margins(n, Edge.Top, Edge.Bottom)];
 
 /** Una medida del estilo en px, o null si no lo es (auto, %, sin poner). */
@@ -24,22 +24,12 @@ function pxOf(c, prop) {
 const isPercent = (v) => typeof v === "string" && v.includes("%");
 const isHug = (v) => /^(-webkit-)?(fit|max|min)-content$/.test(v);
 
-export class Cells {
+/** Una caja que coloca ella lo que lleva dentro: una rejilla o una tabla (table.mjs). */
+export class Apart {
   /** `tools`: lo que hace falta de layout.mjs ({ yogaTree, hang, calculate, measureText, contentWidth, boxSides, nowrap }). */
   constructor(b, texts, warn, tools) {
     Object.assign(this, { b, texts, warn, tools, last: null, wide: [], top: null });
     b.grid = this;
-    this.items = b.children.filter((c) => !isOut(c));
-    this.spec = parse(b.style, this.items.map((c) => c.style), b.ts, warn);
-    for (const c of this.items) {
-      // area: lo que mide su sitio ([ancho, alto], null si no se sabe) y si lo llena a lo alto.
-      Object.assign(c, { late: [], area: { size: [null, null], tall: false, known: false }, inside: b, widths: null, sizes: new Map() });
-      tools.yogaTree(c, texts, warn, c.late);
-    }
-    for (const c of b.children.filter(isOut)) {
-      Object.assign(c, { parent: this.over, parentFlex: false });
-      tools.hang(c, this.over, texts, warn);
-    }
   }
 
   /** Una caja del tamaño del contenedor, donde se coloca lo que sale del flujo. */
@@ -51,6 +41,82 @@ export class Cells {
       node.setAlignItems(Align.FlexStart);
     }
     return this.top;
+  }
+
+  /** Lo de dentro que mezcla % y px, o que se midió después de calcular, empieza de cero y no como lo dejó la vuelta anterior. */
+  fresh(c) {
+    for (const e of c.late) {
+      if (e.check) {
+        e.reset?.();
+        continue;
+      }
+      e.size = e.b === c ? c.area.size[e.axis] : undefined;
+      e.put(e.size == null && !e.space ? undefined : e.l.at(e.size ?? 0));
+    }
+  }
+
+  /** Línea base de la primera línea de texto de una caja, desde su borde superior; null si no tiene. */
+  first(c) {
+    const n = c.node;
+    if (c.text != null) {
+      const [x, y] = c.kind === "text" ? [0, 0] : [edges(n, Edge.Left, Edge.Right), n.getComputedPadding(Edge.Top) + n.getComputedBorder(Edge.Top)];
+      const m = this.tools.measureText(c, this.texts, this.tools.nowrap(c.ts) ? null : n.getComputedWidth() - x);
+      return y + m.baseline - (m.height / m.lines) * (m.lines - 1);
+    }
+    c.grid?.settle();
+    if (c.table) return c.grid.baseline();
+    for (const k of c.children.filter((k) => !isOut(k))) {
+      const y = this.first(k);
+      if (y != null) return (k.cell?.[1] ?? 0) + k.node.getComputedTop() + y;
+    }
+    return null;
+  }
+
+  /** Ancho del contenido sin partir nada (`max`) o partido todo lo que se pueda. No depende del sitio que haya. */
+  across(max) {
+    return (this.wide[max ? 1 : 0] ??= this.size(null, null, !max).width);
+  }
+
+  /** Lo que Yoga pregunta: el tamaño del contenido con el sitio que hay. */
+  measure(w, wMode, h, hMode) {
+    const tall = hMode === MeasureMode.Exactly ? h : null;
+    let width = wMode === MeasureMode.Exactly ? w : null;
+    if (width == null) {
+      width = this.across(true);
+      if (wMode === MeasureMode.AtMost && width > w) width = Math.max(w, this.across(false));
+    }
+    return { width, height: tall ?? this.size(width, null).height };
+  }
+
+  /** Coloca lo que sale del flujo, con todo lo demás en su sitio. */
+  settleOver() {
+    if (!this.top) return;
+    const [n, { node, turns }] = [this.b.node, this.top];
+    const [W, H] = [n.getComputedWidth(), n.getComputedHeight()];
+    node.setWidth(W);
+    node.setHeight(H);
+    for (const e of [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom]) {
+      node.setBorder(e, n.getComputedBorder(e));
+      node.setPadding(e, n.getComputedPadding(e));
+    }
+    this.tools.calculate(node, turns, W, H);
+  }
+}
+
+export class Cells extends Apart {
+  constructor(b, texts, warn, tools) {
+    super(b, texts, warn, tools);
+    this.items = b.children.filter((c) => !isOut(c));
+    this.spec = parse(b.style, this.items.map((c) => c.style), b.ts, warn);
+    for (const c of this.items) {
+      // area: lo que mide su sitio ([ancho, alto], null si no se sabe) y si lo llena a lo alto.
+      Object.assign(c, { late: [], area: { size: [null, null], tall: false, known: false }, inside: b, widths: null, sizes: new Map() });
+      tools.yogaTree(c, texts, warn, c.late);
+    }
+    for (const c of b.children.filter(isOut)) {
+      Object.assign(c, { parent: this.over, parentFlex: false });
+      tools.hang(c, this.over, texts, warn);
+    }
   }
 
   align(c, own, all) {
@@ -73,15 +139,7 @@ export class Cells {
     const tall = h != null && s.aspectRatio == null && fills("height", this.align(c, "alignSelf", "alignItems"), "Top", "Bottom");
     const ownerH = owner(h, "height", "minHeight", "maxHeight");
     c.area = { size: [w, h], tall, known: true };
-    // Lo de dentro que mezcla % y px, o que se midió después de calcular, empieza de cero y no como lo dejó la vuelta anterior.
-    for (const e of c.late) {
-      if (e.check) {
-        e.reset?.();
-        continue;
-      }
-      e.size = e.b === c ? c.area.size[e.axis] : undefined;
-      e.put(e.size == null && !e.space ? undefined : e.l.at(e.size ?? 0));
-    }
+    this.fresh(c);
     const side = (v, a, b) => Math.max(0, v - margins(n, a, b));
     // Los márgenes en % y el tamaño de una imagen se saben después de calcular.
     if (w == null || isReplaced(c) || Object.values(m).some(isPercent)) n.calculateLayout(owner(w, "width", "minWidth", "maxWidth"), ownerH, Direction.LTR);
@@ -126,22 +184,6 @@ export class Cells {
     return c.widths;
   }
 
-  /** Línea base de la primera línea de texto de una caja, desde su borde superior; null si no tiene. */
-  first(c) {
-    const n = c.node;
-    if (c.text != null) {
-      const [x, y] = c.kind === "text" ? [0, 0] : [edges(n, Edge.Left, Edge.Right), n.getComputedPadding(Edge.Top) + n.getComputedBorder(Edge.Top)];
-      const m = this.tools.measureText(c, this.texts, this.tools.nowrap(c.ts) ? null : n.getComputedWidth() - x);
-      return y + m.baseline - (m.height / m.lines) * (m.lines - 1);
-    }
-    c.grid?.settle();
-    for (const k of c.children.filter((k) => !isOut(k))) {
-      const y = this.first(k);
-      if (y != null) return (k.cell?.[1] ?? 0) + k.node.getComputedTop() + y;
-    }
-    return null;
-  }
-
   /** Resuelve la rejilla para un contenido de `width` x `height` (null: el que salga). */
   size(width, height, tight = false) {
     this.last = null; // los elementos quedan como los haya medido
@@ -183,22 +225,6 @@ export class Cells {
     return solve(this.spec, { width, height, tight }, ask, { justify, align });
   }
 
-  /** Ancho del contenido sin partir nada (`max`) o partido todo lo que se pueda. No depende del sitio que haya. */
-  across(max) {
-    return (this.wide[max ? 1 : 0] ??= this.size(null, null, !max).width);
-  }
-
-  /** Lo que Yoga pregunta: el tamaño del contenido con el sitio que hay. */
-  measure(w, wMode, h, hMode) {
-    const tall = hMode === MeasureMode.Exactly ? h : null;
-    let width = wMode === MeasureMode.Exactly ? w : null;
-    if (width == null) {
-      width = this.across(true);
-      if (wMode === MeasureMode.AtMost && width > w) width = Math.max(w, this.across(false));
-    }
-    return { width, height: tall ?? this.size(width, null).height };
-  }
-
   /** Con el contenedor ya calculado, pone a cada elemento su tamaño y su sitio. */
   settle() {
     const n = this.b.node;
@@ -219,15 +245,6 @@ export class Cells {
       c.cell = [left + x + put(this.align(c, "justifySelf", "justifyItems"), width - w, "Left", "Right"), top + y + shift + put(this.align(c, "alignSelf", "alignItems"), height - h, "Top", "Bottom")];
     });
     this.last = key;
-    if (this.top) {
-      const { node, turns } = this.top;
-      node.setWidth(W);
-      node.setHeight(H);
-      for (const e of [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom]) {
-        node.setBorder(e, n.getComputedBorder(e));
-        node.setPadding(e, n.getComputedPadding(e));
-      }
-      this.tools.calculate(node, turns, W, H);
-    }
+    this.settleOver();
   }
 }
