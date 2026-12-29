@@ -729,7 +729,16 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   let maps = []; // y sus mapas de bits
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
-  const placed = ({ srcW, srcH, span: { first, last, at }, ...s }) => {
+  const placed = ({ srcW, srcH, near, span: { first, last, at }, ...s }) => {
+    // Si nunca llega a la mitad de su tamaño, un navegador leería su mipmap más pequeño que aún tenga un píxel por cada uno del lienzo
+    // (ver level en compose.wgsl). Se decodifica al doble de ese, partiéndolo por la mitad, y lo que falta lo junta el shader: el
+    // color viene a la mitad que la luz, y así no pierde nada.
+    if (near > 2.002) {
+      const halve = Math.floor(Math.log2(near) + 1e-3) - 1;
+      [s.w, s.h] = [srcW, srcH].map((v) => Array.from({ length: halve }).reduce((n) => even(n / 2), even(v)));
+      if (halve) s.halve = halve;
+      s.shrink = near; // el Studio, que lo compila fotograma a fotograma, busca con él dónde se ve más grande
+    }
     const skipped = Math.ceil((Math.max(first, Math.ceil(s.from)) - first) / every);
     const start = first + skipped * every;
     const end = Math.min(Math.ceil(s.from + s.frames - 1e-6), parts.length > 1 ? last : Infinity);
@@ -750,6 +759,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (sent.streams.has(s.id) || !frames.some((fr) => fr.used.has(s.id))) continue;
         s.w = even(s.srcW);
         s.h = even((s.w * s.srcH) / s.srcW);
+        s.near = 1; // aún puede crecer
       }
     }
     for (const [k, all] of [["texts", texts], ["images", images], ["svgs", svgs]]) {
@@ -975,9 +985,10 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
         if (!streams.has(key)) {
-          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, ...look, srcW: src.w, srcH: src.h, span });
+          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, ...look, srcW: src.w, srcH: src.h, near: Infinity, span });
         }
         const s = streams.get(key);
+        s.near = Math.min(s.near, src.w / (r[2] / visible[0]), src.h / (r[3] / visible[1]));
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.
         const w = Math.min(src.w, r[2] / visible[0]);
         if (w > s.w) {

@@ -24,6 +24,16 @@ test("JPEG: el tamaño del marco, y de lado si lo dice su EXIF", () => {
   assert.deepEqual(sizeOfBytes(pad([0xff, 0xd8], segment(0xe1, [...Buffer.from("Exif\0\0"), ...tiff]), frame)), { w: 100, h: 200 });
 });
 
+test("PNG: de lado si lo dice su EXIF, vaya delante o detrás de los datos", () => {
+  const chunk = (kind, data) => [0, 0, 0, data.length, ...Buffer.from(kind), ...data, 0, 0, 0, 0];
+  const head = [0x89, ...Buffer.from("PNG\r\n\x1a\n"), ...chunk("IHDR", [0, 0, 0, 200, 0, 0, 0, 100, 8, 2, 0, 0, 0])];
+  const exif = (o) => chunk("eXIf", [...Buffer.from("MM"), 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0]);
+  assert.deepEqual(sizeOfBytes(pad(head, exif(6))), { w: 100, h: 200 });
+  assert.deepEqual(sizeOfBytes(pad(head, chunk("IDAT", [1, 2]), exif(8))), { w: 100, h: 200 });
+  assert.deepEqual(sizeOfBytes(pad(head, exif(3))), { w: 200, h: 100 });
+  assert.deepEqual(sizeOfBytes(pad(head, chunk("IDAT", [1, 2]))), { w: 200, h: 100 });
+});
+
 test("SVG: width y height, o la proporción del viewBox", () => {
   assert.deepEqual(sizeOfSvg('<svg width="20" height="10px">'), { w: 20, h: 10, ratio: 2 });
   assert.deepEqual(sizeOfSvg('<?xml version="1.0"?><svg viewBox="0 0 30 10" width="100%">'), { w: null, h: null, ratio: 3 });

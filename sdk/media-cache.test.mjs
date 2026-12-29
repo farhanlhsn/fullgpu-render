@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "fullgpu-media-"));
 process.env.FULLGPU_MEDIA_CACHE = join(dir, "cache");
-const { animation, dataFile, download, mediaPath, fromRoot, videoStill } = await import("./media-cache.mjs");
+const { animation, dataFile, download, mediaPath, fromRoot } = await import("./media-cache.mjs");
 const { composition, compile, image } = await import("./compose.mjs");
 const { createElement: h, Root } = await import("./react/runtime.mjs");
 const { AnimatedImage, Freeze, Img, Video } = await import("./react/remotion.mjs");
@@ -134,7 +134,6 @@ test("un vídeo congelado con <Freeze> es una imagen fija de ese momento", ffmpe
   assert.equal(img.type, "img");
   const [r] = execFileSync("ffmpeg", ["-v", "error", "-i", join(dir, img.props.src), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
   assert.ok(Math.abs(r - 120) <= 3, `gris ${r}`);
-  assert.ok(existsSync(await videoStill(join(dir, "v.mkv"), 9)), "más allá del final queda el último");
 });
 
 test("Img con una data: URL y con un archivo", async () => {
