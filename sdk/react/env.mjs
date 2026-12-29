@@ -32,10 +32,12 @@ export function setWarn(fn) {
   for (const m of state.notes.splice(0)) fn(m);
 }
 
-/** Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía; `fonts(specs)` da las fuentes del proyecto que usan. */
+/**
+ * Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. `fonts`: las fuentes del proyecto para los lienzos
+ * que pinta él (canvas-fonts.mjs): { faces(), files(specs), note(spec) }, como en FontBook pero sin promesas.
+ */
 export const setMeasurer = (measurer, fonts = null) => Object.assign(state, { measurer, fonts });
-/** Las fuentes del proyecto que piden unos textos ({ font, weight, italic, text }), con la ruta de cada archivo. */
-export const fontsNow = (specs) => state.fonts?.(specs) ?? [];
+export const projectFonts = () => state.fonts;
 export function measureNow(specs) {
   if (!state.measurer) throw new Error("text can only be measured while fullgpu-render renders a composition");
   return state.measurer(specs);

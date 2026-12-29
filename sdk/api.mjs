@@ -173,7 +173,8 @@ export async function prepare(args, { download, loadFonts = true }) {
   const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
   try {
     const fonts = await projectFonts(info, { warn, signal: args.signal, loadFonts });
-    setMeasurer((specs) => measureNow(specs, fonts), (specs) => fontsNow(specs, fonts)); // calculateMetadata también puede medir textos
+    // calculateMetadata también puede medir textos.
+    setMeasurer((specs) => measureNow(specs, fonts), { faces: () => fonts.faces(), files: (specs) => fontsNow(specs, fonts), note: (spec) => fonts.note(spec) });
     let { props } = args;
     const meta = await info.calculateMetadata?.({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: args.signal ?? new AbortController().signal, compositionId: info.id });
     Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));

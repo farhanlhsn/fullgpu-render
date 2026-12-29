@@ -1,5 +1,6 @@
 // @remotion/skia y el <Canvas> de @shopify/react-native-skia: el reconciliador y los componentes son los del paquete del
 // proyecto (su versión web, sobre CanvasKit), y aquí se pinta en una superficie de memoria en vez de en un <canvas> con WebGL.
+import { skiaFonts } from "./canvas-fonts.mjs";
 import { cancelRender, track, warn } from "./env.mjs";
 import { useImperativeHandle, useLayoutEffect, useProjectReact, useRef } from "./hooks.mjs";
 import { BLANK } from "./image.mjs";
@@ -14,6 +15,7 @@ const tick = () => new Promise((r) => setImmediate(r));
 export function setup(kit) {
   useProjectReact(kit.React);
   kit.Skia.Surface.MakeOffscreen = (width, height) => kit.Skia.Surface.Make(width, height); // la web la pide a WebGL
+  skiaFonts(kit.Skia);
 
   const Canvas = ({ children, style, ref, onSize, onLayout, debug, opaque, colorSpace = kit.colorSpace, highBitDepth, androidWarmup, android, mode, ...box }) => {
     const drawing = useRef(null);

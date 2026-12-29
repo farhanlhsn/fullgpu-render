@@ -109,6 +109,7 @@ export class FontBook {
   #picks = new Map();
   #told = new Set();
   #copy = null;
+  #drawn = new Map();
 
   /** `signal` deja a medias las descargas; con `off` no hace falta ninguna fuente (solo se quiere el sonido). */
   constructor({ mediaRoot = ".", cache = fontCache(), warn = () => {}, timeout = TIMEOUT, signal, off = false } = {}) {
@@ -297,15 +298,24 @@ export class FontBook {
     };
   }
 
+  /** Apunta un texto que ha pintado el propio proyecto (en un <canvas>), para report(). */
+  note(spec) {
+    if (!this.#drawn.has(spec.font)) this.#drawn.set(spec.font, spec);
+  }
+
   /** Avisa de las familias que piden unos textos y que nadie tiene. `measure` pregunta al motor, que es quien ve las instaladas. */
   async report(specs, measure) {
     if (this.off) return;
-    await this.need(specs);
+    const drawn = [...this.#drawn.values()];
+    await this.need([...specs, ...drawn]);
     // De una que solo es local() y no está instalada no se ha avisado todavía.
     const own = (n) => this.#faces.some((f) => f.family.toLowerCase() === n.toLowerCase() && (f.found || f.src.some((s) => !s.local)));
-    const lists = [...new Set(specs.flatMap(runs).map((r) => r.font ?? ""))].filter((l) => families(l).length && !COMMON.test(families(l)[0]) && !families(l).some(own));
-    if (!lists.length || !measure) return;
-    const [{ families: used } = {}] = await measure([{ families: lists }]);
-    lists.forEach((l, i) => used?.[i] && this.warn(`font "${families(l)[0]}" is not installed and the project does not load it: its texts are drawn with ${used[i]}`));
+    const lists = (from) => [...new Set(from.flatMap(runs).map((r) => r.font ?? ""))].filter((l) => families(l).length && !COMMON.test(families(l)[0]) && !families(l).some(own));
+    const [texts, canvases] = [lists(specs), lists(drawn)];
+    if (!(texts.length || canvases.length) || !measure) return;
+    const [{ families: used } = {}] = await measure([{ families: [...texts, ...canvases] }]);
+    const absent = (l) => `font "${families(l)[0]}" is not installed and the project does not load it`;
+    texts.forEach((l, i) => used?.[i] && this.warn(`${absent(l)}: its texts are drawn with ${used[i]}`));
+    canvases.forEach((l, i) => used?.[texts.length + i] && this.warn(`${absent(l)}: its texts in a <canvas> are drawn with another font`));
   }
 }

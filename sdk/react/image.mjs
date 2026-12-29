@@ -1,6 +1,7 @@
 // Lienzos e imágenes de JS sin navegador, sobre @napi-rs/canvas (Skia): los <canvas> del proyecto, `new Image()`,
 // OffscreenCanvas, createImageBitmap()... Solo se carga si algo lo usa.
 import { execFile } from "node:child_process";
+import { withFonts } from "./canvas-fonts.mjs";
 import { fetch, outputScale, track, warn } from "./env.mjs";
 import { GpuCanvas, webgpuOnDemand } from "./gpu.mjs";
 import { loadPackage } from "./optional.mjs";
@@ -95,7 +96,7 @@ function imageClass() {
   };
 }
 
-/** drawImage() no puede leer un lienzo de WebGPU. Se para antes de llegar a la clase nativa, que lo convertiría en uno de los suyos. */
+/** Un contexto 2D con las fuentes del proyecto. Su drawImage() no puede leer un lienzo de WebGPU: se para antes de llegar a la clase nativa, que lo convertiría en uno de los suyos. */
 function guarded(ctx) {
   if (!ctx || Object.hasOwn(ctx, "drawImage")) return ctx;
   const native = ctx.drawImage;
@@ -103,7 +104,7 @@ function guarded(ctx) {
     if ((image?.gpu ?? image) instanceof GpuCanvas) throw Object.assign(new TypeError("drawImage() cannot draw a canvas painted with WebGPU here"), { gpuImage: true });
     return native.call(this, image, ...rest);
   };
-  return ctx;
+  return withFonts(ctx, napi);
 }
 
 const elements = new WeakSet();

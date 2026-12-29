@@ -104,6 +104,13 @@ test("pickComposition: por id, la única si no se da id, y error con las disponi
   assert.throws(() => pickComposition(comps, "C"), /No composition "C".*A, B/);
 });
 
+test("checkLayout busca las fuentes descargadas en su ruta absoluta, y los medios desde su carpeta", () => {
+  const layout = { streams: [{ file: "/clip.mp4" }], images: [], audio: null, fonts: [{ file: "/cache/a.font" }, { file: "b.woff2" }, { local: "Arial" }], frames: [{ draws: [] }] };
+  const asked = [];
+  checkLayout(layout, { exists: (f) => asked.push(f), mediaRoot: "/m" });
+  assert.deepEqual(asked, ["/m//clip.mp4", "/cache/a.font", "/m/b.woff2"]);
+});
+
 test("checkLayout: medios que faltan y fotogramas con demasiadas primitivas", () => {
   const layout = {
     streams: [{ file: "clip.mp4" }],

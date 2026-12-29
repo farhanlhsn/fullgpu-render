@@ -6,7 +6,7 @@
 // si no está, se descarga de la release de GitHub que corresponde a la versión del paquete. El render está en api.mjs.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bitmapStore } from "./bitmap.mjs";
 import { drawCount } from "./compose.mjs";
@@ -175,8 +175,10 @@ export function missingOutputs(encoders) {
 
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).filter((i) => !i.raw).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.fonts ?? []).flatMap((f) => f.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).filter((i) => !i.raw).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const fonts = (layout.fonts ?? []).flatMap((f) => f.file ?? []); // las descargadas están en la caché, con su ruta entera
   const missing = [...new Set(files)].filter((f) => !exists(mediaPath(mediaRoot, f)));
+  missing.push(...[...new Set(fonts)].filter((f) => !exists(isAbsolute(f) ? f : mediaPath(mediaRoot, f))));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   let maxDraws = 0;
   let worst = 0;
