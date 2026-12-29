@@ -160,6 +160,7 @@ export function textSpec(node) {
   if (node.features) spec.features = tagsOf(node.features);
   for (const k of ["wordSpacing", "indent", "maxLines", "ellipsis", "balance"]) if (node[k]) spec[k] = node[k];
   if (node.wrap) spec.wrap = node.wrap;
+  if (node.snap != null) spec.snap = node.snap; // interno: ver onPixel en react/layout.mjs
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;

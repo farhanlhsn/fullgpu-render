@@ -71,7 +71,7 @@ test("texto centrado con translateY(-50%): la línea queda centrada en top", asy
   assert.equal(t.text, "Rendered on the GPU");
   near(t.x, 960, "x");
   near(t.y, 105, "y");
-  assert.deepEqual([t.size, t.weight, t.color, t.font, t.lineHeight], [64, 600, "#1f1f1f", '"Segoe UI", sans-serif', 80]);
+  assert.deepEqual([t.size, t.weight, t.color, t.font, t.lineHeight], [64, 600, "#1f1f1f", '"Segoe UI", sans-serif', "normal"]);
   assert.equal(t.maxWidth, undefined);
 });
 
@@ -448,7 +448,7 @@ test("border: un rect con trazo (con o sin fondo) y radio recortado a la mitad d
 test("h1 lleva los márgenes del navegador, pero margin: 0 del autor los anula", async () => {
   const col = (h1Style) => h("div", { style: { position: "absolute", left: 0, top: 0, width: 500 } }, h("h1", { style: { fontSize: 40, lineHeight: "50px", ...h1Style } }, "T"), h("div", { style: { height: 10, background: "red" } }));
   const [t1, r1] = await draw(col({}));
-  near(t1.y, 40 * 0.67 + 25, "h1 con margen por defecto");
+  near(t1.y, Math.round(40 * 0.67) + 25, "h1 con margen por defecto");
   near(r1.y, 40 * 0.67 * 2 + 50, "el bloque siguiente baja");
   const [t2, r2] = await draw(col({ margin: 0 }));
   near(t2.y, 25, "sin margen");
@@ -918,21 +918,38 @@ test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe 
 });
 
 test("una línea normal con letras de dos fuentes la mide y la reparte el motor", async () => {
-  const seen = [];
-  // Como el motor: en el camino sencillo la línea es la de la fuente del texto, y avisa de que lleva letras de otra.
   const measure = async (specs) => specs.map((s) => {
-    seen.push(s);
-    const two = /日/.test(s.text);
-    return { width: 100, lines: 1, normalLineHeight: 25, ...(s.normalLineHeight ? { height: two ? 40 : 25 } : two ? { mixed: true } : {}) };
+    assert.equal(s.normalLineHeight, true, "siempre con las medidas de Chrome");
+    return { width: 100, lines: 1, normalLineHeight: 25, height: s.lineHeight ?? (/日/.test(s.text) ? 40 : 25) };
   });
   const page = (style, text) => renderFrame(h("div", null, h("div", { style: { fontSize: 20, ...style } }, text), h("div", { style: { height: 10, background: "red" } })), { ...CONFIG, frame: 0 });
   const at = async (style, text) => resolve(await layoutFrame(page(style, text), { ...CONFIG, measure, warn: assert.fail }));
   const [mixed, below] = await at({}, "a日");
   assert.deepEqual([mixed.lineHeight, below.y], ["normal", 40]);
   const [plain, next] = await at({}, "ab");
-  assert.deepEqual([plain.lineHeight, next.y], [25, 25], "con una sola, como siempre");
+  assert.deepEqual([plain.lineHeight, next.y], ["normal", 25]);
   assert.equal((await at({ lineHeight: 2 }, "a日"))[1].y, 40, "con un alto propio no hace falta");
-  assert.equal(seen.filter((s) => s.normalLineHeight && s.text === "ab").length, 0);
+});
+
+test("la línea base de un texto cae en un píxel entero de la página, esté donde esté su caja", async () => {
+  const measure = async (specs) => specs.map((s) => ({ width: 80, lines: s.text.split("\n").length, normalLineHeight: 20, height: s.text.split("\n").length * (s.lineHeight ?? 20) }));
+  const at = async (style, text = "a", outer = {}) => {
+    const node = renderFrame(h("div", { style: { position: "absolute", ...outer } }, h("div", { style: { position: "absolute", width: 100, height: 21, whiteSpace: "pre", ...style } }, text)), { ...CONFIG, frame: 0 });
+    const [t] = resolve(await layoutFrame(node, { ...CONFIG, measure, warn: assert.fail }));
+    return [Math.round((t.y - Math.ceil((t.text.split("\n").length * (style.lineHeight ? parseFloat(style.lineHeight) : 20))) / 2) * 1e4) / 1e4, t.snap];
+  };
+  assert.deepEqual(await at({ top: 10.4 }), [10, undefined]);
+  assert.deepEqual(await at({ top: 10.5 }), [11, undefined]);
+  assert.deepEqual(await at({ top: 10.3 }, "a", { top: 5.3 }), [16, undefined], "cuenta dónde está en la página, no en su padre");
+  // Centrar con la mitad de la caja es colocarla; lo demás es movimiento, y no salta de píxel en píxel.
+  assert.deepEqual(await at({ top: 100, transform: "translateY(-50%)" }), [90, undefined]);
+  assert.deepEqual(await at({ top: 10, transform: "translateY(3.3px)" }), [13.3, undefined]);
+  assert.deepEqual(await at({ top: 10.4, transform: "translateY(3.3px)" }), [13.3, undefined], "al parar no da un salto");
+  // Con líneas que no miden un número entero, el motor redondea cada una contando con la fracción de la página.
+  assert.deepEqual(await at({ top: 10, lineHeight: "25.5px" }, "a\nb"), [10, 0]);
+  assert.deepEqual(await at({ top: 10.75, lineHeight: "25.5px" }, "a\nb"), [10, 0.5]);
+  assert.deepEqual(await at({ top: 10.9, lineHeight: "25.5px" }, "a\nb"), [10, 0.5], "el mismo dibujo mientras no salte ninguna línea");
+  assert.deepEqual(await at({ top: 10.9, lineHeight: "25px" }, "a\nb"), [11, undefined]);
 });
 
 test("dos renders de tamaños distintos a la vez no se cambian los vw", async () => {

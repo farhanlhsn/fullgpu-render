@@ -131,6 +131,9 @@ pub struct TextSpec {
     /// Reparte el texto en líneas de ancho parecido (`text-wrap: balance`).
     #[serde(default)]
     pub balance: bool,
+    /// Fracción de píxel de la página en la que empieza el texto: cada línea base se redondea contando con ella, como en Chrome.
+    /// Sin ella se trunca.
+    pub snap: Option<f32>,
 }
 
 /// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
@@ -242,6 +245,7 @@ impl Default for TextSpec {
             max_lines: None,
             ellipsis: false,
             balance: false,
+            snap: None,
         }
     }
 }
