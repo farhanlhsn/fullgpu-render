@@ -4,7 +4,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -62,6 +63,24 @@ test("loadProject empaqueta un proyecto TSX de Remotion y devuelve sus composici
   assert.equal(out.streams[0].file, "clip.mp4");
   assert.equal(out.streams[0].from, 5);
   assert.deepEqual([...warnings], []);
+});
+
+test("loadProject no deja su bundle en la carpeta temporal: borra el anterior al cargar otro y el último al salir", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
+  writeFileSync(join(dir, "index.tsx"), PROJECT);
+  const code = `
+    import { readdirSync } from "node:fs";
+    import { loadProject } from ${JSON.stringify(new URL("./project.mjs", import.meta.url).href)};
+    const left = () => readdirSync(process.env.TMPDIR + "/fullgpu-render").length;
+    const counts = [];
+    for (let i = 0; i < 3; i++) (await loadProject(${JSON.stringify(join(dir, "index.tsx"))}), counts.push(left()));
+    console.log(JSON.stringify(counts));
+  `;
+  const env = { ...process.env, TMPDIR: dir, TEMP: dir, TMP: dir };
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [1, 1, 1]);
+  assert.deepEqual(readdirSync(join(dir, "fullgpu-render")), []);
 });
 
 test("reactComposition avisa de los vídeos nuevos de un fotograma, todos juntos, antes de que el layout pregunte su tamaño", async () => {

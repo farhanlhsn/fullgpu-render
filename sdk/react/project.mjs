@@ -3,7 +3,7 @@
 // SDK cuyo render calcula el layout de cada fotograma (composition.mjs).
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -181,6 +181,16 @@ export async function webProject(entry, { plugins = [], note = () => {} } = {}) 
   return { code: text(".js"), first: kit ? await kitModule(kit, { ownPrefix: OWN }) : "", css, assets, own };
 }
 
+/**
+ * Bundles que ya nadie va a importar. El último se queda hasta que se carga otro o acaba el proceso: origin() lo lee para decir de qué
+ * archivo viene un error, y media-rules.mjs busca en él las URL.
+ */
+const used = new Set();
+const forget = () => {
+  for (const f of used) rmSync(f, { force: true });
+  used.clear();
+};
+
 /** Lo que se espera a registerRoot(), en ms. */
 const REGISTER = 20_000;
 
@@ -202,6 +212,8 @@ const explained = (error) => explain(error, origin(error));
  * (si falla, los que se sepan) y cuáles ha dejado escritos. `sourcemap` hace que los errores señalen el código original (para el Studio).
  */
 export async function loadProject(entry, { mediaRoot, inputProps, onCode = () => {}, onBuild, sourcemap = false } = {}) {
+  forget();
+  process.off("exit", forget).once("exit", forget);
   resetEnv({ mediaRoot, inputProps });
   watchRejections();
   setProjectDir(dirname(resolve(entry)));
@@ -236,6 +248,8 @@ export async function loadProject(entry, { mediaRoot, inputProps, onCode = () =>
     return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
   } catch (e) {
     throw explained(e);
+  } finally {
+    used.add(outfile).add(outfile.replace(/\.mjs$/, ".css"));
   }
 }
 
