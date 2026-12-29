@@ -26,12 +26,30 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
   `letterSpacing`, `normalLineHeight` and `spans` (a span with `box` reserves room for something drawn apart; `--measure`
   returns where it ends up). Existing layouts render the same.
+- SVG. In React components, `<svg>` draws icons, lines and charts, alone or inside a line of text, with CSS `transform`,
+  `transformOrigin` and `transformBox: "fill-box"` on its elements. In the SDK, `svg()` takes markup or a file, and `image()` and
+  `<Img>` accept `.svg` files and `data:image/svg+xml` URLs. It is drawn with resvg at the size it is shown, so it is sharp at any scale.
+- `@remotion/paths` and `@remotion/shapes` work, and packages that import `react-dom` no longer fail to bundle.
+- Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
+- Inline children (`<span>`) with `background`, `padding`, `margin`, `border`, `borderRadius` or `boxShadow`. `verticalAlign`
+  (`middle` or a length) on boxes and icons inside a line of text.
+- Clipping and masking: CSS `clipPath` (`inset`, `circle`, `ellipse`, `polygon`) and `maskImage` with a gradient; `clip` and `mask` on
+  SDK groups.
+- Engine: `--stream` reads the layout from stdin while it is being compiled. Layout JSON: optional `svgs`, the `svg` draw, `clip` and
+  `mask` on groups, and `decorations` on texts.
 
 ### Changed
 - React components: styles on inline children, which used to be ignored with a warning, are now drawn (`<strong>` is
   bold, `<em>` is italic). An inline child with `display: block` or `flex`, or positioned absolutely, is its own box, and `display: none` hides it.
 - React components: a `<Video>` without `muted` is now heard. If you added an `<Audio>` with the same file to get its sound,
   remove it or mute the video.
+- `fullgpu render` starts the engine before the layout is ready and renders while Node compiles the rest. On an RTX 5060, 960
+  frames of per-word animation go from 2.5 s to 1.95 s in total and the benchmark scene (1800 frames, two videos) from 4.1 s to 3.8 s.
+- Texts, images and SVGs are drawn shortly before the frame that shows them, on several CPU threads, and leave GPU memory when they
+  add up to 512 MB. A text that changes on every frame no longer fills the GPU's memory.
+- React components: `overflow: "hidden"` cuts all the content to the box and its rounded corners. It used to round only the children
+  that filled it.
+- Building the engine needs Rust 1.89.
 - The engine mixes the sound itself instead of building an ffmpeg filter graph, so many clips no longer slow it down (260 clips
   over 10 minutes: 50 s before, 5 s now). The audio track is always 48 kHz stereo and is padded with silence up to the end
   of the last clip.
@@ -41,7 +59,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - A video that starts before frame 0 (`<Sequence from={-15}>`) or whose length is not a whole number of frames
   (`trimAfter` with a `playbackRate`) no longer makes the engine reject the layout.
 - Text enlarged with `scale` (above 1.25x) is drawn at that size instead of stretching its normal raster, so it is as
-  sharp as in Chrome. The extra rasters use at most 512 MB of GPU memory; the engine warns when they do not fit.
+  sharp as in Chrome.
+- The alpha of a text's `color`, such as `#ffffffcc` or `rgba(255, 255, 255, 0.8)`, was ignored in SDK compositions unless a piece of the text
+  carried it. Those texts are now translucent, as written.
 - Colors: the raw NV12 sent to ffmpeg is now tagged as limited-range BT.709. Newer ffmpeg versions converted the untagged
   frames on the CPU, which shifted colors and cost most of the encoder's CPU time.
 - Text on Linux: a missing font (including the default Segoe UI) took its spaces from the emoji font, which made them over

@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, color, background, boxShadow, transform, angle, filter, font, fontWeight, border } from "./css.mjs";
+import { length, color, background, boxShadow, transform, angle, filter, font, fontWeight, border, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -84,4 +84,62 @@ test("border: atajo con ancho, estilo y color", () => {
   assert.deepEqual(border("2px solid #fff"), { width: 2, color: "#fff" });
   assert.deepEqual(border("1px solid rgba(0, 0, 0, 0.1)"), { width: 1, color: "rgba(0, 0, 0, 0.1)" });
   assert.equal(border("none"), null);
+});
+
+test("textShadow: todas las sombras, con em y sin color si no lo dicen", () => {
+  assert.deepEqual(textShadow("0 4px 8px rgba(0, 0, 0, 0.5), 0.1em 0 red"), [{ x: 0, y: 4, blur: 8, color: "rgba(0, 0, 0, 0.5)" }, { x: 1.6, y: 0, blur: 0, color: "red" }]);
+  assert.deepEqual(textShadow("red 1px 2px", { fontSize: 50 }), [{ x: 1, y: 2, blur: 0, color: "red" }]);
+  assert.deepEqual(textShadow("2px 2px"), [{ x: 2, y: 2, blur: 0 }]);
+  assert.deepEqual([textShadow("none"), textShadow(null)], [[], []]);
+});
+
+test("textDecoration: líneas, color, grosor y estilo, del atajo y de los longhands", () => {
+  assert.deepEqual(textDecoration({ textDecoration: "underline" }), { lines: ["underline"], style: "solid" });
+  assert.deepEqual(textDecoration({ textDecoration: "underline overline wavy rgb(1, 2, 3) 0.1em" }, { fontSize: 40 }), { lines: ["underline", "overline"], style: "wavy", color: "rgb(1, 2, 3)", thickness: 4 });
+  assert.deepEqual(textDecoration({ textDecorationLine: "line-through", textDecorationColor: "red", textDecorationThickness: 3 }), { lines: ["line-through"], style: "solid", color: "red", thickness: 3 });
+  assert.deepEqual(textDecoration({ textDecoration: "underline red", textDecorationColor: "blue", textDecorationThickness: "from-font" }), { lines: ["underline"], style: "solid", color: "blue" });
+  assert.deepEqual(textDecoration({ textDecoration: "none" }), { lines: [], style: "solid" });
+});
+
+const near = (a, b, e = 0.01) => (Array.isArray(b) ? b.forEach((v, i) => near(a[i], v, e)) : assert.ok(Math.abs(a - b) < e, `${a} en vez de ${b}`));
+
+test("clipPath: inset, circle, ellipse y polygon en una caja de 200 x 100", () => {
+  const at = (v) => clipPath(v, 200, 100);
+  assert.deepEqual(at("inset(10px 20px)"), { clip: { x: 20, y: 10, width: 160, height: 80, radius: 0 } });
+  assert.deepEqual(at("inset(10% 0 20px 50% round 8px)"), { clip: { x: 100, y: 10, width: 100, height: 70, radius: 8 } });
+  assert.deepEqual(at("inset(60px)"), { clip: { x: 60, y: 60, width: 80, height: 0, radius: 0 } });
+  assert.deepEqual(at("circle(30px at 25% 40px)"), { mask: { kind: "ellipse", center: [50, 40], radius: [30, 30] } });
+  assert.deepEqual(at("circle()").mask.radius, [50, 50], "hasta el lado más cercano");
+  near(at("circle(50%)").mask.radius[0], 0.5 * Math.hypot(200, 100) / Math.SQRT2);
+  assert.deepEqual(at("ellipse(25% 50% at left bottom)").mask, { kind: "ellipse", center: [0, 100], radius: [50, 50] });
+  assert.deepEqual(at("polygon(evenodd, 0 0, 100% 0, 50% 100%)").mask, { kind: "polygon", points: [[0, 0], [200, 0], [100, 100]] });
+  assert.deepEqual([at("none"), at(null)], [null, null]);
+  assert.throws(() => at("path('M0 0')"), /not supported/);
+  assert.throws(() => at("url(#a)"), /not supported/);
+});
+
+test("maskImage: el alfa de un degradado lineal, con la línea de CSS y sus paradas", () => {
+  const at = (v) => maskImage(v, 200, 100);
+  assert.deepEqual(at("linear-gradient(90deg, transparent, black 30%, rgba(0,0,0,0.5) 100px, transparent)"), { kind: "linear", from: [0, 50], to: [200, 50], stops: [[0, 0], [0.3, 1], [0.5, 0.5], [1, 0]] });
+  near(at("linear-gradient(black, transparent)").from, [100, 0]);
+  near(at("linear-gradient(to top left, black, transparent)").from, [140, 130]);
+  near(at("linear-gradient(45deg, black, transparent)").to, [175, -25]);
+  assert.deepEqual(at("linear-gradient(90deg, black, red, transparent, black)").stops.map(([p]) => Math.round(p * 100)), [0, 33, 67, 100], "sin sitio: repartidas");
+  assert.deepEqual(at("linear-gradient(90deg, black 50%, transparent 20%)").stops, [[0.5, 1], [0.5, 0]], "una parada no va antes que la anterior");
+  assert.deepEqual(at("linear-gradient(90deg, black 10% 40%, transparent)").stops, [[0.1, 1], [0.4, 1], [1, 0]]);
+});
+
+test("maskImage: degradado radial, con su forma, tamaño y centro", () => {
+  const at = (v) => maskImage(v, 200, 100);
+  const far = at("radial-gradient(black, transparent)");
+  assert.deepEqual([far.kind, far.center, far.stops], ["radial", [100, 50], [[0, 1], [1, 0]]]);
+  near(far.radius, [100 * Math.SQRT2, 50 * Math.SQRT2]);
+  near(at("radial-gradient(circle, black, transparent)").radius, [Math.hypot(100, 50), Math.hypot(100, 50)]);
+  assert.deepEqual(at("radial-gradient(circle closest-side at 20px 50%, black, transparent)").radius, [20, 20]);
+  assert.deepEqual(at("radial-gradient(farthest-side at 20px 50%, black, transparent)").radius, [180, 50]);
+  assert.deepEqual(at("radial-gradient(40px 20px at 0 0, black, transparent)"), { kind: "radial", center: [0, 0], radius: [40, 20], stops: [[0, 1], [1, 0]] });
+  assert.deepEqual(at("radial-gradient(circle 50px, black 25px, transparent)").stops, [[0.5, 1], [1, 0]]);
+  assert.deepEqual([at("none"), at(null)], [null, null]);
+  assert.throws(() => at("url(mask.png)"), /not supported/);
+  assert.throws(() => at("linear-gradient(black, red), linear-gradient(black, red)"), /not supported/);
 });

@@ -22,9 +22,10 @@ Remotion entry (.tsx) ──┘    ▲
 |---|---|
 | `sdk/cli.mjs` | `fullgpu` CLI: render, still, compositions, check, doctor, `--json`; finds or downloads the engine |
 | `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON |
+| `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
-| `sdk/react/` | Remotion compatibility: `runtime.mjs` (JSX + hooks, pure per-frame evaluation), `remotion.mjs`, `react.mjs`, `css.mjs` (CSS values), `layout.mjs` (Yoga → SDK nodes), `project.mjs` (esbuild), `measure.mjs` |
-| `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `gpu.rs` (wgpu compositor), `text.rs` (cosmic-text), `sharp.rs` (raster sizes of enlarged texts), `audio.rs` (sound mixing), `ffmpeg.rs`, `layout.rs` (JSON schema) |
+| `sdk/react/` | Remotion compatibility: `runtime.mjs` (JSX + hooks, pure per-frame evaluation), `remotion.mjs`, `react.mjs`, `css.mjs` (CSS values), `layout.mjs` (Yoga → SDK nodes), `svg.mjs` (`<svg>` → markup), `project.mjs` (esbuild), `measure.mjs` |
+| `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `gpu.rs` (wgpu compositor), `text.rs` (cosmic-text), `sharp.rs` (raster sizes of enlarged texts), `svg.rs` (resvg), `rasters.rs` (which textures each frame needs, drawing and evicting them), `feed.rs` (layout from a file or, in parts, from stdin), `audio.rs` (sound mixing), `ffmpeg.rs`, `layout.rs` (JSON schema) |
 | `shaders/` | WGSL used by both engines; `compose.wgsl` is the compositor |
 | `browser/` | WebGPU + WebCodecs engine (same shader) and its local server |
 | `scene/`, `tools/bench.mjs` | Benchmark scene and measurement tooling |

@@ -2,7 +2,7 @@
 // apuntan a los módulos propios), se leen sus composiciones y se compila al formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,8 +72,8 @@ test("reactComposition pregunta una sola vez cuánto dura cada archivo con loop"
 
 test("loadProject explica qué paquete de Remotion no está soportado", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
-  writeFileSync(join(dir, "index.tsx"), `import { Circle } from "@remotion/shapes";\nconsole.log(Circle);`);
-  await assert.rejects(loadProject(join(dir, "index.tsx")), /@remotion\/shapes is not supported/);
+  writeFileSync(join(dir, "index.tsx"), `import { LightLeak } from "@remotion/light-leaks";\nconsole.log(LightLeak);`);
+  await assert.rejects(loadProject(join(dir, "index.tsx")), /@remotion\/light-leaks is not supported/);
 });
 
 const exe = resolve(fileURLToPath(import.meta.url), "../../../native/target/release/fullgpu-render" + (process.platform === "win32" ? ".exe" : ""));
@@ -90,4 +90,38 @@ test("startMeasurer mide con el motor (una petición por texto, en orden)", { sk
   } finally {
     await m.close();
   }
+});
+
+test("loadProject empaqueta @remotion/paths y @remotion/shapes del proyecto, con las piezas de Remotion que usan", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
+  const pkg = (name, code) => {
+    mkdirSync(join(dir, "node_modules/@remotion", name), { recursive: true });
+    writeFileSync(join(dir, "node_modules/@remotion", name, "package.json"), JSON.stringify({ name: `@remotion/${name}`, type: "module", main: "index.js" }));
+    writeFileSync(join(dir, "node_modules/@remotion", name, "index.js"), code);
+  };
+  pkg("paths", `export const evolvePath = (p) => ({ strokeDasharray: p });`);
+  // Lo que hace @remotion/shapes 4.0.552 al cargarse y al pintar.
+  pkg("shapes", `
+    import { cloneElement, createElement, forwardRef } from "react";
+    import { version } from "react-dom";
+    import { Freeze, HtmlInCanvas, Interactive, Internals, Sequence } from "remotion";
+    export const schema = { ...Interactive.backgroundSchema, ...Interactive.borderSchema, ...Interactive.borderRadiusSchema };
+    const Inner = forwardRef(({ radius, effects = [], from, durationInFrames, ...props }, ref) => {
+      Internals.useMemoizedEffectDefinitions(effects);
+      const svg = createElement("svg", { width: 2 * radius, height: 2 * radius }, createElement("circle", { r: radius, "data-react": version, ref, ...props }));
+      if (!Internals.useUnsafeVideoConfig()) return svg;
+      const { premountingStyle, freezeFrame, isPremountingOrPostmounting } = Internals.usePremounting({ from: from ?? 0, durationInFrames: Internals.resolveSequenceDuration({ durationInFrames }), style: { overflow: "visible" } });
+      return createElement(Freeze, { frame: freezeFrame, active: isPremountingOrPostmounting }, createElement(Sequence, { layout: "none", from, durationInFrames }, cloneElement(svg, { style: premountingStyle })));
+    });
+    export const Circle = Interactive.withSchema({ Component: Inner, componentName: "<Circle>", schema });`);
+  writeFileSync(join(dir, "index.jsx"), `
+    import { Circle } from "@remotion/shapes";
+    import { evolvePath } from "@remotion/paths";
+    import { Composition, registerRoot } from "remotion";
+    const Main = () => <><Circle radius={5} {...evolvePath(3)} /><Circle radius={9} from={10} durationInFrames={5} /></>;
+    registerRoot(() => <Composition id="A" component={Main} width={100} height={50} fps={30} durationInFrames={30} />);`);
+  const [info] = await loadProject(join(dir, "index.jsx"));
+  const { svgs, frames } = await compile(reactComposition(info, { measure: fakeMeasure, warn: assert.fail }));
+  assert.deepEqual(svgs.map((s) => [s.svg.match(/<circle.*?>/)[0], s.overflow]), [['<circle r="5" stroke-dasharray="3">', true], ['<circle r="9">', true]]);
+  assert.deepEqual([9, 10, 14, 15].map((f) => frames[f].draws.length), [1, 2, 2, 1]);
 });

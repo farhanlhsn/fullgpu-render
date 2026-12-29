@@ -182,11 +182,11 @@ test("un texto con estilos ocupa el alto que mide el motor y se mide sin repetir
 
 test("lo que no se puede aplicar a un trozo se avisa; display saca al hijo del texto o lo oculta", async () => {
   const warnings = [];
-  await draw(h("div", null, "a ", h("span", { style: { transform: "scale(2)", padding: 4, color: "red", willChange: "transform" } }, "b"), h("u", null, "c")), { warnings });
+  await draw(h("div", null, "a ", h("span", { style: { transform: "scale(2)", width: 4, color: "red", willChange: "transform" } }, "b"), h("sup", null, "c")), { warnings });
   assert.deepEqual(warnings.sort(), [
-    "<u> inside a line of text is drawn without its default look",
-    'style.padding on <span> inside a line of text is not supported yet: add display: "inline-block"',
+    "<sup> inside a line of text is drawn without its default look",
     'style.transform has no effect on an inline <span>, as in a browser: add display: "inline-block"',
+    'style.width on <span> inside a line of text is not supported yet: add display: "inline-block"',
   ]);
   const [t] = await draw(h("div", null, "a", h("span", { style: { display: "none" } }, "b")));
   assert.equal(t.text, "a");
@@ -282,6 +282,14 @@ test("para colocar las cajas de un texto partido se mide con la alineación con 
   assert.deepEqual([(await last({}, ...long)).textAlign, (await last({}, ...long)).maxWidth], ["left", 100]);
   assert.equal((await last({ textAlign: "right" }, ...long)).textAlign, "right");
   assert.equal((await last({ textAlign: "center" }, "a", h("br"), word({}, "b"))).textAlign, "center", "también con saltos explícitos");
+});
+
+test("un texto partido con un elemento con fondo se mide con la alineación con la que se pinta", async () => {
+  const asked = [];
+  const measure = async (specs) => (asked.push(...specs), partsMeasure(6)(specs));
+  const el = h("div", { style: { width: 60 } }, "uno ", h("mark", null, "dos tres"));
+  await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure });
+  assert.deepEqual([asked.at(-1).textAlign, asked.at(-1).maxWidth], ["left", 60]);
 });
 
 test("los textos con estilos y las cajas en línea caen en píxeles enteros aunque la línea mida un número con decimales", async () => {
@@ -459,4 +467,183 @@ test("saltos de línea: en white-space normal son espacios; <br> y white-space: 
   assert.equal(b.textAlign, "center", "las líneas se centran entre sí");
   const [c] = await draw(h("div", { style: { whiteSpace: "pre", textAlign: "right" } }, "a  b\nc"));
   assert.deepEqual([c.text, c.textAlign], ["a  b\nc", "right"]);
+});
+
+// ---------- Sombras y líneas del texto, y elementos en línea con caja ----------
+
+test("textShadow se hereda y llega al texto; en un trozo, solo a él", async () => {
+  const warnings = [];
+  const [a, b] = await draw(h("div", { style: { fontSize: 20, textShadow: "0 0.1em 4px red" } }, h("div", { style: { fontSize: 40, color: "rgba(0, 0, 0, 0.5)" } }, "a"), h("div", { style: { textShadow: "none" } }, "b")), { warnings });
+  assert.deepEqual(a.shadow, [{ x: 0, y: 2, blur: 4, color: "red" }], "el em se calcula donde se escribe");
+  assert.deepEqual([a.color, a.opacity], ["rgba(0, 0, 0, 0.5)", 1], "la sombra no hereda la transparencia del texto");
+  assert.equal(b.shadow, undefined);
+  const [t] = await draw(h("div", null, "a ", h("span", { style: { textShadow: "1px 1px" } }, "b")), { warnings });
+  assert.deepEqual([t.shadow, t.text], [undefined, ["a ", { text: "b", shadow: [{ x: 1, y: 1, blur: 0 }] }]]);
+  assert.deepEqual(warnings, []);
+});
+
+test("textDecoration: cada línea lleva el color y el tamaño de quien la pone, también bajo sus hijos", async () => {
+  const warnings = [];
+  const [t] = await draw(h("div", { style: { fontSize: 40, color: "#111111", textDecoration: "underline" } }, "a ", h("span", { style: { fontSize: 80, color: "red" } }, "b"), " ", h("s", { style: { color: "blue" } }, "c")), { warnings });
+  assert.deepEqual(t.decoration, [{ line: "underline" }]);
+  assert.deepEqual(t.text.map((p) => p.decoration), [undefined, undefined, undefined, [{ line: "line-through" }]]);
+  const [u] = await draw(h("div", { style: { textDecoration: "underline overline #ff0000 3px", textUnderlineOffset: 5 } }, h("p", { style: { margin: 0, fontSize: 50 } }, "a")), { warnings });
+  assert.deepEqual(u.decoration, [{ line: "underline", color: "#ff0000", thickness: 3, offset: 5, size: 16 }, { line: "overline", color: "#ff0000", thickness: 3, size: 16 }]);
+  const [w] = await draw(h("div", null, "a ", h("u", { style: { color: "red" } }, "b", h("b", { style: { color: "blue" } }, "c"))), { warnings });
+  assert.deepEqual(w.text.map((p) => p.decoration), [undefined, [{ line: "underline" }], [{ line: "underline", color: "red" }]]);
+  assert.deepEqual(warnings, []);
+});
+
+test("textDecoration no pasa a las cajas en línea ni a lo que sale del flujo, y avisa de los estilos que no pinta", async () => {
+  const warnings = [];
+  const [abs] = await draw(h("div", { style: { textDecoration: "underline" } }, h("div", { style: { position: "absolute" } }, "a")), { warnings });
+  assert.equal(abs.decoration, undefined);
+  assert.deepEqual(warnings, []);
+  const [t] = await draw(h("div", { style: { textDecoration: "underline wavy" } }, "a"), { warnings });
+  assert.deepEqual([t.decoration, warnings], [[{ line: "underline" }], ["textDecoration wavy is drawn as a solid line"]]);
+});
+
+/** Medidor de una línea por cada `lines` letras: 10 px por letra, línea base a 20, ascendente 16 y descendente 4 (alto 25). */
+const partsMeasure = (perLine = Infinity) => async (specs) =>
+  specs.map((s) => {
+    const parts = [];
+    const boxes = [];
+    let [x, line, at] = [0, 0, 0];
+    (s.spans ?? [{ text: s.text }]).forEach((p, i) => {
+      const first = parts.length;
+      [...p.text].forEach((_, k, all) => {
+        if (s.maxWidth && at === perLine) [x, line, at] = [0, line + 1, 0];
+        const last = parts.at(-1);
+        const fresh = parts.length === first || last[3] !== 20 + line * 25;
+        const x0 = x;
+        x += (p.box?.[0] ?? 10) + (k === 0 ? (p.pad?.[0] ?? 0) : 0) + (k === all.length - 1 ? (p.pad?.[1] ?? 0) : 0);
+        if (p.box) boxes.push([x0 + (p.pad?.[0] ?? 0), line * 25]);
+        if (p.pad && fresh) parts.push([i, x0, x, 20 + line * 25, 16, 4]);
+        else if (p.pad) last[2] = x;
+        at++;
+      });
+    });
+    return { width: line ? perLine * 10 : x, lines: line + 1, normalLineHeight: 25, height: (line + 1) * 25, baseline: 20 + line * 25, parts, boxes };
+  });
+const drawParts = async (el, perLine, warnings = []) => layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: partsMeasure(perLine), warn: (m) => warnings.push(m) });
+
+test("fondo, padding, borde y margen de un elemento en línea: una caja detrás de sus letras que empuja a las demás", async () => {
+  const warnings = [];
+  const out = resolve(await drawParts(h("div", null, "ab ", h("span", { style: { background: "#ff0000", padding: "2px 6px", borderRadius: 5, border: "1px solid blue", marginLeft: 3 } }, "cde"), " f"), undefined, warnings));
+  const [r, t] = out;
+  assert.deepEqual([r.type, r.color, r.x, r.y, r.width, r.height, r.radius, r.border], ["rect", "#ff0000", 33, 1, 44, 26, 5, { width: 1, color: "blue" }], "del ascendente al descendente, no toda la línea");
+  assert.deepEqual(t.text.map((p) => p.pad), [undefined, [10, 7], undefined]);
+  assert.deepEqual(warnings, []);
+});
+
+test("elementos en línea con caja, uno dentro de otro: cada uno desde su borde", async () => {
+  const [out, inn, t] = resolve(await drawParts(h("div", null, h("span", { style: { background: "#00ff00", padding: "0 8px" } }, h("mark", { style: { padding: "0 2px" } }, "ab"), "c"), "d")));
+  assert.deepEqual([out.color, out.x, out.width], ["#00ff00", 0, 8 + 2 + 20 + 2 + 10 + 8]);
+  assert.deepEqual([inn.color, inn.x, inn.width], ["#ffff00", 8, 24]);
+  assert.deepEqual(t.text.map((p) => p.pad), [[10, 2], [0, 8], undefined]);
+});
+
+test("un elemento en línea partido es una sola caja cortada: cada línea enseña su parte", async () => {
+  const out = await drawParts(h("div", { style: { width: 60 } }, h("span", { style: { background: "linear-gradient(90deg, red, blue)", borderRadius: 4 } }, "abcdefghij")), 6);
+  const cuts = out[0].children.filter((n) => n.type === "group");
+  assert.deepEqual(cuts.map((g) => g.children[0]).map((r) => [r.x, r.y, r.width, r.radius]), [[0, 4, 100, 4], [-60, 29, 100, 4]]);
+  assert.deepEqual(cuts.map((g) => [g.clip.x + g.clip.width, g.clip.x]).map(([right, left], i) => (i ? left : right)), [60, 0], "se cortan por donde se parte la línea");
+});
+
+test("una caja en línea dentro de un elemento con fondo entra en él", async () => {
+  const [r] = resolve(await drawParts(h("div", null, h("span", { style: { background: "red", paddingLeft: 5 } }, h("span", { style: { display: "inline-block", width: 30, height: 10 } }), "a"))));
+  assert.deepEqual([r.x, r.width], [0, 45]);
+});
+
+// ---------- overflow, clipPath y maskImage ----------
+
+const tree = async (el, warnings = []) => (await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: partsMeasure(), warn: (m) => warnings.push(m) }));
+const clipsOf = (nodes) => nodes.flat(9).flatMap((n) => (n?.type === "group" ? [...(n.clip ? [n.clip] : []), ...clipsOf(n.children)] : []));
+
+test("overflow: hidden recorta a la caja del padding, con su radio y también sin él", async () => {
+  const warnings = [];
+  const child = h("div", { style: { position: "absolute", left: 80, top: 10, width: 100, height: 20, background: "red" } });
+  const box = (style) => tree(h("div", { style: { position: "absolute", width: 100, height: 60, overflow: "hidden", ...style } }, child), warnings);
+  assert.deepEqual(clipsOf(await box({})), [{ x: 0, y: 0, width: 100, height: 60, radius: 0 }]);
+  assert.deepEqual(clipsOf(await box({ border: "4px solid black", borderRadius: 20, boxSizing: "border-box" })), [{ x: 4, y: 4, width: 92, height: 52, radius: 16 }], "por dentro del borde el radio es menor");
+  assert.deepEqual(clipsOf(await box({ overflow: undefined, overflowX: "hidden" })).length, 1);
+  assert.deepEqual(clipsOf(await box({ overflow: "visible" })), []);
+  assert.deepEqual(warnings, []);
+});
+
+test("overflow: hidden no recorta el fondo ni la sombra de la propia caja, y sí su texto", async () => {
+  const [root] = await tree(h("div", { style: { position: "absolute", width: 20, height: 10, overflow: "hidden", background: "red", boxShadow: "0 0 9px black" } }, "abcdef"));
+  const own = root.children;
+  assert.deepEqual(own.map((n) => [n.type, Boolean(n.clip)]), [["rect", false], ["group", true]]);
+  assert.equal(own[1].children[0].type, "text");
+});
+
+test("un hijo que llena la caja hereda el radio como antes; si se mueve o lleva algo que sobresale, se recorta", async () => {
+  const fill = (style, ...kids) => tree(h("div", { style: { position: "absolute", width: 100, height: 60, overflow: "hidden", borderRadius: 9 } }, h("div", { style: { width: 100, height: 60, background: "red", ...style } }, ...kids)));
+  assert.deepEqual(clipsOf(await fill({})), []);
+  assert.equal(resolve(await fill({})).find((n) => n.type === "rect" && n.color === "red").radius, 9);
+  assert.equal(clipsOf(await fill({ transform: "scale(1.2)" })).length, 1);
+  assert.equal(clipsOf(await fill({}, h("div", { style: { width: 10, height: 10, background: "blue" } }))).length, 1);
+});
+
+test("clipPath y maskImage envuelven la caja entera", async () => {
+  const warnings = [];
+  const one = async (style) => (await tree(h("div", { style: { position: "absolute", left: 5, width: 100, height: 60, background: "red", ...style } }), warnings))[0];
+  const a = await one({ clipPath: "inset(10px round 4px)", opacity: 0.5 });
+  assert.deepEqual([a.clip, a.opacity, a.children.map((n) => n.type)], [{ x: 10, y: 10, width: 80, height: 40, radius: 4 }, 0.5, ["rect"]]);
+  assert.equal((await one({ clipPath: "circle(20px)" })).mask.kind, "ellipse");
+  assert.equal((await one({ WebkitMaskImage: "linear-gradient(black, transparent)" })).mask.kind, "linear");
+  assert.equal((await one({ mask: "radial-gradient(black, transparent)" })).mask.kind, "radial");
+  const both = await one({ clipPath: "circle(20px)", maskImage: "linear-gradient(black, transparent)" });
+  assert.deepEqual([both.mask.kind, both.children[0].mask.kind], ["linear", "ellipse"], "primero el recorte y luego la máscara");
+  assert.deepEqual(warnings, []);
+  await one({ clipPath: "path('M0 0')", maskImage: "url(a.png)", maskSize: "50%" });
+  assert.deepEqual(warnings, ["style.maskSize is not supported yet", `clipPath "path('M0 0')" is not supported (use inset, circle, ellipse or polygon)`, 'maskImage "url(a.png)" is not supported (use one linear-gradient or radial-gradient)']);
+});
+
+// ---------- SVG ----------
+
+test("<svg> es una caja con su tamaño, su fondo y su dibujo, y solo enseña lo que se sale con overflow: visible", async () => {
+  const el = h(AbsoluteFill, { style: { color: "red" } },
+    h("svg", { width: 40, height: 20, viewBox: "0 0 2 1", style: { position: "absolute", left: 10, top: 5, padding: 4, background: "#fff", borderRadius: 6 } }, h("path", { d: "M0 0", stroke: "currentColor" })),
+    h("svg", { width: 10, height: 10, style: { overflow: "visible", marginLeft: 7 } }));
+  const warnings = [];
+  const out = await draw(el, { warnings });
+  assert.deepEqual(out.map((n) => [n.type, n.x, n.y, n.width, n.height]), [["rect", 10, 5, 40, 20], ["svg", 14, 9, 32, 12], ["svg", 7, 0, 10, 10]]);
+  assert.match(out[1].svg, /^<svg width="32" height="12" viewBox="0 0 2 1" style="color:red"><path /);
+  assert.deepEqual([out[1].radius, out[1].overflow, out[2].overflow], [2, undefined, true]);
+  assert.deepEqual(warnings, []);
+});
+
+test("<svg> sin alto ocupa el ancho disponible con la proporción de su viewBox", async () => {
+  const [r] = await draw(h(AbsoluteFill, null, h("div", { style: { width: 400 } }, h("svg", { viewBox: "0 0 200 100", style: { display: "block" } }))));
+  assert.deepEqual([r.width, r.height], [400, 200]);
+});
+
+test("un <svg> suelto entre texto va en la línea, apoyado en la línea base o centrado con vertical-align", async () => {
+  const measure = async (specs) => specs.map((s) => (s.spans ? { width: 100, height: 60, baseline: 40, lines: 1, normalLineHeight: 50, boxes: s.spans.filter((p) => p.box).map((p) => [12, 40 - p.box[2]]) } : { width: 50, lines: 1, normalLineHeight: 50 }));
+  const line = async (style) => {
+    const host = renderFrame(h("div", { style: { fontSize: 40 } }, h("svg", { width: 24, height: 24, style }), " Hola"), { ...CONFIG, frame: 0 });
+    return resolve(await layoutFrame(host, { ...CONFIG, measure, warn: assert.fail }));
+  };
+  const at = (out) => out.filter((n) => n.type === "svg").map((n) => [n.x, n.y]);
+  assert.deepEqual(at(await line()), [[12, 16]]);
+  assert.deepEqual(at(await line({ verticalAlign: "middle" })), [[12, 18]]); // 40 - (24/2 + 0,25 * 40)
+  assert.deepEqual(at(await line({ verticalAlign: -4 })), [[12, 20]]);
+});
+
+test("varios <svg> junto a un bloque van en su propia línea", async () => {
+  const measure = async (specs) => specs.map((s) => ({ width: 60, height: 30, baseline: 24, lines: 1, normalLineHeight: 30, boxes: (s.spans ?? []).filter((p) => p.box).map((_, i) => [i * 30, 0]) }));
+  const icon = (key) => h("svg", { key, width: 24, height: 24 });
+  const host = renderFrame(h("div", null, icon(1), " ", icon(2), h("p", { style: { margin: 0 } }, "Hola")), { ...CONFIG, frame: 0 });
+  const out = resolve(await layoutFrame(host, { ...CONFIG, measure, warn: assert.fail }));
+  assert.deepEqual(out.map((n) => [n.type, n.x]).slice(0, 2), [["svg", 0], ["svg", 30]]);
+  assert.equal(out[2].y, 30 + 15, "el párrafo, debajo de la línea de iconos");
+});
+
+test("la posición de un <svg> se ajusta al píxel, como en Chrome, salvo la que viene de transform", async () => {
+  const icon = h("svg", { width: 10, height: 10, style: { display: "block" } });
+  const at = async (el) => (await draw(h(AbsoluteFill, null, el))).map((n) => [n.x, n.y])[0];
+  assert.deepEqual(await at(h("div", { style: { marginLeft: 10.3, marginTop: 0.4 } }, h("div", { style: { marginLeft: 0.3 } }, icon))), [11, 0]);
+  assert.deepEqual((await at(h("div", { style: { transform: "translate(0.25px, 0.5px)" } }, icon))), [0.25, 0.5]);
 });

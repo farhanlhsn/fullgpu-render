@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/WassimAarab08/fullgpu-render/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/WassimAarab08/fullgpu-render/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue">
-  <img alt="Rust 1.87+" src="https://img.shields.io/badge/rust-1.87%2B-orange">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange">
   <img alt="Node 22+" src="https://img.shields.io/badge/node-22%2B-green">
   <img alt="Status: early" src="https://img.shields.io/badge/status-early%20preview-yellow">
 </p>
@@ -76,10 +76,11 @@ them value by value against Remotion's own output. The implementation is written
 | Building block | What it does |
 |---|---|
 | `rect` | Rounded rectangle with solid color or linear gradient (CSS angles), border and a soft drop shadow |
-| `text` | Shaped text (bidi, Arabic, CJK, fallback fonts), weight, wrapping, pill background, scale |
+| `text` | Shaped text (bidi, Arabic, CJK, fallback fonts), weight, wrapping, shadows, underlines, pill background, scale |
 | `image` | PNG/JPEG/WebP with rounded corners |
+| `svg` | Icons, lines and charts from SVG markup or a file, sharp at any scale |
 | `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC |
-| `group` | Translate, scale, rotate, fade and blur a subtree |
+| `group` | Translate, scale, rotate, fade, blur, clip and mask a subtree |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 
 ## Bring your Remotion components
@@ -118,11 +119,13 @@ CSS: block and flex layout (direction, wrap, justify, align, gap, grow/shrink/ba
 padding, width/height in px, %, em and rem, colors (hex, rgb, hsl, names), `linear-gradient`, `borderRadius`,
 `border`, `boxShadow`, `opacity`, `transform` with `translate`, `scale` and `rotate`, `filter: blur()`, fonts (`font` shorthand, family lists,
 weight, size, italic, `letterSpacing`, line height, `textAlign`, `textTransform`, `whiteSpace`), inline children with their own text styles
-(`<span style>`, `<strong>`, `<em>`), `inline-block` / `inline-flex` boxes inside a line of text (words that scale, move, rotate or have a background on their own) and `overflow: hidden` rounding children that
-fill the box.
+(`<span style>`, `<strong>`, `<em>`), with their own background, padding and border, `textShadow`, `textDecoration`, `inline-block` /
+`inline-flex` boxes inside a line of text (words that scale, move or rotate on their own), `overflow: hidden`, `clipPath` with basic
+shapes and `maskImage` with a gradient. `<svg>`: icons, lines and charts, including lucide-react, react-icons, d3,
+`@remotion/shapes` and `@remotion/paths`.
 
-**Not yet:** SVG, `<canvas>`, 3D transforms, filters other than `blur()`, `backdropFilter`, masks, `textShadow`, underlines, `padding` or
-`background` on a plain inline `<span>` (use `display: "inline-block"`), `verticalAlign`, `toneFrequency`, and other `@remotion/*` packages.
+**Not yet:** `<canvas>`, 3D transforms, filters other than `blur()`, `backdropFilter`, blend modes, masks made of images, `zIndex`,
+`toneFrequency`, and other `@remotion/*` packages.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes.
 
 ## What it improves
@@ -173,6 +176,10 @@ regions, voice-over) took **~10 min** in Remotion and **43 s** in the native eng
   - a 3-slot readback ring feeding ffmpeg NVENC;
   - sound mixed in parallel with the picture: ffmpeg decodes each file once, the engine adds the clips up with their volume
     curves, and the result is muxed without re-encoding the video.
+- **Node and Rust at the same time.** The CLI hands frames to the engine as it compiles them, so rendering starts before the last
+  frame has been laid out.
+- **SVG** is drawn by [resvg](https://github.com/linebender/resvg) at the size it is shown. Like texts, SVGs are drawn on CPU threads a
+  little before the frame that needs them and uploaded once; the frames themselves stay on the GPU.
 - **Text without a browser:** [cosmic-text](https://github.com/pop-os/cosmic-text) (rustybuzz shaping, bidi, system
   font fallback, centered wrapping).
 
@@ -222,7 +229,7 @@ rendering the whole video.
 git clone https://github.com/WassimAarab08/fullgpu-render
 cd fullgpu-render
 npm install
-npm run build        # native engine (Rust 1.87+); otherwise the prebuilt one is downloaded
+npm run build        # native engine (Rust 1.89+); otherwise the prebuilt one is downloaded
 npm run media        # synthetic test clips in media/ (used by the video examples)
 npm run examples     # renders the examples into out/
 ```
@@ -260,12 +267,12 @@ npm run bench                                   # ~20 min, results in out/bench/
 
 ## Status and roadmap
 
-Early preview: the API may change. Today it covers shapes, gradients, borders, shadows, text, images, video and
+Early preview: the API may change. Today it covers shapes, gradients, borders, shadows, text, images, SVG, video and
 sequences, from the SDK or from Remotion components. It does not run arbitrary HTML/CSS (see
 [what is supported](#bring-your-remotion-components)).
 
 - [x] Remotion-compatible animation core (`interpolate`, `spring`, `Easing`, `interpolateColors`)
-- [x] Composition SDK: `rect`, `text`, `image`, `video`, `group`, `sequence`
+- [x] Composition SDK: `rect`, `text`, `image`, `svg`, `video`, `group`, `sequence`
 - [x] Native engine with NVDEC/NVENC, gradients, `object-fit: cover`, voice-over mixing
 - [x] Remotion components rendered as they are (`<AbsoluteFill>`, `<Sequence>`, `useCurrentFrame()`...)
 - [x] Flexbox layout (Yoga), CSS borders, text alignment and line height
@@ -273,9 +280,11 @@ sequences, from the SDK or from Remotion components. It does not run arbitrary H
 - [x] Italic, letter spacing and per-word text styles
 - [x] Words that move on their own inside a paragraph
 - [x] Audio: several files, volume and fades, speed, loops, the sound of `<Video>`
-- [ ] SVG
-- [ ] Masks and blend modes
-- [ ] Streaming draw lists from Node to Rust and parallel segment rendering
+- [x] SVG: icons, lines and charts
+- [x] Text shadows, underlines, clipping and gradient masks
+- [x] Streaming draw lists from Node to Rust
+- [ ] Blend modes
+- [ ] Parallel segment rendering
 - [ ] Zero-copy decode/encode (CUDA/D3D12↔Vulkan external memory)
 - [ ] Live preview in the browser with a timeline
 - [ ] QuickSync / VideoToolbox / AMF backends

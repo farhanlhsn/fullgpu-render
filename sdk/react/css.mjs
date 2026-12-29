@@ -57,6 +57,127 @@ export function color(css) {
 
 const SIDES = { top: 0, right: 90, bottom: 180, left: 270 };
 
+/** Longitud en px de un lado que mide `size` (para los porcentajes). */
+export const along = (v, size, opts) => {
+  const l = length(v, opts);
+  if (l === "auto") throw new Error(`length "${v}" is not supported here`);
+  return typeof l === "object" ? (size * l.percent) / 100 : l;
+};
+
+/** Un <position> de CSS ("left 20%", "center", "10px 50%") en una caja -> [x, y]. */
+function position(v, w, h, opts) {
+  const at = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
+  let [x, y = "center"] = splitTop(v.trim(), " ");
+  if (/^(top|bottom)$/.test(x) || /^(left|right)$/.test(y)) [x, y] = [y, x];
+  return [along(at[x] ?? x, w, opts), along(at[y] ?? y, h, opts)];
+}
+
+/** Lo que va entre los paréntesis de `name(...)`, si `s` es solo esa función. */
+const inside = (s, name) => s.match(new RegExp(`^${name}\\((.*)\\)$`, "is"))?.[1].trim();
+
+/** Distancias de un punto a los lados de la caja: [[izquierda, derecha], [arriba, abajo]]. */
+const reach = ([x, y], w, h) => [[Math.abs(x), Math.abs(w - x)], [Math.abs(y), Math.abs(h - y)]];
+
+/**
+ * clip-path en una caja de w x h -> { clip: { x, y, width, height, radius } } o { mask } con la forma, como los lleva un group
+ * del SDK. null si no recorta.
+ */
+export function clipPath(v, w, h, opts) {
+  const s = String(v ?? "none").trim();
+  if (s === "none" || s === "") return null;
+  const [, name, args] = s.match(/^(\w+)\((.*)\)$/s) ?? [];
+  const [shape, at] = (args ?? "").split(/(?:^|\s+)at\s+/);
+  const center = () => (at ? position(at, w, h, opts) : [w / 2, h / 2]);
+  if (name === "inset") {
+    const [sides, round] = args.split(/\s*\bround\b\s*/);
+    const [t, r = t, b = t, l = r] = splitTop(sides, " ");
+    const [top, right, bottom, left] = [along(t, h, opts), along(r, w, opts), along(b, h, opts), along(l, w, opts)];
+    const radius = round ? along(splitTop(round, " ")[0], Math.min(w, h), opts) : 0;
+    return { clip: { x: left, y: top, width: Math.max(0, w - left - right), height: Math.max(0, h - top - bottom), radius } };
+  }
+  if (name === "circle") {
+    const c = center();
+    const sides = reach(c, w, h).flat();
+    const r = !shape || shape === "closest-side" ? Math.min(...sides) : shape === "farthest-side" ? Math.max(...sides) : along(shape, Math.hypot(w, h) / Math.SQRT2, opts);
+    return { mask: { kind: "ellipse", center: c, radius: [r, r] } };
+  }
+  if (name === "ellipse") {
+    const c = center();
+    const given = shape ? splitTop(shape, " ") : ["closest-side", "closest-side"];
+    const radius = reach(c, w, h).map((sides, i) => (given[i] === "closest-side" ? Math.min(...sides) : given[i] === "farthest-side" ? Math.max(...sides) : along(given[i], i ? h : w, opts)));
+    return { mask: { kind: "ellipse", center: c, radius } };
+  }
+  if (name === "polygon") {
+    const points = splitTop(args).filter((p) => !/^(nonzero|evenodd)$/.test(p.trim()));
+    return { mask: { kind: "polygon", points: points.map((p) => splitTop(p, " ").map((c, i) => along(c, i ? h : w, opts))) } };
+  }
+  throw new Error(`clipPath "${s.slice(0, 40)}" is not supported (use inset, circle, ellipse or polygon)`);
+}
+
+/** Ángulo de un linear-gradient en una caja de w x h (90deg hacia la derecha), o null si no lo dice. */
+function gradientAngle(first, w, h) {
+  if (/^-?[\d.]+(deg|rad|turn|grad)$/.test(first)) return angle(first);
+  if (!/^to\s/.test(first)) return null;
+  const dirs = first.slice(3).trim().split(/\s+/);
+  if (dirs.length === 1) return SIDES[dirs[0]];
+  // Hacia una esquina: la línea del 50 % pasa por las otras dos.
+  const [dx, dy] = [dirs.includes("right") ? 1 : -1, dirs.includes("bottom") ? 1 : -1];
+  return (Math.atan2(dx * h, -dy * w) * 180) / Math.PI;
+}
+
+/** Paradas de un degradado de `size` px -> [[posición (0 a 1), opacidad]], con las que no dicen dónde van ya repartidas. */
+function alphaStops(parts, size, opts) {
+  const stops = parts.flatMap((p) => {
+    const [c, ...at] = splitTop(p, " ");
+    return (at.length ? at : [null]).map((v) => [v == null ? null : size ? along(v, size, opts) / size : 0, color(c)[3]]);
+  });
+  stops[0][0] ??= 0;
+  stops.at(-1)[0] ??= 1;
+  let last = 0;
+  for (let i = 1; i < stops.length; i++) {
+    if (stops[i][0] == null) continue;
+    stops[i][0] = Math.max(stops[i][0], stops[last][0]);
+    for (let k = last + 1; k < i; k++) stops[k][0] = stops[last][0] + ((stops[i][0] - stops[last][0]) * (k - last)) / (i - last);
+    last = i;
+  }
+  return stops;
+}
+
+/** mask-image en una caja de w x h -> máscara de un group del SDK: el alfa de un degradado. null si no hay. */
+export function maskImage(v, w, h, opts) {
+  const s = String(v ?? "none").trim();
+  if (s === "none" || s === "") return null;
+  const one = splitTop(s).length === 1;
+  const linear = one && inside(s, "linear-gradient");
+  if (linear) {
+    const parts = splitTop(linear);
+    const turn = gradientAngle(parts[0].trim(), w, h);
+    if (turn != null) parts.shift();
+    const a = ((turn ?? 180) * Math.PI) / 180;
+    const [dx, dy] = [Math.sin(a), -Math.cos(a)];
+    const size = Math.abs(w * dx) + Math.abs(h * dy);
+    const end = (k) => [w / 2 + (k * dx * size) / 2, h / 2 + (k * dy * size) / 2].map((n) => Math.round(n * 1e4) / 1e4);
+    return { kind: "linear", from: end(-1), to: end(1), stops: alphaStops(parts, size, opts) };
+  }
+  const radial = one && inside(s, "radial-gradient");
+  if (radial) {
+    const parts = splitTop(radial);
+    const [, shape = "", at] = parts[0].trim().match(/^(circle\b|ellipse\b|closest-|farthest-|at\s|[\d.]+(?:px|em|rem|%))/) ? parts.shift().trim().match(/^(.*?)(?:\s*\bat\s+(.*))?$/) : [];
+    const center = at ? position(at, w, h, opts) : [w / 2, h / 2];
+    const words = shape ? splitTop(shape, " ") : [];
+    const extent = words.find((t) => /^(closest|farthest)-/.test(t)) ?? "farthest-corner";
+    const sizes = words.filter((t) => /^[\d.]/.test(t));
+    const circle = words.includes("circle") || sizes.length === 1;
+    const [x, y] = reach(center, w, h).map((sides) => (extent.startsWith("closest") ? Math.min(...sides) : Math.max(...sides)));
+    let radius;
+    if (sizes.length) radius = [along(sizes[0], w, opts), along(sizes[1] ?? sizes[0], sizes[1] ? h : w, opts)];
+    else if (circle) radius = Array(2).fill(extent.endsWith("corner") ? Math.hypot(x, y) : extent.startsWith("closest") ? Math.min(x, y) : Math.max(x, y));
+    else radius = [x, y].map((r) => (extent.endsWith("corner") ? r * Math.SQRT2 : r));
+    return { kind: "radial", center, radius, stops: alphaStops(parts, radius[0], opts) };
+  }
+  throw new Error(`maskImage "${s.slice(0, 40)}" is not supported (use one linear-gradient or radial-gradient)`);
+}
+
 /** background / backgroundColor / backgroundImage -> { color } o { gradient: { from, to, angle } } o null. */
 export function background(v) {
   if (v == null) return null;
@@ -96,6 +217,43 @@ export function boxShadow(v) {
   }
   const [x = 0, y = 0, blur = 0, spread = 0] = nums;
   return { x, y, blur, spread, color: col };
+}
+
+/** Longitud en px, o un error si es un porcentaje. */
+const px = (v, opts) => {
+  const l = length(v, opts);
+  if (typeof l !== "number") throw new Error(`length "${v}" is not supported here (use px, em or rem)`);
+  return l;
+};
+const isLength = (t) => /^[-+]?[\d.]+(px|em|rem)?$/.test(t);
+
+/** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
+export function textShadow(v, opts) {
+  if (v == null || String(v).trim() === "none") return [];
+  return splitTop(String(v)).map((one) => {
+    const tokens = splitTop(one, " ");
+    const [x = 0, y = 0, blur = 0] = tokens.filter(isLength).map((t) => px(t, opts));
+    const color = tokens.find((t) => !isLength(t));
+    return color && !/^currentcolor$/i.test(color) ? { x, y, blur, color } : { x, y, blur };
+  });
+}
+
+const LINES = ["underline", "overline", "line-through"];
+const LINE_STYLES = ["solid", "double", "dotted", "dashed", "wavy"];
+
+/** text-decoration y sus longhands -> { lines, style, color?, thickness? (px) }. */
+export function textDecoration(style, opts) {
+  const out = { lines: [], style: "solid" };
+  const read = (v) => {
+    for (const t of splitTop(String(v), " ")) {
+      if (LINES.includes(t)) out.lines.push(t);
+      else if (LINE_STYLES.includes(t)) out.style = t;
+      else if (isLength(t)) out.thickness = px(t, opts);
+      else if (!/^(none|auto|from-font|currentcolor)$/i.test(t)) out.color = t;
+    }
+  };
+  for (const k of ["textDecoration", "textDecorationLine", "textDecorationStyle", "textDecorationColor", "textDecorationThickness"]) if (style[k] != null) read(style[k]);
+  return out;
 }
 
 const num = (s, size) => {

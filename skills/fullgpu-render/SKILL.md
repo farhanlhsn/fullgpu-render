@@ -37,7 +37,7 @@ Never render the whole video blind. Work in this order and read every JSON resul
 1. `npx fullgpu compositions <entry> --json`: ids, size, fps, duration.
 2. `npx fullgpu check <entry> [id] --json`: compiles every frame without rendering.
    - `errors` (missing media, too many draws in a frame) must be fixed: `ok` is false and it would not render.
-   - `warnings` name features that will be skipped (3D transforms, SVG, `textShadow`...). If the effect
+   - `warnings` name features that will be skipped (3D transforms, `<canvas>`, `mixBlendMode`...). If the effect
      matters, rebuild it with supported features instead of leaving it out silently.
 3. `npx fullgpu still <entry> [id] shots/frame.png --frame 0,30,75,140 --json`, then **open the PNGs and look at them**.
    Pick frames where something happens: the first frame, mid-entrance, the busiest moment, the last frame. Check
@@ -100,8 +100,12 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Audio: any number of `<Audio>` files play together, with `volume` (a number, or a function of the frame for fades),
   `playbackRate` and `loop`. A `<Video>` plays its own sound: pass `muted` if you do not want it, and do not add an `<Audio>`
   with the same file on top. In the SDK, `video()` is silent unless you pass `volume`.
-- No 3D transforms, SVG, filters other than `blur()`, masks or text shadows yet. Use `scale`, `translate`,
-  `rotate`, `filter: blur()`, opacity, gradients, rounded boxes, borders and shadows instead.
+- No 3D transforms, `<canvas>`, blend modes or filters other than `blur()` yet. Use `scale`, `translate`, `rotate`,
+  `filter: blur()`, opacity, gradients, `clipPath`, `maskImage`, borders and shadows instead.
+- Icons, lines and charts: use `<svg>` (icon packages such as lucide-react, `@remotion/shapes`, `@remotion/paths` and d3 scales
+  work), or `svg({ svg: "<svg viewBox=...>", x, y, width, height })` in the SDK. To make a line draw itself, animate
+  `strokeDashoffset`. To move or scale a finished drawing, put the `transform` on the `<svg>` or a parent, not on its insides: it is
+  then drawn once instead of on every frame.
 - At most 512 draws per frame; `check` reports `maxDraws`.
 - Style single words inside a paragraph with inline children (`<span style={{ color, fontWeight, fontStyle }}>`), or in
   the SDK with `text: ["one ", { text: "word", color: "#F472B6" }]`. To move, scale, rotate or blur words one by one, add
@@ -114,7 +118,7 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 |---|---|
 | `missing media: x.mp4 (looked in ...)` | Point `--public-dir` at the folder that has it, or fix the path. |
 | `The entry registers several compositions` | Pass the composition id. |
-| `... is not supported yet by fullgpu-render` on bundle | That `@remotion/*` package or `react-dom` is not available: remove it or replace it. |
+| `... is not supported yet by fullgpu-render` on bundle | That `@remotion/*` package is not available: remove it or replace it. |
 | `frame N is outside the composition` | Frames go from 0 to `durationInFrames - 1`. |
 | `Could not download the engine for vX (HTTP 404)` | No binaries for that version or no network: set `FULLGPU_BIN` to an engine binary. |
 | `text sizes are estimated ...` warning from `check` | The engine was not available; line breaks may differ. Use `still` to confirm. |

@@ -18,14 +18,21 @@ export const rect = (props) => ({ type: "rect", ...props });
 /**
  * Texto centrado en (x, y): { text, x, y, size, weight, color, font, align: "center" | "left", maxWidth, anchor: "center" | "bottom",
  * background, scale, opacity, lineHeight (px, o "normal": la de la fuente), textAlign (líneas partidas: "left" | "center" | "right"),
- * italic, letterSpacing (px) }. `text` también puede ser una lista de trozos, cada uno un string o { text, ...estilo propio }
- * con size, weight, color, font, italic, letterSpacing, lineHeight y opacity: ["Uno ", { text: "dos", color: "#f00" }].
+ * italic, letterSpacing (px), shadow: { x, y, blur, color } o una lista (como `text-shadow`), decoration: "underline" |
+ * "overline" | "line-through" | { line, color, thickness, offset } o una lista }. `text` también puede ser una lista de trozos,
+ * cada uno un string o { text, ...estilo propio } con size, weight, color, font, italic, letterSpacing, lineHeight, opacity,
+ * shadow y decoration: ["Uno ", { text: "dos", color: "#f00" }].
  * Un trozo con x, y (desplazamiento), scale, rotate o blur se dibuja aparte, en su sitio de la línea y en torno a su centro:
  * animarlo no mueve a los demás ni crea textos nuevos. No se parte entre líneas, y compile() necesita `measure`.
  */
 export const text = (props) => ({ type: "text", ...props });
-/** Imagen: { src, x, y, width, height, radius, opacity } */
+/** Imagen: { src, x, y, width, height, radius, opacity }. Un `.svg` (o un `data:image/svg+xml`) se dibuja como svg(). */
 export const image = (props) => ({ type: "image", ...props });
+/**
+ * SVG: { svg: "<svg ...>" | src: "icono.svg", x, y, width, height, opacity, overflow }. Se rasteriza (en la CPU) al tamaño con
+ * que se ve, así que es nítido a cualquier escala. overflow: true enseña también lo que se sale de su caja.
+ */
+export const svg = (props) => ({ type: "svg", ...props });
 /**
  * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
  * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio.
@@ -39,7 +46,7 @@ export const audio = (props) => ({ type: "audio", ...props });
 /**
  * Grupo: desplaza ({ x, y }), escala y gira desde su origen ({ scale, rotate: grados en sentido horario }) y multiplica la
  * opacidad de sus hijos. blur (px, como `filter: blur()` de CSS) los difumina juntos, como una sola capa.
- * rect, text, image y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
+ * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
@@ -49,7 +56,37 @@ const rgba = (css) => {
   const [r, g, b, a] = parseColor(css);
   return [r / 255, g / 255, b / 255, a];
 };
-const hex = (css) => "#" + parseColor(css).slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+const byte = (v) => Math.round(v).toString(16).padStart(2, "0");
+const hex = (css) => "#" + parseColor(css).slice(0, 3).map(byte).join("");
+/** Color con su alfa, si lo tiene: "#rrggbb" o "#rrggbbaa". */
+const hexa = (css) => {
+  const a = parseColor(css)[3];
+  return hex(css) + (a < 1 ? byte(a * 255) : "");
+};
+/** De dónde sale el SVG de un nodo: { svg } o { file }; null si es otra clase de imagen. */
+function svgSource({ svg, src = "" }) {
+  if (svg != null) return { svg: String(svg) };
+  const [, base64, data] = /^data:image\/svg\+xml[^,]*?(;base64)?,(.*)$/s.exec(src) ?? [];
+  if (data == null) return /\.svg$/i.test(src) ? { file: src } : null;
+  if (base64) return { svg: Buffer.from(data, "base64").toString("utf8") };
+  try {
+    return { svg: decodeURIComponent(data) };
+  } catch {
+    return { svg: data }; // sin codificar y con un % suelto
+  }
+}
+
+const listOf = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+
+/** decoration de un texto o de un trozo -> líneas del motor; `size`: tamaño de letra de quien la lleva, si no es el suyo. */
+const decorations = (v) =>
+  listOf(v).map((d) => {
+    if (typeof d === "string") return { line: d };
+    const out = { line: d.line ?? "underline" };
+    if (d.color != null) out.color = hexa(d.color);
+    for (const [from, to] of [["thickness", "thickness"], ["offset", "offset"], ["size", "fontSize"]]) if (d[from] != null) out[to] = d[from];
+    return out;
+  });
 
 /** Carácter que ocupa el sitio de una caja en una línea de texto; permite partir la línea antes y después, como CSS. */
 export const HOLE = "\uFFFC";
@@ -65,21 +102,27 @@ function textSpan(piece) {
   for (const k of ["weight", "font", "italic", "letterSpacing"]) if (piece[k] != null) span[k] = piece[k];
   if (piece.lineHeight != null && piece.lineHeight !== "normal") span.lineHeight = piece.lineHeight;
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
+  if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
+  if (piece.decoration != null) span.decorations = decorations(piece.decoration);
   return span;
 }
+
+const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 
 /** Texto del SDK -> TextSpec del motor. Los campos opcionales solo se escriben si se usan. */
 export function textSpec(node) {
   // En una lista, como React: null, false, true y "" no pintan nada.
   const pieces = Array.isArray(node.text) ? node.text.filter((p) => p != null && typeof p !== "boolean" && p !== "") : [String(node.text)];
   const spans = pieces.map(textSpan);
-  const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hex(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
+  const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
   if (node.lineHeight && node.lineHeight !== "normal") spec.lineHeight = node.lineHeight;
   if (node.textAlign) spec.textAlign = node.textAlign;
   if (node.italic) spec.italic = true;
   if (node.letterSpacing) spec.letterSpacing = node.letterSpacing;
+  if (node.decoration != null) spec.decorations = decorations(node.decoration);
+  if (node.flat && EMOJI.test(spec.text)) spec.flat = true;
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
@@ -91,12 +134,72 @@ export function textSpec(node) {
   return spec;
 }
 
-/** TextSpec para medir: la de pintar sin colores, que no cambian el tamaño. */
+/** TextSpec para medir: la de pintar sin colores ni líneas, que no cambian el tamaño. */
 export function measureSpec(node) {
-  const { color, ...spec } = textSpec(node);
-  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, ...s }) => s);
+  const { color, decorations, flat, ...spec } = textSpec(node);
+  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, ...s }) => s);
   return spec;
 }
+
+/**
+ * El mismo texto pintado entero de un color (el de una sombra; sin él, cada trozo del suyo). Los trozos que no están en
+ * `only` guardan su sitio sin pintarse.
+ */
+function tinted(node, color, only = () => true) {
+  const paint = (v) => (v == null || color == null ? v : listOf(v).map((d) => (typeof d === "string" || !d.color ? d : { ...d, color })));
+  const piece = (p) => {
+    if (p == null || typeof p === "boolean" || p === "" || p.box) return p;
+    const { shadow, decoration, color: own, ...rest } = typeof p === "object" ? p : { text: p };
+    if (!only(p)) return { ...rest, opacity: 0 };
+    if (own != null) rest.color = color ?? own;
+    if (decoration != null) rest.decoration = paint(decoration);
+    return rest;
+  };
+  const { shadow, decoration, ...rest } = node;
+  const out = { ...rest, flat: true, color: color ?? node.color, text: Array.isArray(node.text) ? node.text.map(piece) : node.text };
+  if (decoration != null) out.decoration = paint(decoration);
+  return out;
+}
+
+const MAX_POINTS = 32; // Mask::MAX_POINTS del motor
+
+/** mask de un group -> la del motor, en px del lienzo. */
+function placeMask({ kind, ...m }, { tx, ty, s }) {
+  const at = ([x, y]) => [tx + x * s, ty + y * s];
+  const size = (r) => (Array.isArray(r) ? r : [r, r]).map((v) => v * s);
+  const list = (points, what) => {
+    if (points.length > MAX_POINTS) throw new Error(`mask: at most ${MAX_POINTS} ${what}, got ${points.length}`);
+    return points;
+  };
+  if (kind === "linear") return { kind, from: at(m.from), to: at(m.to), stops: list(m.stops, "stops") };
+  if (kind === "radial") return { kind, center: at(m.center), radius: size(m.radius), stops: list(m.stops, "stops") };
+  if (kind === "ellipse") return { kind, center: at(m.center), radius: size(m.radius) };
+  if (kind === "polygon") return { kind, points: list(m.points, "points").map(at) };
+  throw new Error(`unknown mask kind: ${kind} (use linear, radial, ellipse or polygon)`);
+}
+
+/** Texto con sombras -> los nodos que lo pintan, de atrás adelante: su fondo, cada sombra (la primera, encima) y el texto. */
+function shadowed(node) {
+  const shadowOf = (p) => JSON.stringify(listOf(p?.shadow === undefined ? node.shadow : p.shadow));
+  const pieces = listOf(node.text).filter((p) => p != null && typeof p !== "boolean" && p !== "" && !p.box);
+  const { scale = 1 } = node;
+  const layers = [];
+  for (const key of new Set(pieces.map(shadowOf))) {
+    for (const { x = 0, y = 0, blur = 0, color } of JSON.parse(key).reverse()) {
+      const copy = { ...tinted(node, color, (p) => shadowOf(p) === key), x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
+      layers.push(blur > 0 ? group({ blur: (blur / 2) * scale }, copy) : copy);
+    }
+  }
+  const { shadow, ...main } = node;
+  main.text = Array.isArray(node.text) ? node.text.map((p) => (p?.shadow === undefined ? p : (({ shadow, ...rest }) => rest)(p))) : node.text;
+  if (!node.background) return [...layers, main];
+  // El fondo va debajo de las sombras; transparente, conserva el sitio de los demás.
+  const pill = { ...tinted(node, "transparent", () => false), decoration: undefined };
+  const clear = (n) => (n.type === "group" ? { ...n, children: clear(n.children) } : { ...n, background: { ...node.background, color: "transparent" } });
+  return [pill, ...layers.map(clear), clear(main)];
+}
+
+const hasShadow = (node) => listOf(node.shadow).length > 0 || (Array.isArray(node.text) && node.text.some((p) => listOf(p?.shadow).length > 0));
 
 const APART = ["x", "y", "scale", "rotate", "blur"];
 const isApart = (p) => p != null && typeof p === "object" && APART.some((k) => p[k] != null);
@@ -113,7 +216,7 @@ async function splitText(node, measure) {
     const { x: dx, y: dy, scale: s, rotate, blur, opacity: o, ...own } = p;
     const size = own.size ?? base.size ?? 48;
     const lineHeight = own.lineHeight ?? base.lineHeight ?? Math.ceil(size * (base.maxWidth ? 1.3 : 1.6)); // la de por defecto del motor
-    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing"].map((k) => [k, own[k] ?? base[k]]));
+    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration"].map((k) => [k, own[k] ?? base[k]]));
     const word = { type: "text", ...style, text: String(own.text ?? ""), lineHeight, exact: true, x: 0, y: 0 };
     const m = await measure(measureSpec(word));
     words.set(p, { word, m, move: { x: dx ?? 0, y: dy ?? 0, scale: s, rotate, blur, opacity: o } });
@@ -216,27 +319,47 @@ export function probeDuration(file) {
 
 /**
  * Dibujos que gasta el motor en una lista (su límite es por fotograma). Un group difuminado añade sus pasadas: una por cada
- * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla.
+ * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla. Una opacidad, una máscara o
+ * un clip que no se puede juntar con el de fuera (`outer`) son una capa: un dibujo más.
  */
-export const drawCount = (draws) =>
+export const drawCount = (draws, outer = null) =>
   draws.reduce((n, d) => {
     if (d.kind === "text") return n + (d.bg ? 2 : 1);
     if (d.kind !== "group") return n + 1;
-    return n + drawCount(d.draws) + (d.blur ? 3 + Math.max(0, Math.ceil(Math.log2(d.blur / 6))) : 0);
+    const blend = d.blur ? 3 + Math.max(0, Math.ceil(Math.log2(d.blur / 6))) : (d.opacity ?? 1) < 1 || d.mask ? 1 : 0;
+    const clip = d.clip ? { ...d.clip, turned: d.rotate != null } : outer && { ...outer, turned: outer.turned || d.rotate != null };
+    const apart = d.clip && outer && !oneClip({ ...outer, turned: outer.turned || d.rotate != null }, d.clip) ? 1 : 0;
+    // Dentro de una capa se empieza sin recorte.
+    return n + drawCount(d.draws, blend ? null : clip) + blend + apart;
   }, 0);
+
+/** Si el motor puede hacer dos recortes con uno solo (Clip::and en gpu.rs). */
+function oneClip(a, b) {
+  if (a.turned) return false;
+  if (a.radius === 0 && b.radius === 0) return true;
+  const holds = ({ rect: [x, y, w, h], radius }, { rect: [X, Y, W, H], radius: R }) => {
+    const fits = (m) => X >= x + m && Y >= y + m && X + W <= x + w - m && Y + H <= y + h - m;
+    return (fits(0) && fits(radius * 0.2929)) || (x === X && y === Y && w === W && h === H && R >= radius);
+  };
+  return holds(a, b) || holds(b, a);
+}
 
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
  * de un vídeo (por defecto ffprobe). `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
+ * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
+ * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure, sink } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
   const images = [];
   const imageIds = new Map();
+  const svgs = [];
+  const svgIds = new Map();
   const streams = new Map();
   const sizes = new Map();
   const clips = new Map();
@@ -255,6 +378,15 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       images.push({ id: `img${images.length}`, file: src });
     }
     return imageIds.get(src);
+  };
+
+  const svgId = (spec) => {
+    const key = JSON.stringify(spec);
+    if (!svgIds.has(key)) {
+      svgIds.set(key, `svg${svgs.length}`);
+      svgs.push({ id: `svg${svgs.length}`, ...spec });
+    }
+    return svgIds.get(key);
   };
 
   /** Anota que un sonido está en este fotograma y con qué volumen. */
@@ -276,14 +408,48 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     return measured.get(key);
   };
 
-  const frames = [];
   const [first, last] = range ?? [0, durationInFrames];
+  const scene = { width, height, fps, background: hex(background) };
+  let used = new Set(); // planos del fotograma que se está compilando
+
+  // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
+  const placed = ({ srcW, srcH, ...s }) => {
+    const start = Math.max(first, Math.ceil(s.from));
+    const end = Math.ceil(s.from + s.frames - 1e-6);
+    const srcStartSec = start > s.from ? s.srcStartSec + ((start - s.from) / fps) * s.rate : s.srcStartSec;
+    return { ...s, srcStartSec, from: start - first, frames: end - start };
+  };
+
+  const frames = [];
+  let frameCount = 0;
+  const sent = { texts: 0, images: 0, svgs: 0, streams: new Set() };
+  /** Entrega lo que ya no va a cambiar después del fotograma `f`; un fotograma espera a que se sepan sus planos. */
+  const deliver = async (f) => {
+    const part = {};
+    for (const [k, all] of [["texts", texts], ["images", images], ["svgs", svgs]]) {
+      if (all.length > sent[k]) part[k] = all.slice(sent[k]);
+      sent[k] = all.length;
+    }
+    // Un plano está decidido cuando ya se decodifica a su tamaño completo o ha pasado su último fotograma.
+    const ready = [...streams.values()].filter((s) => !sent.streams.has(s.id) && (s.w === even(s.srcW) || f + 1 >= s.from + s.frames - 1e-6));
+    ready.forEach((s) => sent.streams.add(s.id));
+    if (ready.length) part.streams = ready.map(placed);
+    const held = frames.findIndex((fr) => [...fr.used].some((id) => !sent.streams.has(id)));
+    const go = frames.splice(0, held < 0 ? frames.length : held);
+    if (go.length) part.frames = go.map(({ draws }) => ({ draws }));
+    if (Object.keys(part).length) await sink(part);
+  };
+
+  if (sink) await sink({ scene });
   for (let f = Math.max(0, first); f < Math.min(last, durationInFrames); f++) {
     const draws = [];
     const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1 };
     const tree = await render({ frame: f, fps, width, height, durationInFrames });
     await walk(tree, ctx, draws);
-    frames.push({ draws });
+    frames.push(sink ? { draws, used } : { draws });
+    used = new Set();
+    frameCount++;
+    if (sink) await deliver(f);
   }
 
   async function walk(node, ctx, draws) {
@@ -304,15 +470,25 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const s = ctx.s * (node.scale ?? 1);
         const angle = (((node.rotate ?? 0) % 360) * Math.PI) / 180;
         const blur = opacity > 0 ? (node.blur ?? 0) * s : 0;
-        if (!angle && !(blur > 0)) return walk(node.children, { ...ctx, tx, ty, s, o: opacity }, draws);
+        const { clip, mask } = node;
+        const layer = blur > 0 || (mask != null && opacity > 0);
+        if (!angle && !layer && !clip) return walk(node.children, { ...ctx, tx, ty, s, o: opacity }, draws);
         // Los hijos se describen sin girar; el motor gira el grupo entero en torno a (tx, ty). Difuminado, la opacidad se
         // aplica a la capa ya compuesta y no a cada hijo.
         const inner = [];
-        await walk(node.children, { ...ctx, tx, ty, s, o: blur > 0 ? 1 : opacity }, inner);
+        await walk(node.children, { ...ctx, tx, ty, s, o: layer ? 1 : opacity }, inner);
         if (!inner.length) return;
         const g = { kind: "group", draws: inner };
         if (angle) g.rotate = [angle, tx, ty];
-        if (blur > 0) Object.assign(g, { blur, opacity });
+        if (blur > 0) g.blur = blur;
+        if (layer) g.opacity = opacity;
+        // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
+        const own = { ...ctx, tx, ty, s };
+        if (clip) {
+          const rect = [tx + (clip.x ?? 0) * s, ty + (clip.y ?? 0) * s, (clip.width ?? 0) * s, (clip.height ?? 0) * s];
+          g.clip = { rect, radius: Math.min((clip.radius ?? 0) * s, rect[2] / 2, rect[3] / 2) };
+        }
+        if (layer && mask) g.mask = placeMask(mask, own);
         draws.push(g);
         return;
       }
@@ -325,7 +501,9 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         return;
       }
     }
-    if (opacity <= 0) return;
+    // Lo que no se ve se sigue oyendo, como en un navegador.
+    const heard = node.type === "audio" || (node.type === "video" && node.volume != null);
+    if (opacity <= 0 && !heard) return;
     if (node.rotate || node.blur) {
       const { rotate, blur, opacity: o, x = 0, y = 0, ...leaf } = node;
       const [dx, dy] = [(node.width ?? 0) / 2, (node.height ?? 0) / 2];
@@ -363,6 +541,14 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
       case "text": {
         if (Array.isArray(node.text) && node.text.some(isApart)) return walk(await splitText(node, measureOne), ctx, draws);
+        if (hasShadow(node)) {
+          if (opacity >= 1) return walk(shadowed(node), ctx, draws);
+          // Se funden juntos: el texto no deja ver su propia sombra.
+          const inner = [];
+          await walk(shadowed({ ...node, opacity: 1 }), { ...ctx, o: 1 }, inner);
+          draws.push({ kind: "group", draws: inner, opacity });
+          return;
+        }
         const [cx, cy] = pt(node.x ?? 0, node.y ?? 0);
         const d = { kind: "text", id: textId(textSpec(node)), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
         if (node.anchor === "bottom") d.anchorBottom = true;
@@ -379,8 +565,18 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         hear(`audio|${node.src}|${from}|${node.startFrom ?? 0}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
         return;
       }
+      case "svg":
       case "image": {
         const q = box(node);
+        const source = svgSource(node);
+        if (node.type === "svg" && !source) throw new Error(`svg() needs svg: "<svg ...>" or the src of an .svg file (got ${node.src ?? "nothing"})`);
+        if (source) {
+          if (!(q[2] > 0 && q[3] > 0)) return;
+          const id = svgId({ ...source, width: node.width, height: node.height, ...(node.overflow && { overflow: true }) });
+          const d = { kind: "svg", id, x: q[0], y: q[1], scale: ctx.s, opacity };
+          draws.push(node.radius > 0 ? { kind: "group", clip: { rect: q, radius: round(node, q) }, draws: [d] } : d);
+          return;
+        }
         draws.push({ kind: "image", id: imageId(node.src), quad: q, radius: round(node, q), opacity });
         return;
       }
@@ -393,6 +589,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const rate = node.playbackRate ?? 1;
         const key = node.id ?? `${node.src}|${from}|${startFrom}|${rate}`;
         if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, last, durationInFrames) - from) / fps });
+        if (opacity <= 0) return;
         if (!sizes.has(node.src)) sizes.set(node.src, await probe(node.src));
         const src = sizes.get(node.src);
         let r = box(node);
@@ -417,6 +614,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           s.w = even(w);
           s.h = even((s.w * src.h) / src.w);
         }
+        used.add(s.id);
         draws.push({ kind: "video", source: s.id, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv });
         return;
       }
@@ -425,20 +623,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     }
   }
 
-  // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
-  for (const s of streams.values()) {
-    const start = Math.max(first, Math.ceil(s.from));
-    const end = Math.ceil(s.from + s.frames - 1e-6);
-    if (start > s.from) s.srcStartSec += ((start - s.from) / fps) * s.rate;
-    [s.from, s.frames] = [start - first, end - start];
-  }
   const sounds = [...clips.values()].map((c) => soundClip(c, { first, fps })).filter(Boolean);
   const file = sounds[0]?.src;
-  return {
-    scene: { width, height, fps, background: hex(background), texts },
-    streams: [...streams.values()].map(({ srcW, srcH, ...s }) => s),
-    audio: file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null,
-    images,
-    frames,
-  };
+  const audio = file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null;
+  if (sink) {
+    await deliver(Infinity);
+    await sink({ audio, end: true });
+    return { scene, frameCount };
+  }
+  return { scene: { ...scene, texts }, streams: [...streams.values()].map(placed), audio, images, ...(svgs.length && { svgs }), frames };
 }

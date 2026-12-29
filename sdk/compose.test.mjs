@@ -1,7 +1,7 @@
 // Tests del SDK de composición: nodos (rect, text, image, video, group, sequence) -> formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composition, rect, text, image, video, audio, group, sequence, compile, drawCount } from "./compose.mjs";
+import { composition, rect, text, image, svg, video, audio, group, sequence, compile, drawCount, measureSpec } from "./compose.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
 const comp = (render, opts = {}) => composition({ width: 200, height: 100, fps: 30, durationInFrames: 10, background: "#101010", ...opts }, render);
@@ -397,4 +397,195 @@ test("text: los trozos aparte respetan align, anchor, fondo y maxWidth", async (
 
 test("text: animar un trozo sin medidor explica qué falta", async () => {
   await assert.rejects(compile(comp(() => text({ text: ["a ", { text: "b", scale: 2 }], x: 0, y: 0 })), { probe }), /measure/);
+});
+
+// ---------- Sombras y líneas del texto ----------
+
+const compiled = async (node) => {
+  const out = await compile(comp(() => node), { probe });
+  const spec = (d) => (({ id, ...s }) => s)(out.scene.texts.find((t) => t.id === d.id));
+  return { draws: out.frames[0].draws, spec };
+};
+
+test("text con shadow: el mismo texto del color de la sombra, debajo, desplazado y difuminado con media sigma", async () => {
+  const { draws, spec } = await compiled(group({ x: 100, y: 50, scale: 2 }, text({ text: "Hola", x: 10, y: 20, size: 40, color: "#ffffff", shadow: { x: 3, y: 4, blur: 10, color: "rgba(255, 0, 0, 0.5)" } })));
+  const [shadow, main] = draws;
+  assert.deepEqual([draws.length, shadow.kind, shadow.blur, shadow.opacity], [2, "group", 10, 1], "sigma = blur / 2, en px de lienzo");
+  const [t] = shadow.draws;
+  assert.deepEqual([t.cx, t.cy, t.scale, t.opacity], [126, 98, 2, 1]);
+  assert.deepEqual(spec(t), { text: "Hola", fontSize: 40, color: "#ff000080", weight: 600 });
+  assert.deepEqual([main.cx, main.cy, spec(main).color], [120, 90, "#ffffff"]);
+});
+
+test("text con varias sombras: la primera queda encima; sin blur no hay capa, y sin color es la del texto", async () => {
+  const { draws, spec } = await compiled(text({ text: "a", x: 0, y: 0, color: "#0000ff", shadow: [{ x: 1 }, { y: 2, color: "#00ff00" }] }));
+  assert.deepEqual(draws.map((d) => [d.kind, d.cx, d.cy, spec(d).color]), [["text", 0, 2, "#00ff00"], ["text", 1, 0, "#0000ff"], ["text", 0, 0, "#0000ff"]]);
+});
+
+test("text con shadow y opacity: la sombra y el texto se funden juntos, como una capa", async () => {
+  const { draws } = await compiled(text({ text: "a", x: 0, y: 0, opacity: 0.4, shadow: { y: 2, blur: 4, color: "#000" } }));
+  assert.deepEqual([draws.length, draws[0].kind, draws[0].opacity, draws[0].blur], [1, "group", 0.4, undefined]);
+  const [shadow, main] = draws[0].draws;
+  assert.deepEqual([shadow.opacity, shadow.draws[0].opacity, main.opacity], [1, 1, 1]);
+  assert.equal(drawCount(draws), 1 + 3 + 1 + 1, "la sombra con sus pasadas, el texto y la mezcla de la capa");
+});
+
+test("text con shadow: escala con el texto, no arrastra su fondo y pinta los emojis en silueta", async () => {
+  const { draws, spec } = await compiled(text({ text: "a🔥", x: 0, y: 0, scale: 3, anchor: "bottom", background: { color: "#111", padX: 4, padY: 6 }, shadow: { x: 2, blur: 4, color: "#000" } }));
+  const [pill, shadow, main] = draws;
+  assert.deepEqual([pill.bg.color, pill.bg.padY], [[17 / 255, 17 / 255, 17 / 255, 1], 6]);
+  assert.deepEqual([shadow.blur, shadow.draws[0].cx, shadow.draws[0].bg.color[3], shadow.draws[0].bg.padY], [6, 6, 0, 6], "el fondo transparente conserva el sitio");
+  assert.equal(main.bg.color[3], 0);
+  assert.deepEqual([spec(shadow.draws[0]).flat, spec(main).flat], [true, undefined]);
+});
+
+test("text con shadow en un trozo: solo él tiene sombra, y los demás guardan su sitio sin pintarse", async () => {
+  const { draws, spec } = await compiled(text({ text: ["uno ", { text: "dos", color: "#ff0000", size: 60, shadow: { y: 1, color: "#000000" } }, { text: "x", box: [5, 5, 5] }], x: 0, y: 0 }));
+  assert.equal(draws.length, 2);
+  assert.deepEqual(spec(draws[0]).spans, [{ text: "uno ", opacity: 0 }, { text: "dos", fontSize: 60, color: "#000000" }, { text: "x", box: [5, 5, 5] }]);
+  assert.deepEqual(spec(draws[1]).spans[1], { text: "dos", fontSize: 60, color: "#ff0000" });
+});
+
+test("text: decoration pasa al motor como lista; no cambia lo que mide el texto", async () => {
+  const one = await compiled(text({ text: "a", x: 0, y: 0, decoration: "underline" }));
+  assert.deepEqual(one.spec(one.draws[0]).decorations, [{ line: "underline" }]);
+  const full = { line: "line-through", color: "rgba(255, 0, 0, 0.5)", thickness: 3, offset: 2 };
+  const two = await compiled(text({ text: ["a", { text: "b", decoration: full }], x: 0, y: 0, decoration: ["underline", { line: "overline", size: 20 }] }));
+  const spec = two.spec(two.draws[0]);
+  assert.deepEqual(spec.decorations, [{ line: "underline" }, { line: "overline", fontSize: 20 }]);
+  assert.deepEqual(spec.spans[1].decorations, [{ line: "line-through", color: "#ff000080", thickness: 3, offset: 2 }]);
+  assert.deepEqual(measureSpec(text({ text: ["a", { text: "b", decoration: full, size: 10 }], decoration: "underline" })), { text: "ab", fontSize: 48, weight: 600, spans: [{ text: "a" }, { text: "b", fontSize: 10 }] });
+});
+
+test("text con shadow y decoration: la línea también da sombra, de su color", async () => {
+  const { draws, spec } = await compiled(text({ text: ["a", { text: "b", decoration: { line: "underline", color: "#ff0000" } }], x: 0, y: 0, decoration: { line: "overline", color: "#00ff00" }, shadow: { x: 1, color: "#000000" } }));
+  const s = spec(draws[0]);
+  assert.deepEqual([s.decorations, s.spans[1].decorations], [[{ line: "overline", color: "#000000" }], [{ line: "underline", color: "#000000" }]]);
+});
+
+// ---------- Recortes y máscaras ----------
+
+const drawsOf = async (...children) => (await compile(composition({ width: 100, height: 100, fps: 30, durationInFrames: 1 }, () => children), { probe: async () => ({ w: 100, h: 100 }) })).frames[0].draws;
+
+test("group con clip: el rectángulo va con la escala y el sitio del group, y sus hijos quedan dentro", async () => {
+  const [g] = await drawsOf(group({ x: 10, y: 20, scale: 2, opacity: 0.5, clip: { x: 1, y: 2, width: 30, height: 40, radius: 50 } }, [rect({ x: 0, y: 0, width: 5, height: 5 })]));
+  assert.deepEqual(g.clip, { rect: [12, 24, 60, 80], radius: 30 });
+  assert.deepEqual([g.kind, g.draws.length, g.draws[0].opacity, g.opacity], ["group", 1, 0.5, undefined], "recortar no hace falta una capa");
+  const [r] = await drawsOf(group({ rotate: 90, clip: { width: 30, height: 40 } }, rect({ width: 5, height: 5 })));
+  assert.deepEqual([r.clip, r.rotate[0]], [{ rect: [0, 0, 30, 40], radius: 0 }, Math.PI / 2]);
+});
+
+test("group con mask: sus puntos van en el sitio del group, y la opacidad es de la capa", async () => {
+  const one = async (mask) => (await drawsOf(group({ x: 10, y: 20, scale: 2, opacity: 0.5, mask }, rect({ width: 5, height: 5 }))))[0];
+  const g = await one({ kind: "linear", from: [0, 0], to: [10, 0], stops: [[0, 1], [1, 0]] });
+  assert.deepEqual(g.mask, { kind: "linear", from: [10, 20], to: [30, 20], stops: [[0, 1], [1, 0]] });
+  assert.deepEqual([g.opacity, g.draws[0].opacity], [0.5, 1]);
+  assert.deepEqual((await one({ kind: "radial", center: [5, 5], radius: 4, stops: [[0, 1]] })).mask, { kind: "radial", center: [20, 30], radius: [8, 8], stops: [[0, 1]] });
+  assert.deepEqual((await one({ kind: "ellipse", center: [5, 5], radius: [4, 3] })).mask, { kind: "ellipse", center: [20, 30], radius: [8, 6] });
+  assert.deepEqual((await one({ kind: "polygon", points: [[0, 0], [5, 0], [0, 5]] })).mask, { kind: "polygon", points: [[10, 20], [20, 20], [10, 30]] });
+  await assert.rejects(one({ kind: "polygon", points: Array(33).fill([0, 0]) }), /at most 32 points/);
+  await assert.rejects(one({ kind: "star" }), /mask kind/);
+});
+
+test("drawCount: una máscara es una capa, y también un clip que no cabe en un solo recorte con el de fuera", () => {
+  const shape = { kind: "shape" };
+  const clip = (rect, radius, draws, rest) => ({ kind: "group", clip: { rect, radius }, draws, ...rest });
+  assert.equal(drawCount([{ kind: "group", mask: {}, draws: [shape] }]), 2);
+  assert.equal(drawCount([clip([0, 0, 9, 9], 0, [clip([5, 5, 9, 9], 0, [shape])])]), 1, "rectos: se cruzan");
+  assert.equal(drawCount([clip([0, 0, 90, 90], 10, [clip([20, 20, 9, 9], 4, [shape])])]), 1, "el de dentro cabe entero");
+  assert.equal(drawCount([clip([0, 0, 90, 90], 40, [clip([1, 1, 88, 88], 2, [shape])])]), 2);
+  assert.equal(drawCount([clip([0, 0, 90, 90], 0, [clip([1, 1, 8, 8], 0, [shape], { rotate: [1, 0, 0] })])]), 2);
+});
+
+test("lo que no se ve se sigue oyendo: opacity 0 no corta ni un audio ni el sonido de un vídeo", async () => {
+  const sound = async (node) => (await compile(composition({ width: 100, height: 100, fps: 30, durationInFrames: 30 }, ({ frame }) => group({ opacity: frame < 10 ? 0 : 1 }, [node])), { probe: async () => ({ w: 10, h: 10 }) }));
+  for (const node of [audio({ src: "a.mp3", whileShown: true }), video({ src: "a.mp4", width: 10, height: 10, volume: 1, whileShown: true })]) {
+    const r = await sound(node);
+    assert.deepEqual(r.audio.clips, [{ fromSec: 0, srcStartSec: 0, durationSec: 1 }]);
+    assert.equal(r.frames[0].draws.length, 0, "y no se pinta");
+  }
+});
+
+// ---------- compile por partes ----------
+
+/** Junta las partes en un layout, comprobando que nada se usa antes de llegar. */
+function join(parts) {
+  const out = { scene: { ...parts[0].scene, texts: [] }, streams: [], audio: null, images: [], frames: [] };
+  const known = new Set();
+  const uses = (draws) => draws.flatMap((d) => (d.kind === "group" ? uses(d.draws) : [d.id ?? d.source].filter(Boolean)));
+  for (const p of parts) {
+    for (const [list, to] of [[p.texts, out.scene.texts], [p.images, out.images], [p.svgs, (out.svgs ??= [])], [p.streams, out.streams]]) for (const x of list ?? []) known.add(x.id) && to.push(x);
+    for (const f of p.frames ?? []) {
+      for (const id of uses(f.draws)) assert.ok(known.has(id), `${id} se usa antes de llegar`);
+      out.frames.push(f);
+    }
+    if (p.audio) out.audio = p.audio;
+  }
+  return out;
+}
+
+const byId = (l) => ({ ...l, svgs: l.svgs ?? [], streams: [...l.streams].sort((a, b) => a.id.localeCompare(b.id)) });
+const PROBE = { probe: async () => ({ w: 1000, h: 500 }) };
+
+test("compile con sink entrega lo mismo por partes, y nada antes de lo que necesita", async () => {
+  const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: 60 }, ({ frame: f }) => [
+    text({ text: `n${Math.floor(f / 7)}` }),
+    f > 20 && image({ src: "a.png", width: 10, height: 10 }),
+    f > 9 && svg({ svg: `<svg id="${f % 4}"/>`, width: 10, height: 10 }),
+    // Crece mientras se ve: hasta su último fotograma no se sabe a qué tamaño hay que decodificarlo.
+    sequence({ from: 5, durationInFrames: 20 }, (g) => video({ src: "a.mp4", width: 100 + 5 * g, height: 100, volume: 1 })),
+    // A tamaño completo se sabe desde el primero.
+    sequence({ from: 30, durationInFrames: 25 }, () => video({ src: "b.mp4", width: 1000, height: 500 })),
+  ]);
+  const whole = await compile(comp, PROBE);
+  const parts = [];
+  const seen = [];
+  const r = await compile(comp, { ...PROBE, sink: async (p) => void (parts.push(structuredClone(p)), seen.push(parts.reduce((n, q) => n + (q.frames?.length ?? 0), 0))) });
+  assert.deepEqual(byId(join(parts)), byId(whole));
+  assert.deepEqual([r.frameCount, r.scene.width], [60, 400]);
+  assert.deepEqual([parts[0].scene.fps, parts[0].frames], [30, undefined], "la escena va la primera");
+  assert.deepEqual([parts.at(-1).end, parts.slice(0, -1).some((p) => p.end || p.audio)], [true, false], "y el sonido, al final");
+  assert.ok(seen.includes(5) && !seen.includes(6) && seen.includes(25), "los fotogramas esperan a su plano");
+  assert.ok(seen.includes(31) && seen.includes(32), "pero solo si su tamaño aún puede cambiar");
+});
+
+test("compile con sink y range: los planos cuentan desde el primer fotograma de la salida", async () => {
+  const comp = composition({ width: 400, height: 200, fps: 30, durationInFrames: 60 }, () => sequence({ from: 5, durationInFrames: 40 }, () => video({ src: "a.mp4", width: 100, height: 50 })));
+  const parts = [];
+  await compile(comp, { ...PROBE, range: [20, 30], sink: async (p) => void parts.push(p) });
+  assert.deepEqual(byId(join(parts)), byId(await compile(comp, { ...PROBE, range: [20, 30] })));
+});
+
+// ---------- SVG ----------
+
+test("svg se guarda una vez por marcado y tamaño, y se dibuja con la escala del grupo", async () => {
+  const comp = composition({ width: 400, height: 200, durationInFrames: 3 }, ({ frame }) => [
+    group({ x: 10, y: 20, scale: 1 + frame }, [svg({ svg: "<svg/>", x: 5, width: 30, height: 40, opacity: 0.5 })]),
+    svg({ src: "icon.svg", width: 24, height: 24, overflow: true }),
+    svg({ svg: "<svg/>", width: 31, height: 40 }),
+  ]);
+  const out = await compile(comp);
+  assert.deepEqual(out.svgs, [
+    { id: "svg0", svg: "<svg/>", width: 30, height: 40 },
+    { id: "svg1", file: "icon.svg", width: 24, height: 24, overflow: true },
+    { id: "svg2", svg: "<svg/>", width: 31, height: 40 },
+  ]);
+  assert.deepEqual(out.frames[2].draws.slice(0, 2), [
+    { kind: "svg", id: "svg0", x: 25, y: 20, scale: 3, opacity: 0.5 },
+    { kind: "svg", id: "svg1", x: 0, y: 0, scale: 1, opacity: 1 },
+  ]);
+});
+
+test("una imagen .svg o data:image/svg+xml es un svg, y con radius se recorta", async () => {
+  const markup = '<svg viewBox="0 0 1 1"/>';
+  const srcs = ["a.SVG", `data:image/svg+xml;utf8,${markup}`, `data:image/svg+xml,${encodeURIComponent(markup)}`, `data:image/svg+xml;base64,${Buffer.from(markup).toString("base64")}`];
+  const out = await compile(composition({ width: 100, height: 100, durationInFrames: 1 }, () => srcs.map((src) => image({ src, width: 10, height: 10, radius: 3 }))));
+  assert.deepEqual(out.svgs, [{ id: "svg0", file: "a.SVG", width: 10, height: 10 }, { id: "svg1", svg: markup, width: 10, height: 10 }]);
+  assert.deepEqual(out.frames[0].draws[0], { kind: "group", clip: { rect: [0, 0, 10, 10], radius: 3 }, draws: [{ kind: "svg", id: "svg0", x: 0, y: 0, scale: 1, opacity: 1 }] });
+  assert.deepEqual(out.images, []);
+});
+
+test("un svg sin tamaño no pinta nada, y sin SVG no hay lista de svgs", async () => {
+  const out = await compile(composition({ width: 100, height: 100, durationInFrames: 1 }, () => svg({ svg: "<svg/>", width: 0, height: 10 })));
+  assert.deepEqual([out.frames[0].draws, "svgs" in out], [[], false]);
 });

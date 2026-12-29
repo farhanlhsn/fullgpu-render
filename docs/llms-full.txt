@@ -6,8 +6,8 @@ fullgpu-render renders programmatic videos entirely on an NVIDIA GPU: clips are 
 composited with wgpu (WGSL shaders) and encoded with NVENC. There is no headless browser. You describe a video in one
 of two ways:
 
-1. **SDK composition** (`.mjs`): a function from frame number to a list of nodes (`rect`, `text`, `image`, `video`,
-   `audio`, `group`, `sequence`). Smallest surface, every feature of the engine.
+1. **SDK composition** (`.mjs`): a function from frame number to a list of nodes (`rect`, `text`, `image`, `svg`,
+   `video`, `audio`, `group`, `sequence`). Smallest surface, every feature of the engine.
 2. **Remotion project** (`.tsx`, `.jsx`, `.ts`, `.js`): the same entry file `npx remotion render` uses. React components
    are evaluated per frame by an own runtime and laid out with flexbox; a subset of HTML/CSS is supported (listed below).
 
@@ -83,7 +83,7 @@ else the current directory). A missing file is a `check` error that names the fo
 
 ```js
 // video.mjs
-import { composition, rect, text, image, video, audio, group, sequence, spring, interpolate, Easing } from "fullgpu-render";
+import { composition, rect, text, image, svg, video, audio, group, sequence, spring, interpolate, Easing } from "fullgpu-render";
 
 export default composition({ width: 1920, height: 1080, fps: 30, durationInFrames: 150, background: "#0B1020" }, ({ frame, fps }) => {
   const pop = spring({ frame, fps, config: { damping: 12 } });
@@ -107,7 +107,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   (`90` = left to right). The radius is clamped to half the shorter side. `shadow.blur` is a CSS `box-shadow` blur radius.
   `shadow.clip: true` hides the shadow under the box like CSS; without it the shadow also shows under a translucent box (handy for glows). With `border` and no
   `color`/`gradient` only the border is drawn.
-- `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, italic, letterSpacing, anchor, background, scale, opacity })`.
+- `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, italic, letterSpacing, shadow, decoration, anchor, background, scale, opacity })`.
   `(x, y)` is the **center** of the text box, or the left edge with `align: "left"`. `font` is a family or a CSS family
   list (default Segoe UI, or the system sans-serif where it is missing); the font must be installed on the machine. On
   Linux, generic families and Arial, Times New Roman and Courier New use the same substitutes as Chrome (Liberation). `maxWidth` wraps lines; `textAlign`
@@ -118,7 +118,14 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `scale`, `rotate` or `blur` moves on its own around its center without shifting the other words:
   `{ text: "40%", scale: spring({ frame, fps }) }`. Such a piece never breaks across lines; `opacity` alone does not need it. `anchor: "bottom"` makes `y` the bottom
   edge. `background: { color, padX, padY, radius }` draws a pill behind it. Bidi, Arabic and CJK work.
-- `image({ src, x, y, width, height, radius, opacity })`: PNG, JPEG or WebP, stretched to the box.
+  `shadow: { x, y, blur, color }`, or a list with the first one on top, is CSS `text-shadow`. `decoration` is `"underline"`,
+  `"overline"`, `"line-through"`, `{ line, color, thickness, offset }` or a list of them. Pieces take both too.
+- `image({ src, x, y, width, height, radius, opacity })`: PNG, JPEG or WebP, stretched to the box. An `.svg` file or a
+  `data:image/svg+xml` URL is drawn like `svg()`.
+- `svg({ svg | src, x, y, width, height, radius, opacity, overflow })`: `svg` is the markup (`"<svg viewBox=...>...</svg>"`), `src` an
+  `.svg` file. It is drawn at the size it is shown, so it stays sharp at any `scale`. Give it a `viewBox`. What leaves the box is cut
+  unless `overflow: true`. Animate the shape by building the markup from the frame; move, scale and fade it with the
+  node's or a `group`'s properties, which reuses the drawing instead of making a new one per frame.
 - `video({ src, x, y, width, height, radius, from, durationInFrames, startFrom, playbackRate, fit, opacity })`:
   `from` is the start frame (relative to the enclosing `sequence`), `startFrom` is the offset into the file in
   **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. It
@@ -127,10 +134,14 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
   straight line. `playbackRate` keeps the pitch unless `preservePitch: false`.
-- `group({ x, y, scale, rotate, opacity, blur }, children)`: translates, scales, rotates (degrees, clockwise; both from
+- `group({ x, y, scale, rotate, opacity, blur, clip, mask }, children)`: translates, scales, rotates (degrees, clockwise; both from
   the group origin) and fades a subtree. `blur` is the radius in px of CSS `filter: blur()`: the children are blurred
-  together as one layer. `rect`, `image`, `video` and `text` also take `rotate` (around their center; `text` around its
-  `(x, y)`) and `blur`.
+  together as one layer. `rect`, `image`, `svg`, `video` and `text` also take `rotate` (around their center; `text` around its
+  `(x, y)`) and `blur`. `clip: { x, y, width, height, radius }` cuts the children to a rounded box. `mask` lets them through
+  by opacity: `{ kind: "linear", from: [x, y], to: [x, y], stops: [[0, 1], [1, 0]] }` (`[position, opacity]` pairs),
+  `{ kind: "radial", center, radius, stops }`, `{ kind: "ellipse", center, radius }` or `{ kind: "polygon", points }`;
+  `radius` is a number or `[rx, ry]`, and stops and points are at most 32. Both are in the children's coordinates and turn
+  with them.
 - `sequence({ from, durationInFrames }, render)`: `render(localFrame)` runs only inside its span.
 - `compile(comp, { mediaRoot, range, measure })`: turns a composition into the engine's layout JSON (used by the CLI).
   `measure` is only needed for text pieces that move on their own; the CLI passes it.
@@ -147,9 +158,10 @@ npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --pro
 ```
 
 `react`, `react/jsx-runtime`, `remotion` and `@remotion/media` are replaced at bundle time (esbuild) by fullgpu-render's
-own modules. Other packages bundle normally; other `@remotion/*` packages and `react-dom` are rejected with a clear error.
+own modules. `@remotion/paths`, `@remotion/shapes` and any other package (d3, lucide-react, react-icons...) bundle normally from the
+project's `node_modules`. `react-dom` is a stub without a DOM. Other `@remotion/*` packages are rejected with a clear error.
 
-Exports of `remotion`: `AbsoluteFill`, `Audio`, `Composition`, `Easing`, `Folder`, `Freeze`, `Html5Audio`, `Html5Video`, `Img`, `Loop`, `OffthreadVideo`, `Sequence`, `Series`, `Still`, `Video`, `cancelRender`, `continueRender`, `delayRender`, `getInputProps`, `getRemotionEnvironment`, `interpolate`, `interpolateColors`, `measureSpring`, `media`, `prefetch`, `random`, `registerRoot`, `spring`, `staticFile`, `useCurrentFrame`, `useCurrentScale`, `useVideoConfig`.
+Exports of `remotion`: `AbsoluteFill`, `Audio`, `Composition`, `Easing`, `Folder`, `Freeze`, `Html5Audio`, `Html5Video`, `HtmlInCanvas`, `Img`, `Interactive`, `Loop`, `OffthreadVideo`, `Sequence`, `Series`, `Still`, `Video`, `cancelRender`, `continueRender`, `delayRender`, `getInputProps`, `getRemotionEnvironment`, `interpolate`, `interpolateColors`, `measureSpring`, `media`, `prefetch`, `random`, `registerRoot`, `spring`, `staticFile`, `useCurrentFrame`, `useCurrentScale`, `useVideoConfig`.
 
 Exports of `react`: `Children`, `Fragment`, `StrictMode`, `Suspense`, `cloneElement`, `createContext`, `createElement`, `createRef`, `forwardRef`, `isValidElement`, `memo`, `startTransition`, `useCallback`, `useContext`, `useDebugValue`, `useDeferredValue`, `useEffect`, `useId`, `useImperativeHandle`, `useInsertionEffect`, `useLayoutEffect`, `useMemo`, `useReducer`, `useRef`, `useState`, `useSyncExternalStore`, `useTransition`, `version`.
 
@@ -172,7 +184,7 @@ Semantics to keep in mind:
 
 ### CSS
 
-Style properties the layout reads: `alignContent`, `alignItems`, `alignSelf`, `aspectRatio`, `background`, `backgroundColor`, `backgroundImage`, `border`, `borderColor`, `borderRadius`, `borderStyle`, `borderWidth`, `bottom`, `boxShadow`, `boxSizing`, `color`, `columnGap`, `display`, `filter`, `flex`, `flexBasis`, `flexDirection`, `flexGrow`, `flexShrink`, `flexWrap`, `font`, `fontFamily`, `fontSize`, `fontStyle`, `fontWeight`, `gap`, `height`, `inset`, `justifyContent`, `left`, `letterSpacing`, `lineHeight`, `margin`, `marginBlock`, `marginBottom`, `marginInline`, `marginLeft`, `marginRight`, `marginTop`, `maxHeight`, `maxWidth`, `minHeight`, `minWidth`, `objectFit`, `opacity`, `overflow`, `padding`, `paddingBlock`, `paddingBottom`, `paddingInline`, `paddingLeft`, `paddingRight`, `paddingTop`, `pointerEvents`, `position`, `right`, `rotate`, `rowGap`, `textAlign`, `textTransform`, `top`, `transform`, `transformOrigin`, `userSelect`, `whiteSpace`, `width`, `willChange`, `zIndex`.
+Style properties the layout reads: `WebkitMask`, `WebkitMaskImage`, `alignContent`, `alignItems`, `alignSelf`, `aspectRatio`, `background`, `backgroundColor`, `backgroundImage`, `border`, `borderColor`, `borderRadius`, `borderStyle`, `borderWidth`, `bottom`, `boxShadow`, `boxSizing`, `clipPath`, `color`, `columnGap`, `display`, `filter`, `flex`, `flexBasis`, `flexDirection`, `flexGrow`, `flexShrink`, `flexWrap`, `font`, `fontFamily`, `fontSize`, `fontStyle`, `fontWeight`, `gap`, `height`, `inset`, `justifyContent`, `left`, `letterSpacing`, `lineHeight`, `margin`, `marginBlock`, `marginBottom`, `marginInline`, `marginLeft`, `marginRight`, `marginTop`, `mask`, `maskImage`, `maxHeight`, `maxWidth`, `minHeight`, `minWidth`, `objectFit`, `opacity`, `overflow`, `overflowX`, `overflowY`, `padding`, `paddingBlock`, `paddingBottom`, `paddingInline`, `paddingLeft`, `paddingRight`, `paddingTop`, `pointerEvents`, `position`, `right`, `rotate`, `rowGap`, `textAlign`, `textDecoration`, `textDecorationColor`, `textDecorationLine`, `textDecorationStyle`, `textDecorationThickness`, `textShadow`, `textTransform`, `textUnderlineOffset`, `top`, `transform`, `transformOrigin`, `userSelect`, `verticalAlign`, `whiteSpace`, `width`, `willChange`, `zIndex`.
 
 - Values: numbers are px; strings may use `px`, `%`, `em`, `rem`. No `calc()`, `vw`, `vh`.
 - Layout is flexbox (Yoga). `display: block` (the default) stacks children vertically and stretches them; `display:
@@ -182,17 +194,26 @@ Style properties the layout reads: `alignContent`, `alignItems`, `alignSelf`, `a
   `h1`, `h2`, `h3`, `p`, `strong`, `b`, `em`, `i`, `small`, `code` have their usual sizes, weights and margins. Set `fontFamily` explicitly.
 - Text: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
   keeps its own `color`, `opacity`, `fontSize`, `fontWeight`, `fontStyle`, `fontFamily`, `letterSpacing`, `lineHeight`
-  and `textTransform`. Other properties on an inline child (`padding`, `margin`, `background`, `textDecoration`) are
-  skipped with a warning, and `transform` has no effect on it, as in a browser.
+  and `textTransform`. It also takes `background`, `padding`, `margin`, `border`, `borderRadius` and `boxShadow` (not in %):
+  the box follows the text and is split where the line breaks, as in a browser. `transform` has no effect on it.
+- `textShadow` (any number of shadows) and `textDecoration` (`underline`, `overline`, `line-through`, with
+  `textDecorationColor` and `textDecorationThickness`; `wavy`, `dotted`, `dashed` and `double` are drawn solid, with a warning).
 - Words that move on their own: give the child `display: "inline-block"` (or `"inline-flex"`). It is then a box that
   takes its place in the line, wraps with the text and sits on its baseline, and `transform`, `filter: blur()`,
   `opacity`, `margin`, `padding`, `background`, `border`, `borderRadius` and `width`/`height` work on it. Animating
   `transform` never moves the other words. Spaces go between the boxes, not inside them:
   `{words.map((w, i) => <Fragment key={i}><span style={{ display: "inline-block", transform }}>{w}</span>{" "}</Fragment>)}`.
-  `verticalAlign` is not supported.
-- Text enlarged with `scale` stays sharp: the engine also draws it at 2x, 4x, 8x... when a draw needs it, using up to
-  512 MB of GPU memory. Past that it prints a warning and the texts shown in the fewest frames look softer; it takes
-  hundreds of different enlarged texts, such as one per frame.
+  Of `verticalAlign`, these boxes take `baseline`, `middle` and lengths.
+- Text enlarged with `scale` stays sharp: the engine also draws it at 2x, 4x, 8x... when a draw needs it. Texts and SVGs
+  are drawn shortly before the frame that shows them and dropped from GPU memory when it fills up, so a text that changes on
+  every frame of a long video is fine.
+- `<svg>`: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
+  `<use>`, `strokeDasharray` / `strokeDashoffset` (lines that draw themselves), `currentColor`, and `transform`, `transformOrigin` and
+  `transformBox: "fill-box"` in the `style` of its children. The `<svg>` itself is a box: it takes size, margin, `opacity`,
+  `transform`, `filter: blur()`, `background` and so on, and sits in a line of text like an icon. `className` and
+  stylesheets outside the `<svg>` do nothing; `<foreignObject>` is skipped with a warning. `<Img src="x.svg">` works too.
+  An `<svg>` whose content changes is drawn again on every frame (on the CPU, in parallel); one that only moves, scales or
+  fades is drawn once per size.
 - Also for text: `textTransform`, `textAlign`, `whiteSpace: "nowrap" | "pre"`, `lineHeight` (number, px or %).
   Line breaks follow CSS: a `
 ` in the text is a space unless `whiteSpace: "pre"`; `<br>` always breaks. Lines
@@ -200,19 +221,21 @@ Style properties the layout reads: `alignContent`, `alignItems`, `alignSelf`, `a
 - Paint: `background` / `backgroundColor` / `backgroundImage` with a color or a `linear-gradient(...)` (first and last
   stop), `border` (one width and color for all sides), `borderRadius` (one value, px or %), `boxShadow` (first shadow;
   no `inset`, no spread), `opacity`, `transform` with `translate`, `translateX/Y`, `translate3d`, uniform `scale`
-  and `rotate` / `rotateZ` (also the `rotate` property), `transformOrigin`, `filter: blur()`, `overflow: "hidden"`
-  (rounds children that fill the box; does not clip other content).
+  and `rotate` / `rotateZ` (also the `rotate` property), `transformOrigin`, `filter: blur()`, `overflow: "hidden"` (cuts
+  the content to the box, with its rounded corners).
+- Clipping and masking: `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32 points);
+  `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`, every stop included.
 - Colors: hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, basic names, `transparent`.
 
-Not supported yet (reported as warnings by `check` and skipped): SVG, `<canvas>`, 3D transforms (`rotateX/Y`,
-`perspective`), `skew`, filters other than `blur()`, `backdropFilter`, masks,
-`clipPath`, `mixBlendMode`, `textShadow`, `textDecoration`, boxes inside a line of text, `zIndex`
-ordering (paint order is tree order), `toneFrequency`, `audioStreamIndex`.
+Not supported yet (reported as warnings by `check` and skipped): `<canvas>`, 3D transforms (`rotateX/Y`,
+`perspective`), `skew` (it works inside `<svg>`), filters other than `blur()`, `backdropFilter`, masks made of an image or of several
+layers, `clipPath` with `path()` or `url()`, `mixBlendMode`, `zIndex` ordering (paint order is tree order), `toneFrequency`,
+`audioStreamIndex`.
 
 ## Limits and pitfalls
 
-- At most 512 draws per frame (a box with background, border and shadow is up to 3; a blurred layer adds
-  3 to 8). `check` reports the maximum.
+- At most 512 draws per frame (a box with background, border and shadow is up to 3; an `<svg>` is 1 whatever it has inside; a mask or
+  a translucent group adds 1; a blurred layer adds 3 to 8). `check` reports the maximum.
 - Fonts come from the system. Use families that exist on the render machine, and give a fallback list.
 - Output is H.264 (NVENC) MP4 at the composition's size and fps, with the mixed audio if there is any.
 - Renders are deterministic: the same code, props and media give the same frames.

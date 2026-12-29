@@ -10,6 +10,7 @@ import { resolve, dirname, join, basename, extname } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { drawCount } from "./compose.mjs";
+import { startEngine } from "./engine.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
@@ -144,7 +145,7 @@ export function pickComposition(comps, id) {
 
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
   const missing = [...new Set(files)].filter((f) => !exists(join(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   let maxDraws = 0;
@@ -243,7 +244,7 @@ async function prepare(args, { download }) {
 async function compileWith(p, opts = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
+    return await compile(p.comp, { sink: opts.sink, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
   } finally {
     if (!opts.keepOpen) await p.done();
   }
@@ -265,15 +266,25 @@ const seconds = (ms) => Math.round(ms) / 1000;
 
 async function render(args) {
   const t0 = performance.now();
-  const p = await prepare(args, { download: true });
-  const layout = await compileWith(p);
-  const compileMs = performance.now() - t0;
-  const stats = await runEngine(layout, p.mediaRoot, args.out, p.info.id);
-  const { width, height, fps } = layout.scene;
-  return {
-    result: { out: args.out, composition: p.info.id, frames: layout.frames.length, durationSeconds: layout.frames.length / fps, width, height, fps, compileSeconds: seconds(compileMs), renderFps: Math.round(stats.fps ?? 0), totalSeconds: seconds(performance.now() - t0), warnings: [...p.warnings] },
-    text: `${args.out}: ${layout.frames.length} frames, compiled in ${(compileMs / 1000).toFixed(1)} s, rendered at ${Math.round(stats.fps ?? 0)} fps (total ${((performance.now() - t0) / 1000).toFixed(1)} s)`,
-  };
+  if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
+  // El motor se abre ya: prepara la GPU mientras se carga el proyecto y pinta mientras se calcula el resto.
+  const engine = startEngine(await findBinary());
+  try {
+    const p = await prepare(args, { download: true });
+    const sink = (part) => engine.write(part.scene ? { ...part, root: p.mediaRoot, out: resolve(args.out) } : part);
+    const { scene, frameCount: frames } = await compileWith(p, { sink });
+    const compileMs = performance.now() - t0;
+    const stats = await engine.finish();
+    const { width, height, fps } = scene;
+    const totalMs = performance.now() - t0;
+    return {
+      result: { out: args.out, composition: p.info.id, frames, durationSeconds: frames / fps, width, height, fps, compileSeconds: seconds(compileMs), renderFps: Math.round(stats.fps ?? 0), totalSeconds: seconds(totalMs), warnings: [...p.warnings] },
+      text: `${args.out}: ${frames} frames, compiled in ${(compileMs / 1000).toFixed(1)} s, rendered at ${Math.round(stats.fps ?? 0)} fps (total ${(totalMs / 1000).toFixed(1)} s)`,
+    };
+  } catch (e) {
+    await engine.abort();
+    throw e;
+  }
 }
 
 async function still(args) {

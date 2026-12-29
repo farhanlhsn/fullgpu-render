@@ -17,6 +17,7 @@ const SHIMS = {
   "react/jsx-dev-runtime": "jsx-runtime.mjs",
   remotion: "remotion.mjs",
   "@remotion/media": "media.mjs",
+  "react-dom": "react-dom.mjs",
 };
 
 // Los sustitutos quedan fuera del bundle (como URL file://) para que el proyecto y la CLI compartan la misma instancia
@@ -24,11 +25,16 @@ const SHIMS = {
 const shims = {
   name: "fullgpu-react",
   setup(b) {
-    b.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|remotion|@remotion\/media)$/ }, (a) => ({
+    b.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-dom|remotion|@remotion\/media)$/ }, (a) => ({
       path: pathToFileURL(join(HERE, SHIMS[a.path])).href,
       external: true,
     }));
-    b.onResolve({ filter: /^(@remotion\/|react-dom)/ }, (a) => ({ errors: [{ text: `${a.path} is not supported yet by fullgpu-render (supported: react, remotion, @remotion/media)` }] }));
+    // Estos solo calculan trazados o los pintan con <svg>: valen los del proyecto.
+    const bundled = new Set(["@remotion/paths", "@remotion/shapes"]);
+    b.onResolve({ filter: /^(@remotion\/|react-dom\/)/ }, (a) => {
+      if (bundled.has(a.path)) return null;
+      return { errors: [{ text: `${a.path} is not supported yet by fullgpu-render (supported: react, remotion, @remotion/media, ${[...bundled].join(", ")})` }] };
+    });
   },
 };
 

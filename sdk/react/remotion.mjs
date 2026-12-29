@@ -1,6 +1,6 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, createContext, useContext, Timeline, CompositionCollector, setRoot } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot } from "./runtime.mjs";
 
 export { interpolate, spring, measureSpring, Easing, interpolateColors } from "../animation.mjs";
 
@@ -149,5 +149,23 @@ export function random(seed) {
   throw new Error("random() argument must be a number or a string");
 }
 
-export const Internals = {};
+// Lo que usan por dentro los paquetes de Remotion que se empaquetan con el proyecto (@remotion/shapes). Los esquemas y el
+// premontado son cosa del Studio: al renderizar no hacen nada.
+export const Interactive = {
+  withSchema: ({ Component }) => Component,
+  baseSchema: {},
+  transformSchema: {},
+  textSchema: {},
+  backgroundSchema: {},
+  borderSchema: {},
+  borderRadiusSchema: {},
+};
+export const Internals = {
+  useUnsafeVideoConfig: () => useVideoConfig(),
+  useMemoizedEffectDefinitions: (effects) => effects,
+  resolveSequenceDuration: ({ durationInFrames = Infinity, playbackRate = 1, loop }) => (loop ? Infinity : durationInFrames / playbackRate),
+  usePremounting: ({ style }) => ({ effectivePremountFor: 0, effectivePostmountFor: 0, freezeFrame: 0, isPremountingOrPostmounting: false, premountingActive: false, postmountingActive: false, premountingStyle: style }),
+};
+/** Los efectos de Remotion no están: el contenido sale sin ellos, y el layout avisa de `effects` como de cualquier estilo. */
+export const HtmlInCanvas = ({ style, children }) => cloneElement(children, { style: { ...children.props.style, ...style, effects: true } });
 export const VERSION = "4.0.0-fullgpu";
