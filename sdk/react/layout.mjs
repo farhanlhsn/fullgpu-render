@@ -1238,7 +1238,7 @@ function keepContent(b, texts, late) {
   const single = !/^wrap/.test(b.style.flexWrap);
   const content = (c, loose) => (i ? contentHeight(c, texts, false) : contentWidth(c, texts, false, loose, false));
   const natural = (c) => {
-    const n = texts.sizeOf(c.host.props.src);
+    const n = c.tag === "canvas" ? canvasSize(c.host) : texts.sizeOf(c.host.props.src);
     if (!n?.ratio) return 0;
     const cross = i ? "width" : "height";
     const stretched = auto(c.style[cross]) && (i || hasHeight(b)) && /^(stretch|normal|auto)$/.test(c.style.alignSelf ?? b.style.alignItems ?? "stretch");

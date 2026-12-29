@@ -73,6 +73,20 @@ test("un <canvas> mide lo que sus píxeles, o guarda su proporción, y se pinta 
   assert.deepEqual(found.map((n) => [n.x, n.y, n.width, n.height, n.pixelWidth, n.pixelHeight]), [[0, 0, 200, 100, 200, 100], [1, 1, 60, 30, 200, 100]]);
 });
 
+test("un <canvas> en un flex no encoge por debajo de sus píxeles, ni se pregunta por su archivo, que no tiene", async () => {
+  const __media = { paint: () => ({ data: new Uint8Array(4), width: 1, height: 1 }) };
+  const size = async (box, style, height) => {
+    const el = h("div", { style: { display: "flex", width: 200, height: 100, ...box } }, h("canvas", { width: 80, height, style, __media }), h("div", { style: { width: 50, height: 10 } }));
+    const found = [];
+    const walk = (list) => list.forEach((n) => (n.type === "bitmap" && found.push([n.width, n.height]), walk(n.children ?? [])));
+    walk(await layoutFrame(renderFrame(el, video), { ...video, measure, sizeOf: (src) => assert.fail(`sizeOf(${src})`) }));
+    return found[0];
+  };
+  assert.deepEqual(await size({ flexDirection: "column" }, { alignSelf: "center" }, 160), [80, 160]);
+  assert.deepEqual(await size({ flexDirection: "column" }, {}, 160), [200, 400]);
+  assert.deepEqual(await size({}, {}, 20), [400, 100]);
+});
+
 test("object-fit coloca los píxeles dentro del <canvas>", async () => {
   const canvas = (objectFit) => h("canvas", { width: 200, height: 100, style: { width: 100, height: 100, objectFit }, __media: { paint: () => null } });
   const one = async (fit) => {
