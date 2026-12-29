@@ -96,7 +96,7 @@ npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --pro
   <img src="docs/examples/remotion-project.gif" width="560" alt="A Remotion project rendered by fullgpu-render: spring title, cards in a flex row, captions in a Series">
 </p>
 
-There is no browser involved. `react`, `remotion` and `@remotion/media` are mapped at bundle time (esbuild) to a small
+There is no browser involved, except to draw the web page of an `<iframe>`. `react`, `remotion` and `@remotion/media` are mapped at bundle time (esbuild) to a small
 runtime that evaluates your components once per frame, lays the result out with flexbox
 ([Yoga](https://github.com/facebook/yoga)) and CSS grid, measures text with the same font engine that draws it, and hands the
 native engine a draw list.
@@ -118,6 +118,8 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox and grid, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
 - `<svg>`, `<canvas>` (2D and WebGPU), web fonts, media from URLs.
+- `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never
+  downloaded, and never started if there is no iframe.
 
 `<canvas>`, Three.js, Skia, Rive and effects need packages that are not installed by default:
 
@@ -129,7 +131,7 @@ npm install @remotion/rive @napi-rs/canvas                         # Rive
 npm install @remotion/effects webgpu @napi-rs/canvas               # effects
 ```
 
-**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, `<table>`, `<iframe>` and form elements.
+**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, `<table>` and form elements.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
 [`docs/llms-full.txt`](docs/llms-full.txt).
 

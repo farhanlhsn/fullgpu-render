@@ -37,6 +37,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Videos and sounds whose speed changes: `at` in the SDK, and `playbackRate` as a function in React components, also backwards, with one decoder.
 - `<canvas>` (2D and WebGPU), `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects` and the `effects` prop, with optional packages that the project
   installs. They use the fonts of the project, and are sharp with `--scale` through `devicePixelRatio`. SDK: `bitmap()` draws pixels made in JavaScript.
+- `<iframe>` and Remotion's `<IFrame>`, in renders and in the Studio: a picture of the page taken with an installed Chrome, Chromium, Edge or Brave (or the one in
+  `FULLGPU_CHROME`), one for each different page. The browser is only looked for when a frame has an iframe, and never downloaded. `serve` needs `--allow-iframes`.
 - React components: effects run, state lasts between frames, and `delayRender` waits, so data can be loaded with `useEffect`.
 - Input videos of any kind that ffmpeg reads: rotated by the phone, with pixels that are not square, a variable frame rate, BT.601, BT.2020 or full-range colors, and
   HDR, which is converted to SDR (`toneMapped: false` leaves it). Transparent videos (VP8, VP9, ProRes 4444, GIF, animated WebP), with `transparent` as in Remotion.
@@ -108,6 +110,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- `inset` and `outset` borders without a color are gray whatever the color of the text, as in Chrome.
 - A crash of the engine in the middle of a render (a lost GPU, a shader that does not compile) left the command waiting for ever. It ends with exit code 1 and the reason,
   and leaves no temporary files.
 - The code of a React project, bundled for each command, stayed in the system's temporary folder (up to 5 MB each time).
