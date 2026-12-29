@@ -195,7 +195,7 @@ test("calc(), min() y vw en las pistas, los huecos y los elementos", async () =>
   assert.deepEqual(await rects(grid(two, cell({ width: "calc(100% - 20px)", height: "calc(50% + 5px)" }), cell({ marginLeft: "calc(10% + 1px)" }))), ["100 50 80 25", "211 50 89 40"], "los % son de la celda");
   const inner = h("div", { style: { padding: 5 } }, cell({ width: "calc(100% - 10px)", height: "calc(100% - 10px)" }));
   assert.deepEqual(await rects(grid({ ...two, justifyItems: "stretch" }, inner)), ["105 55 80 20"], "y también dentro de un elemento que llena la suya");
-  assert.deepEqual(await rects(grid({ gridTemplateColumns: "auto", width: undefined, gridAutoRows: "10px" }, cell({ marginLeft: "calc(10% + 8px)", width: 40 }))), ["112.8 50 40 10"], "para el ancho de su columna, un margen cuenta sin su %");
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "auto", width: undefined, gridAutoRows: "10px" }, cell({ marginLeft: "calc(10% + 8px)", width: 40 }))), ["113 50 40 10"], "para el ancho de su columna, un margen cuenta sin su %");
   assert.deepEqual(await rects(grid({ gridTemplateColumns: "auto auto", gridAutoRows: "10px" }, h("div", {}, cell({ width: "calc(100% - 6px)", height: 10 })), h("div", { style: { width: 40 } }))), ["100 50 74 10"], "y un hijo de un elemento no cuenta con su %");
   assert.deepEqual(await rects(grid(two, cell({ width: "fit-content" }, "ab"), cell({ width: "max-content", justifySelf: "end" }, "ab cd"))), ["100 50 20 40", "250 50 50 40"]);
 });

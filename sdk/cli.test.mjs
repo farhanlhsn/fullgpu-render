@@ -127,6 +127,34 @@ test("checkLayout: medios que faltan y dibujos del fotograma que más lleva, sin
   assert.deepEqual(checkLayout({ streams: [], images: [], audio: null, frames: [{ draws: [] }] }, { exists: () => true, mediaRoot: "/m" }).errors, []);
 });
 
+test("check mira los medios sin renderizar: lo que no se puede leer es un error y lo demás, un aviso", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-check-"));
+  const wav = Buffer.alloc(44 + 8000);
+  wav.write("RIFF\x24\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0", "latin1");
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(16000, 28);
+  wav.write("\x02\0\x10\0data\x40\x1f\0\0", 32, "latin1");
+  writeFileSync(join(dir, "voz.wav"), wav);
+  writeFileSync(join(dir, "roto.mp4"), "no es un vídeo");
+  const run = (...files) => {
+    const sdk = new URL("./index.mjs", import.meta.url).href;
+    writeFileSync(join(dir, "v.mjs"), `import { composition, video } from ${JSON.stringify(sdk)};
+export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 5 }, () => ${JSON.stringify(files)}.map((src) => video({ src, x: 0, y: 0, width: 64, height: 36, volume: 1 })));`);
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL("./cli.mjs", import.meta.url)), "check", join(dir, "v.mjs"), "--public-dir", dir, "--json"], { encoding: "utf8" });
+    return { status: r.status, ...JSON.parse(r.stdout) };
+  };
+  const fine = run("voz.wav");
+  assert.deepEqual([fine.status, fine.errors, fine.warnings], [0, [], ["voz.wav has no video track, so it shows nothing"]]);
+  const bad = run("roto.mp4", "voz.wav", "no-esta.mp4");
+  assert.deepEqual([bad.status, bad.missing, bad.warnings.length], [1, ["no-esta.mp4"], 1]);
+  assert.match(bad.errors.join("\n"), /^missing media: no-esta\.mp4 .*\ncould not read roto\.mp4: Invalid data found/);
+});
+
 test("la CLI arranca también a través de un enlace simbólico (npm link, instalación local, pnpm)", async () => {
   const { mkdtempSync, symlinkSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

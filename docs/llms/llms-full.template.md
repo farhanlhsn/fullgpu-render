@@ -41,7 +41,8 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
 - `still`: `{ ok, command, composition, files: ["shot-0.png", ...], frames, width, height, warnings }`
 - `compositions`: `{ ok, command, compositions: [{ id, width, height, fps, durationInFrames }] }`
 - `check`: `{ ok, command, composition, frames, durationSeconds, maxDraws, missing, errors, warnings }`. `ok` is false when it would not
-  render (missing media or font files); `warnings` are effects that will be skipped. `maxDraws` is only informative: there is no limit. If the engine is not
+  render (media that is missing or cannot be read, missing font files); `warnings` are effects that will be skipped and videos that are slow to decode, cut
+  short or shown with wrong colors. It reads the files but does not decode them, so damage in the middle of one is only seen by `render` and the Studio. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
@@ -65,7 +66,8 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
 - **Transparency.** ProRes `4444`, PNG and WebP keep it. VP8, VP9 and GIF keep it if the SDK composition has `background: "transparent"`, or with
   `--pixel-format yuva420p` (`--image-format png` for a GIF). Everything else is painted over the background, or over black.
 - **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
-  frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched.
+  frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched. In React components texts and boxes
+  sit on whole pixels of the output, as in Chrome, so a line height can change slightly between scales.
 - `calculateMetadata` may return `defaultCodec`, `defaultPixelFormat`, `defaultProResProfile`, `defaultVideoImageFormat` and `defaultSampleRate`.
 - Flags of Remotion that have no meaning here (`--gl`, `--concurrency`...) are accepted, so existing scripts keep working.
 
@@ -100,7 +102,7 @@ Tailwind config, fonts, images and videos. A font installed in the system while 
   nested sequences, videos and sounds.
 - A form for the props (from the zod `schema`, or guessed from `defaultProps`) and the same props as JSON.
 - Canvases (Three.js, Skia, Rive, 2D, effects) look as in the final video. The Studio keeps up to 512 MB of their pixels in memory while it is open.
-- Warnings and errors with file and line, or the component they come from, a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
+- Warnings and errors with file and line, or the component they come from (also of damaged or slow video files, until the file is fixed), a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
 - Keys: Space plays; Enter stops and goes back to where playback started; arrows step (with Shift, one second); A and E (or Home and End) go to
   the first and last frame; G goes to a frame; J, K and L; I and O mark the range and X clears it; Page Up and Page Down change the composition,
   Ctrl+K finds one; T shows the transparency grid; F is full screen; M mutes; R renders; + and - zoom and 0 fits; ? shows the list.
@@ -173,6 +175,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `from` is the start frame (relative to the enclosing `sequence`), `startFrom` is the offset into the file in
   **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. It
   is silent unless you pass `volume` (`1` plays the file's own sound as it is); a file without sound is fine.
+  `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
@@ -219,6 +222,29 @@ Fonts installed on the machine work by name. To bring your own, which also makes
 - A family that is neither declared nor installed gives a warning that names the font used instead.
 - Letters that the font does not have are drawn with another installed font; on Linux it is the one Chrome picks. `lang` (`ja`, `ko`, `zh-Hans`, `zh-Hant`...) on
   a React element, or on an SDK `text` or one of its pieces with `lineHeight: "normal"`, chooses the regional shapes. Emoji are in color.
+
+### Input videos
+
+Any file that the installed ffmpeg reads works, in the SDK and in React. The rotation of phone videos, the shape of the pixels, variable frame rates and the
+color tags of the file are honored.
+
+| File | Decoded on |
+|---|---|
+| H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, MJPEG | GPU. Some 10-bit, 4:2:2 and 4:4:4 files only on some GPUs |
+| ProRes, DNxHD, GIF, animated WebP, other codecs, MPEG-4 with B-frames (Xvid, DivX), anything with transparency, stored as RGB or with an odd height, and very small videos | CPU: slower, with a warning |
+
+- To make a slow file fast, if it needs no transparency: `ffmpeg -i in.mov -c:v libx264 -crf 16 -pix_fmt yuv420p out.mp4`.
+- **Transparency** of WebM (VP8, VP9), ProRes 4444, QuickTime Animation, GIF and animated WebP. The SDK keeps it unless `transparent: false`; in React,
+  `<OffthreadVideo>` needs `transparent`, as in Remotion, and the other components always keep it. Without it, a WebM is decoded on the GPU.
+- 4:2:2 and 4:4:4 videos keep all their color and, in a 10-bit output, their 10 bits. In 4K they are the slowest ones: a ProRes 422 renders at about 35 fps on an RTX 5060.
+- **HDR** (HLG and PQ) and BT.2020 colors are converted to SDR as Chrome does. `toneMapped: false` (`toneMapped={false}` in React) leaves them as stored.
+  Dolby Vision profile 5 and HDR in a video with transparency are not converted: a warning says so.
+- **Problems.** A file that cannot be read stops the render, and is an error of `check`. A damaged file, one that is cut short (its last picture stays on screen) and one
+  without a video track give a warning that names the file, and the render goes on.
+- Every video on screen has its own decoder: with 50 at once, the first frame takes about 3 s on an RTX 5060.
+- **Differences from Remotion.** Mono sound is as loud as in a browser, 3 dB more than in a video exported by Remotion. A file without color tags is read as BT.709, like
+  `<Video>` of `@remotion/media`; Remotion's `<OffthreadVideo>` reads the small ones (SD) as BT.601. If the colors of an old SD video look slightly wrong, tag it:
+  `ffmpeg -i in.mp4 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
 
 ## Remotion projects
 
@@ -273,6 +299,8 @@ What the project paints by itself needs packages that fullgpu-render does not in
 | `@remotion/effects`, and `effects` on `<Img>`, `<CanvasImage>`, `<Video>` and `<Solid>` | `npm install @remotion/effects webgpu @napi-rs/canvas` | Without them the content is drawn without effects, with a warning. Your own `createEffect()` can use `2d` or `webgpu`, not WebGL |
 
 - Each canvas is copied through the CPU on every frame: use CSS and `<svg>` for what they can draw.
+- To paint a video in a 2D or WebGPU canvas, use `onVideoFrame` of `<Video>` or `<OffthreadVideo>`, or `drawImage()` with the `ref` of an `<Html5Video>`. Its colors
+  (HDR too), rotation, transparency and timing are the same as in a video that is not in a canvas.
 - `window.devicePixelRatio` is the `--scale` of the render, and 1 in the Studio. Three.js and Skia use it by themselves; for a sharp 2D canvas, multiply its
   `width` and `height` by it and keep the size in `style`.
 - The fonts of the project (see Fonts) also work in the texts of 2D and Skia canvases. `local()` fonts, `size-adjust` and `ascent-override`, `descent-override` and

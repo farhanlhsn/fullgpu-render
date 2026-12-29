@@ -1,7 +1,7 @@
 //! Revelado: la pasada de GPU que deja derecho y en RGB un fotograma que la composición no sabe leer tal cual
 //! (Source::plain). Los vídeos normales no pasan por aquí.
 
-use crate::source::{Light, Source};
+use crate::source::{Light, Packing, Source};
 
 const SOURCE: &str = include_str!("../../shaders/source.wgsl");
 
@@ -23,7 +23,9 @@ const SAME: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0
 fn to_rgb(s: &Source) -> [[f32; 4]; 3] {
     let (kr, kb) = s.matrix.luma();
     let kg = 1.0 - kr - kb;
-    let (black, y, c) = if s.full_range { (0.0, 1.0, 1.0) } else { (16.0, 255.0 / 219.0, 255.0 / 224.0) };
+    // Con 16 bits, 1 es 255 * 256: el blanco de un vídeo de rango completo llega un poco más arriba.
+    let white = if s.packing() == (Packing::Planes { deep: true }) { 65280.0 / 65472.0 } else { 1.0 };
+    let (black, y, c) = if s.full_range { (0.0, white, white) } else { (16.0, 255.0 / 219.0, 255.0 / 224.0) };
     let row = |cb: f32, cr: f32| [y, cb * c, cr * c, -(black * y + 128.0 * c * (cb + cr)) / 255.0];
     let (r, b) = (2.0 * (1.0 - kr), 2.0 * (1.0 - kb));
     [row(0.0, r), row(-b * kb / kg, -r * kr / kg), row(b, 0.0)]
@@ -37,11 +39,12 @@ impl Uniform {
             Light::Hlg => 2.0,
         };
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let low = if s.packing() == (Packing::Planes { deep: true }) { 1.0 / 256.0 } else { 1.0 };
         Self {
             rgb: to_rgb(s),
             narrow: if s.wide { NARROW } else { SAME },
             turn: s.turn.map(f32::from),
-            kind: [light, flag(s.rgba()), flag(s.wide || light > 0.0), 0.0],
+            kind: [light, flag(s.rgba()), flag(s.wide || light > 0.0), low],
         }
     }
 }
@@ -50,10 +53,22 @@ impl Uniform {
 pub struct Print {
     pub view: wgpu::TextureView,
     group: wgpu::BindGroup,
+    planes: bool,
+    uniform: wgpu::Buffer,
+}
+
+impl Print {
+    /// Si el siguiente fotograma, en tres planos, trae U y V a la mitad de ancho.
+    pub fn halves(&self, queue: &wgpu::Queue, on: bool) {
+        let at = (std::mem::offset_of!(Uniform, kind) + 4) as u64;
+        queue.write_buffer(&self.uniform, at, bytemuck::bytes_of(&if on { 1.0f32 } else { 0.0 }));
+    }
 }
 
 pub struct Developer {
     pipe: wgpu::RenderPipeline,
+    /// Para los que llegan en tres planos.
+    planes: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
 
@@ -62,25 +77,27 @@ impl Developer {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("source"), source: wgpu::ShaderSource::Wgsl(SOURCE.into()) });
         // Con decimales: lo que se redondee aquí se notaría al componer.
         let targets = [Some(wgpu::TextureFormat::Rgba16Float.into())];
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("source"),
-            layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_source"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_source"), compilation_options: Default::default(), targets: &targets }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipe = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("source"),
+                layout: None,
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_source"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some(entry), compilation_options: Default::default(), targets: &targets }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Self { pipe, sampler }
+        Self { pipe: pipe("fs_source"), planes: pipe("fs_planes"), sampler }
     }
 
-    /// Para los fotogramas que se suban a `y` y `uv`; `size`, el de la imagen ya derecha.
+    /// Para los fotogramas que se suban a `y` y `uv` (en tres planos, a las tres capas de `y`); `size`, el de la imagen ya derecha.
     pub fn print(&self, device: &wgpu::Device, s: &Source, (w, h): (u32, u32), y: &wgpu::Texture, uv: &wgpu::Texture) -> Print {
         use wgpu::util::DeviceExt;
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("source"), contents: bytemuck::bytes_of(&Uniform::new(s)), usage: wgpu::BufferUsages::UNIFORM });
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("source"), contents: bytemuck::bytes_of(&Uniform::new(s)), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         let out = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("source"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -92,10 +109,16 @@ impl Developer {
             view_formats: &[],
         });
         let [y, uv] = [y, uv].map(|t| t.create_view(&Default::default()));
-        let resources = [uniform.as_entire_binding(), wgpu::BindingResource::Sampler(&self.sampler), wgpu::BindingResource::TextureView(&y), wgpu::BindingResource::TextureView(&uv)];
-        let entries: Vec<_> = resources.into_iter().zip(0..).map(|(resource, binding)| wgpu::BindGroupEntry { binding, resource }).collect();
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("source"), layout: &self.pipe.get_bind_group_layout(0), entries: &entries });
-        Print { view: out.create_view(&Default::default()), group }
+        let planes = matches!(s.packing(), Packing::Planes { .. });
+        let resources = if planes {
+            vec![(0, uniform.as_entire_binding()), (4, wgpu::BindingResource::TextureView(&y))]
+        } else {
+            vec![(0, uniform.as_entire_binding()), (1, wgpu::BindingResource::Sampler(&self.sampler)), (2, wgpu::BindingResource::TextureView(&y)), (3, wgpu::BindingResource::TextureView(&uv))]
+        };
+        let entries: Vec<_> = resources.into_iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
+        let pipe = if planes { &self.planes } else { &self.pipe };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("source"), layout: &pipe.get_bind_group_layout(0), entries: &entries });
+        Print { view: out.create_view(&Default::default()), group, planes, uniform }
     }
 
     pub fn run(&self, enc: &mut wgpu::CommandEncoder, print: &Print) {
@@ -109,7 +132,7 @@ impl Developer {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipe);
+        pass.set_pipeline(if print.planes { &self.planes } else { &self.pipe });
         pass.set_bind_group(0, &print.group, &[]);
         pass.draw(0..3, 0..1);
     }

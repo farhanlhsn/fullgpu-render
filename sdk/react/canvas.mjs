@@ -14,8 +14,9 @@ export { BLANK, loadImage, pixelsOfImage, readSource } from "./image.mjs";
 export { patchLoaders } from "./three-stage.mjs";
 
 // Con `statics.dry` no se pinta: ver dry-canvas.mjs.
-export const openCanvas = async (user) => (statics.dry ? void dry.openCanvas() : image.openCanvas(user));
+export const openCanvas = async (user) => (statics.dry ? dry : image).openCanvas(user);
 export const createCanvas = (...size) => (statics.dry ? dry : image).createCanvas(...size);
+export const canvasFrom = (pixels) => (statics.dry ? dry.createCanvas(pixels.width, pixels.height) : image.canvasFrom(pixels));
 export const videoFrame = (...at) => (statics.dry ? dry : frames).videoFrame(...at);
 export const threeStage = (...args) => new (statics.dry ? dry : stage).ThreeStage(...args);
 

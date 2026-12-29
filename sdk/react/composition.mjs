@@ -54,6 +54,9 @@ function inTurn(fn) {
   return job;
 }
 
+/** Los vídeos de unos nodos: [archivo, componente que lo ha escrito]. */
+const videosIn = (nodes) => nodes.flatMap((n) => (n.type !== "video" ? videosIn(n.children ?? []) : n.props.src ? [[n.props.src, n.owner]] : []));
+
 /** Los nodos que pintan ellos (<canvas>, Three.js...). */
 const canvasesIn = (nodes) => nodes.flatMap((n) => [...(n.media?.paint ? [n] : []), ...canvasesIn(n.children ?? [])]);
 const mine = new WeakSet();
@@ -88,11 +91,12 @@ export async function projectFonts(info, options) {
  * `info.css`. Los componentes siguen montados de un fotograma al siguiente; close() los desmonta, y again() da la misma composición con los suyos aparte.
  *
  * `sourceDuration(src)` da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)`: el tamaño de una imagen o un
- * vídeo (ver sizeReader), para los que no dicen el suyo. `fonts`: las de projectFonts(). `measureNow(textos, fonts)`,
+ * vídeo (ver sizeReader), para los que no dicen el suyo. `sourceAhead(srcs, autores)`, antes, los vídeos nuevos de un fotograma, para mirarlos a
+ * la vez, y el componente que ha escrito cada uno. `fonts`: las de projectFonts(). `measureNow(textos, fonts)`,
  * `fontsNow(textos, fonts)` y `mediaRoot`: ver enter() en env.mjs. `track`: ver frameContexts() en runtime.mjs; cada again() puede tener
  * el suyo. `around`: ver Root. `unstyled`: ver frameStyles(). `explained(error)`: el error que se da en lugar de uno del proyecto.
  */
-export function reactComposition(info, { props = {}, measure, measureNow, fontsNow, mediaRoot = info.mediaRoot, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, signal, loadFonts, fonts = bookOf(info, { mediaRoot, warn, signal, loadFonts }), track, around, unstyled, explained = explain }) {
+export function reactComposition(info, { props = {}, measure, measureNow, fontsNow, mediaRoot = info.mediaRoot, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, sourceAhead, signal, loadFonts, fonts = bookOf(info, { mediaRoot, warn, signal, loadFonts }), track, around, unstyled, explained = explain }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -105,6 +109,12 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
   const styled = frameStyles({ css: info.css, width, height, warn, fonts, unstyled });
   const own = { warn, mediaRoot, ...measurers({ measureNow, fontsNow }, fonts) };
   let painted = false;
+  const met = new Set();
+  const meet = async (nodes) => {
+    const fresh = new Map(videosIn(nodes).filter(([src]) => !met.has(src)));
+    for (const src of fresh.keys()) met.add(src);
+    if (fresh.size) await sourceAhead([...fresh.keys()], fresh);
+  };
   const again = ({ track } = {}) => {
     const root = new Root({ around });
     const evaluate = async (frame, scale) => {
@@ -113,6 +123,7 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
       try {
         const page = await styled(await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }));
         await localize(page.host, sourceSize);
+        if (sourceAhead) await meet(page.host);
         for (const h of canvasesIn(page.host)) {
           painted = true;
           h.media = { ...h.media, paint: entered(h.media.paint, own) };
@@ -124,7 +135,7 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
       }
     };
     // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
-    const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame, scale }) => {
+    const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure, softEdges: true }, async ({ frame, scale }) => {
       const { host, text } = await inTurn(() => evaluate(frame, scale));
       return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale });
     });

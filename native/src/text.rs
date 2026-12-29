@@ -215,13 +215,14 @@ struct Rule {
 struct Pen {
     pad: [i32; 2],
     k: f32,
+    grid: Grid,
     flat: bool,
 }
 
 impl Pen {
     /// Fila de la imagen en la que cae una línea base. Ampliada, es una fila entera de la textura, como la pone Chrome.
     fn row(&self, base: f32) -> f32 {
-        ((base.trunc() + self.pad[1] as f32) * self.k).round()
+        ((self.grid.cut(base) + self.pad[1] as f32) * self.k).round()
     }
 }
 
@@ -316,10 +317,36 @@ fn balanced(place: &dyn Fn(Option<f32>, Option<Align>) -> Vec<(LayoutLine, usize
     lines
 }
 
+/// Píxeles de la salida, `0` por cada px: a ellos se redondea lo que Chrome pone en un píxel entero.
+#[derive(Clone, Copy)]
+struct Grid(f32);
+
+impl Grid {
+    fn of(spec: &TextSpec) -> Self {
+        Self(spec.density.filter(|d| *d > 0.0).unwrap_or(1.0))
+    }
+
+    fn fit(self, v: f32, round: impl Fn(f32) -> f32) -> f32 {
+        round(v * self.0) / self.0
+    }
+
+    /// El primer margen desde `v` px que ocupa píxeles enteros, para que lo que hay detrás no caiga entre dos.
+    fn margin(self, v: u32) -> u32 {
+        let whole = |v: &u32| (*v as f32 * self.0).fract().min(1.0 - (*v as f32 * self.0).fract()) < 1e-3;
+        (v..v + 8).find(whole).unwrap_or(v)
+    }
+
+    /// Una línea base sin su fracción de píxel. Con la salida ampliada, un entero de sus píxeles puede quedarse a un pelo.
+    fn cut(self, v: f32) -> f32 {
+        if self.0 == 1.0 { v.trunc() } else { self.fit(v, |v| (v + 0.01).trunc()) }
+    }
+}
+
 /// Caja de una línea para una fuente: cuánto ocupa por encima y por debajo de la línea base, redondeado como Chrome.
-fn line_box([ascent, descent, gap]: [f32; 3], line_height: Option<f32>) -> (f32, f32) {
+fn line_box([ascent, descent, gap]: [f32; 3], line_height: Option<f32>, grid: Grid) -> (f32, f32) {
     let l = line_height.unwrap_or(ascent + descent + gap);
-    let above = ascent + ((l - ascent - descent) / 2.0).floor();
+    // Las medidas ya no son enteras si la salida está ampliada: que un error de redondeo no baje un píxel.
+    let above = ascent + grid.fit((l - ascent - descent) / 2.0, |v| (v + 1e-3).floor());
     (above, l - above)
 }
 
@@ -709,11 +736,17 @@ impl TextRasterizer {
     }
 
     /// Ascendente, descendente e interlineado de una fuente en px, redondeados uno a uno como Chrome.
-    fn font_metrics(&mut self, id: Option<fontdb::ID>, weight: Weight, size: f32) -> [f32; 3] {
+    fn font_metrics(&mut self, id: Option<fontdb::ID>, weight: Weight, size: f32, grid: Grid) -> [f32; 3] {
         match id.and_then(|id| self.fonts.get_font(id, weight)) {
             Some(f) => {
                 let m = f.metrics();
-                [m.ascent, -m.descent, m.leading].map(|v| (v / f32::from(m.units_per_em) * size).round())
+                let exact = [m.ascent, -m.descent, m.leading].map(|v| v / f32::from(m.units_per_em) * size * grid.0);
+                let [mut ascent, mut descent, gap] = exact.map(f32::round);
+                // Con la salida ampliada, Chrome no deja que redondear recorte por abajo: sube un píxel la línea base.
+                if grid.0 > 1.0 && descent < exact[1] && ascent >= 1.0 {
+                    (ascent, descent) = (ascent - 1.0, descent + 1.0);
+                }
+                [ascent, descent, gap].map(|v| v / grid.0)
             }
             None => [size, (size * 0.2).round(), 0.0],
         }
@@ -742,13 +775,14 @@ impl TextRasterizer {
         let font = span.and_then(|s| s.font.as_deref()).or(spec.font.as_deref());
         let wanted = span.and_then(|s| s.weight).or(spec.weight);
         let (fam, weight, id) = self.own_font(font, wanted, italic);
-        let metrics = self.font_metrics(id, weight, size);
+        let grid = Grid::of(spec);
+        let metrics = self.font_metrics(id, weight, size, grid);
         // Las líneas del texto siguen a su letra y a su color, también debajo de un tramo distinto.
         let own = span.map_or(&[][..], |s| &s.decorations);
         let from_text = spec.decorations.iter().map(|d| (d, spec.font_size, color));
         let mut color = span.and_then(|s| s.color.as_deref()).map_or(color, hex_color);
         color[3] *= pick(span.and_then(|s| s.opacity), 1.0);
-        let rules = from_text.chain(own.iter().map(|d| (d, size, color))).map(|(d, size, color)| self.rule(d, id, weight, size, color)).collect();
+        let rules = from_text.chain(own.iter().map(|d| (d, size, color))).map(|(d, size, color)| self.rule(d, id, weight, size, color, grid)).collect();
         let line_height = match span.map_or(spec.line_height, |s| s.line_height) {
             Some(l) => Some(l),
             None if spec.normal_line_height => None,
@@ -776,17 +810,18 @@ impl TextRasterizer {
     }
 
     /// Medidas de una línea de `text-decoration` como las de Chrome: el grosor por defecto es un décimo del tamaño de letra.
-    fn rule(&mut self, d: &Decoration, font: Option<fontdb::ID>, weight: Weight, size: f32, color: [f32; 4]) -> Rule {
+    fn rule(&mut self, d: &Decoration, font: Option<fontdb::ID>, weight: Weight, size: f32, color: [f32; 4], grid: Grid) -> Rule {
         let size = d.font_size.unwrap_or(size);
-        let ascent = self.font_metrics(font, weight, size)[0];
-        let wide = d.thickness.unwrap_or(size / 10.0);
+        // En píxeles de la salida, y al final en px.
+        let ascent = self.font_metrics(font, weight, size, grid)[0] * grid.0;
+        let wide = d.thickness.unwrap_or(size / 10.0) * grid.0;
         let height = if d.thickness.is_some() { wide.round() } else { wide.floor() }.max(1.0);
         let top = match d.line {
-            Line::Underline => d.offset.map_or((wide / 2.0).ceil().max(1.0), f32::round),
+            Line::Underline => d.offset.map_or((wide / 2.0).ceil().max(1.0), |v| (v * grid.0).round()),
             Line::Overline => -ascent - height,
             Line::LineThrough => (-ascent / 3.0 - wide / 2.0 + 0.5).floor(),
         };
-        Rule { line: d.line, color: d.color.as_deref().map_or(color, hex_color), top, height, gap: wide.min(13.0) }
+        Rule { line: d.line, color: d.color.as_deref().map_or(color, hex_color), top: top / grid.0, height: height / grid.0, gap: wide.min(13.0) / grid.0 }
     }
 
     /// Da forma a una línea (sin saltos) cuyos trozos de bytes llevan el estilo `runs[i]`. `ends`: si el tramo empieza y si
@@ -852,6 +887,7 @@ impl TextRasterizer {
 
     /// Coloca un texto con cursiva, espaciado o tramos. Cada línea mide lo que su contenido más alto, como en CSS.
     fn layout_styled(&mut self, spec: &TextSpec, color: [f32; 4]) -> Styled {
+        let grid = Grid::of(spec);
         let mut runs = vec![self.run(spec, None, color)];
         let mut text = String::new();
         let mut parts = vec![];
@@ -939,7 +975,7 @@ impl TextRasterizer {
         let lines = lines
             .into_iter()
             .map(|(line, text)| {
-                let mut boxes = vec![line_box(runs[0].metrics, runs[0].line_height)];
+                let mut boxes = vec![line_box(runs[0].metrics, runs[0].line_height, grid)];
                 let mut seen = vec![];
                 for g in &line.glyphs {
                     if seen.contains(&(g.metadata, g.font_id)) {
@@ -952,10 +988,10 @@ impl TextRasterizer {
                         continue;
                     }
                     let raised = |(above, below): (f32, f32)| (above + r.rise, below - r.rise);
-                    boxes.push(raised(line_box(r.metrics, r.line_height)));
+                    boxes.push(raised(line_box(r.metrics, r.line_height, grid)));
                     if r.line_height.is_none() {
                         // `normal` cuenta también las fuentes de reserva que se usan de verdad.
-                        boxes.push(raised(line_box(self.font_metrics(Some(g.font_id), r.weight, r.size), None)));
+                        boxes.push(raised(line_box(self.font_metrics(Some(g.font_id), r.weight, r.size, grid), None, grid)));
                     }
                 }
                 let above = boxes.iter().map(|b| b.0).fold(f32::MIN, f32::max);
@@ -963,8 +999,8 @@ impl TextRasterizer {
                 let base = y + above;
                 y = base + below;
                 let base = spec.snap.map_or(base, |from| {
-                    y = (y * 64.0 + 0.01).floor() / 64.0; // Chrome cuenta en 1/64 de px
-                    (base + from).round()
+                    y = grid.fit(y, |y| (y * 64.0 + 0.01).floor() / 64.0); // Chrome cuenta en 1/64 de píxel
+                    grid.fit(base + from, f32::round)
                 });
                 Row { line, base, text }
             })
@@ -1159,7 +1195,7 @@ impl TextRasterizer {
             if r.hole.is_some() {
                 continue;
             }
-            let base = (row.base - r.rise).round();
+            let base = pen.grid.fit(row.base - r.rise, f32::round);
             let draw = |t: &mut Self, img: &mut TextImage, under: bool| {
                 if let Some((width, color, _)) = r.stroke.filter(|s| s.2 == under) {
                     glyphs.iter().for_each(|g| t.outline(img, g, base, pen, width, color));
@@ -1187,14 +1223,14 @@ impl TextRasterizer {
 
     /// Dibuja una línea de `text-decoration` de `x[0]` a `x[1]`. La de debajo y la de encima saltan los trazos que las cruzan.
     fn draw_rule(&mut self, img: &mut TextImage, row: &Row, runs: &[Run], pen: Pen, (rule, x): (Rule, [f32; 2])) {
-        let top = pen.row(row.base.round()) + rule.top * pen.k;
+        let top = pen.row(pen.grid.fit(row.base, f32::round)) + rule.top * pen.k;
         let bottom = top + rule.height * pen.k;
         let [mut from, to] = x.map(|x| (x + pen.pad[0] as f32) * pen.k);
         let mut cuts = vec![];
         if rule.line != Line::LineThrough {
             let skips = |g: &&LayoutGlyph| runs[g.metadata].hole.is_none() && !row.text[g.start..].starts_with(is_cjk);
             for g in row.line.glyphs.iter().filter(skips) {
-                cuts.extend(self.ink_between(g, row.base.round(), pen, top.floor() as i32..bottom.ceil() as i32));
+                cuts.extend(self.ink_between(g, pen.grid.fit(row.base, f32::round), pen, top.floor() as i32..bottom.ceil() as i32));
             }
         }
         cuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
@@ -1218,8 +1254,10 @@ impl TextRasterizer {
         let over = (s.width - s.box_w).max(0.0).ceil() as u32; // una palabra que no cabe
         let stroke = most(&|r| r.stroke.map_or(0.0, |s| 2.0 * s.0)); // las puntas llegan a cuatro medios grosores
         let bleed = [most(&|r| if r.italic { r.size * 0.35 } else { 0.0 }) + most(&|r| -r.letter_spacing) + stroke + over, vpad(most(&|r| r.size) as f32).max(below) + stroke];
+        let grid = Grid::of(spec);
+        let bleed = [grid.margin(PAD as u32 + bleed[0]) - PAD as u32, grid.margin(bleed[1])];
         let mut img = Self::blank(s.box_w.ceil() as u32 + 2 * (PAD as u32 + bleed[0]), s.height.ceil() as u32 + 2 * bleed[1], bleed, k);
-        let pen = Pen { pad: [PAD + bleed[0] as i32, bleed[1] as i32], k, flat: spec.flat };
+        let pen = Pen { pad: [PAD + bleed[0] as i32, bleed[1] as i32], k, grid, flat: spec.flat };
         for row in &s.lines {
             let (over, under): (Vec<_>, Vec<_>) = row.strokes(&s.runs).into_iter().partition(|(r, _)| r.line == Line::LineThrough);
             for stroke in under {
@@ -1245,7 +1283,7 @@ impl TextRasterizer {
         let out = |r: &cosmic_text::LayoutRun| spill(r.glyphs, r.line_w, box_w, align).unwrap_or_default();
         let over = buf.layout_runs().map(|r| out(&r).1).fold(0.0f32, f32::max).ceil() as u32;
         let mut img = Self::blank(box_w.ceil() as u32 + 2 * (PAD as u32 + over), (lines as f32 * line_h).ceil() as u32 + 2 * top, [over, 0], k);
-        let pen = Pen { pad: [PAD + over as i32, top as i32], k, flat: spec.flat };
+        let pen = Pen { pad: [PAD + over as i32, top as i32], k, grid: Grid(1.0), flat: spec.flat };
         for run in buf.layout_runs() {
             let (shift, _) = out(&run);
             for g in run.glyphs {
@@ -1929,6 +1967,30 @@ ii", 32.0) };
         // 5 líneas de 20,3 son 101,48 en sus unidades de 1/64, y no 101,5.
         assert_eq!(bases(20.3, Some(0.0))[5], 101.0);
         assert_eq!(bases(24.0, Some(0.0)), bases(24.0, None));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn con_la_salida_ampliada_las_medidas_se_redondean_en_sus_pixeles() {
+        let mut t = TextRasterizer::new();
+        if !has(&t, &["Liberation Sans"]) {
+            return;
+        }
+        // Alto y línea base en px de la salida, leídos de Chrome con cada devicePixelRatio.
+        for (size, density, height, base) in [
+            (16.0, 1.0, 18.0, 14.0), (16.0, 1.25, 23.0, 17.0), (16.0, 1.5, 28.0, 21.0), (16.0, 2.0, 37.0, 29.0), (16.0, 3.0, 55.0, 43.0),
+            (20.0, 1.0, 23.0, 18.0), (20.0, 1.25, 29.0, 22.0), (20.0, 1.5, 34.0, 26.0), (20.0, 2.0, 45.0, 35.0), (20.0, 3.0, 69.0, 55.0),
+            (13.0, 1.0, 15.0, 12.0), (13.0, 1.25, 19.0, 14.0), (13.0, 1.5, 23.0, 17.0), (13.0, 2.0, 31.0, 24.0), (13.0, 3.0, 44.0, 34.0),
+        ] {
+            let spec = TextSpec { font_size: size, normal_line_height: true, density: Some(density), ..with_font("Hxg", "Liberation Sans", 400) };
+            let m = t.measure(&spec);
+            assert_eq!([m.height, m.baseline.unwrap()].map(|v| (v * density * 100.0).round() / 100.0), [height, base], "{size} px a x{density}");
+            // Las letras se apoyan en esa fila.
+            let img = t.raster_at(&TextSpec { spans: vec![], text: "H".into(), ..spec }, density);
+            assert_eq!(ink_box(&(img.w, img.h, img.rgba.clone()))[3] as f32 + 1.0, base + (img.bleed[1] as f32 * density).round(), "{size} px a x{density}");
+        }
+        let one = TextSpec { normal_line_height: true, ..with_font("Hxg", "Liberation Sans", 400) };
+        assert_eq!(t.raster_spec(&one).rgba, t.raster_spec(&TextSpec { density: Some(1.0), ..one.clone() }).rgba);
     }
 
     #[test]

@@ -124,7 +124,7 @@ async function fetchFile(url, limits = {}) {
 }
 
 /** Datos que salen de un archivo: se guardan junto a su huella (ruta, tamaño y fecha). `make(carpeta)` deja ahí lo que haga falta. */
-async function derived(file, what, make) {
+export async function derived(file, what, make) {
   const s = statSync(file, { throwIfNoEntry: false });
   if (!s) throw new Error(`file not found: ${file}`);
   const out = give(join(mediaCache(), hash(file, s.size, s.mtimeMs, what)));
@@ -178,16 +178,4 @@ async function decodeAnimation(file) {
     return { width: main.width, height: main.height, duration: last[0] - zero + last[1], frames };
   });
   return { ...info, frames: info.frames.map((f) => ({ ...f, file: join(dir, f.file) })) };
-}
-
-/** Un fotograma de un vídeo, el que se ve en el segundo `at`, como PNG. */
-export async function videoStill(file, at) {
-  const out = await derived(file, `still ${at.toFixed(4)}`, async (to) => {
-    const take = (seek) => run("ffmpeg", ["-v", "error", ...seek, "-i", file, "-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=rgb24", "-y", join(to, "still.png")]);
-    await take(["-ss", String(Math.max(0, at))]);
-    if (!existsSync(join(to, "still.png"))) await take(["-sseof", "-0.2"]); // más allá del final: se queda el último
-    if (!existsSync(join(to, "still.png"))) throw new Error(`ffmpeg could not read ${file} at ${at} s`);
-    return {};
-  });
-  return join(out.dir, "still.png");
 }

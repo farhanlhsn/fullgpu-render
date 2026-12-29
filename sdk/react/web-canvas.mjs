@@ -65,7 +65,7 @@ function contextOf(el, native, kind, options) {
   const { drawImage } = ctx;
   ctx.drawImage = function (image, ...rest) {
     const painted = contexts.get(image) instanceof GpuContext ? contexts.get(image).read() : null;
-    drawImage.call(this, painted?.source ?? image, ...rest);
+    drawImage.call(this, painted?.source ?? image?.picture ?? image, ...rest); // picture: la de un <video> (elements.mjs)
     painted?.release();
   };
   return withFonts(ctx, null, el);
@@ -127,6 +127,7 @@ export const createElementNS = (ns, tag, options) => (/xhtml$/.test(ns ?? "") ? 
 export function pixelsOfImage(source) {
   if (!source) return null;
   if (source.pixels) return source.pixels;
+  if (source.picture) return pixelsOfImage(source.picture);
   if (source.getContext) return readCanvas(source);
   return ArrayBuffer.isView(source.data) ? { data: source.data, width: source.width, height: source.height } : { source, width: source.naturalWidth ?? source.width, height: source.naturalHeight ?? source.height };
 }
@@ -148,10 +149,10 @@ export async function loadImage(src) {
 }
 
 const videos = new Media((src) => src);
-const recent = new Map(); // src y paso -> { time, frame }
-/** El fotograma de un vídeo en el segundo `time`, en un <canvas>. */
-export function videoFrame(src, time, step) {
-  const key = `${src}|${step}`;
+const recent = new Map(); // src y ritmo -> { time, frame }
+/** El fotograma de un vídeo en el segundo `time`, en un <canvas>. Lo demás, como en frames.mjs. */
+export function videoFrame(src, time, { rate = 1, fps, transparent = true, toneMapped = true }) {
+  const key = [src, rate / fps, transparent, toneMapped].join("|");
   if (recent.get(key)?.time === time) return recent.get(key).frame;
   const frame = track((async () => {
     const picture = await videos.reader(key, toFile(src)).picture(Math.max(0, time) + 1e-4);
@@ -186,7 +187,7 @@ export class Chain {
   }
 
   async apply({ source, effects, width, height, outputWidth = width, outputHeight = height, fit = "fill" }, who) {
-    let image = drawable(await source);
+    let image = canvasFrom(await source);
     const device = effects.some((e) => implementationsOf(e.definition).webgpu) ? await openGpu().catch(() => null) : null;
     if (image.width !== width || image.height !== height) image = resized(image, width, height, fit);
     let n = 0;
@@ -225,9 +226,9 @@ export class Chain {
 }
 
 /** Algo que se puede pintar con drawImage(). */
-function drawable(image) {
-  if (!image.pixels) return image;
-  const { data, source, width, height, premultiplied } = image.pixels;
+export function canvasFrom(image) {
+  if (!image.pixels && !image.data) return image;
+  const { data, source, width, height, premultiplied } = image.pixels ?? image;
   if (source) return source;
   const canvas = createCanvas(width, height);
   const flat = new Uint8ClampedArray(data);
@@ -293,7 +294,7 @@ export const videoImage = (canvas) => canvas;
 // ---------- Rive ----------
 
 /** No hay nada que cargar antes de pintar. */
-export const openCanvas = async () => {};
+export const openCanvas = async () => true;
 
 /** Arranca el runtime de Rive (`init`); `wasm`: su nombre entre los medios. */
 export async function startRive(init, wasm) {

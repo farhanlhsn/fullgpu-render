@@ -5,6 +5,7 @@ use crate::export::Sound;
 use crate::feed::{Aborted, Cancel};
 use crate::ffmpeg::{self, strings};
 use crate::layout::{Audio, Clip, Volume};
+use crate::probe::{ahead, probe};
 use std::io::Read;
 use std::process::{Command, Stdio};
 
@@ -56,6 +57,12 @@ fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<(u32, f64)>)
     Ok(out)
 }
 
+fn probed<'a>(root: &str, audio: &'a Audio) -> anyhow::Result<Vec<Source<'a>>> {
+    let at = |file: &str| ffmpeg::media_path(root, file);
+    ahead(audio.clips.iter().map(|c| at(c.file.as_deref().unwrap_or(&audio.file))).collect());
+    sources(audio, |file| probe_channels(&at(file)))
+}
+
 /// Muestras de la mezcla: hasta donde llega el último tramo.
 fn length(sources: &[Source]) -> usize {
     sources.iter().flat_map(|s| &s.clips).map(|c| sample(c.from_sec + c.duration_sec)).max().unwrap_or(0)
@@ -64,7 +71,7 @@ fn length(sources: &[Source]) -> usize {
 /// Mezcla el audio de un layout en `out`, con el códec y la duración de `sound`; false si no hay nada que suene (vídeos sin
 /// pista de sonido) y no se ha pedido silencio. `extra`: más argumentos de salida.
 pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &[String], cancel: &Cancel) -> anyhow::Result<bool> {
-    let sources = audio.map_or(Ok(vec![]), |a| sources(a, |file| probe_channels(&ffmpeg::media_path(root, file))))?;
+    let sources = audio.map_or(Ok(vec![]), |a| probed(root, a))?;
     let heard = length(&sources);
     if heard == 0 && !sound.silence {
         return Ok(false);
@@ -89,7 +96,7 @@ pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &
 /// Muestras [start, start + samples) de la mezcla de un layout, en estéreo f32 de 48 kHz (la vista previa la pide por tramos).
 pub fn window(root: &str, audio: &Audio, start: usize, samples: usize) -> anyhow::Result<Vec<f32>> {
     let mut pcm = vec![0f32; samples * 2];
-    for s in &sources(audio, |file| probe_channels(&ffmpeg::media_path(root, file)))? {
+    for s in &probed(root, audio)? {
         s.add_to(&mut pcm, start, root, &Cancel::default())?;
     }
     Ok(pcm)
@@ -230,12 +237,9 @@ impl Iterator for Gain<'_> {
 /// Canales de la primera pista de audio, o 0 si no hay ninguna, y cuánto empieza después que el archivo si ffmpeg quita ese hueco al
 /// leer solo esa pista (MPEG-TS y PS).
 fn probe_channels(path: &str) -> anyhow::Result<(u32, f64)> {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels,start_time:format=start_time,format_name", "-of", "json", path])
-        .output()?;
-    anyhow::ensure!(out.status.success(), "could not read the audio of {path}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    let said: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    let (track, file) = (&said["streams"][0], &said["format"]);
+    let said = probe(path).map_err(|why| anyhow::anyhow!("could not read the audio of {path}: {why}"))?;
+    let Some(track) = said["streams"].as_array().and_then(|all| all.iter().find(|s| s["codec_type"] == "audio")) else { return Ok((0, 0.0)) };
+    let file = &said["format"];
     let start = |v: &serde_json::Value| v["start_time"].as_str().and_then(|s| s.parse::<f64>().ok());
     let late = match (start(track), start(file), file["format_name"].as_str()) {
         (Some(t), Some(f), Some("mpegts" | "mpeg")) => (t - f).max(0.0),

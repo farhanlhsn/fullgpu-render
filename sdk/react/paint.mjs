@@ -1,6 +1,6 @@
 // Fondos, bordes, esquinas, sombras y contornos de CSS -> nodos rect e image del SDK. Lo que no se sabe pintar lanza un error
 // con el nombre de la propiedad (el layout lo convierte en un aviso) o llama a `warn`, y se sigue sin ello.
-import { along, angle, color, corners, four, isLength, length, mixing, resolve, splitTop } from "./css.mjs";
+import { along, angle, color, corners, four, isLength, length, inPixels, mixing, pixelSpan, resolve, splitTop } from "./css.mjs";
 import { mix, mixSpaces, wideColor } from "../color.mjs";
 import { allCorners, cornersOf, grown, MAX_STOPS } from "../paint.mjs";
 
@@ -26,6 +26,8 @@ function paintable(css, ts) {
 const STYLES = new Set(["none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset"]);
 const THICKNESS = { thin: 1, medium: 3, thick: 5 };
 const thickness = (v, ts) => Math.max(0, THICKNESS[v] ?? px(v, ts));
+/** Chrome redondea un grosor hacia abajo a píxeles enteros, con uno como mínimo. */
+const whole = (width) => inPixels(width, (v) => Math.max(1, Math.floor(v)));
 
 /** `border: 2px solid red` (en cualquier orden) -> { width, style, color }, con lo que no diga en su valor inicial. */
 export function line(v, ts) {
@@ -83,8 +85,7 @@ export function bordersOf(style, ts, warn = () => {}) {
   const all = SIDES.map((s, i) => {
     const { width, style: look, color: c } = sides[s];
     if (look === "none" || look === "hidden" || !STYLES.has(look) || !(width > 0)) return { width: 0, style: "solid", color: "transparent" };
-    // Chrome redondea hacia abajo a un número entero de píxeles, con uno como mínimo.
-    const out = { width: Math.max(1, Math.floor(width)), style: look, color: "transparent" };
+    const out = { width: whole(width), style: look, color: "transparent" };
     try {
       out.color = paintable(c, ts);
     } catch (e) {
@@ -121,7 +122,7 @@ export function outlineOf(style, ts) {
     else if (k === "outlineOffset") at().offset = px(v, ts);
   }
   if (!out || out.style === "none" || out.style === "hidden" || !(out.width > 0)) return null;
-  return { ...out, width: Math.max(1, Math.floor(out.width)), color: paintable(out.color, ts), style: /^(dashed|dotted|double)$/.test(out.style) ? out.style : "solid" };
+  return { ...out, width: whole(out.width), offset: inPixels(out.offset, Math.trunc), color: paintable(out.color, ts), style: /^(dashed|dotted|double)$/.test(out.style) ? out.style : "solid" };
 }
 
 // ---------- Esquinas ----------
@@ -484,14 +485,10 @@ export function tileOf(layer, [ax, ay, aw, ah], natural, ts) {
   return { x: ax + x.at, y: ay + y.at, width: w, height: h, stepX: x.step, stepY: y.step };
 }
 
-/** Una baldosa suelta de una caja en (left, top), con sus lados en píxeles enteros: así Chrome no emborrona la imagen. */
-export function snapped(tile, left, top) {
+/** Una baldosa suelta, con sus lados en píxeles enteros: así Chrome no emborrona la imagen. */
+export function snapped(tile) {
   if (tile.stepX || tile.stepY) return tile;
-  const side = (at, size, from) => {
-    const start = Math.round(from + at);
-    return [start - from, Math.max(1, Math.round(from + at + size) - start)];
-  };
-  const [[x, width], [y, height]] = [side(tile.x, tile.width, left), side(tile.y, tile.height, top)];
+  const [[x, width], [y, height]] = [pixelSpan(tile.x, tile.width), pixelSpan(tile.y, tile.height)];
   return { ...tile, x, y, width, height };
 }
 
@@ -499,10 +496,10 @@ export function snapped(tile, left, top) {
 export const urlOf = (s) => s.match(/^url\(\s*(["']?)(.*)\1\s*\)$/s)?.[2].replace(/\\(.)/g, "$1");
 
 /**
- * Nodos del SDK de los fondos de una caja de w x h que está en `at`, de atrás adelante. `border` y `padding`: sus anchos [arriba,
+ * Nodos del SDK de los fondos de una caja de w x h, de atrás adelante. `border` y `padding`: sus anchos [arriba,
  * derecha, abajo, izquierda]. Cada uno: { node, clip } con el área en la que se ve ("text": solo a través de su texto).
  */
-export function backgroundNodes(bg, { w, h, at = [0, 0], radius, border, padding, ts, sizeOf, warn }) {
+export function backgroundNodes(bg, { w, h, radius, border, padding, ts, sizeOf, warn }) {
   const area = (name) => {
     const cut = name === "border-box" || name === "text" ? [0, 0, 0, 0] : name === "content-box" ? border.map((v, i) => v + padding[i]) : border;
     return { x: cut[3], y: cut[0], width: Math.max(0, w - cut[1] - cut[3]), height: Math.max(0, h - cut[0] - cut[2]), radius: cut.some((v) => v) ? insetRadius(radius, w, h, cut) : radius };
@@ -536,7 +533,7 @@ export function backgroundNodes(bg, { w, h, at = [0, 0], radius, border, padding
       const file = /^[a-z]+:/i.test(src) ? src : src.replace(/^\/+/, "");
       const natural = sizeOf(file);
       const tile = tileOf(layer, from, natural, ts);
-      if (tile) push({ type: "image", src: file }, snapped(tile, ...at));
+      if (tile) push({ type: "image", src: file }, snapped(tile));
       return;
     }
     const tile = tileOf(layer, from, null, ts);

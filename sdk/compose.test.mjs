@@ -759,6 +759,38 @@ test("probeSize: el tamaño con el que se ve, con el giro y la forma de los píx
   assert.throws(() => probeSize("no-existe.mp4"), /could not read the video no-existe\.mp4: No such file/);
 });
 
+test("video: uno incrustado se mira cuando ya es un archivo, no por su URL", async () => {
+  const asked = [];
+  const film = (src) => video({ src, x: 0, y: 0, width: 10, height: 10 });
+  const l = await compile(composition(small, () => [film("a.mp4"), film("data:video/mp4;base64,AAAA")]), { probe: async (src) => (asked.push(src), { w: 10, h: 10 }), range: [0, 1] });
+  assert.deepEqual(asked, l.streams.map((s) => s.file));
+  assert.match(asked[1], /\.mp4$/);
+});
+
+test("video: los que salen por primera vez en un fotograma se miran a la vez", async () => {
+  let [now, most] = [0, 0];
+  const asked = [];
+  const probe = async (src) => {
+    asked.push(src);
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 5));
+    now--;
+    if (src === "roto.mp4") throw new Error("roto");
+    return { w: 100, h: 100 };
+  };
+  const one = (src, more) => video({ src, x: 0, y: 0, width: 10, height: 10, ...more });
+  const scene = ({ frame }) => [
+    one("a.mp4"), one("a.mp4", { x: 5 }), group({ x: 1 }, [one("b.mp4")]), sequence({ from: 0, durationInFrames: 9 }, () => one("c.mp4")),
+    one("roto.mp4", { opacity: 0 }), group({ opacity: 0 }, [one("roto.mp4")]), one("luego.mp4", { from: 2 }), sequence({ from: 3, durationInFrames: 9 }, () => one("luego2.mp4")),
+    frame === 1 && one("roto.mp4", { opacity: 0 }),
+  ];
+  const film = (frames) => compile(composition({ width: 100, height: 100, fps: 30, durationInFrames: frames }, scene), { probe });
+  assert.equal((await film(1)).streams.length, 3);
+  assert.deepEqual([asked, most], [["a.mp4", "b.mp4", "c.mp4"], 3], "solo los que se ven");
+  assert.equal((await film(4)).streams.length, 5);
+  await assert.rejects(compile(composition({ width: 100, height: 100, fps: 30, durationInFrames: 1 }, () => [one("a.mp4"), one("roto.mp4")]), { probe }), /roto/);
+});
+
 test("video: sin imagen avisa y no pinta nada, pero se sigue oyendo", async () => {
   const warned = [];
   const out = await compile(comp(() => video({ src: "a.m4a", x: 0, y: 0, width: 10, height: 10, volume: 1 })), { probe: async () => null, warn: (m) => warned.push(m) });
@@ -889,4 +921,13 @@ test("group({ opacity }) multiplica la de sus hijos aunque se pisen; isolate: tr
   assert.deepEqual((await paintOf([group({ opacity: 0.5 }, two)])).map((d) => [d.kind, d.opacity]), [["shape", 0.5], ["shape", 0.5]]);
   const [g] = await paintOf([group({ opacity: 0.5, isolate: true }, two)]);
   assert.deepEqual([g.isolate, g.opacity, g.draws.map((d) => d.opacity)], [true, 0.5, [1, 1]]);
+});
+
+test("softEdges: una caja entre dos píxeles pinta todos los que toca, y las demás salen igual", async () => {
+  const nodes = [rect({ x: 10.25, y: 20.5, width: 60, height: 40, color: "#ff0000" }), rect({ x: 10, y: 20, width: 60, height: 40, color: "#ff0000" })];
+  const draws = async (more) => (await compile({ ...composition({ width: 200, height: 100, durationInFrames: 1 }, () => nodes), ...more })).frames[0].draws;
+  const [plain, soft] = [await draws(), await draws({ softEdges: true })];
+  assert.deepEqual(plain.map((d) => d.quad), [[10.25, 20.5, 60, 40], [10, 20, 60, 40]]);
+  assert.deepEqual(soft.map((d) => d.quad), [[10, 20, 61, 41], [10, 20, 60, 40]]);
+  assert.deepEqual(soft.map((d) => d.rect), plain.map((d) => d.rect), "la forma no cambia");
 });

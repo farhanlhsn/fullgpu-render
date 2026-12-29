@@ -75,11 +75,11 @@ function videoTextures({ Texture, SRGBColorSpace }) {
     return ready ? texture : null;
   };
   return {
-    useOffthreadVideoTexture({ src, playbackRate = 1, trimBefore, startFrom }) {
+    useOffthreadVideoTexture({ src, playbackRate = 1, trimBefore, startFrom, transparent = false, toneMapped = true }) {
       if (!src) throw new Error("useOffthreadVideoTexture() needs a src");
       const { fps } = useVideoConfig();
       const time = (useCurrentFrame() * playbackRate + (trimBefore ?? startFrom ?? 0)) / fps;
-      return useFrames(() => videoFrame(localMedia(src), time, playbackRate / fps), [src, time]);
+      return useFrames(() => videoFrame(localMedia(src), time, { rate: playbackRate, fps, transparent, toneMapped }), [src, time]);
     },
     // El <video> de la ref es de elements.mjs; en cada fotograma está en otro segundo.
     useVideoTexture: (ref) => useFrames(() => ref.current?.frame?.(), [useCurrentFrame(), ref]),

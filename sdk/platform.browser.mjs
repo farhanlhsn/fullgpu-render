@@ -64,8 +64,11 @@ const here = {
     };
     return Object.assign((src) => known.get(src) ?? null, { load, has: (src) => known.has(src) });
   },
-  ffprobe() {
-    throw new Error("ffprobe is not available in a browser: pass `probe` to compile()");
+  probeFile() {
+    throw new Error("a browser cannot read what is in a video file without waiting: pass `probe` to compile()");
+  },
+  async probeLater() {
+    return here.probeFile();
   },
   /** La página se queda parada hasta que llegan, así que solo para quien no puede esperar. */
   readNow(url) {
@@ -107,6 +110,6 @@ const here = {
 
 // El player.js de un paquete también se renderiza en un servidor: api.mjs deja aquí antes las funciones de platform.mjs.
 export const {
-  animation, audioInfo, bitmapStore, dataFile, decodeAudio, decodeBase64, download, fetchFile, fetchUrl, ffprobe, FontFiles, fromRoot, isData, isRemote, listFiles, mediaPath,
-  onRejection, pictureInfo, readNow, readText, rootOf, sizeReader, tick, toFile, videoStill, vouch,
+  animation, audioInfo, bitmapStore, dataFile, decodeAudio, decodeBase64, download, fetchFile, fetchUrl, FontFiles, fromRoot, isData, isRemote, listFiles, mediaPath,
+  onRejection, pictureInfo, probeFile, probeLater, readNow, readText, rootOf, sizeReader, tick, toFile, videoStill, vouch,
 } = { ...here, ...globalThis[Symbol.for("fullgpu.platform")] };

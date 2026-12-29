@@ -70,6 +70,13 @@ export function setWarn(fn) {
   state.warn = fn;
   for (const note of state.notes.splice(0)) fn(...note);
 }
+/** Lo que da `opening`, o null con un aviso si falta su paquete; `then`: qué pasa entonces. */
+export const orWarn = (opening, who, then) =>
+  opening.catch((e) => {
+    if (!e.missing) throw e;
+    warn(`${e.message} (until then, ${then})`, who);
+    return null;
+  });
 
 /**
  * Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. `fonts`: las fuentes del proyecto para los lienzos

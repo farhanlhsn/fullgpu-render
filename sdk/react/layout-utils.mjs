@@ -1,13 +1,13 @@
 // Sustituto de `@remotion/layout-utils`: mide con el mismo layout que luego coloca los textos, así que lo que sale de aquí
 // cabe donde dice. Los resultados (redondeos, qué hace una palabra que no cabe) son los que se ven en Remotion 4.0.552.
-import { measurerNow, warn } from "./env.mjs";
+import { measurerNow, outputScale, warn } from "./env.mjs";
 import { elementSize } from "./layout.mjs";
 
 const PROBE = 100; // px a los que se mide para saber cuánto crece un texto con su tamaño
 const MAX_FONT_SIZE = 2000;
 const MIN_FONT_SIZE = 0.1;
 
-const size = (text, style) => elementSize({ type: "div", props: { style }, children: [{ type: "#text", text, children: [] }] }, { measure: measurerNow(), warn });
+const size = (text, style) => elementSize({ type: "div", props: { style }, children: [{ type: "#text", text, children: [] }] }, { measure: measurerNow(), warn, scale: outputScale() });
 
 function styleOf({ fontFamily, fontSize, fontWeight, letterSpacing, fontVariantNumeric, textTransform, additionalStyles }) {
   const own = { fontFamily, fontSize, fontWeight, letterSpacing, fontVariantNumeric, textTransform };
@@ -24,7 +24,7 @@ export function measureText({ text, validateFontIsLoaded, ...font }) {
     const [serif, mono] = ["serif", "monospace"].map((f) => size(text, { ...style, fontFamily: `${font.fontFamily}, ${f}` }).width);
     if (serif !== mono) throw new Error(`measureText() was called with fontFamily ${font.fontFamily}, but that font is not loaded or not installed: the text would be drawn with another one`);
   }
-  return { width: Math.ceil(res.width * 64) / 64, height: res.height }; // los navegadores miden en 1/64 de píxel
+  return { width: Math.ceil(res.width * 64 * outputScale()) / 64 / outputScale(), height: res.height }; // los navegadores miden en 1/64 de píxel
 }
 
 export function fitText({ text, withinWidth, ...font }) {

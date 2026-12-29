@@ -99,8 +99,8 @@ async function readAnimation(url, warn) {
 }
 
 /** Un fotograma de un vídeo, el que se ve en el segundo `at`. */
-export async function videoStill(url, at) {
-  return addPicture(`${at.toFixed(4)} ${url}`, async () => {
+export async function videoStill(url, at, look = {}) {
+  return addPicture(`${at.toFixed(4)} ${look.transparent} ${look.toneMapped} ${url}`, async () => {
     const own = new Media((src) => src);
     try {
       return await own.reader("still", url).picture(at + 1e-3);

@@ -1,9 +1,9 @@
 // Los `effects` de Remotion (@remotion/effects y createEffect()): una imagen, un vídeo o un color en un <canvas>, que pasa por el
 // código que trae cada efecto. Quien los encadena es Chain: el de chain.mjs, sobre Dawn, o el de canvas.browser.mjs en una página.
-import { Chain, loadImage, videoFrame } from "#canvas";
+import { canvasFrom, Chain, loadImage, openCanvas, videoFrame } from "#canvas";
 import { localMedia } from "./assets.mjs";
 import { color as parse } from "./css.mjs";
-import { cancelRender, track, warn } from "./env.mjs";
+import { authored, cancelRender, currentAuthor, orWarn, track, warn } from "./env.mjs";
 import { useLayoutEffect, useRef, useState } from "./hooks.mjs";
 import { createElement as h, passThrough } from "./runtime.mjs";
 
@@ -62,13 +62,31 @@ export function EffectSolid({ width, height, color, pixelDensity = 1, style, ...
   return h(EffectCanvas, { ...rest, id: `${color}|${w}|${hh}`, load, width: w, height: hh, style: { width, height, ...style } });
 }
 
-/** @param media dónde está el vídeo en la línea de tiempo (ver media() en remotion.mjs); `now`: el fotograma de la composición. */
-export function EffectVideo({ src, media, now, fps, style, ...rest }) {
-  const time = media.startFromSec + ((now - media.start) / fps) * media.rate;
-  return h(EffectCanvas, { ...rest, id: `${src}|${time}`, load: () => videoFrame(src, time, media.rate / fps), style: { objectFit: "contain", ...style } });
+/** Segundo de su fuente por el que va un vídeo. `media`: dónde está en la línea de tiempo (ver media() en remotion.mjs). */
+export const sourceTime = (media, now, fps) => media.startFromSec + ((now - media.start) / fps) * media.rate;
+
+/** @param now el fotograma de la composición */
+export function EffectVideo({ src, media, now, fps, transparent, toneMapped, style, ...rest }) {
+  const time = sourceTime(media, now, fps);
+  const load = () => videoFrame(src, time, { rate: media.rate, fps, transparent, toneMapped });
+  return h(EffectCanvas, { ...rest, id: `${src}|${time}|${transparent}|${toneMapped}`, load, style: { objectFit: "contain", ...style } });
 }
 
-passThrough(EffectCanvas, EffectImage, EffectSolid, EffectVideo);
+/** Da a `onVideoFrame` cada fotograma de un vídeo, en un lienzo que se puede pintar en otro. `load()` da sus píxeles o su imagen. */
+export function FrameTap({ id, load, onVideoFrame }) {
+  useLayoutEffect(() => {
+    const [who, name] = [currentAuthor(), "onVideoFrame"];
+    const send = async () => {
+      if (!(await orWarn(openCanvas(name), who, `${name} is not called`))) return;
+      const image = await load();
+      authored(who, () => onVideoFrame(image.getContext || image.src ? image : canvasFrom(image)));
+    };
+    track(send()).catch(fail);
+  }, [id]);
+  return null;
+}
+
+passThrough(EffectCanvas, EffectImage, EffectSolid, EffectVideo, FrameTap);
 
 /** Spline cúbico natural que pasa por `v` en los instantes `t`. */
 function spline(t, v) {

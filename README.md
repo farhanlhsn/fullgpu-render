@@ -79,7 +79,7 @@ them value by value against Remotion's own output. The implementation is written
 | `text` | Shaped text (bidi, Arabic, CJK, your own fonts), weight, wrapping, shadows, outlines, gradients, underlines, pill background |
 | `image` | PNG/JPEG/WebP with rounded corners and `fit` |
 | `svg` | Icons, lines and charts from SVG markup or a file, sharp at any scale |
-| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC |
+| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included |
 | `group` | Move, scale, rotate, skew and tilt in 3D, fade, filter, blend, clip and mask a subtree |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 

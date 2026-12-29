@@ -188,11 +188,13 @@ function override(info, args) {
 export async function prepare(args, { download, loadFonts = true }) {
   const { probeDuration, probeSize } = await import("./compose.mjs");
   const { sizeReader } = await import("./media-size.mjs");
+  const { probeAhead } = await import("./probe.mjs");
   const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args);
   const picked = pickComposition(comps, args.compositionId);
   const mediaRoot = mediaRootFor(args, kind);
   const warnings = new Set();
-  const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))) };
+  const at = (src) => mediaPath(mediaRoot, src);
+  const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(at(src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(at(src))), sourceAhead: (list) => probeAhead(list.map(at)) };
   /** Cierra el medidor al acabar, o ya si falla `fn(medidor)`, que da la composición. */
   const measured = async (fn) => {
     const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
@@ -241,10 +243,11 @@ export async function prepare(args, { download, loadFonts = true }) {
   return { info, comp, mediaRoot, warnings, done, react: true };
 }
 
+/** Compila lo que devuelve prepare(). `tolerant`: un vídeo que falta o no se puede leer no lo para (`check` dice luego cuáles son). */
 export async function compileWith(p, { tolerant, keepOpen, ...opts } = {}) {
-  const { compile, probeSize } = await import("./compose.mjs");
+  const { compile, probeSizeLater } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(mediaPath(p.mediaRoot, src)) ? probeSize(mediaPath(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: (src) => probeSizeLater(mediaPath(p.mediaRoot, src)).catch(() => ({ w: 1920, h: 1080 })) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
   } finally {
     if (!keepOpen) await p.done();
   }

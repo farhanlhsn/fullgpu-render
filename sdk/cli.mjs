@@ -256,12 +256,15 @@ async function check(args) {
   const p = await prepare(args, { download: false });
   const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }) });
   const r = checkLayout(layout, { exists: existsSync, mediaRoot: p.mediaRoot });
-  const warnings = [...p.warnings];
+  const { checkMedia } = await import("./probe.mjs");
+  const media = await checkMedia(layout, { mediaRoot: p.mediaRoot });
+  r.errors.push(...media.errors);
+  const warnings = [...p.warnings, ...media.warnings];
   const lines = [
     `${p.info.id}: ${layout.frames.length} frames, ${layout.scene.width}x${layout.scene.height} at ${layout.scene.fps} fps, up to ${r.maxDraws} draws per frame`,
     ...r.errors.map((e) => `error: ${e}`),
     ...warnings.map((w) => `warning: ${w}`),
-    r.errors.length ? "Not renderable: fix the errors above." : warnings.length ? "Renderable, with the warnings above (those effects are skipped)." : "Renderable, nothing unsupported found.",
+    r.errors.length ? "Not renderable: fix the errors above." : warnings.length ? "Renderable, with the warnings above." : "Renderable, nothing unsupported found.",
   ];
   return { ok: r.errors.length === 0, result: { composition: p.info.id, frames: layout.frames.length, durationSeconds: layout.frames.length / layout.scene.fps, maxDraws: r.maxDraws, missing: r.missing, errors: r.errors, warnings }, text: lines.join("\n") };
 }

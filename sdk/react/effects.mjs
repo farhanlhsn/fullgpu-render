@@ -58,8 +58,9 @@ function keeps3d(s) {
 const turns = ({ matrix, scale, rotate }) => (matrix ? matrix.some((v, i) => v !== mat.IDENTITY[i] && !(i >= 12 && i < 15)) : scale !== 1 || rotate !== 0);
 
 /**
- * Colocación del group de una caja que está en (L, T) y mide W x H -> { place, moved, page }: `place` es { x, y, scale, rotate } o
- * { matrix, ... }, y `moved`, si algo la transforma. `view`: la perspectiva que le pone su padre (ver viewOf). `from` y `page`:
+ * Colocación del group de una caja que está en (L, T) y mide W x H -> { place, rest, page }: `place` es { x, y, scale, rotate } o
+ * { matrix, ... }. Como en Chrome, sin contar lo que la mueve transform sale siempre de un píxel entero, y `rest` es [x, y] desde ahí
+ * hasta la esquina de verdad, de la que cuenta lo de dentro. `view`: la perspectiva que le pone su padre (ver viewOf). `from` y `page`:
  * dónde están en la página su padre y ella, sin contar lo que mueven los transform (ver onPixel en layout.mjs).
  */
 export function placement(s, { L, T, W, H, from }, view, opts, warn) {
@@ -73,27 +74,30 @@ export function placement(s, { L, T, W, H, from }, view, opts, warn) {
   }
   // Media caja justa es la forma de centrar (`translate(-50%, -50%)`), no un movimiento.
   const half = (v, size) => (Math.abs(v) === size / 2 ? v : 0);
+  let rest = [L, T];
+  [L, T] = [css.toPixel(L), css.toPixel(T)];
   let page = [from[0] + L + half(t.tx, W), from[1] + T + half(t.ty, H)];
-  if (turns(t)) {
-    // Como Chrome: lo que se gira o cambia de tamaño sale de un píxel entero de la página, y dentro se cuenta desde él.
-    [L, T] = [Math.round(from[0] + L) - from[0], Math.round(from[1] + T) - from[1]];
-    page = [0, 0];
-  }
+  rest = [rest[0] - L, rest[1] - T];
+  // Lo que se gira o cambia de tamaño olvida lo que le faltaba para ese píxel: dentro se cuenta desde él.
+  if (turns(t)) [rest, page] = [[0, 0], [0, 0]];
   const deep = keeps3d(s);
   const back = (s.backfaceVisibility ?? s.WebkitBackfaceVisibility) === "hidden" ? { backface: "hidden" } : null;
   if (!t.matrix && !deep && !back) {
     // El grupo gira en torno a su propio origen, la esquina de la caja: se desplaza para que lo fijo sea el transform-origin.
     const a = (t.rotate * Math.PI) / 180;
     const [fx, fy] = [Math.cos(a) * ox - Math.sin(a) * oy, Math.sin(a) * ox + Math.cos(a) * oy];
-    return { place: { x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate }, page, moved: Boolean(t.tx || t.ty || t.rotate || t.scale !== 1) };
+    return { place: { x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate }, rest, page };
   }
   const own = t.matrix ?? mat.multiply(mat.translation(t.tx, t.ty), mat.rotation(t.rotate), mat.scaling(t.scale));
   const matrix = mat.multiply(view ? mat.around(mat.perspective(view.d), view.x, view.y) : mat.IDENTITY, mat.translation(L, T), mat.around(own, ox, oy, oz));
-  return { place: { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }) }, page, moved: true };
+  return { place: { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }) }, rest, page };
 }
 
 /** Lo mismo que `placement` para una caja que no se transforma. */
-export const unmoved = (L, T, W, H, from) => ({ place: { x: L + W / 2 - W / 2, y: T + H / 2 - H / 2, scale: 1, rotate: 0 }, page: [from[0] + L, from[1] + T], moved: false });
+export function unmoved(L, T, W, H, from) {
+  const [x, y] = [css.toPixel(L), css.toPixel(T)];
+  return { place: { x: x + W / 2 - W / 2, y: y + H / 2 - H / 2, scale: 1, rotate: 0 }, rest: [L - x, T - y], page: [from[0] + x, from[1] + y] };
+}
 
 /** La perspectiva que una caja pone a sus hijos: { d, x, y } (el punto de fuga, en sus coordenadas) o undefined. */
 export function viewOf(s, W, H, opts, warn) {

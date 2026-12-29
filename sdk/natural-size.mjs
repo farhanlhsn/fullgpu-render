@@ -25,12 +25,12 @@ export function svgOfData(src, decodeBase64) {
   }
 }
 
-/**
- * El tamaño, de lo que dice ffprobe: con el giro del archivo (los vídeos de móvil en vertical) y con la forma de sus píxeles. La
- * pista es la primera que no es una carátula, la misma que decodifica el motor (native/src/source.rs).
- */
-export function shownSize({ streams = [] }) {
-  const track = streams.find((s) => (s.codec_type ?? "video") === "video" && !s.disposition?.attached_pic);
+/** La pista que se ve, de lo que dice ffprobe: la primera que no es una carátula, la misma que decodifica el motor (native/src/source.rs). */
+export const picture = ({ streams = [] }) => streams.find((s) => (s.codec_type ?? "video") === "video" && !s.disposition?.attached_pic);
+
+/** Su tamaño: con el giro del archivo (los vídeos de móvil en vertical) y con la forma de sus píxeles. */
+export function shownSize(info) {
+  const track = picture(info);
   if (!track) return null;
   let { width: w, height: h } = track;
   const [n, d] = (track.sample_aspect_ratio ?? "1:1").split(":").map(Number);

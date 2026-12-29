@@ -3,5 +3,5 @@
 import * as web from "./web-canvas.mjs";
 
 export const {
-  BLANK, Chain, createCanvas, createElement, createElementNS, Image, loadImage, OffscreenCanvas, openCanvas, patchLoaders, pixelsOfImage, readCanvas, readSource, startRive, threeStage, videoFrame, videoImage,
+  BLANK, canvasFrom, Chain, createCanvas, createElement, createElementNS, Image, loadImage, OffscreenCanvas, openCanvas, patchLoaders, pixelsOfImage, readCanvas, readSource, startRive, threeStage, videoFrame, videoImage,
 } = { ...web, ...globalThis[Symbol.for("fullgpu.canvas")] };
