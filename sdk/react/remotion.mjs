@@ -326,7 +326,7 @@ export function media(tag, props) {
 
 /** Un vídeo dentro de un <Freeze> es una imagen fija, y no se oye. */
 function frozen(file, at, { style, transparent, toneMapped, ...rest }) {
-  const still = once(`still ${env.toFile(file)} ${at.toFixed(4)} ${transparent} ${toneMapped}`, () => videoStill(env.toFile(file), at, { transparent, toneMapped }));
+  const still = once(`still ${env.toFile(file)} ${at.toFixed(4)} ${transparent} ${toneMapped}`, () => videoStill(env.toFile(file), at, { transparent, toneMapped, warn }));
   return h("img", { ...rest, src: env.fromRoot(still), style: { objectFit: "contain", ...style } });
 }
 

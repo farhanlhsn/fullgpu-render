@@ -76,12 +76,14 @@ export function EffectVideo({ src, media, now, fps, transparent, toneMapped, sty
 export function FrameTap({ id, load, onVideoFrame }) {
   useLayoutEffect(() => {
     const [who, name] = [currentAuthor(), "onVideoFrame"];
+    let gone = false; // en una página se cierra una composición sin esperar a lo que estaba cargando
     const send = async () => {
       if (!(await orWarn(openCanvas(name), who, `${name} is not called`))) return;
       const image = await load();
-      authored(who, () => onVideoFrame(image.getContext || image.src ? image : canvasFrom(image)));
+      if (!gone) authored(who, () => onVideoFrame(image.getContext || image.src ? image : canvasFrom(image)));
     };
-    track(send()).catch(fail);
+    track(send()).catch((e) => gone || fail(e));
+    return () => (gone = true);
   }, [id]);
   return null;
 }

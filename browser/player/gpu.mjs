@@ -114,7 +114,7 @@ export class Renderer {
 
   /**
    * Pinta una lista de dibujo en `target` (una GPUTexture de width x height px que también se pueda leer). `textures` son las de
-   * record(), y `video(source)` da { frame, width, height, turn, mirror, alpha, opaque }: un VideoFrame, un <video> o cualquier fuente
+   * record(), y `video(source)` da { frame, width, height, turn, mirror, alpha }: un VideoFrame, un <video> o cualquier fuente
    * de imagen, los cuartos de vuelta con que se enseña, si se refleja, si tiene transparencia y si hay que pintarlo sin ella.
    */
   render(draws, { width, height, background = "#000000", target, textures }) {
@@ -123,10 +123,10 @@ export class Renderer {
     const video = (source, d, turn) => {
       const got = textures.video(source);
       if (!got) return null;
-      const { frame, turn: quarter = 0, mirror = false, alpha = false, opaque = false } = got;
+      const { frame, turn: quarter = 0, mirror = false, alpha = false } = got;
       const key = needsCopy(d, turn, got) ? "copy" : "direct";
       const name = `${source}/${key}`;
-      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha && !opaque, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame }) });
+      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame }) });
       return ready.get(name);
     };
     const { passes, uniforms, count, paints, paintCount } = record(draws, {
@@ -195,7 +195,7 @@ export class Renderer {
   }
 
   /** Copia un fotograma a una textura normal con sus versiones reducidas (la primera copia es de la GPU a la GPU). */
-  copy(encoder, key, { frame, width, height, alpha, opaque }) {
+  copy(encoder, key, { frame, width, height, alpha }) {
     let entry = this.copies.get(key);
     if (!entry || entry.texture.width !== width || entry.texture.height !== height) {
       entry?.texture.destroy();
@@ -204,7 +204,7 @@ export class Renderer {
       this.copies.set(key, entry);
     }
     entry.used = true;
-    this.device.queue.copyExternalImageToTexture({ source: frame }, { texture: entry.texture, premultipliedAlpha: !!alpha && !opaque }, [width, height]);
+    this.device.queue.copyExternalImageToTexture({ source: frame }, { texture: entry.texture, premultipliedAlpha: !!alpha }, [width, height]);
     this.reduce(encoder, entry.texture);
     return { view: entry.view };
   }

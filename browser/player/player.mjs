@@ -46,7 +46,7 @@ export class Player extends EventTarget {
       this.emit("warning", { message });
     };
     this.text = new TextEngine(document);
-    this.media = new Media((src) => mediaUrl(src, this.base));
+    this.media = new Media((src) => mediaUrl(src, this.base), this.warn);
     this.mixer = new Mixer({ load: (src, context) => this.media.sound(src, context), onError: (e) => this.problem(e) });
     this.mixer.set({ volume, muted });
     this.clock = new Clock();
@@ -111,7 +111,8 @@ export class Player extends EventTarget {
     const { entry, props, fonts } = this;
     const { measure, measureNow, fontsNow } = fonts;
     const sourceSize = sizeReader(this.base, (src) => this.media.size(src).catch(() => null));
-    let comp = await entry.open({ props, measure, measureNow, fontsNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src), sourceSize });
+    // density: colocada siempre como en un vídeo de su tamaño, que cambiar el de la página no mueva nada.
+    let comp = await entry.open({ density: 1, props, measure, measureNow, fontsNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src), sourceSize });
     if (entry !== this.entry || props !== this.props || this.destroyed) return comp.close?.();
     if (comp.fonts && !comp.fonts.wrap) {
       // Una del SDK trae una lista; el mismo FontBook para todos sus fotogramas.
@@ -215,12 +216,12 @@ export class Player extends EventTarget {
     const { fps } = this.comp;
     const videos = new Map();
     const loads = layout.streams.map(async (s) => {
-      const key = [s.file, s.rate, Math.round((s.srcStartSec - (frame / fps) * s.rate) * 1000), turn].join("|");
+      const key = [s.file, s.rate, Math.round((s.srcStartSec - (frame / fps) * s.rate) * 1000), s.opaque, turn].join("|");
       this.used.set(key, performance.now());
       try {
         // El fotograma que toca es el último que empieza antes de la mitad de este, como redondea el filtro fps de ffmpeg.
-        const shot = await this.media.reader(key, s.file).at(s.srcStartSec + s.rate / (2 * fps) - 1e-4);
-        if (shot) videos.set(s.id, { ...shot, opaque: s.opaque, width: shot.frame.displayWidth, height: shot.frame.displayHeight });
+        const shot = await this.media.reader(key, s.file, s).at(s.srcStartSec + s.rate / (2 * fps) - 1e-4);
+        if (shot) videos.set(s.id, { ...shot, width: shot.frame.displayWidth, height: shot.frame.displayHeight });
       } catch (e) {
         this.problem(e);
       }

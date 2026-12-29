@@ -98,12 +98,12 @@ async function readAnimation(url, warn) {
   return { width, height, duration: end, frames };
 }
 
-/** Un fotograma de un vídeo, el que se ve en el segundo `at`. */
-export async function videoStill(url, at, look = {}) {
-  return addPicture(`${at.toFixed(4)} ${look.transparent} ${look.toneMapped} ${url}`, async () => {
-    const own = new Media((src) => src);
+/** Un fotograma de un vídeo, el que se ve en el segundo `at`. `transparent: false` le quita la transparencia. */
+export async function videoStill(url, at, { transparent = true, warn } = {}) {
+  return addPicture(`${at.toFixed(4)} ${transparent} ${url}`, async () => {
+    const own = new Media((src) => src, warn);
     try {
-      return await own.reader("still", url).picture(at + 1e-3);
+      return await own.reader("still", url, { opaque: !transparent }).picture(at + 1e-3);
     } finally {
       own.close();
     }

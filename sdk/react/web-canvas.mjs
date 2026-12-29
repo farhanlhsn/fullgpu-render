@@ -1,6 +1,7 @@
 // Lo de canvas.mjs en una página: los lienzos son los del navegador, con su 2D, su WebGL y su WebGPU, y lo pintado va a la GPU del
 // reproductor sin leer sus píxeles. No hace falta ningún paquete aparte.
 import { Media } from "../../browser/player/media.mjs";
+import { findPicture } from "../../browser/player/pictures.mjs";
 import { withFonts } from "./canvas-fonts.mjs";
 import { currentAuthor, fetch as ownFetch, toFile, track, warn } from "./env.mjs";
 
@@ -140,6 +141,8 @@ export async function readSource(src) {
 
 /** Una imagen ya cargada. */
 export async function loadImage(src) {
+  const drawn = findPicture(src);
+  if (drawn) return painted(await drawn());
   const img = new globalThis.Image();
   Object.assign(img, { crossOrigin: "anonymous", src: toFile(src) });
   await img.decode().catch(() => {
@@ -148,19 +151,24 @@ export async function loadImage(src) {
   return img;
 }
 
-const videos = new Media((src) => src);
+/** Una imagen suelta en un <canvas>, y se cierra. */
+function painted(picture) {
+  const canvas = createCanvas(picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height);
+  canvas.getContext("2d").drawImage(picture, 0, 0);
+  picture.close();
+  return canvas;
+}
+
+const videos = new Media((src) => src, (message) => warn(message));
 const recent = new Map(); // src y ritmo -> { time, frame }
 /** El fotograma de un vídeo en el segundo `time`, en un <canvas>. Lo demás, como en frames.mjs. */
 export function videoFrame(src, time, { rate = 1, fps, transparent = true, toneMapped = true }) {
   const key = [src, rate / fps, transparent, toneMapped].join("|");
   if (recent.get(key)?.time === time) return recent.get(key).frame;
   const frame = track((async () => {
-    const picture = await videos.reader(key, toFile(src)).picture(Math.max(0, time) + 1e-4);
+    const picture = await videos.reader(key, toFile(src), { opaque: !transparent }).picture(Math.max(0, time) + 1e-4);
     if (!picture) throw new Error(`could not read a frame of ${src} at ${time.toFixed(2)} s`);
-    const canvas = createCanvas(picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height);
-    canvas.getContext("2d").drawImage(picture, 0, 0);
-    picture.close();
-    return canvas;
+    return painted(picture);
   })());
   recent.set(key, { time, frame });
   return frame;

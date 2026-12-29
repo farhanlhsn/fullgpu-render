@@ -1,6 +1,7 @@
 // platform.mjs para un navegador. Los medios se quedan donde están: la "carpeta" es la URL desde la que se buscan, un "archivo" es una
 // URL y no hay nada que descargar antes.
 import * as info from "../browser/player/media-info.mjs";
+import { findPicture } from "../browser/player/pictures.mjs";
 import { sizeOfSvg, svgOfData } from "./natural-size.mjs";
 
 const isUrl = (src) => /^([a-z][\w+.-]*:|\/\/)/i.test(src);
@@ -48,6 +49,12 @@ const here = {
     const read = async (src) => {
       const inline = svgOfData(src, here.decodeBase64);
       if (inline != null) return sizeOfSvg(inline);
+      const drawn = await findPicture(src)?.();
+      if (drawn) {
+        const [w, h] = [drawn.displayWidth ?? drawn.width, drawn.displayHeight ?? drawn.height];
+        drawn.close();
+        return { w, h, ratio: w / h };
+      }
       const url = here.toFile(root, src);
       if (/\.svg([?#]|$)/i.test(src)) return sizeOfSvg(await (await fetch(url)).text());
       if (/\.(mp4|m4v|mov|mkv|webm|ogv)([?#]|$)/i.test(src)) {

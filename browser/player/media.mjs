@@ -6,9 +6,9 @@ import { ALL_FORMATS, AudioBufferSink, Input, UrlSource, VideoSampleSink } from 
 const JUMP = 2;
 
 export class Media {
-  /** `resolve(src)`: URL de un medio. */
-  constructor(resolve) {
-    Object.assign(this, { resolve, files: new Map(), readers: new Map(), sounds: new Map() });
+  /** `resolve(src)`: URL de un medio. `warn(mensaje)`: oye lo que no se va a ver como en el vídeo. */
+  constructor(resolve, warn = () => {}) {
+    Object.assign(this, { resolve, warn, files: new Map(), readers: new Map(), sounds: new Map() });
   }
 
   /** Pistas y medidas de un archivo: { video, audio, w, h, duration }. Se lee una vez. */
@@ -34,9 +34,9 @@ export class Media {
     return { w, h };
   }
 
-  /** Lector de un plano: `key` lo distingue de otros planos del mismo archivo. */
-  reader(key, src) {
-    if (!this.readers.has(key)) this.readers.set(key, new FrameReader(src, this.info(src)));
+  /** Lector de un plano: `key` lo distingue de otros planos del mismo archivo. `opaque`: sin su transparencia. */
+  reader(key, src, { opaque = false } = {}) {
+    if (!this.readers.has(key)) this.readers.set(key, new FrameReader(src, this.info(src), { opaque, warn: this.warn }));
     return this.readers.get(key);
   }
 
@@ -62,10 +62,13 @@ export class Media {
   }
 }
 
+/** Cómo se llama un archivo en los avisos. */
+const nameOf = (src) => (/^[a-z][\w+.-]*:/i.test(src) ? src.replace(/[?#].*$/s, "").split("/").at(-1) : src);
+
 /** Fotogramas de un vídeo por su instante. Pedidos en orden se decodifican una sola vez; un salto atrás vuelve a empezar. */
 class FrameReader {
-  constructor(src, info) {
-    Object.assign(this, { src, info, tail: Promise.resolve(), closed: false, current: null, next: null, samples: null });
+  constructor(src, info, look) {
+    Object.assign(this, { src, info, ...look, tail: Promise.resolve(), closed: false, current: null, next: null, samples: null });
   }
 
   /**
@@ -105,16 +108,28 @@ class FrameReader {
     this.from = this.current?.timestamp ?? t;
     if (this.closed || !this.current) return null;
     const { rotation, flip } = this.current;
-    const frame = this.current.toVideoFrame();
-    return { frame, turn: rotation / 90, mirror: flip, alpha: /A/.test(frame.format ?? "") };
+    let frame = this.current.toVideoFrame();
+    let alpha = /A/.test(frame.format ?? "");
+    if (alpha && this.opaque) {
+      const whole = frame;
+      frame = new VideoFrame(whole, { alpha: "discard" });
+      whole.close();
+      alpha = false;
+    }
+    return { frame, turn: rotation / 90, mirror: flip, alpha };
   }
 
   async open(t) {
     this.drop();
     const { video } = await this.info;
     if (!video) throw new Error(`${this.src} has no video track`);
-    if (!(await video.canDecode())) throw new Error(`this browser cannot decode ${this.src} (${await video.getCodecParameterString()})`);
-    this.samples = new VideoSampleSink(video).samples(Math.max(await video.getFirstTimestamp(), t));
+    if (!(await video.canDecode())) throw new Error(`this browser cannot decode ${nameOf(this.src)} (${(await video.getCodecParameterString()) ?? (await video.getInternalCodecId()) ?? "unknown codec"}), so it is not shown: use H.264 to see it here`);
+    const { primaries, matrix, transfer } = await video.getColorSpace();
+    const hdr = transfer === "pq" || transfer === "hlg";
+    if (hdr || primaries === "bt2020" || matrix === "bt2020-ncl") this.warn(`${nameOf(this.src)} ${hdr ? "is HDR" : "has BT.2020 colors"}: the browser converts its colors in its own way, so they are not exactly the ones of the render`);
+    // Quien junta la transparencia, que llega como otro vídeo, necesita los fotogramas en la memoria.
+    const how = (await video.canBeTransparent()) ? { hardwareAcceleration: "prefer-software" } : {};
+    this.samples = new VideoSampleSink(video, how).samples(Math.max(await video.getFirstTimestamp(), t));
     this.next = (await this.samples.next()).value ?? null;
   }
 
