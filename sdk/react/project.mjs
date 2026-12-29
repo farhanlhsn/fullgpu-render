@@ -70,9 +70,10 @@ export async function loadProject(entry, { mediaRoot } = {}) {
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`. Con `loadFonts: false` no se cargan las fuentes del proyecto.
+ * da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)` da el tamaño natural de una imagen o un
+ * vídeo ({ w, h, ratio }), o null (ver media-size.mjs). Con `loadFonts: false` no se cargan las fuentes del proyecto.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, signal, loadFonts = true }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, signal, loadFonts = true }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -87,6 +88,6 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   return composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame }) => {
     const tree = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
     const { host, text } = await styled(tree);
-    return layoutFrame(host, { width, height, fps, measure, warn, text });
+    return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize });
   });
 }

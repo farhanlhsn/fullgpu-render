@@ -166,9 +166,10 @@ export async function prepare(args, { download, loadFonts = true }) {
   }
   override(info, args);
   const { reactComposition } = await import("./react/project.mjs");
-  const { probeDuration } = await import("./compose.mjs");
+  const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), signal: args.signal, loadFonts });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(join(mediaRoot, src))), signal: args.signal, loadFonts });
   return { info, comp, mediaRoot, warnings, done, react: true };
 }
 

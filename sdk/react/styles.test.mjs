@@ -4,7 +4,8 @@ import { StyleSheets } from "./stylesheet.mjs";
 import { Styler } from "./styles.mjs";
 
 const env = { width: 1280, height: 720 };
-const ua = { h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" }, p: { marginTop: "1em", marginBottom: "1em" } };
+const tags = { h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" }, p: { marginTop: "1em", marginBottom: "1em" } };
+const ua = ({ type }) => tags[type];
 const h = (type, props, ...children) => ({ type, props: props ?? {}, children: children.map((c) => (typeof c === "string" ? { type: "#text", text: c, children: [] } : c)) });
 
 function run(css, tree, warnings = []) {
@@ -70,7 +71,7 @@ test("em, rem, currentcolor e inherit", () => {
   assert.equal(a.props.style.fontSize, 30);
   assert.equal(s.fontSize, 15);
   assert.equal(s.width, "40px");
-  assert.match(s.boxShadow, /^0 0 1em red$/);
+  assert.equal(s.boxShadow, "0 0 1em currentColor"); // el layout pone el del elemento
   assert.equal(one("font-size: 200%", {}).fontSize, 32);
 });
 

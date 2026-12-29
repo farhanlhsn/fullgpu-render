@@ -13,6 +13,7 @@ mod ffmpeg;
 mod fonts;
 mod gpu;
 mod layout;
+mod paint;
 mod pixels;
 mod rasters;
 mod sharp;

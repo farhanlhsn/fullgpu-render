@@ -1,68 +1,93 @@
-// Traductor de valores CSS de `style={{...}}` a números y estructuras que entiende el layout. Lo que el motor no sabe
-// pintar (rotaciones, sombras interiores, calc()...) lanza un error con el nombre de la propiedad: el layout lo convierte
-// en un aviso y sigue sin ese efecto.
-import { parseColor } from "../animation.mjs";
+// Traductor de valores CSS de `style={{...}}` a números y estructuras que entiende el layout (fondos, bordes y sombras, en
+// paint.mjs). Lo que el motor no sabe pintar lanza un error con el nombre de la propiedad: el layout lo convierte en un aviso
+// y sigue sin ese efecto.
+import { parseColor } from "../color.mjs";
+import { evaluate, isMath, setViewport, split } from "./values.mjs";
 
-/** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis. */
-export function splitTop(s, sep = ",") {
-  const out = [];
-  let depth = 0;
-  let cur = "";
-  for (const ch of s) {
-    if (ch === "(") depth++;
-    if (ch === ")") depth--;
-    const isSep = sep === " " ? /\s/.test(ch) : ch === sep;
-    if (isSep && depth === 0) {
-      if (cur.trim()) out.push(cur.trim());
-      cur = "";
-    } else cur += ch;
+export { isMath, setViewport };
+
+/** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis o de comillas. */
+export const splitTop = (s, sep = ",") => split(String(s), sep).filter(Boolean);
+
+/** Longitud que mezcla px con el tamaño de otra caja ("calc(100% - 20px)"): solo se sabe al colocarla. */
+export class Mixed {
+  constructor(at) {
+    /** px, si el 100 % mide `size`. */
+    this.at = at;
   }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
 }
 
-/** Longitud CSS -> px (número), { percent }, "auto" o undefined. `fontSize` para em. */
-export function length(v, { fontSize = 16 } = {}) {
+/** Longitud CSS -> px (número), { percent }, un Mixed, "auto" o undefined. `fontSize` para em y `ch`, lo que mide un "0". */
+export function length(v, opts = {}) {
   if (v == null || v === "") return undefined;
   if (typeof v === "number") return v;
   const s = String(v).trim();
   if (s === "auto") return "auto";
-  const m = s.match(/^(-?[\d.]+)(px|%|em|rem)?$/);
-  if (!m) throw new Error(`length "${s}" is not supported (use px, %, em or rem)`);
-  const n = Number(m[1]);
-  switch (m[2]) {
-    case "%":
-      return { percent: n };
-    case "em":
-      return n * fontSize;
-    case "rem":
-      return n * 16;
-    default:
-      return n;
+  const { fontSize, ch } = opts;
+  const read = (size) => {
+    const q = evaluate(s, { fontSize, ch, size });
+    if (!q || (q.px ?? q.n) == null || !Number.isFinite(q.px ?? q.n)) throw new Error("not a length");
+    return q;
+  };
+  const fail = () => {
+    throw new Error(`length "${s}" is not supported`);
+  };
+  let q;
+  try {
+    q = read();
+  } catch {
+    // Compara px con %: hasta saber cuánto mide la caja no se sabe cuál gana.
+    if (!s.includes("%") || !isMath(s)) fail();
+    try {
+      read(1);
+    } catch {
+      fail();
+    }
+    return new Mixed((size) => read(size).px);
   }
+  if (!q.pct) return q.px ?? q.n;
+  return q.px ? new Mixed((size) => q.px + (size * q.pct) / 100) : { percent: q.pct };
 }
 
-/** Color CSS -> [r, g, b, a] (0..255, alfa 0..1). Añade hsl()/hsla() a lo que entiende parseColor. */
-export function color(css) {
-  const m = String(css).trim().match(/^hsla?\(([^)]+)\)$/i);
-  if (!m) return parseColor(String(css));
-  const [h, s, l, a = 1] = m[1].split(/[\s,/]+/).filter(Boolean).map((p) => (p.endsWith("%") ? Number(p.slice(0, -1)) / 100 : Number(p.replace("deg", ""))));
-  const c = (1 - Math.abs(2 * l - 1)) * s;
-  const hp = (((h % 360) + 360) % 360) / 60;
-  const x = c * (1 - Math.abs((hp % 2) - 1));
-  const [r, g, b] = hp < 1 ? [c, x, 0] : hp < 2 ? [x, c, 0] : hp < 3 ? [0, c, x] : hp < 4 ? [0, x, c] : hp < 5 ? [x, 0, c] : [c, 0, x];
-  const k = l - c / 2;
-  return [r, g, b].map((v) => Math.round((v + k) * 255)).concat(a);
+/** Número sin unidad, también si es una cuenta; NaN si no lo es. */
+export function number(v) {
+  if (typeof v !== "string" || !isMath(v)) return Number(v);
+  try {
+    return evaluate(v.trim())?.n ?? NaN;
+  } catch {
+    return NaN;
+  }
 }
+/** Lo mismo, y un porcentaje es una fracción: "50%" -> 0.5. */
+export const factor = (v) => (/%\s*$/.test(v) && !isMath(v) ? parseFloat(v) / 100 : number(v));
+
+/** px de una longitud ya leída, si el 100 % mide `size`. */
+export const resolve = (l, size) => (typeof l === "number" ? l : l instanceof Mixed ? l.at(size) : (size * l.percent) / 100);
+
+/** Color CSS -> [r, g, b, a] (0..255, alfa 0..1). `current`: el valor de currentColor. */
+export const color = (css, current) => parseColor(css, current);
 
 const SIDES = { top: 0, right: 90, bottom: 180, left: 270 };
 
 /** Longitud en px de un lado que mide `size` (para los porcentajes). */
 export const along = (v, size, opts) => {
   const l = length(v, opts);
-  if (l === "auto") throw new Error(`length "${v}" is not supported here`);
-  return typeof l === "object" ? (size * l.percent) / 100 : l;
+  if (l == null || l === "auto") throw new Error(`length "${v}" is not supported here`);
+  return resolve(l, size);
 };
+
+/** De un valor de 1 a 4 partes, la de cada lado (o esquina): arriba, derecha, abajo e izquierda. */
+export function four(v) {
+  const [t, r = t, b = t, l = r] = typeof v === "number" ? [v] : splitTop(String(v), " ");
+  return [t, r, b, l];
+}
+
+/** Valor de border-radius en una caja de w x h -> [x, y] de cada esquina, desde la de arriba a la izquierda y en sentido horario. */
+export function corners(v, w, h, opts) {
+  const [x, y = x] = typeof v === "number" ? [v] : splitTop(String(v), "/");
+  const [xs, ys] = [four(x), four(y)];
+  return xs.map((c, i) => [along(c, w, opts), along(ys[i], h, opts)].map((n) => Math.max(0, n)));
+}
 
 /** Un <position> de CSS ("left 20%", "center", "10px 50%") en una caja -> [x, y]. */
 function position(v, w, h, opts) {
@@ -92,7 +117,8 @@ export function clipPath(v, w, h, opts) {
     const [sides, round] = args.split(/\s*\bround\b\s*/);
     const [t, r = t, b = t, l = r] = splitTop(sides, " ");
     const [top, right, bottom, left] = [along(t, h, opts), along(r, w, opts), along(b, h, opts), along(l, w, opts)];
-    const radius = round ? along(splitTop(round, " ")[0], Math.min(w, h), opts) : 0;
+    const all = round ? corners(round, w, h, opts) : [[0, 0]];
+    const radius = all.every((c) => c[0] === all[0][0] && c[1] === all[0][0]) ? all[0][0] : all;
     return { clip: { x: left, y: top, width: Math.max(0, w - left - right), height: Math.max(0, h - top - bottom), radius } };
   }
   if (name === "circle") {
@@ -125,6 +151,15 @@ function gradientAngle(first, w, h) {
   return (Math.atan2(dx * h, -dy * w) * 180) / Math.PI;
 }
 
+/** Quita de la primera parte de un degradado en qué espacio se mezclan sus colores ("in oklch longer hue"), que puede ir antes o después de la dirección -> { space, route } o {}. */
+export function mixing(parts) {
+  const [all, space, route] = parts[0].match(/(?:^|\s)in\s+([\w-]+)(?:\s+(shorter|longer|increasing|decreasing)\s+hue)?(?=\s|$)/) ?? [];
+  if (!space) return {};
+  parts[0] = parts[0].replace(all, " ").trim();
+  if (!parts[0]) parts.shift();
+  return { space, route };
+}
+
 /** Paradas de un degradado de `size` px -> [[posición (0 a 1), opacidad]], con las que no dicen dónde van ya repartidas. */
 function alphaStops(parts, size, opts) {
   const stops = parts.flatMap((p) => {
@@ -151,6 +186,7 @@ export function maskImage(v, w, h, opts) {
   const linear = one && inside(s, "linear-gradient");
   if (linear) {
     const parts = splitTop(linear);
+    mixing(parts); // el alfa cambia igual en todos los espacios
     const turn = gradientAngle(parts[0].trim(), w, h);
     if (turn != null) parts.shift();
     const a = ((turn ?? 180) * Math.PI) / 180;
@@ -162,6 +198,7 @@ export function maskImage(v, w, h, opts) {
   const radial = one && inside(s, "radial-gradient");
   if (radial) {
     const parts = splitTop(radial);
+    mixing(parts);
     const [, shape = "", at] = parts[0].trim().match(/^(circle\b|ellipse\b|closest-|farthest-|at\s|[\d.]+(?:px|em|rem|%))/) ? parts.shift().trim().match(/^(.*?)(?:\s*\bat\s+(.*))?$/) : [];
     const center = at ? position(at, w, h, opts) : [w / 2, h / 2];
     const words = shape ? splitTop(shape, " ") : [];
@@ -178,54 +215,21 @@ export function maskImage(v, w, h, opts) {
   throw new Error(`maskImage "${s.slice(0, 40)}" is not supported (use one linear-gradient or radial-gradient)`);
 }
 
-/** background / backgroundColor / backgroundImage -> { color } o { gradient: { from, to, angle } } o null. */
-export function background(v) {
-  if (v == null) return null;
-  const s = String(v).trim();
-  if (s === "none" || s === "") return null;
-  const g = s.match(/^linear-gradient\((.*)\)$/i);
-  if (!g) {
-    if (/gradient\(|url\(/i.test(s)) throw new Error(`background "${s.slice(0, 40)}" is not supported (only colors and linear-gradient)`);
-    return { color: s };
-  }
-  const parts = splitTop(g[1]);
-  let angle = 180;
-  const first = parts[0];
-  if (/^-?[\d.]+(deg|turn)$/.test(first)) {
-    angle = first.endsWith("turn") ? parseFloat(first) * 360 : parseFloat(first);
-    parts.shift();
-  } else if (first.startsWith("to ")) {
-    const dirs = first.slice(3).trim().split(/\s+/).map((d) => SIDES[d]);
-    angle = dirs.length === 2 ? (dirs.includes(0) && dirs.includes(270) ? 315 : (dirs[0] + dirs[1]) / 2) : dirs[0];
-    parts.shift();
-  }
-  const stop = (p) => splitTop(p, " ")[0];
-  return { gradient: { from: stop(parts[0]), to: stop(parts.at(-1)), angle } };
-}
-
-/** box-shadow -> { x, y, blur, spread, color } (solo la primera sombra) o null. */
-export function boxShadow(v) {
-  if (v == null || String(v).trim() === "none") return null;
-  const first = splitTop(String(v))[0];
-  if (/\binset\b/.test(first)) throw new Error("boxShadow inset is not supported");
-  const tokens = splitTop(first, " ");
-  const nums = [];
-  let col = "rgba(0,0,0,1)";
-  for (const t of tokens) {
-    if (/^-?[\d.]+(px)?$/.test(t)) nums.push(parseFloat(t));
-    else col = t;
-  }
-  const [x = 0, y = 0, blur = 0, spread = 0] = nums;
-  return { x, y, blur, spread, color: col };
-}
-
 /** Longitud en px, o un error si es un porcentaje. */
 const px = (v, opts) => {
   const l = length(v, opts);
-  if (typeof l !== "number") throw new Error(`length "${v}" is not supported here (use px, em or rem)`);
+  if (typeof l !== "number") throw new Error(`length "${v}" is not supported here (no percentages)`);
   return l;
 };
-const isLength = (t) => /^[-+]?[\d.]+(px|em|rem)?$/.test(t);
+/** Si un trozo de un valor es un largo (y no un color ni una palabra). */
+export const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || (isMath(t) && !/^(rgb|hsl|hwb|lab|lch|ok|color|url)/i.test(t));
+
+/** opacity: un número o un porcentaje, entre 0 y 1. */
+export function opacity(v) {
+  const n = factor(v);
+  if (Number.isNaN(n)) throw new Error(`${v} is not a number`);
+  return Math.min(1, Math.max(0, n));
+}
 
 /** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
 export function textShadow(v, opts) {
@@ -234,7 +238,9 @@ export function textShadow(v, opts) {
     const tokens = splitTop(one, " ");
     const [x = 0, y = 0, blur = 0] = tokens.filter(isLength).map((t) => px(t, opts));
     const color = tokens.find((t) => !isLength(t));
-    return color && !/^currentcolor$/i.test(color) ? { x, y, blur, color } : { x, y, blur };
+    if (!color || /^currentcolor$/i.test(color)) return { x, y, blur };
+    const c = parseColor(color, opts?.color); // si no se entiende, que se diga ya
+    return { x, y, blur, color: /currentcolor/i.test(color) ? `rgba(${c.join(", ")})` : color };
   });
 }
 
@@ -256,19 +262,18 @@ export function textDecoration(style, opts) {
   return out;
 }
 
-const num = (s, size) => {
-  const t = s.trim();
-  if (t.endsWith("%")) return (parseFloat(t) / 100) * size;
-  return parseFloat(t);
-};
-
-const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
+const num = (s, size, opts) => along(s.trim(), size, opts);
 
 /** Ángulo CSS -> grados. */
 export function angle(v) {
-  const m = String(v).trim().match(/^([-+]?[\d.]+(?:e[-+]?\d+)?)(deg|rad|turn|grad)?$/i);
-  if (!m || (!m[2] && Number(m[1]) !== 0)) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
-  return Number(m[1]) * (m[2] ? TURN[m[2].toLowerCase()] : 1);
+  let q = null;
+  try {
+    q = evaluate(String(v).trim());
+  } catch {
+    // una cuenta mal escrita: el mismo aviso
+  }
+  if (q?.deg == null && q?.n !== 0) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
+  return q.deg ?? 0;
 }
 
 /** filter -> { blur: sigma en px, unsupported: nombres de las demás funciones }. */
@@ -288,12 +293,12 @@ export function filter(v) {
  * layout), con rotate en grados. Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los
  * porcentajes.
  */
-export function transform(v, w, h) {
+export function transform(v, w, h, opts) {
   const out = { tx: 0, ty: 0, scale: 1, rotate: 0 };
   if (v == null || String(v).trim() === "none") return out;
-  for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(([^)]*)\)/g)) {
+  for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g)) {
     const [, name, raw] = fn;
-    const args = raw.split(",").map((a) => a.trim());
+    const args = splitTop(raw).map((a) => a.trim());
     const translate = (x, y) => {
       const a = (out.rotate * Math.PI) / 180;
       out.tx += out.scale * (Math.cos(a) * x - Math.sin(a) * y);
@@ -302,18 +307,18 @@ export function transform(v, w, h) {
     switch (name) {
       case "translate":
       case "translate3d":
-        translate(num(args[0], w), args[1] ? num(args[1], h) : 0);
+        translate(num(args[0], w, opts), args[1] ? num(args[1], h, opts) : 0);
         break;
       case "translateX":
-        translate(num(args[0], w), 0);
+        translate(num(args[0], w, opts), 0);
         break;
       case "translateY":
-        translate(0, num(args[0], h));
+        translate(0, num(args[0], h, opts));
         break;
       case "scale":
       case "scale3d": {
-        const sx = parseFloat(args[0]);
-        const sy = args[1] ? parseFloat(args[1]) : sx;
+        const sx = factor(args[0]);
+        const sy = args[1] ? factor(args[1]) : sx;
         if (Math.abs(sx - sy) > 1e-6) throw new Error(`transform scale(${raw}) with different x and y is not supported`);
         out.scale *= sx;
         break;
@@ -330,7 +335,13 @@ export function transform(v, w, h) {
 }
 
 const WEIGHTS = { normal: 400, bold: 700, lighter: 300, bolder: 700 };
-export const fontWeight = (v) => (typeof v === "number" ? v : WEIGHTS[v] ?? Number(v));
+/** font-weight -> número. `from`: el de la caja de fuera, para bolder y lighter. */
+export function fontWeight(v, from = 400) {
+  if (typeof v === "number") return v;
+  if (v === "bolder") return from < 350 ? 400 : from < 550 ? 700 : 900;
+  if (v === "lighter") return from < 550 ? 100 : from < 750 ? 400 : 700;
+  return WEIGHTS[v] ?? Number(v);
+}
 
 /** Atajo `font: [style] [weight] size[/line-height] family`. */
 export function font(v) {
@@ -345,19 +356,8 @@ export function font(v) {
     else break;
   }
   const [size, lh] = tokens[i].split("/");
-  out.fontSize = length(size);
+  out.fontSize = /^[\d.]+(px)?$/.test(size) ? length(size) : size; // los demás dependen de la letra de fuera
   if (lh) out.lineHeight = /^[\d.]+$/.test(lh) ? Number(lh) : lh;
   out.fontFamily = tokens.slice(i + 1).join(" ");
-  return out;
-}
-
-/** Atajo `border: width style color` -> { width, color } o null. */
-export function border(v) {
-  if (v == null || String(v).trim() === "none" || String(v).trim() === "0") return null;
-  const out = { width: 3, color: "#000000" };
-  for (const t of splitTop(String(v), " ")) {
-    if (/^-?[\d.]+(px)?$/.test(t)) out.width = parseFloat(t);
-    else if (!/^(solid|dashed|dotted|double|none|hidden)$/.test(t)) out.color = t;
-  }
   return out;
 }

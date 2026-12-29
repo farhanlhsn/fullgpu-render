@@ -46,6 +46,12 @@ test("de una familia solo hacen falta las caras que piden los textos: peso, incl
   assert.deepEqual(files(await b.need([spec("ab", "Arial", { spans: [{ text: "a" }, { text: "b", font: "Uno", italic: true }] })])), ["fonts/d.woff2"]);
 });
 
+test("los puntos suspensivos que pone el motor también piden su fuente", async () => {
+  const b = book([{ family: "Uno", src: "fonts/a.woff2", unicodeRange: "U+0-FF" }, { family: "Uno", src: "fonts/b.woff2", unicodeRange: "U+2026" }]);
+  assert.deepEqual(files(await b.need([spec("hola", "Uno")])), ["fonts/a.woff2"]);
+  for (const cut of [{ ellipsis: true, maxWidth: 10 }, { maxLines: 2 }, { maxLines: 2, spans: [{ text: "hola", font: "Arial" }] }]) assert.deepEqual(files(await b.need([spec("hola", "Uno", cut)])), ["fonts/a.woff2", "fonts/b.woff2"]);
+});
+
 test("cada cara se describe una vez, con los campos del motor", async () => {
   const b = book([{ family: "Var", src: "fonts/a.woff2", weight: "100 900", unicodeRange: "U+0-FF" }, { family: "Fija", src: "fonts/b.woff2", style: "italic" }]);
   const [first] = await b.need([spec("x", "Var")]);
