@@ -87,6 +87,7 @@ function svgRuns(svg) {
   return known.get(svg);
 }
 
+const bytesOf = (src) => (ArrayBuffer.isView(src) ? new Uint8Array(src.buffer, src.byteOffset, src.byteLength) : new Uint8Array(src));
 const MAGIC = new Set(["wOF2", "wOFF", "OTTO", "true", "ttcf", "\0\x01\0\0"]);
 const isFont = (bytes) => MAGIC.has(Buffer.from(bytes.subarray(0, 4)).toString("latin1"));
 function startsLikeFont(path) {
@@ -109,6 +110,7 @@ export class FontBook {
   #seen = 0;
   #picks = new Map();
   #told = new Set();
+  #key = null;
 
   /** `signal` deja a medias las descargas; con `off` no hace falta ninguna fuente (solo se quiere el sonido). */
   constructor({ mediaRoot = ".", cache = fontCache(), warn = () => {}, timeout = TIMEOUT, signal, off = false } = {}) {
@@ -147,6 +149,7 @@ export class FontBook {
     if (old >= 0) this.#faces.splice(old, 1); // con la misma descripción manda la última
     this.#faces.push({ ...face, ranges: ranges(face.unicodeRange) });
     this.#picks.clear();
+    this.#key = null;
     return this;
   }
 
@@ -178,6 +181,14 @@ export class FontBook {
   get #size() {
     for (; this.#seen < this.#live.length; this.#seen++) this.add(this.#live[this.#seen]);
     return this.#faces.length;
+  }
+
+  /** Lo que identifica a las fuentes declaradas hasta ahora; "" si no hay ninguna. `stamp(archivo)` cambia cuando cambia el archivo. */
+  key(stamp) {
+    if (!this.#size) return "";
+    const hash = (v) => createHash("sha256").update(v).digest("base64url");
+    const source = (s) => (s.local ? s : typeof s !== "string" ? hash(bytesOf(s)) : /^(https?:)?\/\/|^data:/i.test(s) ? s : [s, stamp(this.#local(s))]);
+    return (this.#key ??= hash(JSON.stringify(this.#faces.map((f) => [f.family, f.weight, f.italic, f.unicodeRange, OVERRIDES.map((k) => f[k]), f.src.map(source)]))));
   }
 
   /** Las caras de una familia que tocan para un peso y una inclinación (varias, si se reparten los caracteres). */
@@ -236,9 +247,13 @@ export class FontBook {
 
   /** Dónde está una fuente: una ruta absoluta, o una desde la carpeta de los medios. */
   async #file(src) {
-    if (typeof src !== "string") return this.#keep(ArrayBuffer.isView(src) ? new Uint8Array(src.buffer, src.byteOffset, src.byteLength) : new Uint8Array(src));
+    if (typeof src !== "string") return this.#keep(bytesOf(src));
     if (/^data:/i.test(src)) return this.#keep(new Uint8Array(await (await fetch(src)).arrayBuffer()));
     if (/^(https?:)?\/\//i.test(src)) return this.#download(src.replace(/^\/\//, "https://"), ".font", isFont);
+    return this.#local(src);
+  }
+
+  #local(src) {
     if (/^file:/i.test(src)) return fileURLToPath(src);
     const path = src.replace(/[?#].*$/, "");
     if (isAbsolute(path) && existsSync(path)) return path;

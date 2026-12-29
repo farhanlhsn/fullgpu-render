@@ -245,3 +245,24 @@ test("lo que no se admite de un @font-face avisa una vez, y lo que no cambia nad
   assert.equal(b.warnings.length, 2);
   assert.match(b.warnings.join("\n"), /font-stretch: 75% of the font "Uno" is not supported[\s\S]*font-feature-settings: "ss01"/);
 });
+
+test("key identifica las fuentes declaradas y el contenido de sus archivos", () => {
+  const book = (...faces) => faces.reduce((b, f) => b.add(f), new FontBook({ mediaRoot: "/x" }));
+  const one = { family: "Uno", src: "uno.woff2" };
+  const key = (b, stamp = () => "1") => b.key(stamp);
+  assert.equal(key(book()), "");
+  assert.equal(key(book(one)), key(book({ ...one })));
+  const others = [book({ ...one, weight: 700 }), book({ ...one, src: "dos.woff2" }), book({ ...one, sizeAdjust: "90%" }), book(one, { family: "Dos", src: { local: "Dos" } }), book({ ...one, src: new Uint8Array([1]) }), book({ ...one, src: new Uint8Array([2]) })];
+  assert.equal(new Set([book(one), ...others].map((b) => key(b))).size, 7);
+  const seen = [];
+  const watch = (f) => (seen.push(f), "2");
+  assert.notEqual(key(book(one), watch), key(book(one)));
+  key(book({ ...one, src: ["file:///a/b%20c.woff2", "https://x.example/f.woff2", "data:font/woff2;base64,AA"] }), watch);
+  assert.deepEqual(seen, ["uno.woff2", "/a/b c.woff2"], "lo de la web no tiene archivo que mirar");
+  // Las que se declaran después cuentan.
+  const list = [];
+  const live = new FontBook().follow(list);
+  assert.equal(key(live), "");
+  list.push(one);
+  assert.equal(key(live), key(book(one)));
+});

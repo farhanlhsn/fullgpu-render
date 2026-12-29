@@ -132,6 +132,9 @@ pub struct TextSpec {
     /// Reparte el texto en líneas de ancho parecido (`text-wrap: balance`).
     #[serde(default)]
     pub balance: bool,
+    /// Fracción de píxel de la página en la que empieza el texto: cada línea base se redondea contando con ella, como en Chrome.
+    /// Sin ella se trunca.
+    pub snap: Option<f32>,
 }
 
 /// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
@@ -243,6 +246,7 @@ impl Default for TextSpec {
             max_lines: None,
             ellipsis: false,
             balance: false,
+            snap: None,
         }
     }
 }
@@ -384,6 +388,10 @@ pub enum Draw {
         /// Rectángulo (x, y, w, h, con el mismo radio) que se recorta de la forma: una sombra no se ve debajo de su caja.
         #[serde(default)]
         cutout: Option<[f32; 4]>,
+        /// Ancho y opacidad del borde que irá encima, por todo el canto: los dos se recortan a la vez y este relleno no asoma por
+        /// fuera.
+        #[serde(default)]
+        under: Option<[f32; 2]>,
     },
     /// `uv`: parte de la fuente que se muestra (u0, v0, u1, v1), para recortar como `object-fit: cover`.
     Video {

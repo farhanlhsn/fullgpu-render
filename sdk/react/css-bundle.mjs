@@ -20,7 +20,7 @@ export async function fromProject(name, file) {
 
 const loaderOf = (path) => (/\.module\.\w+$/.test(path) ? "local-css" : "css");
 
-async function sass(path) {
+async function sass(path, read) {
   const lib = (await fromProject("sass", path)) ?? (await fromProject("sass-embedded", path));
   if (!lib) throw new Error(`${relative(process.cwd(), path)} needs the sass package, and the project does not have it: npm install sass`);
   const modules = [];
@@ -28,7 +28,12 @@ async function sass(path) {
     if (existsSync(resolve(d, "node_modules"))) modules.push(resolve(d, "node_modules"));
     if (d === dirname(d)) break;
   }
-  const { css } = await lib.compileAsync(path, { loadPaths: modules, logger: lib.Logger?.silent });
+  const used = (urls) => urls.forEach((url) => url?.protocol === "file:" && read(fileURLToPath(url)));
+  const { css, loadedUrls = [] } = await lib.compileAsync(path, { loadPaths: modules, logger: lib.Logger?.silent }).catch((e) => {
+    used([e.span?.url]);
+    throw e;
+  });
+  used(loadedUrls);
   return css;
 }
 
@@ -38,8 +43,8 @@ function projectRoot(file) {
   return dirname(file);
 }
 
-/** Plugin de esbuild para los .css, .scss y .sass. */
-export const cssBundle = {
+/** Plugin de esbuild para los .css, .scss y .sass. `read(archivo)` oye los que lee, los que importa cada uno y los que nombran. */
+export const cssBundle = (read = () => {}) => ({
   name: "fullgpu-css",
   setup(b) {
     const entry = resolve(b.initialOptions.entryPoints[0]);
@@ -49,28 +54,29 @@ export const cssBundle = {
       if (a.kind !== "url-token") return null;
       if (/^([a-z][a-z\d+.-]*:|\/|#)/i.test(a.path)) return { path: a.path, external: true };
       const path = resolve(a.resolveDir, decodeURI(a.path.replace(/[?#].*$/, "")));
-      if (existsSync(path)) return { path: pathToFileURL(path).href, external: true };
+      if (existsSync(path)) return read(path), { path: pathToFileURL(path).href, external: true };
       // Como en webpack, un nombre sin ./ puede ser de un paquete.
       return b.resolve(a.path.replace(/^~/, ""), { kind: "require-call", resolveDir: a.resolveDir, importer: a.importer }).then((r) => ({ path: r.errors.length ? pathToFileURL(path).href : pathToFileURL(r.path).href, external: true }));
     });
     b.onResolve({ filter: /^~/ }, (a) => b.resolve(a.path.slice(1), { kind: a.kind, resolveDir: a.resolveDir, importer: a.importer }));
     b.onLoad({ filter: /\.(css|scss|sass)$/ }, async (a) => {
+      read(a.path);
       try {
-        const css = a.path.endsWith(".css") ? readFileSync(a.path, "utf8") : await sass(a.path);
-        const contents = (await tailwind(css, { path: a.path, entry, root })) ?? css;
+        const css = a.path.endsWith(".css") ? readFileSync(a.path, "utf8") : await sass(a.path, read);
+        const contents = (await tailwind(css, { path: a.path, entry, root, read })) ?? css;
         return { contents, loader: loaderOf(a.path), resolveDir: dirname(a.path) };
       } catch (e) {
         return { errors: [{ text: e.message }] };
       }
     });
   },
-};
+});
 
 /** Lee las hojas que han salido al lado del bundle, con sus archivos vistos desde la carpeta de los medios; "" si no hay. */
 export function bundledCss(outfile, mediaRoot = ".") {
   const path = outfile.replace(/\.mjs$/, ".css");
   if (!existsSync(path)) return "";
-  const css = readFileSync(path, "utf8");
+  const css = readFileSync(path, "utf8").replace(/\/\*# sourceMappingURL=[^*]*\*\/\s*$/, "");
   rmSync(path);
   const real = (p) => (existsSync(p) ? realpathSync(p) : resolve(p));
   const root = real(mediaRoot);

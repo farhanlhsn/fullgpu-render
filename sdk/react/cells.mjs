@@ -134,7 +134,7 @@ export class Cells {
           now = 0;
           continue;
         }
-        now += measureText({ text: part, ts: { ...r.ts, textIndent: 0 }, exact: c.exact }, this.texts, null).width;
+        now += measureText({ text: part, ts: { ...r.ts, textIndent: 0 } }, this.texts, null).width;
         if (loose || /-$|^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(part)) {
           best = Math.max(best, now);
           now = 0;
@@ -151,7 +151,7 @@ export class Cells {
     const n = c.node;
     if (c.text != null) {
       const [x, y] = c.kind === "text" ? [0, 0] : [edges(n, Edge.Left, Edge.Right), n.getComputedPadding(Edge.Top) + n.getComputedBorder(Edge.Top)];
-      const m = this.tools.measureText({ ...c, exact: true, spec: null }, this.texts, this.tools.nowrap(c.ts) ? null : n.getComputedWidth() - x);
+      const m = this.tools.measureText(c, this.texts, this.tools.nowrap(c.ts) ? null : n.getComputedWidth() - x);
       return y + m.baseline - (m.height / m.lines) * (m.lines - 1);
     }
     c.grid?.settle();

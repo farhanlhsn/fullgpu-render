@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
 import { startEngine } from "./engine.mjs";
+import { describeFields, reviveDates } from "./studio/fields.mjs";
 import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -75,7 +76,8 @@ export function pickComposition(comps, id) {
   return found;
 }
 
-const sdkEntry = (c, id) => ({ kind: "sdk", comps: [{ id, width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] });
+/** Una composición del SDK, con la misma forma que las de un proyecto React. */
+export const sdkEntry = (c, id) => ({ kind: "sdk", comps: [{ id, width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] });
 
 /** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. `mediaRoot`: la indicada. */
 export async function loadEntry(entry, mediaRoot) {
@@ -130,6 +132,16 @@ export async function textMeasurer({ download, warnings }) {
   return startMeasurer(exe);
 }
 
+/** Lo que decide calculateMetadata() de una composición React: { info, props }, las props que hay que darle al componente. */
+export async function withMetadata(from, props, signal = new AbortController().signal) {
+  const info = { ...from };
+  props = reviveDates(props, info.defaultProps, describeFields(info.schema));
+  if (!info.calculateMetadata) return { info, props };
+  const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: signal, compositionId: info.id });
+  Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
+  return { info, props: meta?.props ?? props };
+}
+
 /** --width, --height, --fps y --duration: lo que se diga manda sobre la composición. */
 function override(info, args) {
   for (const [option, key, whole] of [["width", "width", true], ["height", "height", true], ["fps", "fps", false], ["duration", "durationInFrames", true]]) {
@@ -146,10 +158,11 @@ function override(info, args) {
  */
 export async function prepare(args, { download, loadFonts = true }) {
   const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args.mediaRoot);
-  const info = { ...pickComposition(comps, args.compositionId) };
+  const picked = pickComposition(comps, args.compositionId);
   const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
   const warnings = new Set();
   if (kind === "sdk") {
+    const info = { ...picked };
     override(info, args);
     const { width, height, fps, durationInFrames } = info;
     // Las composiciones del SDK casi nunca miden textos: el medidor solo arranca si hace falta.
@@ -158,12 +171,7 @@ export async function prepare(args, { download, loadFonts = true }) {
     return { info, comp: { ...info.comp, width, height, fps, durationInFrames }, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
   }
 
-  let props = args.props;
-  if (info.calculateMetadata) {
-    const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: args.signal ?? new AbortController().signal, compositionId: info.id });
-    Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
-    if (meta?.props) props = meta.props;
-  }
+  const { info, props } = await withMetadata(picked, args.props, args.signal);
   override(info, args);
   const { reactComposition } = await import("./react/project.mjs");
   const { probeDuration, probeSize } = await import("./compose.mjs");

@@ -54,11 +54,15 @@ function keeps3d(s) {
   return !clips && !isLayer(s) && s.isolation !== "isolate";
 }
 
+/** Si una transformación (ver css.transform) hace algo más que desplazar. */
+const turns = ({ matrix, scale, rotate }) => (matrix ? matrix.some((v, i) => v !== mat.IDENTITY[i] && !(i >= 12 && i < 15)) : scale !== 1 || rotate !== 0);
+
 /**
- * Colocación del group de una caja que está en (L, T) y mide W x H -> { place, moved }: `place` es { x, y, scale, rotate } o
- * { matrix, ... }, y `moved`, si algo la transforma. `view`: la perspectiva que le pone su padre (ver viewOf).
+ * Colocación del group de una caja que está en (L, T) y mide W x H -> { place, moved, page }: `place` es { x, y, scale, rotate } o
+ * { matrix, ... }, y `moved`, si algo la transforma. `view`: la perspectiva que le pone su padre (ver viewOf). `from` y `page`:
+ * dónde están en la página su padre y ella, sin contar lo que mueven los transform (ver onPixel en layout.mjs).
  */
-export function placement(s, { L, T, W, H }, view, opts, warn) {
+export function placement(s, { L, T, W, H, from }, view, opts, warn) {
   let t = { tx: 0, ty: 0, scale: 1, rotate: 0 };
   let [ox, oy, oz] = [W / 2, H / 2, 0];
   try {
@@ -67,17 +71,25 @@ export function placement(s, { L, T, W, H }, view, opts, warn) {
   } catch (e) {
     warn(e.message);
   }
+  // Media caja justa es la forma de centrar (`translate(-50%, -50%)`), no un movimiento.
+  const half = (v, size) => (Math.abs(v) === size / 2 ? v : 0);
+  let page = [from[0] + L + half(t.tx, W), from[1] + T + half(t.ty, H)];
+  if (turns(t)) {
+    // Como Chrome: lo que se gira o cambia de tamaño sale de un píxel entero de la página, y dentro se cuenta desde él.
+    [L, T] = [Math.round(from[0] + L) - from[0], Math.round(from[1] + T) - from[1]];
+    page = [0, 0];
+  }
   const deep = keeps3d(s);
   const back = (s.backfaceVisibility ?? s.WebkitBackfaceVisibility) === "hidden" ? { backface: "hidden" } : null;
   if (!t.matrix && !deep && !back) {
     // El grupo gira en torno a su propio origen, la esquina de la caja: se desplaza para que lo fijo sea el transform-origin.
     const a = (t.rotate * Math.PI) / 180;
     const [fx, fy] = [Math.cos(a) * ox - Math.sin(a) * oy, Math.sin(a) * ox + Math.cos(a) * oy];
-    return { place: { x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate }, moved: Boolean(t.tx || t.ty || t.rotate || t.scale !== 1) };
+    return { place: { x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate }, page, moved: Boolean(t.tx || t.ty || t.rotate || t.scale !== 1) };
   }
   const own = t.matrix ?? mat.multiply(mat.translation(t.tx, t.ty), mat.rotation(t.rotate), mat.scaling(t.scale));
   const matrix = mat.multiply(view ? mat.around(mat.perspective(view.d), view.x, view.y) : mat.IDENTITY, mat.translation(L, T), mat.around(own, ox, oy, oz));
-  return { place: { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }) }, moved: true };
+  return { place: { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }) }, page, moved: true };
 }
 
 /** La perspectiva que una caja pone a sus hijos: { d, x, y } (el punto de fuga, en sus coordenadas) o undefined. */

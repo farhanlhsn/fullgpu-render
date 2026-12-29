@@ -84,6 +84,38 @@ fn matrix_dibuja_las_formas_con_el_borde_suavizado_a_un_pixel_de_pantalla() {
 
 #[test]
 #[ignore = "necesita una GPU NVIDIA"]
+fn el_fondo_de_una_caja_redonda_no_asoma_por_fuera_de_su_borde_tampoco_deformada() {
+    let mut c = white();
+    let r = [20.0, 30.0, 70.0, 50.0];
+    // Relleno negro con un borde blanco encima, sobre blanco: solo se puede ver el negro de dentro del borde.
+    let edge = r#"{"widths":[6,6,6,6],"colors":[[1,1,1,1],[1,1,1,1],[1,1,1,1],[1,1,1,1]]}"#;
+    let paint = |more: &str| format!(r#"{{"kind":"paint","rect":{r:?},"radii":[[20,20],[20,20],[20,20],[20,20]],{more}}}"#);
+    let shape = |more: &str| black(r, more).replace(r#""radius":0"#, r#""radius":20"#);
+    let ways = [
+        format!("{},{}", shape(r#","under":[6,1]"#), shape(r#","stroke":6"#).replace("[0,0,0,1]", "[1,1,1,1]")),
+        format!("{},{}", paint(&format!(r#""color":[0,0,0,1],"under":{edge}"#)), paint(&format!(r#""border":{edge}"#))),
+    ];
+    let hole = |x: f32, y: f32| {
+        let past = |p: f32, o: f32, l: f32| ((p - (o + l / 2.0)).abs() - l / 2.0 + 14.0).max(0.0);
+        past(x, 26.0, 58.0).hypot(past(y, 36.0, 38.0)) < 14.0
+    };
+    let twice = [2.0, 0.0, 0.0, 2.0, -40.0, -50.0];
+    let spun = [0.9, 0.5, -0.5, 0.9, 35.0, -15.0];
+    for m in AFFINE.iter().chain([&twice, &spun]).map(|m| m.to_vec()).chain([turned(150.0).to_vec(), turned(60.0).to_vec()]) {
+        let inside = covered(&m, hole);
+        let near = |i: usize| (0..9).any(|k| inside.get((i + k % 3 + k / 3 * N).wrapping_sub(N + 1)).is_some_and(|&v| v > 0.0));
+        for (way, draws) in ["shape", "paint"].iter().zip(&ways) {
+            let got = ink(&mut c, &grouped(&m, draws));
+            let worst = got.iter().enumerate().filter(|(i, _)| !near(*i)).map(|(_, &v)| v).fold(0.0, f32::max);
+            // De canto, el fondo y el borde caen en el mismo píxel.
+            assert!(worst < 0.02 || m[0] == 0.01, "{way} {m:?}: asoma {worst}");
+            same(&format!("{way} {m:?}"), &got, &inside);
+        }
+    }
+}
+
+#[test]
+#[ignore = "necesita una GPU NVIDIA"]
 fn matrix_lleva_imagenes_recortes_mascaras_y_capas() {
     let mut c = white();
     let r = [20.0, 30.0, 70.0, 50.0];

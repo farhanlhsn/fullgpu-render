@@ -317,3 +317,29 @@ test("desde una hoja de estilos: las cadenas de var() de Tailwind dan los mismos
   const grid = await both("grid", { display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }, cells);
   assert.equal(grid.length, 4);
 });
+
+test("lo que se gira o cambia de tamaño sale de un píxel entero de la página, y sus textos cuentan desde él; al desplazarse, no", async () => {
+  const lay = async (style, outer = {}) => {
+    const text = h("div", { style: { position: "absolute", left: 5.25, top: 6.4, width: 50, font: "20px/24px Arial" } }, "a");
+    const el = h("div", { style: { position: "absolute", left: 10.3, top: 20.3, width: 200, height: 100, ...outer } }, h("div", { style: { position: "absolute", left: 5.4, top: 5.3, width: 100, height: 40, ...style } }, text));
+    const [{ children: [box] }] = await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure, warn: assert.fail });
+    const [{ x, y, children: [t] }] = box.children;
+    const near = (v) => Math.round(v * 1e3) / 1e3 + 0;
+    // Donde queda su esquina en su padre, y la línea del texto en ella.
+    const corner = box.matrix ? [box.matrix[12], box.matrix[13]] : [box.x, box.y];
+    return { corner: corner.map(near), line: near(y + t.y - 12), x };
+  };
+  // 10.3 + 5.4 = 15.7 y 20.3 + 5.3 = 25.6: con la fracción, el texto cae en 32 - 25.6.
+  assert.deepEqual(await lay({}), { corner: [5.4, 5.3], line: 6.4, x: 5.25 });
+  assert.deepEqual(await lay({ transform: "translate(3px, 3.3px)" }), { corner: [8.4, 8.6], line: 6.4, x: 5.25 });
+  assert.deepEqual(await lay({ transform: "translateZ(0)" }), await lay({}));
+  // Sale de (16, 26), y su texto va en su píxel 6.
+  const from = [5.7, 5.7];
+  assert.deepEqual(await lay({ transform: "scale(2)", transformOrigin: "0 0" }), { corner: from, line: 6, x: 5.25 });
+  assert.deepEqual((await lay({ transform: "rotate(10deg)", transformOrigin: "0 0" })).corner, from);
+  assert.deepEqual(await lay({ transform: "scaleX(2)", transformOrigin: "0 0" }), { corner: from, line: 6, x: 5.25 });
+  assert.deepEqual((await lay({ transform: "rotateY(40deg)", transformOrigin: "0 0" })).corner, from);
+  // Dentro de otro que gira solo cuenta dónde está en él.
+  assert.deepEqual(await lay({ transform: "scale(2)", transformOrigin: "0 0" }, { transform: "rotate(5deg)" }), { corner: [5, 5], line: 6, x: 5.25 });
+  assert.deepEqual(await lay({}, { transform: "rotate(5deg)" }), { corner: [5.4, 5.3], line: 6.7, x: 5.25 });
+});

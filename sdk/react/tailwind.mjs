@@ -48,9 +48,10 @@ const BY_V4 = [["@remotion/tailwind-v4"], ["@tailwindcss/webpack"], ["@remotion/
 
 /**
  * CSS de una hoja una vez compilada, o null si no tiene nada de Tailwind. `path`: su archivo; `entry`: el punto de entrada del
- * proyecto, desde donde se buscan los paquetes; `root`: su carpeta, donde se buscan las clases.
+ * proyecto, desde donde se buscan los paquetes; `root`: su carpeta, donde se buscan las clases. `read(archivo)` oye las hojas y
+ * la configuración que se leen; no el código donde se buscan las clases, que si se usa ya es del bundle.
  */
-export async function tailwind(css, { path, entry, root }) {
+export async function tailwind(css, { path, entry, root, read }) {
   if (!MAYBE.test(css)) return null;
   const lib = findAny(entry, "tailwindcss", BY_V4) ?? find(entry, "@remotion/tailwind", "tailwindcss");
   if (!lib) {
@@ -58,20 +59,20 @@ export async function tailwind(css, { path, entry, root }) {
     throw new Error(`${relative(process.cwd(), path)} uses Tailwind, and the project does not have it: npm install tailwindcss`);
   }
   const major = parseInt(versionOf(lib));
-  if (major < 4) return TAILWIND.test(css) ? v3(css, { path, root, lib, entry }) : null;
+  if (major < 4) return TAILWIND.test(css) ? v3(css, { path, root, lib, read }) : null;
   const node = findAny(entry, "@tailwindcss/node", BY_V4);
   const oxide = findAny(entry, "@tailwindcss/oxide", BY_V4);
-  return node && oxide ? v4(css, { path, root, node, oxide }) : alone(css, { path, root, lib });
+  return node && oxide ? v4(css, { path, root, node, oxide, read }) : alone(css, { path, root, lib, read });
 }
 
 // ---------- Tailwind 4 ----------
 
 /** Con @tailwindcss/node y @tailwindcss/oxide, los que usa su plugin de webpack. */
-async function v4(css, { path, root, node, oxide }) {
+async function v4(css, { path, root, node, oxide, read }) {
   const { compile, Polyfills } = await load(node);
   const { Scanner } = await load(oxide);
   // Sin los apaños para navegadores viejos: aquí @property y color-mix() valen.
-  const compiler = await compile(css, { from: path, base: dirname(path), shouldRewriteUrls: true, onDependency() {}, polyfills: Polyfills?.None ?? 0 });
+  const compiler = await compile(css, { from: path, base: dirname(path), shouldRewriteUrls: true, onDependency: (file) => read?.(file), polyfills: Polyfills?.None ?? 0 });
   const own = compiler.root === "none" ? [] : compiler.root == null ? [{ base: root, pattern: "**/*", negated: false }] : [{ ...compiler.root, negated: false }];
   return compiler.build(new Scanner({ sources: [...own, ...compiler.sources] }).scan());
 }
@@ -90,7 +91,7 @@ function words(dir, out = new Set()) {
 }
 
 /** Solo con el paquete tailwindcss: sus archivos y sus clases se buscan aquí. */
-async function alone(css, { path, root, lib }) {
+async function alone(css, { path, root, lib, read }) {
   const { compile } = await load(lib);
   const at = (id, base, ends) => {
     if (/^(\.|\/)/.test(id)) return ends.map((e) => resolve(base, id + e)).find((p) => existsSync(p)) ?? resolve(base, id);
@@ -108,10 +109,12 @@ async function alone(css, { path, root, lib }) {
     base: dirname(path),
     loadStylesheet: async (id, base) => {
       const p = at(id, base, ["", ".css"]);
+      read?.(p);
       return { path: p, base: dirname(p), content: readFileSync(p, "utf8") };
     },
     loadModule: async (id, base) => {
       const p = at(id, base, ["", ".js", ".mjs", ".ts"]);
+      read?.(p);
       const mod = await import(pathToFileURL(p).href);
       return { path: p, base: dirname(p), module: mod.default ?? mod };
     },
@@ -127,13 +130,21 @@ async function alone(css, { path, root, lib }) {
 
 // ---------- Tailwind 3 ----------
 
+/** Un archivo de configuración y los del proyecto que importa. */
+async function sourcesOf(file) {
+  const { build } = await import("esbuild");
+  const { metafile } = await build({ entryPoints: [file], bundle: true, write: false, metafile: true, platform: "node", packages: "external", logLevel: "silent" }).catch(() => ({}));
+  return [file, ...Object.keys(metafile?.inputs ?? {}).map((f) => resolve(f))];
+}
+
 const CONFIGS = ["js", "cjs", "mjs", "ts", "cts", "mts"].map((e) => `tailwind.config.${e}`);
 
 /** Con su plugin de PostCSS y el tailwind.config.js de la carpeta del proyecto. */
-async function v3(css, { path, root, lib }) {
+async function v3(css, { path, root, lib, read }) {
   const { default: postcss } = await import("postcss");
   const plugin = await load(lib);
   const file = CONFIGS.map((c) => join(root, c)).find((c) => existsSync(c));
+  if (file && read) (await sourcesOf(file)).forEach(read);
   const loaded = file ? (await load(find(lib, "tailwindcss/loadConfig") ?? join(dirname(lib), "../loadConfig.js")))(file) : {};
   const config = loaded.default ?? loaded;
   // Las rutas de `content` son de la carpeta del proyecto, no de donde se lance la orden.

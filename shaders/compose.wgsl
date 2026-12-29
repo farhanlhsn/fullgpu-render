@@ -16,7 +16,7 @@ struct Draw {
   clip: vec4f,      // rectángulo que recorta (x, y, w, h), sin girar
   clip_turn: vec4f, // su giro, como turn
   clip_extra: vec4f, // su radio y 1 si hay recorte (0: no se recorta)
-  points: array<vec4f, 16>, // paradas (posición, opacidad) o vértices de la máscara de una capa, de dos en dos
+  points: array<vec4f, 16>, // capa: paradas (posición, opacidad) o vértices de su máscara, de dos en dos; forma: ancho y opacidad del borde que irá encima
   // Homografías por filas (en xyz) de los grupos que hacen algo más que girar; en w de la primera fila, si la hay.
   mat: array<vec4f, 3>,      // 1: la de lo dibujado, en vez de turn, y en las otras w lo que crece el quad; 2: la inversa de la máscara
   clip_mat: array<vec4f, 3>, // 1: la inversa del recorte, en vez de clip_turn
@@ -171,6 +171,19 @@ fn blurred_rect(px: vec2f, r: vec4f, radius: f32, sigma: f32) -> f32 {
   return sum * step / (sigma * 2.50662827);
 }
 
+fn ring_coverage(px: vec2f, w: f32) -> f32 {
+  let inner = vec4f(d.rect.xy + vec2f(w), max(d.rect.zw - vec2f(2.0 * w), vec2f(0.0)));
+  let s = edge_width(px, inner, max(d.params.x - w, 0.0));
+  let hole = (1.0 - smoothstep(-s * 0.5, s * 0.5, sd_round_rect(px, inner, max(d.params.x - w, 0.0)))) * thin(px, inner);
+  return clamp(coverage(px) - hole, 0.0, 1.0);
+}
+
+// Lo que cubre un relleno con un borde encima, que ahí deja pasar 1 - `border`. Chrome los recorta juntos por el canto de la caja:
+// con esto, pintar uno detrás de otro da lo mismo y el fondo no asoma por fuera del borde.
+fn under_border(outer: f32, border: f32) -> f32 {
+  return select(clamp((outer - border) / max(1.0 - border, 1e-4), 0.0, 1.0), outer, outer >= 1.0);
+}
+
 // Con trazo (d.extra.w > 0) solo cuenta el anillo entre el rectángulo y el interior con el radio menos el trazo (CSS border).
 fn shape_coverage(px: vec2f) -> f32 {
   let w = d.extra.w;
@@ -178,12 +191,13 @@ fn shape_coverage(px: vec2f) -> f32 {
     if (d.params.y > 1.0) {
       return blurred_rect(px, d.rect, d.params.x, d.params.y * 0.5); // CSS: sigma = blur / 2
     }
+    let above = d.points[0].xy;
+    if (above.x > 0.0) {
+      return under_border(coverage(px), above.y * ring_coverage(px, above.x));
+    }
     return coverage(px);
   }
-  let inner = vec4f(d.rect.xy + vec2f(w), max(d.rect.zw - vec2f(2.0 * w), vec2f(0.0)));
-  let s = edge_width(px, inner, max(d.params.x - w, 0.0));
-  let hole = (1.0 - smoothstep(-s * 0.5, s * 0.5, sd_round_rect(px, inner, max(d.params.x - w, 0.0)))) * thin(px, inner);
-  return clamp(coverage(px) - hole, 0.0, 1.0);
+  return ring_coverage(px, w);
 }
 
 @fragment

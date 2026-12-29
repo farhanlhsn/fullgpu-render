@@ -604,14 +604,17 @@ impl Compositor {
         Ok(s)
     }
 
-    #[cfg(feature = "zerocopy")]
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    #[cfg(all(test, feature = "zerocopy"))]
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// El lienzo tal como lo deja el último `submit`, sin convertir.
+    pub fn canvas_view(&self) -> wgpu::TextureView {
+        self.frame.canvas.create_view(&Default::default())
     }
 
     /// Formato en el que salen los fotogramas; vale desde el siguiente `resize`.
@@ -724,6 +727,24 @@ impl Compositor {
         self.write(&s.uv, &nv12[y_len..], s.w, s.w / 2, s.h / 2);
     }
 
+    /// Copia ya un fotograma NV12 de la GPU (filas de `padded_row(w)` bytes) a la textura de una fuente.
+    #[cfg(feature = "zerocopy")]
+    pub fn fill(&self, name: &str, buffer: &wgpu::Buffer) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.copy_source(&mut enc, name, buffer);
+        self.queue.submit([enc.finish()]);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    fn copy_source(&self, enc: &mut wgpu::CommandEncoder, name: &str, buffer: &wgpu::Buffer) {
+        let s = &self.sources[name];
+        let row = padded_row(s.w);
+        for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
+            let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None };
+            enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, tex.as_image_copy(), tex.size());
+        }
+    }
+
     /// Recursos del dibujo que va a ocupar el siguiente hueco de `rec.uniforms`.
     fn bind(&self, rec: &mut Recording, pipe: &wgpu::RenderPipeline, extra: &[(u32, wgpu::BindingResource)]) -> wgpu::BindGroup {
         let resource = slot_in(&self.device, &mut rec.chunks, rec.uniforms.len(), SLOT, std::mem::size_of::<DrawUniform>());
@@ -828,13 +849,14 @@ impl Compositor {
                 continue;
             }
             match d {
-                Draw::Shape { quad, rect, radius, softness, color, opacity, gradient, stroke, cutout } => {
+                Draw::Shape { quad, rect, radius, softness, color, opacity, gradient, stroke, cutout, under } => {
                     let mut u = DrawUniform::new(*quad, *rect, *color, [*radius, *softness, *opacity, 0.0]);
                     if let Some(g) = gradient {
                         u.color2 = g.to;
                         u.extra = [g.dir[0], g.dir[1], 1.0, 0.0];
                     }
                     u.extra[3] = *stroke;
+                    u.points[0] = under.unwrap_or_default();
                     if let Some(c) = cutout {
                         u.color2 = *c;
                         u.extra[2] = 2.0;
@@ -1283,18 +1305,7 @@ impl Compositor {
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {
-            let s = &self.sources[*name];
-            let row = padded_row(s.w);
-            for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
-                enc.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None },
-                    },
-                    tex.as_image_copy(),
-                    tex.size(),
-                );
-            }
+            self.copy_source(&mut enc, name, buffer);
         }
         for p in passes.iter().filter(|p| p.clear.is_some() || !p.draws.is_empty()) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1501,6 +1512,7 @@ mod tests {
             gradient: None,
             stroke: 0.0,
             cutout: None,
+            under: None,
         };
         c.render(&[black], 0);
         let nv12 = c.read(0).unwrap();
@@ -1526,6 +1538,7 @@ mod tests {
             gradient: None,
             stroke: 3.0,
             cutout: None,
+            under: None,
         };
         c.render(&[ring], 0);
         let nv12 = c.read(0).unwrap();
@@ -1533,6 +1546,39 @@ mod tests {
         assert!((y(9, 16) - 16).abs() <= 2, "borde izquierdo negro Y={}", y(9, 16));
         assert!((y(16, 16) - 223).abs() <= 1, "dentro se ve el fondo Y={}", y(16, 16));
         assert!((y(40, 16) - 223).abs() <= 1, "fuera, fondo Y={}", y(40, 16));
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn el_fondo_de_una_caja_redonda_no_asoma_por_fuera_de_su_borde() {
+        let r = "[4,4,40,40]";
+        let radii = "[[20,20],[20,20],[20,20],[20,20]]";
+        let four = |v: &str| format!("[{v},{v},{v},{v}]");
+        // Las dos formas de decir lo mismo: con dibujos "shape" y con "paint".
+        let boxes = |fill: &str, line: &str, alpha: f32| {
+            let shape = |more: &str| format!(r#"{{"kind":"shape","quad":{r},"rect":{r},"radius":20,"softness":1,"opacity":1,{more}}}"#);
+            let paint = |more: &str| format!(r#"{{"kind":"paint","rect":{r},"radii":{radii},{more}}}"#);
+            let edge = format!(r#"{{"widths":[3,3,3,3],"colors":{}}}"#, four(line));
+            [
+                format!("[{},{}]", shape(&format!(r#""color":{fill},"under":[3,{alpha}]"#)), shape(&format!(r#""color":{line},"stroke":3"#))),
+                format!("[{},{}]", paint(&format!(r#""color":{fill},"under":{edge}"#)), paint(&format!(r#""border":{edge}"#))),
+            ]
+        };
+        let far = |i: usize| ((i % 48) as f32 + 0.5 - 24.0).hypot((i / 48) as f32 + 0.5 - 24.0);
+        for draws in boxes("[1,0,0,1]", "[1,1,1,1]", 1.0) {
+            let rgba = frame_in(Pixels::Rgba, Color::Bt709, 48, 48, "#ffffff", &draws);
+            let worst = rgba.chunks(4).enumerate().filter(|(i, _)| far(*i) > 18.6).map(|(_, p)| p[1]).min();
+            assert_eq!(worst, Some(255), "un borde blanco sobre blanco no deja ver el rojo");
+            assert_eq!(&rgba[(24 * 48 + 24) * 4..][..3], [255, 0, 0]);
+        }
+        // Con uno translúcido, la mezcla de los dos es la misma en el canto que dentro.
+        for draws in boxes("[0,0,1,1]", "[1,1,1,0.5]", 0.5) {
+            let rgba = frame_in(Pixels::Rgba, Color::Bt709, 48, 48, "#000000", &draws);
+            for (i, p) in rgba.chunks(4).enumerate().filter(|(i, _)| far(*i) > 18.6) {
+                assert!((p[0] as i32 * 2 - p[2] as i32).abs() <= 4, "{} {:?}", far(i), p);
+            }
+            assert!((rgba[(24 * 48 + 5) * 4] as i32 - 128).abs() <= 1);
+        }
     }
 
     #[test]
@@ -1549,6 +1595,7 @@ mod tests {
             gradient: None,
             stroke: 0.0,
             cutout: Some([12.0, 12.0, 8.0, 8.0]),
+            under: None,
         };
         c.render(&[shadow], 0);
         let nv12 = c.read(0).unwrap();
@@ -1614,6 +1661,7 @@ mod tests {
             gradient: Some(crate::layout::Gradient { to: [1.0, 1.0, 1.0, 1.0], dir: [1.0, 0.0] }),
             stroke: 0.0,
             cutout: None,
+            under: None,
         };
         c.render(&[g], 0);
         let nv12 = c.read(0).unwrap();
@@ -1740,6 +1788,7 @@ mod tests {
                 gradient: None,
                 stroke: 0.0,
                 cutout: None,
+                under: None,
             };
             c.render(&[shadow], 0);
             let nv12 = c.read(0).unwrap();

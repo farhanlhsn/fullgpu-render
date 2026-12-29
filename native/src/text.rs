@@ -63,9 +63,6 @@ pub struct Measure {
     pub width: f32,
     pub lines: u32,
     pub normal_line_height: f32,
-    /// Alguna letra no sale en la fuente del texto, que es la de sus espacios: con `line-height: normal`, el alto de su línea cuenta
-    /// las dos, y eso solo lo sabe un texto con estilos. En ellos no se dice.
-    pub mixed: bool,
     /// Alto de todas las líneas.
     pub height: f32,
     /// Línea base de la última línea, desde arriba, y esquina superior izquierda de cada hueco (TextSpan::hole), en
@@ -840,6 +837,10 @@ impl TextRasterizer {
                 let below = boxes.iter().map(|b| b.1).fold(f32::MIN, f32::max);
                 let base = y + above;
                 y = base + below;
+                let base = spec.snap.map_or(base, |from| {
+                    y = (y * 64.0 + 0.01).floor() / 64.0; // Chrome cuenta en 1/64 de px
+                    (base + from).round()
+                });
                 Row { line, base, text }
             })
             .collect();
@@ -896,7 +897,7 @@ impl TextRasterizer {
                     }
                 }
             }
-            return Measure { width: s.width, lines: s.lines.len() as u32, normal_line_height, mixed: false, height: s.height, baseline: s.lines.last().map(|r| r.base), holes, parts };
+            return Measure { width: s.width, lines: s.lines.len() as u32, normal_line_height, height: s.height, baseline: s.lines.last().map(|r| r.base), holes, parts };
         }
         let (buf, _) = self.layout(spec, Self::line_height(spec));
         let width = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
@@ -910,9 +911,7 @@ impl TextRasterizer {
                 (m.ascent - m.descent + m.leading) / f32::from(m.units_per_em) * spec.font_size
             })
             .unwrap_or(spec.font_size * 1.2);
-        let own = self.own_font(spec.font.as_deref(), spec.weight, false).2;
-        let mixed = own.is_some() && buf.layout_runs().flat_map(|r| r.glyphs).any(|g| Some(g.font_id) != own);
-        Measure { width, lines, normal_line_height, mixed, height: lines as f32 * Self::line_height(spec), baseline: None, holes: vec![], parts: vec![] }
+        Measure { width, lines, normal_line_height, height: lines as f32 * Self::line_height(spec), baseline: None, holes: vec![], parts: vec![] }
     }
 
     #[cfg(test)]
@@ -1177,11 +1176,7 @@ pub fn serve_measure(t: &mut TextRasterizer, input: impl std::io::BufRead, mut o
         let reply = match serde_json::from_str::<TextSpec>(&line) {
             Ok(spec) => {
                 let m = t.measure(&spec);
-                let mut reply = serde_json::json!({ "width": m.width, "lines": m.lines, "normalLineHeight": m.normal_line_height, "height": m.height, "baseline": m.baseline, "boxes": m.holes, "parts": m.parts });
-                if m.mixed {
-                    reply["mixed"] = true.into();
-                }
-                reply
+                serde_json::json!({ "width": m.width, "lines": m.lines, "normalLineHeight": m.normal_line_height, "height": m.height, "baseline": m.baseline, "boxes": m.holes, "parts": m.parts })
             }
             Err(e) => serde_json::json!({ "error": e.to_string() }),
         };
@@ -1789,6 +1784,24 @@ ii", 32.0) };
     }
 
     #[test]
+    fn con_snap_cada_linea_base_se_redondea_contando_desde_la_pagina() {
+        let mut t = TextRasterizer::new();
+        let mut bases = |line_height: f32, snap: Option<f32>| {
+            let spec = TextSpec { text: "a\na\na\na\na\na".into(), font_size: 17.0, line_height: Some(line_height), normal_line_height: true, snap, ..Default::default() };
+            let rows = t.layout_styled(&spec, [1.0; 4]).lines;
+            rows.iter().map(|r| r.base - rows[0].base).collect::<Vec<_>>()
+        };
+        // Las distancias de Chrome para líneas de 22,95 y 25,5 px en top: 0 y top: 0,6px.
+        assert_eq!(bases(22.95, Some(0.0)), [0.0, 23.0, 46.0, 69.0, 92.0, 115.0]);
+        assert_eq!(bases(22.95, Some(0.59375)), [0.0, 23.0, 45.0, 68.0, 91.0, 114.0]);
+        assert_eq!(bases(25.5, Some(0.0))[..4], [0.0, 26.0, 51.0, 77.0]);
+        assert_eq!(bases(25.5, Some(0.59375))[..4], [0.0, 25.0, 51.0, 76.0]);
+        // 5 líneas de 20,3 son 101,48 en sus unidades de 1/64, y no 101,5.
+        assert_eq!(bases(20.3, Some(0.0))[5], 101.0);
+        assert_eq!(bases(24.0, Some(0.0)), bases(24.0, None));
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn las_lineas_del_texto_caen_donde_las_pone_chrome() {
         let mut t = TextRasterizer::new();
@@ -2085,13 +2098,9 @@ ii", 32.0) };
     }
 
     #[test]
-    fn una_linea_con_letras_de_dos_fuentes_se_dice_y_mide_lo_que_las_dos() {
+    fn una_linea_con_letras_de_dos_fuentes_mide_lo_que_las_dos() {
         let mono = borrowed(&[("Mezcla", 400, Some("U+20, U+61-7A"))], "Courier New");
         let mut t = TextRasterizer::new();
-        let mixed = |t: &mut TextRasterizer, text: &str, font: &str| t.measure(&with_font(text, font, 400)).mixed;
-        assert!(!mixed(&mut t, "abc def", "Mezcla, Arial") && !mixed(&mut t, "ABC", &mono) && !mixed(&mut t, "", "Arial"));
-        // También si todas las letras son de la otra: el alto cuenta la del texto aunque no pinte nada.
-        assert!(mixed(&mut t, "abc DEF", "Mezcla, Arial") && mixed(&mut t, "DEF", "Mezcla, Arial"));
         let high = |t: &mut TextRasterizer, text: &str, font: &str| t.measure(&TextSpec { normal_line_height: true, ..with_font(text, font, 400) }).height;
         let (one, two, both) = (high(&mut t, "abc", &mono), high(&mut t, "DEF", "Arial"), high(&mut t, "abc DEF", "Mezcla, Arial"));
         assert!(both >= one.max(two), "{one} {two} {both}");

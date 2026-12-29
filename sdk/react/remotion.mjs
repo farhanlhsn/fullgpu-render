@@ -1,6 +1,7 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot } from "./runtime.mjs";
+import { childName } from "../studio/timeline.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, passThrough } from "./runtime.mjs";
 
 export { interpolate, spring, measureSpring, Easing, interpolateColors } from "../animation.mjs";
 
@@ -51,9 +52,10 @@ const withTimeline = (value, layout, style, children, rest = {}) =>
 export function Sequence({ from = 0, durationInFrames = Infinity, layout = "absolute-fill", style, name, showInTimeline, premountFor, postmountFor, children, ...rest }) {
   const t = timeline();
   const frame = t.frame - from;
-  if (frame < 0 || frame >= durationInFrames) return null;
   const start = t.start + from;
-  const value = { ...t, frame, start, first: Math.max(t.first, start), end: Math.min(t.end, start + durationInFrames), duration: Number.isFinite(durationInFrames) ? durationInFrames : t.duration };
+  const track = t.track?.({ kind: "sequence", name: name ?? childName(children) ?? "Sequence", from: Math.max(t.start, start), to: Math.min(t.end, start + durationInFrames), hidden: showInTimeline === false });
+  if (frame < 0 || frame >= durationInFrames) return null;
+  const value = { ...t, track, frame, start, first: Math.max(t.first, start), end: Math.min(t.end, start + durationInFrames), duration: Number.isFinite(durationInFrames) ? durationInFrames : t.duration };
   return withTimeline(value, layout, style, children, rest);
 }
 
@@ -78,9 +80,11 @@ Series.Sequence = SeriesSequence;
 export function Loop({ durationInFrames, times = Infinity, layout = "absolute-fill", style, name, children }) {
   const t = timeline();
   const iteration = Math.floor(t.frame / durationInFrames);
+  const track = t.track?.({ kind: "loop", name: `${name ?? "Loop"}${Number.isFinite(times) ? ` ×${times}` : ""}`, from: t.start, to: Math.min(t.end, t.start + times * durationInFrames) });
   if (t.frame < 0 || iteration >= times) return null;
   const start = t.start + iteration * durationInFrames;
-  const value = { ...t, frame: t.frame % durationInFrames, start, first: Math.max(t.first, start), end: Math.min(t.end, start + durationInFrames), duration: durationInFrames };
+  // Todas las vueltas llevan lo mismo dentro: a la línea de tiempo va la primera.
+  const value = { ...t, track: iteration ? undefined : track, frame: t.frame % durationInFrames, start, first: Math.max(t.first, start), end: Math.min(t.end, start + durationInFrames), duration: durationInFrames };
   return withTimeline(value, layout, style, children);
 }
 
@@ -113,6 +117,7 @@ export function media(tag, props) {
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor(t.frame / length + 1e-9) : 0;
   const start = t.start + (turn ? turn * length : 0);
   const end = Math.min(t.end, start + length);
+  t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: t.start, to: loop ? t.end : end, hidden: rest.showInTimeline === false });
   if (t.start + t.frame >= end) return null;
   // El volumen cuenta desde el primer fotograma que se oye del tramo, no desde un `from` negativo.
   const heard = t.start + t.frame - t.first;
@@ -127,15 +132,19 @@ export const OffthreadVideo = Video;
 export const Html5Video = Video;
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
+passThrough(AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
-export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema }) {
+export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {
   const found = useContext(CompositionCollector);
-  if (found) found.push({ id, component: component ?? lazyComponent, durationInFrames, fps, width, height, defaultProps, calculateMetadata });
+  const folder = useContext(FolderPath);
+  if (found) found.push({ id, component: component ?? lazyComponent, durationInFrames, fps, width, height, defaultProps, calculateMetadata, ...(schema && { schema }), ...(still && { still }), ...(folder.length && { folder }) });
   return null;
 }
-export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, ...props });
-export const Folder = ({ children }) => h(Fragment, null, children);
+export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, still: true, ...props });
+/** Carpetas del Studio: nombres de fuera adentro. */
+const FolderPath = createContext([]);
+export const Folder = ({ name, children }) => h(FolderPath.Provider, { value: [...useContext(FolderPath), ...(name ? [name] : [])] }, children);
 export const registerRoot = setRoot;
 
 // random() determinista de Remotion: mismo valor para la misma semilla.
