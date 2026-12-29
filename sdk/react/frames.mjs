@@ -199,9 +199,14 @@ async function ending(file, info) {
 
 function openReader(file, info, pace) {
   const child = spawn("ffmpeg", decodeArgs(file, info, pace, info.table), { cwd: mediaCache(), stdio: ["ignore", "pipe", "pipe"] });
-  // Que un vídeo a medias no impida acabar al proceso: mientras se espera un fotograma ya lo mantiene vivo settle().
-  child.unref();
-  child.once("spawn", () => (child.stdout.unref?.(), child.stderr.unref?.()));
+  // Un vídeo a medias no impide acabar al proceso; uno del que se espera algo, sí.
+  let waiting = false;
+  const hold = (on) => {
+    waiting = on;
+    for (const part of [child, child.stdout, child.stderr]) part[on ? "ref" : "unref"]?.();
+  };
+  hold(false);
+  child.once("spawn", () => hold(waiting));
   const ended = new Promise((ok, bad) => (child.on("close", (code) => ok(code === 0)), child.on("error", bad)));
   ended.catch(() => {});
   let said = "";
@@ -211,13 +216,14 @@ function openReader(file, info, pace) {
   let rest = null;
   return {
     said: () => said,
-    end: () => ended,
+    end: () => (hold(true), ended),
     close: () => child.kill("SIGKILL"),
     async read() {
       const out = new Uint8Array(size);
       for (let n = 0; n < size; ) {
         if (!rest?.length) {
-          const { value, done } = await chunks.next();
+          hold(true);
+          const { value, done } = await chunks.next().finally(() => hold(false));
           if (done) return null;
           rest = value;
         }
