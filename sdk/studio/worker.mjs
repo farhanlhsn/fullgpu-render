@@ -285,8 +285,11 @@ async function frame(p, f) {
   return packed;
 }
 
-const grow = (p, id, { w, h }) => {
-  if (w > (p.sizes.get(id)?.w ?? 0)) p.sizes.set(id, { w, h });
+// Por debajo de la mitad (`shrink`) se decodifica a más tamaño del que se ve: manda cuánto encoge.
+const rank = ({ w, shrink }) => (shrink ? -shrink : w);
+const grow = (p, id, { w, h, halve, shrink }) => {
+  const now = p.sizes.get(id);
+  if (!now || rank({ w, shrink }) > rank(now)) p.sizes.set(id, { w, h, halve, shrink });
 };
 // Suelto, un vídeo se decodifica al tamaño de ese fotograma, como en `still`; seguido, al mayor que va a tener, como en `render`.
 const sized = (p, s, live) => (live ? { ...s, ...p.sizes.get(s.id) } : s);

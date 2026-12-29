@@ -173,22 +173,27 @@ fn plain(px: vec2f) -> vec4f {
 }
 
 // Color del fondo sacado de la textura de una imagen.
-fn picture_at(px: vec2f, unit: vec2f) -> vec4f {
+fn picture_at(px: vec2f, unit: vec2f, lod: f32) -> vec4f {
   let q = in_tile(px) - p.art.xy;
   let seam = select(vec2f(0.0), p.step.xy, p.art.zw >= p.tile.zw - vec2f(1e-3));
   let inside = along(q.x, p.art.z, seam.x, unit.x) * along(q.y, p.art.w, seam.y, unit.y);
-  return textureSampleLevel(img, samp, q / max(p.art.zw, vec2f(1e-3)), 0.0) * inside;
+  return textureSampleLevel(img, samp, q / max(p.art.zw, vec2f(1e-3)), lod) * inside;
 }
 
 fn picture(px: vec2f) -> vec4f {
   let unit = grid(px);
+  let each = vec2f(textureDimensions(img)) / max(p.art.zw, vec2f(1e-3)); // texels por px de la caja
+  let flat_lod = level_at(px * each);
   if (d.mat[0].w != 1.0) {
-    return picture_at(px, unit);
+    return picture_at(px, unit, flat_lod);
   }
-  let n = taps(px, vec2f(textureDimensions(img)) / max(p.art.zw, vec2f(1e-3)) * d.quad.zw);
+  let size = each * d.quad.zw;
+  let step = texels(px, size);
+  let lod = min(level(min(step.x, step.y)), f32(textureNumLevels(img) - 1u));
+  let n = taps(px, size / exp2(lod));
   var sum = vec4f(0.0);
   for (var i = 0; i < n.x * n.y; i++) {
-    sum += picture_at(px + tap(px, n, i) * d.quad.zw, unit);
+    sum += picture_at(px + tap(px, n, i) * d.quad.zw, unit, lod);
   }
   return sum / f32(n.x * n.y);
 }

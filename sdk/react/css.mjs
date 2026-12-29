@@ -29,15 +29,18 @@ export class Mixed {
   }
 }
 
+/** Altura de línea que dice el propio estilo; una `normal` solo se sabe midiendo la letra. */
+const lineOf = ({ lineHeight: v, fontSize = 16 }) => (typeof v === "number" ? v * fontSize : /^[\d.]+px$/.test(v) ? parseFloat(v) : undefined);
+
 /** Longitud CSS -> px (número), { percent }, un Mixed, "auto" o undefined. `fontSize` para em y `ch`, lo que mide un "0". */
 export function length(v, opts = {}) {
   if (v == null || v === "") return undefined;
   if (typeof v === "number") return v;
   const s = String(v).trim();
   if (s === "auto") return "auto";
-  const { fontSize, ch } = opts;
+  const { fontSize, ch, rlh, lh = lineOf(opts) } = opts;
   const read = (size) => {
-    const q = evaluate(s, { fontSize, ch, size });
+    const q = evaluate(s, { fontSize, ch, lh, rlh, size });
     if (!q || (q.px ?? q.n) == null || !Number.isFinite(q.px ?? q.n)) throw new Error("not a length");
     return q;
   };

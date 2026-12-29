@@ -154,8 +154,10 @@ function fontsOf(comp, mediaRoot) {
  */
 async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
   const { compile, probeSize, probeDuration } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const { withMetadata } = await import("./api.mjs");
   const at = (src) => mediaPath(mediaRoot, src);
+  const size = (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 });
   let comp = info.comp;
   let own = info;
   const env = await import("./react/env.mjs");
@@ -163,9 +165,9 @@ async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
     env.enter({ measurer: estimateText });
     ({ info: own, props } = await withMetadata(info, props));
     const { reactComposition } = await import("./react/project.mjs");
-    comp = reactComposition(own, { props, warn, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null) });
+    comp = reactComposition(own, { props, warn, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null), sourceSize: sizeReader(mediaRoot, size) });
   }
-  const layout = await compile(comp, { mediaRoot, warn, bitmaps: null, measure: async (specs) => estimateText(specs), probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
+  const layout = await compile(comp, { mediaRoot, warn, bitmaps: null, measure: async (specs) => estimateText(specs), probe: async (src) => size(src) });
   const hrefs = (layout.svgs ?? []).flatMap((v) => [...(v.svg ?? "").matchAll(/<image\b[^>]*?\shref=["']([^"']+)["']/g)].map((m) => m[1]));
   const fonts = fontsOf(comp, mediaRoot);
   comp.close?.();

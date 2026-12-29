@@ -33,6 +33,15 @@ function orientation(tiff) {
   return 1;
 }
 
+/** Tamaño de un PNG, girado si lo dice su EXIF. */
+function png(b) {
+  const [w, h] = [b.readUInt32BE(16), b.readUInt32BE(20)];
+  for (let i = 8; i + 8 <= b.length; i += 12 + b.readUInt32BE(i)) {
+    if (b.toString("latin1", i + 4, i + 8) === "eXIf" && orientation(b.subarray(i + 8)) >= 5) return { w: h, h: w };
+  }
+  return { w, h };
+}
+
 function webp(b) {
   const kind = b.toString("latin1", 12, 16);
   if (kind === "VP8X") return { w: 1 + b.readUIntLE(24, 3), h: 1 + b.readUIntLE(27, 3) };
@@ -43,7 +52,7 @@ function webp(b) {
 /** Tamaño de los bytes de una imagen, o null si no es de una clase conocida. */
 export function sizeOfBytes(b) {
   if (b.length < 26) return null;
-  if (b.readUInt32BE(0) === 0x89504e47) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
+  if (b.readUInt32BE(0) === 0x89504e47) return png(b);
   if (b.readUInt16BE(0) === 0xffd8) return jpeg(b);
   if (b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return webp(b);
   if (b.toString("latin1", 0, 3) === "GIF") return { w: b.readUInt16LE(6), h: b.readUInt16LE(8) };
