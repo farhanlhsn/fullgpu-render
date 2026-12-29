@@ -1725,6 +1725,28 @@ mod tests {
 
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
+    fn un_video_por_debajo_de_la_mitad_no_se_salta_pixeles() {
+        // Una raya blanca de cada cuatro columnas: encogido, tiene que quedar la media y no la columna en la que caiga.
+        let (w, h) = (256usize, 128usize);
+        let mut nv12: Vec<u8> = (0..w * h).map(|i| if i % 4 == 0 { 235 } else { 16 }).collect();
+        nv12.resize(w * h * 3 / 2, 128);
+        let mean = (235 + 3 * 16) / 4;
+        let turned = |quad: [f32; 4]| Draw::Video { source: "v".into(), quad, rect: quad, radius: 0.0, softness: 1.0, opacity: 1.0, uv: [0.0, 0.0, 1.0, 1.0] };
+        for width in [64.0f32, 32.0, 50.0] {
+            let mut c = Compositor::new(64, 32, "#808080").unwrap();
+            c.add_source("v", w as u32, h as u32, false);
+            c.upload("v", &nv12);
+            c.render(&[turned([0.0, 0.0, width, width / 2.0])], 0);
+            let out = c.read(0).unwrap();
+            for x in 4..width as usize - 4 {
+                let got = luma(&out, 64, x, 8);
+                assert!((got - mean).abs() < 12, "a {width} px de ancho, columna {x}: {got} en vez de {mean}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
     fn escala_el_texto_y_redondea_las_imagenes() {
         let mut c = Compositor::new(64, 32, "#000000").unwrap();
         c.add_text("t", 2, &TextImage { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4], bleed: [0, 0] }.into());

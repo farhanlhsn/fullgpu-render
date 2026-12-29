@@ -31,13 +31,20 @@ pub fn sampling(fps: f64, step: usize) -> String {
     if step > 1 { format!("fps={n}/{d},framestep={step}") } else { format!("fps={n}/{d}") }
 }
 
-/// Decodifica un plano: `frames` fotogramas a `fps` desde `start` a velocidad `rate` (setpts + fps), escalado
-/// (`fps` es el filtro de `sampling`) en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
-#[allow(clippy::too_many_arguments)]
-pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, frames: usize, w: u32, h: u32) -> Vec<String> {
-    let vf = format!(
-        "setpts=(PTS-STARTPTS)/{rate},{fps},scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
-    );
+/// Filtro que deja la fuente en `w` x `h`, en la GPU. Con `halve`, partiéndola por la mitad ese número de veces, cada píxel la media de
+/// cuatro, como los mipmaps de una imagen: de golpe, por debajo de la mitad se saltaría píxeles.
+pub fn scaling(w: u32, h: u32, halve: u32) -> String {
+    if halve == 0 {
+        return format!("scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12");
+    }
+    let half = "scale_cuda=w=ceil(iw/4)*2:h=ceil(ih/4)*2:interp_algo=bilinear,".repeat(halve as usize - 1);
+    format!("{half}scale_cuda=w={w}:h={h}:interp_algo=bilinear:format=nv12")
+}
+
+/// Decodifica un plano: `frames` fotogramas a `fps` (el filtro de `sampling`) desde `start` a velocidad `rate` (setpts + fps),
+/// escalado en la GPU (`scale`, el de `scaling`) y bajado a NV12 crudo por stdout.
+pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, frames: usize, scale: &str) -> Vec<String> {
+    let vf = format!("setpts=(PTS-STARTPTS)/{rate},{fps},{scale},hwdownload,format=nv12");
     [
         "-v", "error", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
         "-ss", &start.to_string(), "-t", &src_dur.to_string(), "-i", path,
@@ -49,8 +56,9 @@ pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, f
 }
 
 /// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
-pub fn quick_args(path: &str, start: f64, w: u32, h: u32) -> Vec<String> {
-    strings(&["-v", "error", "-ss", &start.to_string(), "-i", path, "-an", "-vf", &format!("scale={w}:{h}:flags=bicubic,format=nv12"), "-frames:v", "1", "-f", "rawvideo", "-"])
+pub fn quick_args(path: &str, start: f64, w: u32, h: u32, halve: u32) -> Vec<String> {
+    let how = if halve > 0 { "area" } else { "bicubic" };
+    strings(&["-v", "error", "-ss", &start.to_string(), "-i", path, "-an", "-vf", &format!("scale={w}:{h}:flags={how},format=nv12"), "-frames:v", "1", "-f", "rawvideo", "-"])
 }
 
 pub fn strings(v: &[&str]) -> Vec<String> {
@@ -214,15 +222,18 @@ mod tests {
 
     #[test]
     fn decodifica_un_plano_a_su_velocidad_y_escala_en_la_gpu_nvidia() {
-        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, &sampling(30.0, 1), 162, 360, 796).join(" ");
+        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, &sampling(30.0, 1), 162, &scaling(360, 796, 0)).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda"));
         assert!(a.contains("-ss 2 -t 7.55 -i in.mp4"));
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
         assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30/1,scale_cuda=w=360:h=796:interp_algo=bicubic"));
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
         // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
-        assert!(decode_args("in.mp4", 0.0, 1.0, 1.0, &sampling(60.0, 1), 60, 360, 796).join(" ").contains(",fps=60/1,"));
+        assert!(decode_args("in.mp4", 0.0, 1.0, 1.0, &sampling(60.0, 1), 60, &scaling(360, 796, 0)).join(" ").contains(",fps=60/1,"));
         assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1,framestep=7");
+        // Muy pequeño se parte por la mitad varias veces, también en la GPU.
+        assert_eq!(scaling(480, 270, 1), "scale_cuda=w=480:h=270:interp_algo=bilinear:format=nv12");
+        assert_eq!(scaling(240, 136, 3).matches("scale_cuda=w=ceil(iw/4)*2").count(), 2);
     }
 
     #[test]

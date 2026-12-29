@@ -297,6 +297,9 @@ pub struct Stream {
     /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
     #[serde(default = "every_frame")]
     pub step: usize,
+    /// Cuántas veces hay que partir la fuente por la mitad para llegar a `w` x `h`; 0: se escala de golpe.
+    #[serde(default)]
+    pub halve: u32,
     /// Si la fuente es de rango completo; lo averigua el motor.
     #[serde(skip)]
     pub full_range: bool,
