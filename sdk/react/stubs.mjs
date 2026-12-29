@@ -23,12 +23,6 @@ export function LightLeak({ seed = 0, hueShift = 0, style, className, children, 
   return h(Sequence, sequence, h(Leak, { seed, hueShift, style }));
 }
 
-/** GSAP mueve elementos del DOM, que aquí no existe. */
-export function useGsapTimeline() {
-  warn("useGsapTimeline() is not supported by fullgpu-render: the elements are drawn without their animation");
-  return { current: null };
-}
-
 const STEPS = 24; // tramos de color a cada lado de un rayo suavizado
 const smooth = (t) => t * t * (3 - 2 * t);
 

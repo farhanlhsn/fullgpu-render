@@ -10,6 +10,7 @@ import { composition } from "../compose.mjs";
 import { isForeign, resolveMedia } from "./assets.mjs";
 import { resetEnv, setWarn, warn as note, watchRejections } from "./env.mjs";
 import { createElement, getCompositions, Root, setRoot } from "./runtime.mjs";
+import { playTimelines } from "./gsap.mjs";
 import { layoutFrame } from "./layout.mjs";
 import "./stubs.mjs";
 
@@ -31,7 +32,6 @@ const SHIMS = {
   "@remotion/motion-blur": "motion-blur.mjs",
   "@remotion/preload": "preload.mjs",
   "@remotion/transitions": "transitions.mjs",
-  "@remotion/gsap": "stubs.mjs",
   "@remotion/light-leaks": "stubs.mjs",
   "@remotion/starburst": "stubs.mjs",
 };
@@ -62,6 +62,8 @@ const HYBRIDS = {
     needs: "@remotion/rough-notation",
     make: (own) => `import rough from "roughjs"; import { annotations } from ${own}; export const { Highlight, Underline, StrikeThrough, CrossedOff, Box, Bracket, Circle } = annotations(rough.generator());`,
   },
+  // Anima los nodos del fotograma con el gsap del proyecto.
+  "@remotion/gsap": { own: "gsap.mjs", needs: "gsap", make: (own, real) => `${real ? `import { gsap } from ${real};` : "const gsap = null;"} import { hook } from ${own}; export const useGsapTimeline = hook(gsap);` },
   // El dibujo lo calcula lottie-web, que tiene que estar instalado.
   "@remotion/lottie": { own: "lottie.mjs", needs: "lottie-web", make: (own, real) => `${real ? `import * as player from ${real};` : "const player = null;"} import { usePlayer } from ${own}; usePlayer(player); export { Lottie, getLottieMetadata } from ${own};` },
 };
@@ -97,6 +99,11 @@ const shims = {
     // lottie-web busca el navegador al cargarse: aquí es el de dom.mjs.
     b.onLoad({ filter: /[\\/]lottie-web[\\/]build[\\/]player[\\/].*\.js$/ }, (a) => ({
       contents: `var { document, window, navigator } = globalThis[Symbol.for("fullgpu.dom")] ?? {};\n${readFileSync(a.path, "utf8")}`,
+      loader: "js",
+    }));
+    // Y gsap, si lo usa useGsapTimeline(), el de gsap.mjs.
+    b.onLoad({ filter: /[\\/]node_modules[\\/]gsap[\\/].*\.js$/ }, (a) => ({
+      contents: `var { document, window, getComputedStyle } = globalThis[Symbol.for("fullgpu.gsap")] ?? {};\n${readFileSync(a.path, "utf8")}`,
       loader: "js",
     }));
     // `import foto from "./foto.png"` da su ruta, como en Remotion.
@@ -180,6 +187,7 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   const element = createElement(info.component, all);
   const comp = composition({ width, height, fps, durationInFrames, background: "#000000" }, async ({ frame }) => {
     const host = await root.render(element, { ...info, frame, props: all, sourceDuration: duration }).catch((e) => Promise.reject(explain(e)));
+    playTimelines(host);
     await localize(host);
     return layoutFrame(host, { width, height, fps, measure, warn, sizeOf: sourceSize });
   });

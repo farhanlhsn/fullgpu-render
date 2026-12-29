@@ -231,12 +231,21 @@ test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL com
   await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-parser is not installed: npm install @remotion\/media-parser/);
 });
 
-test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el proyecto: avisan de lo que falta", async () => {
+test("useGsapTimeline() usa el gsap del proyecto, con el DOM de gsap.mjs, y sin él dice cómo instalarlo", async () => {
+  const index = root(`const ref = useGsapTimeline(({ timeline }) => { timeline.go("p"); }); return <div ref={ref}><p>hola</p></div>;`, `import { useGsapTimeline } from "@remotion/gsap";`);
+  const gsap = `const timeline = () => { let found = []; return { call() {}, kill() {}, getChildren: () => [], go: (s) => (found = document.querySelectorAll(s)), totalTime: (t) => found.forEach((e) => (e.style.fontSize = 10 + t * 30 + "px")) }; };
+    export const gsap = typeof window === "undefined" ? null : { timeline, globalTimeline: { getChildren: () => [] }, utils: { selector: () => null } };`;
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index, ...pkg("gsap", gsap) }));
+  assert.deepEqual([scene.texts.map((t) => t.fontSize), warnings], [[10, 11, 12], []]);
+  await assert.rejects(compiled(await project({ "index.jsx": index })), /needs the gsap package: npm install gsap/);
+});
+
+test("los paquetes que pintan con WebGL no impiden cargar el proyecto: avisan de lo que falta", async () => {
   const index = root(
-    `const ref = useGsapTimeline(() => {}); return <div ref={ref}><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
-    `import { useGsapTimeline } from "@remotion/gsap"; import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
+    `return <div><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
+    `import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
   );
   const { scene, warnings } = await compiled(await project({ "index.jsx": index }));
   assert.equal(scene.texts[0].text, "hola");
-  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is drawn with fu", "effects on <Solid> are not s", "useGsapTimeline() is not sup"]);
+  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is drawn with fu", "effects on <Solid> are not s"]);
 });
