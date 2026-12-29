@@ -1,6 +1,6 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy, passThrough } from "./runtime.mjs";
 import { useContext } from "./hooks.mjs";
 import { color as parseCss } from "./css.mjs";
 import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effect-chain.mjs";
@@ -345,6 +345,7 @@ export const OffthreadVideo = Video;
 export const Html5Video = Video;
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
+passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
 export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {
@@ -405,6 +406,8 @@ export const Interactive = {
     }),
 };
 
+passThrough(...TAGS.map((name) => Interactive[name]));
+
 export const Internals = {
   useUnsafeVideoConfig: () => (useContext(Timeline) ? useVideoConfig() : null),
   useMemoizedEffectDefinitions: (effects) => effects,
@@ -439,6 +442,7 @@ export const HtmlInCanvas = (props) =>
     if (onPaint) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, and its onPaint is not called`);
     return h("div", { ...rest, style: { position: "relative", width, height, overflow: "hidden", ...style, ...crop?.(style) } }, children);
   });
+passThrough(HtmlInCanvas);
 export const isHtmlInCanvasSupported = () => false;
 export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = "HTML in canvas is not supported by fullgpu-render.";
 export const getHtmlInCanvasUnsupportedMessage = () => HTML_IN_CANVAS_UNSUPPORTED_MESSAGE;

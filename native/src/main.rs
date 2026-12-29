@@ -8,13 +8,16 @@
 //! Imprime en stdout un JSON con las métricas.
 
 mod audio;
+mod emoji;
 mod export;
 mod feed;
 mod ffmpeg;
+mod fontconfig;
 mod fonts;
 mod gpu;
 mod layout;
 mod p3;
+mod paint;
 mod pixels;
 mod rasters;
 mod serve;

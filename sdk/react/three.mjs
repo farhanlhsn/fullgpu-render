@@ -2,13 +2,13 @@
 // Three.js sobre Dawn. El reconciliador de R3F y el React del proyecto montan la escena y la conservan entre fotogramas; en
 // cada uno se actualiza, se espera a lo que cargue y se pinta con el reloj puesto en su segundo.
 import { localMedia } from "./assets.mjs";
-import { cancelRender, outputScale, track, warn } from "./env.mjs";
+import { cancelRender, currentAuthor, outputScale, track, warn } from "./env.mjs";
 import { GpuCanvas, openGpu } from "./gpu.mjs";
 import { videoFrame } from "./frames.mjs";
 import { useLayoutEffect, useProjectReact, useRef, useState } from "./hooks.mjs";
 import { BLANK, loadImage, openCanvas, provide, readSource } from "./image.mjs";
 import { useCurrentFrame, useVideoConfig } from "./remotion.mjs";
-import { createElement as h, currentContexts } from "./runtime.mjs";
+import { createElement as h, currentContexts, passThrough } from "./runtime.mjs";
 import { beginFrame, likeWebGL } from "./webgl.mjs";
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -50,6 +50,7 @@ export function setup(kit) {
       return h("div", { id, className, style: box }, h("canvas", { width, height, style: { display: "block", width: "100%", height: "100%" }, __media: { paint: () => scene.current.paint() } }));
     };
     Canvas.displayName = name;
+    passThrough(Canvas);
     return Canvas;
   };
   return { ThreeCanvas: canvas(false), ThreeWebGPUCanvas: canvas(true), ...videoTextures(kit.THREE) };
@@ -113,6 +114,7 @@ class Scene {
   /** Pone en la escena los hijos de este fotograma; acaba cuando está montada, con lo que tuviera que cargar. */
   async update(children, contexts, options) {
     const { React, fiber } = this.kit;
+    this.author = currentAuthor();
     this.root ??= this.open(options);
     const root = await this.root;
     if (this.closed) return;
@@ -175,7 +177,7 @@ class Scene {
       } catch {
         // un WebGLRenderer no se puede crear: aquí no hay WebGL
       }
-      if (!renderer) warn(`<${this.name} gl>: there is no WebGL here, the scene is drawn with a WebGPURenderer with the default options`);
+      if (!renderer) warn(`<${this.name} gl>: there is no WebGL here, the scene is drawn with a WebGPURenderer with the default options`, this.author);
     }
     renderer ??= new WEBGPU.WebGPURenderer({ ...defaults, ...(isOptions(gl) && gl), canvas: this.canvas, device: this.device });
     await renderer.init();

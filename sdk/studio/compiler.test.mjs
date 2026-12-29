@@ -36,7 +36,7 @@ import { LABEL } from "./label";
 const Title = ({ title, size }: { title: string; size: number }) => {
   const frame = useCurrentFrame();
   if (frame === 7 && title === "roto") throw new Error("siete");
-  return <AbsoluteFill style={{ background: "#123" }}><Sequence from={5} name="Late"><h1 style={{ fontSize: size, WebkitTextStroke: "1px red" } as any}>{title + LABEL}</h1></Sequence></AbsoluteFill>;
+  return <AbsoluteFill style={{ background: "#123" }}><Sequence from={5} name="Late"><h1 style={{ fontSize: size, writingMode: "tb" } as any}>{title + LABEL}</h1></Sequence></AbsoluteFill>;
 };
 registerRoot(() => <>
   <Folder name="Shorts"><Folder name="Old"><Composition id="A" component={Title} durationInFrames={20} fps={10} width={320} height={180} defaultProps={{ title: "hola", size: 20 }}
@@ -67,7 +67,7 @@ test("un proyecto de Remotion: composiciones, props, metadatos y fotogramas", as
 
   const pass = await c.until((e) => e.event === "pass" && e.finished && e.sel === longer.sel);
   assert.deepEqual(pass.tracks.map((x) => [x.name, x.from, x.duration]), [["Late", 5, 45]]);
-  assert.match(pass.warnings.join(), /WebkitTextStroke/);
+  assert.match(pass.warnings.join(), /writingMode is not supported yet \(in <Title>\)/);
   assert.deepEqual([pass.errors, pass.audio], [[], false]);
 });
 
@@ -202,6 +202,55 @@ export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 3
   await bad.ready;
   await bad.call("frame", { sel: (await bad.call("select", { comp: "mala" })).sel, frame: 0 });
   assert.match((await bad.until((e) => e.event === "pass" && e.finished)).warnings.join(), /mal\.woff2 is not a font file/);
+});
+
+test("el tamaño natural de las imágenes se lee de nuevo al recargar, y los fondos url() se vigilan", async (t) => {
+  const png = (w, h) => {
+    const b = Buffer.alloc(33);
+    b.writeUInt32BE(0x89504e47, 0);
+    b.writeUInt32BE(w, 16);
+    b.writeUInt32BE(h, 20);
+    return b;
+  };
+  writeFileSync(join(dir, "public", "logo.png"), png(40, 20));
+  mkdirSync(join(dir, "css"), { recursive: true });
+  writeFileSync(join(dir, "css", "fondo.png"), png(10, 10));
+  write("css/fondo.css", ".f { width: 100px; height: 50px; background: url(./fondo.png) }");
+  const entry = write("natural.tsx", `
+import { AbsoluteFill, Composition, Img, registerRoot, staticFile } from "remotion";
+import "./css/fondo.css";
+const Page = () => <AbsoluteFill><Img src={staticFile("logo.png")} style={{ width: 80 }} /><div className="f" /></AbsoluteFill>;
+registerRoot(() => <Composition id="A" component={Page} durationInFrames={3} fps={10} width={200} height={100} />);`);
+  const look = async () => {
+    const c = await open(entry, t);
+    await c.ready;
+    const layout = JSON.parse((await c.call("frame", { sel: (await c.call("select", { comp: "A" })).sel, frame: 0 })).json);
+    const all = (draws) => draws.flatMap((d) => (d.draws ? all(d.draws) : [d]));
+    return { c, draws: all(layout.frames[0].draws), images: layout.images };
+  };
+  const { c, draws, images } = await look();
+  assert.deepEqual(draws[0].quad, [0, 0, 80, 40]);
+  const tiled = draws.find((d) => d.kind === "paint");
+  assert.deepEqual([tiled.tile.slice(2), tiled.step], [[10, 10], [10, 10]]);
+  assert.ok(images.some((i) => i.id === tiled.image));
+  await c.until((e) => e.event === "pass" && e.finished);
+  const watched = c.events.filter((e) => e.event === "media").flatMap((e) => e.files);
+  assert.ok(watched.includes(join(dir, "css", "fondo.png")) && watched.includes(join(dir, "public", "logo.png")));
+  writeFileSync(join(dir, "public", "logo.png"), png(40, 40));
+  assert.deepEqual((await look()).draws[0].quad, [0, 0, 80, 80]);
+});
+
+test("un valor imposible es un aviso con el componente que lo ha escrito", async (t) => {
+  const c = await open(write("valores.tsx", `
+import { AbsoluteFill, Composition, Sequence, registerRoot } from "remotion";
+const Chart = ({ to }: { to?: number }) => <div style={{ width: to! * 2, opacity: "mucha" as any }} />;
+const Panel = ({ children }: any) => <section>{children}</section>;
+const Page = () => <AbsoluteFill style={{ height: 0 / 0 }}><Sequence><Panel><Chart /><b style={{ height: 0 / 0 }}>x</b></Panel></Sequence></AbsoluteFill>;
+registerRoot(() => <Composition id="A" component={Page} durationInFrames={2} fps={10} width={200} height={100} />);`), t);
+  await c.ready;
+  await c.call("select", { comp: "A" });
+  const { warnings } = await c.until((e) => e.event === "pass" && e.finished);
+  assert.deepEqual(warnings.filter((w) => /valid|opacity/.test(w)).map((w) => w.replace(/: .*\(/, " (")).sort(), ["opacity (in <Chart>)", "style.height (in <Page>)", "style.width (in <Chart>)"]);
 });
 
 /** Los mapas de bits de un fotograma: [{ id, file, raw }]. */

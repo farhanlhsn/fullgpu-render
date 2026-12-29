@@ -8,6 +8,7 @@ import { parseColor } from "./animation.mjs";
 import { bitmapStore } from "./bitmap.mjs";
 import { startEngine } from "./engine.mjs";
 import { mediaPath } from "./media-cache.mjs";
+import { describeFields, reviveDates } from "./studio/fields.mjs";
 import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -142,6 +143,7 @@ export async function textMeasurer({ download, warnings }) {
 /** Lo que decide calculateMetadata() de una composición React: { info, props }, las props que hay que darle al componente. */
 export async function withMetadata(from, props, signal = new AbortController().signal) {
   const info = { ...from };
+  props = reviveDates(props, info.defaultProps, describeFields(info.schema));
   if (!info.calculateMetadata) return { info, props };
   const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: signal, compositionId: info.id });
   Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
@@ -179,16 +181,17 @@ export async function prepare(args, { download, loadFonts = true }) {
 
   const { projectFonts, reactComposition } = await import("./react/project.mjs");
   const { setMeasurer } = await import("./react/env.mjs");
-  const { probeDuration } = await import("./compose.mjs");
+  const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const warn = (msg) => warnings.add(msg);
   const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
   try {
     const fonts = await projectFonts(picked, { warn, signal: args.signal, loadFonts });
     // calculateMetadata también puede medir textos.
-    setMeasurer((specs) => measureNow(specs, fonts), { faces: () => fonts.faces(), files: (specs) => fontsNow(specs, fonts), note: (spec) => fonts.note(spec) });
+    setMeasurer((specs) => measureNow(specs, fonts), { faces: () => fonts.faces(), files: (specs) => fontsNow(specs, fonts), note: (...drawn) => fonts.note(...drawn) });
     const { info, props } = await withMetadata(picked, args.props, args.signal);
     override(info, args);
-    const comp = reactComposition(info, { props, measure, warn, sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), fonts });
+    const comp = reactComposition(info, { props, measure, warn, sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), fonts });
     const done = async () => {
       comp.close();
       await close();

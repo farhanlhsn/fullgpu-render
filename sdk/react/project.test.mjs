@@ -2,6 +2,8 @@
 // apuntan a los módulos propios), se leen sus composiciones y se compila al formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +13,7 @@ import { startMeasurer } from "./measure.mjs";
 import { createElement } from "./react.mjs";
 import { Audio } from "./remotion.mjs";
 import { compile } from "../compose.mjs";
+import { sizeReader } from "../media-size.mjs";
 
 const fakeMeasure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
 
@@ -145,6 +148,33 @@ test("lazyComponent se carga antes del primer fotograma", async () => {
 });
 
 const exe = resolve(fileURLToPath(import.meta.url), "../../../native/target/release/fullgpu-render" + (process.platform === "win32" ? ".exe" : ""));
+test("un fondo url() puede ser un import, una data: URL o algo por descargar, y guarda su proporción", async () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DAwPAfAAcAAf9+CLHQAAAAAElFTkSuQmCC", "base64"); // 2x1
+  const server = createServer((_, res) => res.end(png)).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = mkdtempSync(join(tmpdir(), "fullgpu-cache-"));
+  try {
+    const p = await project({
+      "src/a b.png": png,
+      "index.jsx": root(
+        `const box = (style) => <div style={{ width: 40, height: 40, ...style }} />;
+         return <>{box({ background: \`red url("\${a}") no-repeat 0 0 / 20px auto\` })}{box({ backgroundImage: \`linear-gradient(red, blue), url(http://127.0.0.1:${server.address().port}/a.png?x=1)\`, backgroundSize: "cover" })}{box({ backgroundImage: "url(data:image/png;base64,${png.toString("base64")})" })}</>;`,
+        `import a from "./src/a b.png";`,
+      ),
+    });
+    const { images, frames } = await compiled(p, { sourceSize: sizeReader(join(p.dir, "public")) });
+    assert.ok(images.length >= 2 && images.every((i) => !/^(https?|file|data):/.test(i.file)), JSON.stringify(images));
+    assert.equal(images[0].file, "../src/a b.png");
+    const tiles = JSON.stringify(frames[0]);
+    assert.ok(tiles.includes("20,10"), tiles);
+  } finally {
+    server.close();
+    if (cache == null) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = cache;
+  }
+});
+
 test("startMeasurer mide con el motor (una petición por texto, en orden)", { skip: existsSync(exe) ? false : "motor no compilado (npm run build)" }, async () => {
   const m = startMeasurer(exe);
   try {

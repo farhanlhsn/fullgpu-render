@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
   </head>
-  <body>
+  <body class="blank">
     <header class="top">
       <button class="icon only-narrow" id="toggle-side" aria-label="Compositions" aria-expanded="false" aria-controls="side"></button>
       <img src="/logo.svg" alt="" width="20" height="20" />
@@ -16,27 +16,29 @@
       <span id="status" class="status" role="status"></span>
       <span class="grow"></span>
       <button id="save-frame" class="quiet">Save frame</button>
-      <button id="render" class="primary">Render…</button>
+      <button id="render" class="primary" title="Render (R)">Render…</button>
       <button class="icon" id="help" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)"></button>
-      <button class="icon" id="theme" aria-label="Switch between light and dark"></button>
+      <button class="icon" id="theme" aria-label="Switch between light and dark" title="Switch between light and dark"></button>
       <button class="icon only-narrow" id="toggle-panel" aria-label="Props and problems" aria-expanded="false" aria-controls="panel"></button>
     </header>
 
     <nav class="side" id="side" aria-label="Compositions">
+      <input id="find" type="search" placeholder="Filter (Ctrl K)" aria-label="Filter compositions" spellcheck="false" autocomplete="off" hidden />
       <ul id="comps" class="tree"></ul>
     </nav>
 
     <main class="stage">
       <div class="view" id="view">
         <div class="sheet" id="sheet"><canvas id="canvas" width="2" height="2" role="img" aria-label="Preview"></canvas></div>
-        <p class="empty" id="empty" hidden></p>
+        <div class="empty" id="empty" hidden></div>
       </div>
       <section class="fault" id="fault" role="alert" hidden></section>
       <div class="viewbar">
         <span id="size" class="dim"></span>
         <span class="grow"></span>
-        <button class="icon" id="grid" aria-pressed="false" aria-label="Show transparency" title="Show transparency (G)"></button>
-        <label class="field-inline" title="Resolution while playing. A paused frame is always exact."><span>Playback</span>
+        <button class="icon" id="grid" aria-pressed="false" aria-label="Show transparency" title="Show transparency (T)"></button>
+        <button class="icon" id="full" aria-label="Full screen" title="Full screen (F)"></button>
+        <label class="field-inline" id="quality-row" title="Resolution while playing. A paused frame is always exact."><span>Playback</span>
           <select id="quality"><option value="auto">Auto</option><option value="1">Full</option><option value="2">Half</option><option value="3">Third</option><option value="4">Quarter</option></select></label>
         <label class="field-inline"><span>Zoom</span>
           <select id="zoom"><option value="fit">Fit</option><option value="0.25">25%</option><option value="0.5">50%</option><option value="1">100%</option><option value="2">200%</option><option value="4">400%</option></select></label>
@@ -55,17 +57,17 @@
     </aside>
 
     <section class="time" aria-label="Timeline">
-      <div class="resize" id="resize" role="separator" aria-orientation="horizontal" aria-label="Timeline height" tabindex="0"></div>
+      <div class="resize" id="resize" role="separator" aria-orientation="horizontal" aria-label="Timeline height" aria-valuemin="110" aria-valuenow="220" tabindex="0"></div>
       <div class="transport">
-        <div class="clock"><output id="clock">0:00.00</output><span class="dim"> / <span id="length">0:00.00</span></span></div>
-        <label class="field-inline"><span>Frame</span><input id="frame" type="number" min="0" value="0" /></label>
+        <div class="clock" title="Minutes, seconds and frames"><output id="clock" aria-live="off">0:00.00</output><span class="dim"> / <span id="length">0:00.00</span></span></div>
+        <label class="field-inline" title="Go to a frame (G)"><span>Frame</span><input id="frame" type="number" min="0" value="0" /></label>
         <span class="grow"></span>
         <div class="buttons" role="group" aria-label="Playback">
-          <button class="icon" id="first" aria-label="First frame" title="First frame (Home)"></button>
+          <button class="icon" id="first" aria-label="First frame" title="First frame (Home or A)"></button>
           <button class="icon" id="prev" aria-label="Previous frame" title="Previous frame (←)"></button>
           <button class="icon play" id="play" aria-label="Play" title="Play (Space)"></button>
           <button class="icon" id="next" aria-label="Next frame" title="Next frame (→)"></button>
-          <button class="icon" id="last" aria-label="Last frame" title="Last frame (End)"></button>
+          <button class="icon" id="last" aria-label="Last frame" title="Last frame (End or E)"></button>
         </div>
         <span class="grow"></span>
         <button class="icon" id="loop" aria-pressed="true" aria-label="Loop" title="Loop (Shift+L)"></button>
@@ -78,7 +80,7 @@
           <select id="rate" title="Speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="4">4×</option></select></label>
         <button class="icon" id="mute" aria-pressed="false" aria-label="Mute" title="Mute (M)"></button>
         <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" />
-        <output id="fps" class="dim fps" title="Frames shown per second"></output>
+        <output id="fps" aria-live="off" class="dim fps" title="Frames shown per second"></output>
       </div>
       <div class="lanes" id="lanes"></div>
     </section>

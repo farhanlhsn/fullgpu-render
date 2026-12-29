@@ -2,13 +2,13 @@
 // 2D, y aquí se encadenan sobre Dawn. La imagen de partida sube a la GPU una vez y de un efecto a otro no sale de ella; el
 // resultado sí se lee y va al motor como un mapa de bits.
 import { localMedia } from "./assets.mjs";
-import { cancelRender, track, warn } from "./env.mjs";
+import { cancelRender, currentAuthor, track, warn } from "./env.mjs";
 import { videoFrame } from "./frames.mjs";
 import { GpuCanvas, openGpu } from "./gpu.mjs";
 import { bitmapOf, createCanvas, loadImage, openCanvas, pixelsOfImage } from "./image.mjs";
 import { color as parse } from "./css.mjs";
 import { useLayoutEffect, useRef, useState } from "./hooks.mjs";
-import { createElement as h } from "./runtime.mjs";
+import { createElement as h, passThrough } from "./runtime.mjs";
 
 /** Los que se pintan: ni apagados con `disabled`, ni sin código (los de stubs.mjs), que avisan. */
 export const activeEffects = (effects) =>
@@ -30,26 +30,27 @@ export class Chain {
 
   /** @param job { source, effects, width, height, outputWidth, outputHeight, fit }; los trabajos van uno detrás de otro. */
   run(job) {
-    const done = this.turn.then(() => this.apply(job));
+    const who = currentAuthor();
+    const done = this.turn.then(() => this.apply(job, who));
     this.turn = done.catch(() => {});
     return done;
   }
 
-  async apply({ source, effects, width, height, outputWidth = width, outputHeight = height, fit = "fill" }) {
+  async apply({ source, effects, width, height, outputWidth = width, outputHeight = height, fit = "fill" }, who) {
     let image = await source;
-    if (!(await orWarn(openCanvas("the effects prop")))) return pixelsOfImage(image); // también los de WebGPU usan alguno, para leer colores
+    if (!(await orWarn(openCanvas("the effects prop"), who))) return pixelsOfImage(image); // también los de WebGPU usan alguno, para leer colores
     if (image.width !== width || image.height !== height) {
       const { from, to } = this.sized ?? {}; // la misma imagen en fotogramas seguidos no se vuelve a escalar
       if (from !== image || to.width !== width || to.height !== height || this.sized.fit !== fit) this.sized = { from: image, fit, to: resized(image, width, height, fit) };
       image = this.sized.to;
     }
-    const gpu = effects.some((e) => implementationsOf(e.definition).webgpu) ? await orWarn(openGpu("the effects prop")) : null;
+    const gpu = effects.some((e) => implementationsOf(e.definition).webgpu) ? await orWarn(openGpu("the effects prop"), who) : null;
     let n = 0;
     for (const { definition, params } of effects) {
       const own = implementationsOf(definition);
       const backend = own.webgpu && gpu ? "webgpu" : own["2d"] ? "2d" : null;
       if (!backend) {
-        if (!own.webgpu) warn(`the effect ${definition.label ?? definition.type} is not drawn: it only has a WebGL version`);
+        if (!own.webgpu) warn(`the effect ${definition.label ?? definition.type} is not drawn: it only has a WebGL version`, who);
         continue;
       }
       const { target, state } = this.stage(n++, own[backend], backend, width, height);
@@ -104,10 +105,10 @@ export class Chain {
 }
 
 /** Lo que da `opening`, o null con un aviso si falta su paquete: entonces la imagen sale sin sus efectos. */
-const orWarn = (opening) =>
+const orWarn = (opening, who) =>
   opening.catch((e) => {
     if (!e.missing) throw e;
-    warn(`${e.message} (until then, images are drawn without their effects)`);
+    warn(`${e.message} (until then, images are drawn without their effects)`, who);
     return null;
   });
 
@@ -187,6 +188,8 @@ export function EffectVideo({ src, media, now, fps, style, ...rest }) {
   const time = media.startFromSec + ((now - media.start) / fps) * media.rate;
   return h(EffectCanvas, { ...rest, id: `${src}|${time}`, load: () => videoFrame(src, time, media.rate / fps), style: { objectFit: "contain", ...style } });
 }
+
+passThrough(EffectCanvas, EffectImage, EffectSolid, EffectVideo);
 
 /** Spline cúbico natural que pasa por `v` en los instantes `t`. */
 function spline(t, v) {

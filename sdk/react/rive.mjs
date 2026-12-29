@@ -7,7 +7,7 @@ import { cancelRender, track, warn } from "./env.mjs";
 import { useImperativeHandle, useLayoutEffect, useRef } from "./hooks.mjs";
 import { BLANK, createCanvas, openCanvas, pixelsOfImage, readSource } from "./image.mjs";
 import { useCurrentFrame, useVideoConfig } from "./remotion.mjs";
-import { createElement as h } from "./runtime.mjs";
+import { createElement as h, passThrough } from "./runtime.mjs";
 
 const FITS = { contain: "contain", cover: "cover", fill: "fill", "fit-height": "fitHeight", "fit-width": "fitWidth", none: "none", "scale-down": "scaleDown" };
 const ALIGNMENTS = ["center", "top-left", "top-center", "top-right", "center-left", "center-right", "bottom-left", "bottom-center", "bottom-right"];
@@ -75,6 +75,7 @@ export function setup(init, dir) {
     };
     return h("canvas", { width, height, className, style: { width, height, ...style }, __media: { paint } });
   }
+  passThrough(RemotionRiveCanvas);
   return { RemotionRiveCanvas };
 }
 

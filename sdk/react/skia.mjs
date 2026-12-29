@@ -4,7 +4,7 @@ import { skiaFonts } from "./canvas-fonts.mjs";
 import { cancelRender, track, warn } from "./env.mjs";
 import { useImperativeHandle, useLayoutEffect, useProjectReact, useRef } from "./hooks.mjs";
 import { BLANK } from "./image.mjs";
-import { createElement as h, currentContexts } from "./runtime.mjs";
+import { createElement as h, currentContexts, passThrough } from "./runtime.mjs";
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -36,13 +36,15 @@ export function setup(kit) {
     // Una View de React Native: columna, sin encoger y con el borde dentro.
     return h("div", { ...box, style: { display: "flex", flexDirection: "column", alignItems: "stretch", flexShrink: 0, position: "relative", boxSizing: "border-box", ...flatten(style) } }, h("canvas", { style: { flex: 1, width: "100%", minHeight: 0 }, __media: media }));
   };
+  passThrough(Canvas);
   return { Canvas };
 }
 
-export const skiaCanvas = (Canvas) =>
-  function SkiaCanvas({ width, height, style, ...props }) {
-    return h(Canvas, { ...props, style: { width, height, ...flatten(style) } });
-  };
+export function skiaCanvas(Canvas) {
+  const SkiaCanvas = ({ width, height, style, ...props }) => h(Canvas, { ...props, style: { width, height, ...flatten(style) } });
+  passThrough(SkiaCanvas);
+  return SkiaCanvas;
+}
 
 /** Los estilos de React Native pueden ser listas. */
 const flatten = (style) => (Array.isArray(style) ? Object.assign({}, ...style.map(flatten)) : (style ?? {}));

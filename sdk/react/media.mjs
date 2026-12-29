@@ -1,7 +1,7 @@
 // Sustituto de `@remotion/media`: Video y Audio con trimBefore/trimAfter, evaluados por el runtime propio. A diferencia de los de
 // `remotion`, al cambiar la velocidad cambia el tono salvo con preservePitch, y llevan props de tiempo (from, durationInFrames...).
 import { activeEffects, EffectImage, EffectVideo } from "./effect-chain.mjs";
-import { createElement as h, Fragment } from "./runtime.mjs";
+import { createElement as h, Fragment, passThrough } from "./runtime.mjs";
 import { media, timed, timeline } from "./remotion.mjs";
 
 const OWN = ["trimBefore", "playbackRate", "loop", "loopBehavior"]; // los entiende media()
@@ -26,3 +26,4 @@ const component = (tag) => (props) =>
 
 export const Video = component("video");
 export const Audio = component("audio");
+passThrough(Media, Video, Audio);

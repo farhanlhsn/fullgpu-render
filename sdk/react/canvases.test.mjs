@@ -9,13 +9,13 @@ import { dirname, join } from "node:path";
 import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
 import { createCurveSampler } from "./effect-chain.mjs";
-import { resetEnv } from "./env.mjs";
+import { resetEnv, setWarn, warn } from "./env.mjs";
 import { videoFrame } from "./frames.mjs";
-import { useProjectReact, useState } from "./hooks.mjs";
+import { useLayoutEffect, useProjectReact, useState } from "./hooks.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { findPackage, setProjectDir } from "./optional.mjs";
 import { loadProject, reactComposition } from "./project.mjs";
-import { createElement as h, renderFrame } from "./runtime.mjs";
+import { Component, createElement as h, lazy, memo, passThrough, renderFrame, Root } from "./runtime.mjs";
 
 const HOME = process.env.FULLGPU_TEST_PROJECT ?? process.cwd();
 const needs = (...names) => {
@@ -35,9 +35,9 @@ async function project(code, files = {}, options = {}) {
       writeFileSync(join(dir, name), data);
     }
     const [info] = await loadProject(join(dir, "index.tsx"), { mediaRoot: join(dir, "public") });
-    const warnings = [];
+    const [warnings, told] = [[], []]; // told: con su componente
     const bitmaps = bitmapStore({ dir: mkdtempSync(join(tmpdir(), "fullgpu-test-")) });
-    const layout = await compile(reactComposition(info, { measure, warn: (m) => warnings.push(m) }), { bitmaps, ...options });
+    const layout = await compile(reactComposition(info, { measure, warn: (m, component) => (warnings.push(m), told.push(`${m}: ${component}`)) }), { bitmaps, ...options });
     const frames = layout.frames.map(({ draws }) =>
       draws.filter((d) => d.kind === "image").map((d) => {
         const { file, raw } = layout.images.find((i) => i.id === d.id);
@@ -47,7 +47,7 @@ async function project(code, files = {}, options = {}) {
       }),
     );
     bitmaps.dispose();
-    return { frames, warnings: [...new Set(warnings)] };
+    return { frames, warnings: [...new Set(warnings)], told: [...new Set(told)] };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -84,6 +84,83 @@ test("object-fit coloca los píxeles dentro del <canvas>", async () => {
   assert.deepEqual(await one("none"), [[100, 100], [-50, 0, 200, 100]]);
 });
 
+/** Lo que se dibuja, de abajo arriba y cada cosa en su sitio: ["bitmap" | color | texto, x, y]. */
+function placed(nodes, dx = 0, dy = 0, out = []) {
+  for (const n of nodes) {
+    const [x, y] = [dx + (n.x ?? 0), dy + (n.y ?? 0)];
+    if (n.type === "group") placed(n.children, x, y, out);
+    else out.push([n.type === "rect" ? n.color : n.type === "text" ? n.text : n.type, x, y]);
+  }
+  return out;
+}
+
+test("un <canvas> en línea se apoya en la del texto como un <img>, y se apila como él", async () => {
+  const __media = { paint: () => null };
+  const shape = { style: { width: 40, height: 60 } };
+  const draw = async (el) => placed(await layoutFrame(renderFrame(el, video), { ...video, measure }));
+  const line = async (el) => {
+    const measure = async (specs) => specs.map((s) => ({ width: 100, height: 60, baseline: 60, lines: 1, normalLineHeight: 25, boxes: (s.spans ?? []).filter((p) => p.box).map((p) => [30, 60 - p.box[2]]) }));
+    return placed(await layoutFrame(renderFrame(h("div", { style: { fontSize: 20 } }, "abc ", el, " d"), video), { ...video, measure }));
+  };
+  const inline = { style: { ...shape.style, display: "inline-block" } };
+  const [canvas, img] = [await line(h("canvas", { ...inline, __media })), await line(h("img", { ...inline, src: "a.png" }))];
+  const at = (list, type) => list.find(([t]) => t === type).slice(1);
+  assert.deepEqual([at(canvas, "bitmap"), at(img, "image")], [[30, 0], [30, 0]]);
+
+  const box = (backgroundColor, more) => h("div", { style: { position: "absolute", top: 0, left: 0, width: 9, height: 9, backgroundColor, ...more } });
+  const order = async (style, more) => (await draw(h("div", null, box("red", more), h("canvas", { ...shape, style: { ...shape.style, ...style }, __media })))).map(([t]) => t);
+  assert.deepEqual(await order({}), ["bitmap", "red"]); // sin posición queda debajo de lo que la tiene
+  assert.deepEqual(await order({ position: "relative" }), ["red", "bitmap"]);
+  assert.deepEqual(await order({ position: "relative" }, { zIndex: 1 }), ["bitmap", "red"]);
+  assert.deepEqual(await order({ visibility: "hidden" }), ["red"]);
+});
+
+test("un <canvas> con esquinas distintas se recorta con ellas, y con las cuatro iguales las lleva él", async () => {
+  const pixels = { data: new Uint8Array(4), width: 1, height: 1 };
+  const draws = async (borderRadius) => {
+    const bitmaps = bitmapStore({ dir: mkdtempSync(join(tmpdir(), "fullgpu-test-")) });
+    const render = () => layoutFrame(renderFrame(h("canvas", { width: 100, height: 50, style: { borderRadius }, __media: { paint: () => pixels } }), video), { ...video, measure });
+    const { frames } = await compile({ ...video, durationInFrames: 1, background: "#000", render }, { bitmaps });
+    bitmaps.dispose();
+    return frames[0].draws;
+  };
+  const [one] = await draws("10px");
+  assert.deepEqual([one.kind, one.radius], ["image", 10]);
+  const [group] = await draws("10px 0 20px 0");
+  assert.deepEqual([group.kind, group.mask.radii, group.mask.rect], ["group", [[10, 10], [0, 0], [20, 20], [0, 0]], [0, 0, 100, 50]]);
+  assert.deepEqual([group.draws[0].kind, group.draws[0].radius, group.draws[0].id != null], ["image", 0, true]);
+});
+
+test("un aviso dice en qué componente está: al evaluarlo, en un efecto, al pintar un lienzo o en un trozo que se movió de sitio", async () => {
+  const told = [];
+  resetEnv();
+  setWarn((m, component) => told.push(`${m}: ${component}`));
+  const Frame = ({ children }) => (warn("marco"), h("div", null, children)); // no cuenta como autor
+  passThrough(Frame);
+  const Drawing = ({ what }) => h("canvas", { width: 4, height: 4, __media: { paint: () => void warn(what) } });
+  class Old extends Component {
+    componentDidMount() {
+      warn("montado");
+    }
+    render() {
+      return h(Frame, null, [h("canvas", { key: 1, width: 4, height: 4, __media: { paint: () => void warn("suyo") } })]);
+    }
+  }
+  const Memo = memo(Drawing);
+  const Later = lazy(async () => ({ default: Drawing }));
+  const Effects = () => (useLayoutEffect(() => (warn("efecto"), () => warn("limpieza")), []), null);
+  const Scene = () => h("div", null, h(Old), h(Memo, { what: "memo" }), h(Later, { what: "lazy" }), h(Effects));
+  try {
+    const root = new Root();
+    const nodes = await layoutFrame(await root.render(h(Scene), { ...video, frame: 0 }), { ...video, measure });
+    const paint = (list) => list.forEach((n) => (n.type === "bitmap" ? n.data() : paint(n.children ?? [])));
+    paint(nodes);
+    assert.deepEqual([...new Set(told)].sort(), ["efecto: Effects", "lazy: Drawing", "marco: Old", "memo: Drawing", "montado: Old", "suyo: Old"]);
+  } finally {
+    resetEnv();
+  }
+});
+
 test("fuera del runtime propio, los hooks son los del React del proyecto", () => {
   useProjectReact({ useState: (v) => [`suyo ${v}`] });
   try {
@@ -118,6 +195,20 @@ test("un efecto pinta en el <canvas> de su ref, que dura de un fotograma al sigu
   near(frames[2][0].at(25, 5), [128, 0, 0, 128]);
   near(frames[0][1].at(10, 10), [0, 0, 255, 255]);
   assert.deepEqual(frames[0][1].size, [50, 25]); // 300x150, como en el DOM
+});
+
+test("los avisos de un <canvas> dicen su componente aunque salgan más tarde, o desde el efecto de otro", needs("@napi-rs/canvas"), async () => {
+  const { told } = await project(
+    entry(
+      `return <Chart paint={(c) => c.getContext("webgl")} />;`,
+      `const Chart = ({ paint }) => {
+         const ref = useRef(null); const [handle] = useState(() => delayRender());
+         useEffect(() => { setTimeout(() => { paint(ref.current); paint(document.createElement("canvas")); continueRender(handle); }, 5); }, []);
+         return <AbsoluteFill><canvas ref={ref} /></AbsoluteFill>;
+       };`,
+    ),
+  );
+  assert.deepEqual(told, [`getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": Chart`, `getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": undefined`]);
 });
 
 test("un <canvas> puede pintar con WebGPU", needs("@napi-rs/canvas", "webgpu"), async () => {
@@ -184,7 +275,7 @@ test("con --scale, Three.js y Skia pintan a la resolución de la salida, y el ta
     {},
     { scale: 2 },
   );
-  const [three, skia, own, ratio] = frames[0];
+  const [own, ratio, three, skia] = frames[0]; // las cajas de los dos primeros tienen posición: van encima
   assert.deepEqual([three.width, three.height, three.size], [128, 64, [128, 64]]);
   assert.deepEqual([three.at(30, 32)[3], three.at(34, 32), three.at(94, 32), three.at(98, 32)[3]], [0, [0, 255, 0, 255], [0, 255, 0, 255], 0]);
   assert.deepEqual([skia.width, skia.height, skia.size, skia.at(38, 5)[3], skia.at(41, 39)], [80, 40, [80, 40], 0, [255, 0, 0, 255]]);

@@ -67,8 +67,9 @@ function runs(spec) {
   if (spec.svg != null) return svgRuns(spec.svg);
   if (spec.text == null) return [];
   const base = { font: spec.font, weight: spec.weight ?? 600, italic: !!spec.italic };
-  if (!spec.spans) return [{ ...base, text: spec.text }];
-  return [{ ...base, text: "" }, ...spec.spans.map((s) => ({ font: s.font ?? base.font, weight: s.weight ?? base.weight, italic: s.italic ?? base.italic, text: s.text }))];
+  const dots = spec.ellipsis || spec.maxLines ? "\u2026" : ""; // los pone el motor si no cabe
+  if (!spec.spans) return [{ ...base, text: spec.text + dots }];
+  return [{ ...base, text: dots }, ...spec.spans.map((s) => ({ font: s.font ?? base.font, weight: s.weight ?? base.weight, italic: s.italic ?? base.italic, text: s.text }))];
 }
 
 const known = new Map(); // los de cada SVG, que se repite en muchos fotogramas
@@ -116,10 +117,10 @@ export class FontBook {
   /** `signal` deja a medias las descargas; con `off` no hace falta ninguna fuente (solo se quiere el sonido). */
   constructor({ mediaRoot = ".", cache = fontCache(), warn = () => {}, timeout = TIMEOUT, signal, off = false } = {}) {
     Object.assign(this, { mediaRoot: resolve(mediaRoot), cache, timeout, signal, off });
-    this.warn = (m) => {
+    this.warn = (m, component) => {
       if (this.#told.has(m)) return;
       this.#told.add(m);
-      warn(m);
+      warn(m, component);
     };
   }
 
@@ -321,15 +322,15 @@ export class FontBook {
     };
   }
 
-  /** Apunta un texto que ha pintado el propio proyecto (en un <canvas>), para report(). */
-  note(spec) {
-    if (!this.#drawn.has(spec.font)) this.#drawn.set(spec.font, spec);
+  /** Apunta un texto que ha pintado el propio proyecto en un <canvas> de `component`, para report(). */
+  note(spec, component) {
+    if (!this.#drawn.has(spec.font)) this.#drawn.set(spec.font, { spec, component });
   }
 
   /** Avisa de las familias que piden unos textos y que nadie tiene. `measure` pregunta al motor, que es quien ve las instaladas. */
   async report(specs, measure) {
     if (this.off) return;
-    const drawn = [...this.#drawn.values()];
+    const drawn = [...this.#drawn.values()].map((d) => d.spec);
     await this.need([...specs, ...drawn]);
     // De una que solo es local() y no está instalada no se ha avisado todavía.
     const own = (n) => this.#faces.some((f) => f.family.toLowerCase() === n.toLowerCase() && (f.found || f.src.some((s) => !s.local)));
@@ -339,6 +340,6 @@ export class FontBook {
     const [{ families: used } = {}] = await measure([{ families: [...texts, ...canvases] }]);
     const absent = (l) => `font "${families(l)[0]}" is not installed and the project does not load it`;
     texts.forEach((l, i) => used?.[i] && this.warn(`${absent(l)}: its texts are drawn with ${used[i]}`));
-    canvases.forEach((l, i) => used?.[texts.length + i] && this.warn(`${absent(l)}: its texts in a <canvas> are drawn with another font`));
+    canvases.forEach((l, i) => used?.[texts.length + i] && this.warn(`${absent(l)}: its texts in a <canvas> are drawn with another font`, this.#drawn.get(l)?.component));
   }
 }

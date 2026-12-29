@@ -24,10 +24,10 @@ async function canvasOf(host, own) {
   try {
     await openCanvas("<canvas>");
   } catch (e) {
-    if (e.missing) return void warn(`a <canvas> is not drawn: ${e.message}`);
+    if (e.missing) return void warn(`a <canvas> is not drawn: ${e.message}`, host.owner);
     throw e;
   }
-  const el = own.el ?? createCanvas();
+  const el = own.el ?? Object.assign(createCanvas(), { author: host.owner });
   for (const [k, initial] of [["width", 300], ["height", 150]]) {
     const v = host.props[k] == null ? initial : Number(host.props[k]);
     // Como en el DOM, asignar el tamaño borra lo pintado: solo cuando cambia el atributo.

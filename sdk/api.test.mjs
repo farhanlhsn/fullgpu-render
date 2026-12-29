@@ -5,6 +5,7 @@ import { writeFileSync, mkdtempSync, chmodSync, rmSync, readFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { render, still, getCompositions, composition, rect, audio } from "./index.mjs";
+import { withMetadata } from "./api.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fullgpu-api-"));
 const seen = join(dir, "seen.json");
@@ -106,4 +107,12 @@ test("getCompositions: lo que hay en un archivo, sin renderizar", async () => {
   assert.deepEqual(await getCompositions(join(dir, "Uno.mjs")), [{ id: "Uno", width: 10, height: 20, fps: 25, durationInFrames: 5 }]);
   await assert.rejects(getCompositions(join(dir, "nada.mjs")), /Entry file not found/);
   await assert.rejects(render({ entry: join(dir, "nada.mjs"), out: out("a.mp4") }), /Entry file not found/);
+});
+
+test("withMetadata: una fecha de --props llega como Date al componente y a calculateMetadata", async () => {
+  const at = new Date("2024-05-17T10:30:00Z");
+  const from = { id: "A", defaultProps: { at: new Date(0), title: "" }, calculateMetadata: ({ props }) => ({ durationInFrames: props.at.getUTCFullYear() }) };
+  const { info, props } = await withMetadata(from, { at: at.toJSON(), title: at.toJSON() });
+  assert.deepEqual([info.durationInFrames, props], [2024, { at, title: at.toJSON() }]);
+  assert.equal((await withMetadata(from)).props, undefined);
 });

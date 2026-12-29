@@ -25,16 +25,32 @@ export const mediaRoot = () => state.mediaRoot;
 export const outputScale = () => state.scale;
 export const setOutputScale = (scale) => (state.scale = scale);
 
-/** Avisa de algo que no está soportado. Lo que se avisa antes de saber a quién (al cargar el proyecto) se guarda. */
-export const warn = (message) => (state.warn ? state.warn(message) : void state.notes.push(message));
+// Componente al que se le apuntan los avisos: el que se está evaluando, o aquel cuyo efecto o cuyo lienzo corre ahora.
+let author;
+export const currentAuthor = () => author;
+/** Lo que devuelve `fn`; los avisos que dé, hasta su primera espera, son del componente `name`. */
+export function authored(name, fn) {
+  const last = author;
+  author = name;
+  try {
+    return fn();
+  } finally {
+    author = last;
+  }
+}
+/**
+ * Avisa de algo que no está soportado, y en qué componente (null si no se sabe, o si ya lo dice el aviso). Lo que se avisa antes de
+ * saber a quién (al cargar el proyecto) se guarda.
+ */
+export const warn = (message, component = author) => (state.warn ? state.warn(message, component) : void state.notes.push([message, component]));
 export function setWarn(fn) {
   state.warn = fn;
-  for (const m of state.notes.splice(0)) fn(m);
+  for (const note of state.notes.splice(0)) fn(...note);
 }
 
 /**
  * Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. `fonts`: las fuentes del proyecto para los lienzos
- * que pinta él (canvas-fonts.mjs): { faces(), files(specs), note(spec) }, como en FontBook pero sin promesas.
+ * que pinta él (canvas-fonts.mjs): { faces(), files(specs), note(spec, component) }, como en FontBook pero sin promesas.
  */
 export const setMeasurer = (measurer, fonts = null) => Object.assign(state, { measurer, fonts });
 export const projectFonts = () => state.fonts;

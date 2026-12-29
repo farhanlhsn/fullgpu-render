@@ -1,7 +1,7 @@
 // Las fuentes que carga el proyecto, en los lienzos que pinta él. Un navegador se las da a cualquier <canvas>, pero aquí
 // @napi-rs/canvas y CanvasKit tienen cada uno su lista: antes de pintar un texto se busca qué archivos usa (FontBook) y se añaden.
 import { readFileSync } from "node:fs";
-import { projectFonts, warn } from "./env.mjs";
+import { authored, currentAuthor, projectFonts, warn } from "./env.mjs";
 
 const unquote = (s) => String(s).trim().replace(/^(["'])(.*)\1$/s, "$2");
 const same = (a, b) => a.toLowerCase() === b.toLowerCase();
@@ -50,19 +50,19 @@ function own(napi, css, text) {
   const key = `${css}|${text}`;
   if (!found.has(key)) {
     const font = parseFont(css);
-    if (font) fonts.note(specOf(font.families, { ...font, text })); // si nadie tiene la fuente, el aviso sale al acabar
+    if (font) fonts.note(specOf(font.families, { ...font, text }), currentAuthor()); // si nadie tiene la fuente, el aviso sale al acabar
     const files = font ? filesFor(font.families, { ...font, text }) : [];
     const list = font?.families.flatMap((f) => [...files.filter((x) => same(x.family, f)).map((x) => nameOf(napi, x)).filter(Boolean), f]);
     found.set(key, files.length ? `${font.before} ${list.map((f) => (/^[\w-]+$/.test(f) ? f : `"${f}"`)).join(", ")}` : null);
   }
   return found.get(key);
 }
-/** Hace que los textos de un contexto 2D encuentren las fuentes del proyecto. */
-export function withFonts(ctx, napi) {
+/** Hace que los textos del contexto 2D de un lienzo encuentren las fuentes del proyecto. */
+export function withFonts(ctx, napi, el = {}) {
   for (const name of ["fillText", "strokeText", "measureText"]) {
     const native = ctx[name];
     ctx[name] = function (text, ...rest) {
-      const css = own(napi, this.font, String(text));
+      const css = authored(el.author, () => own(napi, this.font, String(text)));
       if (!css) return native.call(this, text, ...rest);
       const { font } = this;
       this.font = css;

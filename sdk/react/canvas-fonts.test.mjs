@@ -75,10 +75,10 @@ test("una fuente que el lienzo no puede leer avisa, y el texto sale con la sigui
 test("report() avisa de las familias de un <canvas> que no tiene nadie", async () => {
   const warnings = [];
   const cache = mkdtempSync(join(tmpdir(), "fullgpu-test-"));
-  const book = new FontBook({ cache, warn: (m) => warnings.push(m) }).follow([{ family: "Mía", src: new Uint8Array([0, 1, 0, 0]) }]);
-  for (const font of [`"Mía"`, `"Nadie", "serif"`, `"sans-serif"`]) book.note({ font, weight: 400, italic: false, text: "x" });
+  const book = new FontBook({ cache, warn: (...told) => warnings.push(told) }).follow([{ family: "Mía", src: new Uint8Array([0, 1, 0, 0]) }]);
+  for (const font of [`"Mía"`, `"Nadie", "serif"`, `"sans-serif"`]) book.note({ font, weight: 400, italic: false, text: "x" }, "Title");
   await book.report([], async ([{ families }]) => [{ families: families.map(() => "Liberation Sans") }]);
-  assert.deepEqual(warnings, [`font "Nadie" is not installed and the project does not load it: its texts in a <canvas> are drawn with another font`]);
+  assert.deepEqual(warnings, [[`font "Nadie" is not installed and the project does not load it: its texts in a <canvas> are drawn with another font`, "Title"]]);
 });
 
 test("files() avisa una vez de lo que un <canvas> no entiende de las fuentes: local() y los ajustes de sus medidas", async () => {

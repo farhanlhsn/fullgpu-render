@@ -29,7 +29,7 @@ const player = createPlayer({
   canvas: $("canvas"), link, sound, scale,
   on: {
     frame(n) {
-      timeline.frame(n, { follow: player.playing });
+      timeline.frame(n);
       $("clock").textContent = clock(n, player.info.fps);
       if (document.activeElement !== $("frame")) $("frame").value = n;
       remember();
@@ -66,7 +66,7 @@ const messages = {
     if (m.rev) (loadFault = null), status(""), passes.clear();
     drawFault();
     drawComps();
-    if (!m.comps.length) return;
+    if (!m.comps.length) return leave();
     // Al recargar se sigue en la misma composición y el mismo fotograma; al abrir, en los de la dirección.
     const wanted = first ? readHash() : { id: selected, frame: player.frame };
     const id = m.comps.some((c) => c.id === wanted.id) ? wanted.id : m.comps[0].id;
@@ -95,6 +95,18 @@ const messages = {
   },
 };
 
+/** No hay ninguna composición que enseñar. Si vuelve la que se veía, se sigue donde estaba. */
+function leave() {
+  asked++;
+  player.unload();
+  timeline.load(null);
+  props.clear();
+  $("size").textContent = "";
+  document.body.classList.add("blank", "none");
+  drawState();
+  review(null);
+}
+
 /** Cómo va el repaso de la composición que se ve. */
 function review(m) {
   pass = m;
@@ -111,6 +123,7 @@ async function select(id, frame = 0) {
   const other = id !== selected;
   selected = id;
   for (const b of $("comps").querySelectorAll("button")) b.setAttribute("aria-current", String(b.dataset.id === id));
+  if (other) reveal();
   const mineProps = { ...project.props, ...own[id] };
   try {
     const { info, rev } = await link.ask("select", { comp: id, props: Object.keys(mineProps).length ? mineProps : null });
@@ -124,7 +137,8 @@ async function select(id, frame = 0) {
     $("length").textContent = clock(info.durationInFrames, info.fps);
     $("frame").max = info.durationInFrames - 1;
     $("size").textContent = `${info.width}×${info.height}${info.still ? "" : ` · ${+info.fps.toFixed(3)} fps · ${info.durationInFrames} frames`}`;
-    $("empty").hidden = true;
+    $("canvas").setAttribute("aria-label", `Preview of ${id}`);
+    document.body.classList.remove("blank", "none");
     document.body.classList.toggle("still", info.still);
     $("sheet").style.setProperty("--paper", info.background);
     // Al recargar, las pistas de antes se quedan hasta que llegan las nuevas.
@@ -161,26 +175,64 @@ addEventListener("hashchange", () => {
 
 // ---------- Composiciones ----------
 
+const MANY = 8; // a partir de aquí se ofrece filtrarlas
 function drawComps() {
   const root = { folders: new Map(), comps: [] };
-  for (const c of project.comps) {
+  const words = $("find").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const comps = project.comps.filter((c) => words.every((w) => [...c.folder, c.id].join("/").toLowerCase().includes(w)));
+  if (project.comps.length > MANY) $("find").hidden = false;
+  for (const c of comps) {
     let at = root;
     for (const f of c.folder) at = at.folders.get(f) ?? at.folders.set(f, { folders: new Map(), comps: [] }).get(f);
     at.comps.push(c);
   }
-  const about = (c) => (c.still ? `Still · ${c.width}×${c.height}` : [c.width && `${c.width}×${c.height}`, c.durationInFrames && c.fps && clock(c.durationInFrames, c.fps)].filter(Boolean).join(" · "));
+  const about = (c) => (c.still ? `Still · ${c.width}×${c.height}` : [c.width && `${c.width}×${c.height}`, c.durationInFrames && c.fps && clock(c.durationInFrames, c.fps, true)].filter(Boolean).join(" · "));
   const draw = (node, path) => [
-    ...node.comps.map((c) => h("li", {}, h("button", { "data-id": c.id, "aria-current": String(c.id === selected), onclick: () => (select(c.id), $("side").classList.remove("open")) }, h("b", {}, c.id), h("small", {}, about(c))))),
+    ...node.comps.map((c) => h("li", {}, h("button", { "data-id": c.id, "aria-current": String(c.id === selected), onclick: () => (select(c.id), open(null)) }, h("b", {}, c.id), h("small", {}, about(c))))),
     ...[...node.folders].map(([name, inner]) => {
       const key = `folder.${project.name}/${path}${name}`;
-      const box = h("details", { open: saved.get(key, true), ontoggle: () => saved.set(key, box.open) }, h("summary", {}, name), h("ul", {}, draw(inner, `${path}${name}/`)));
+      // Al filtrar se abren todas, sin olvidar cuáles estaban cerradas.
+      const box = h("details", { open: words.length > 0 || saved.get(key, true), ontoggle: () => words.length || saved.set(key, box.open) }, h("summary", {}, name), h("ul", {}, draw(inner, `${path}${name}/`)));
       return h("li", {}, box);
     }),
   ];
   $("comps").replaceChildren(...draw(root, ""));
+  if (words.length && !comps.length) $("comps").append(h("li", { class: "note dim" }, "No composition has that name."));
   $("empty").hidden = project.comps.length > 0 || !project.rev;
-  $("empty").textContent = "This entry has no compositions. Register one with <Composition> or export default composition(…).";
+  $("empty").replaceChildren(
+    h("h2", {}, "No compositions yet"),
+    h("p", {}, `Render one in the component that ${project.entry} passes to registerRoot(), and it shows up here:`),
+    h("pre", {}, '<Composition\n  id="MyVideo" component={MyVideo}\n  width={1920} height={1080}\n  fps={30} durationInFrames={150}\n/>'));
 }
+/** Que se vea la elegida, aunque su carpeta estuviera cerrada. */
+function reveal() {
+  const button = $("comps").querySelector("[aria-current=true]");
+  for (let box = button?.closest("details"); box; box = box.parentElement.closest("details")) box.open = true;
+  button?.scrollIntoView({ block: "nearest" });
+}
+/** La siguiente o la anterior de la lista, según se ve. */
+function neighbour(n) {
+  const all = [...$("comps").querySelectorAll("button")].map((b) => b.dataset.id);
+  const to = all[Math.max(0, Math.min(all.length - 1, all.indexOf(selected) + n))];
+  if (to && to !== selected) select(to);
+}
+function find() {
+  open("side");
+  $("find").hidden = false;
+  $("find").focus();
+  $("find").select();
+}
+$("find").oninput = drawComps;
+$("find").onkeydown = (e) => {
+  const first = e.key === "Enter" && $("comps").querySelector("button")?.dataset.id;
+  if (e.key !== "Escape" && !first) return;
+  e.stopPropagation();
+  $("find").value = "";
+  $("find").blur();
+  drawComps();
+  if (first) select(first);
+  open(null);
+};
 
 // ---------- Errores y avisos ----------
 
@@ -203,6 +255,8 @@ function drawFault() {
 
 function drawProblems() {
   const { errors = [], warnings = [], finished } = pass ?? {};
+  $("toggle-panel").classList.toggle("dot", errors.length + warnings.length > 0);
+  if (!player.info) return ($("count").hidden = true), $("pane-problems").replaceChildren();
   const go = (e) => (e.frame == null ? e.message : [h("button", { class: "link", onclick: () => player.seek(e.frame) }, `Go to frame ${e.frame}`), h("br"), e.message]);
   const list = [...errors.map((e) => h("li", { class: "bad" }, go(e))), ...warnings.map((w) => h("li", {}, w))];
   const head = !finished ? h("p", { class: "dim" }, `Checking every frame… ${pass ? Math.floor((pass.done / pass.total) * 100) : 0}%`) : !list.length && h("p", { class: "dim" }, "No problems: every frame was checked.");
@@ -268,7 +322,7 @@ function drawState() {
   rate.value = player.rate;
 }
 
-for (const [id, name] of Object.entries({ first: "first", last: "last", prev: "prev", next: "next", loop: "loop", "mark-in": "in", "mark-out": "out", "mark-clear": "clear", grid: "grid", theme: "theme", help: "help", "toggle-side": "list", "toggle-panel": "sliders" })) setIcon($(id), name);
+for (const [id, name] of Object.entries({ first: "first", last: "last", prev: "prev", next: "next", loop: "loop", "mark-in": "in", "mark-out": "out", "mark-clear": "clear", grid: "grid", full: "full", theme: "theme", help: "help", "toggle-side": "list", "toggle-panel": "sliders" })) setIcon($(id), name);
 
 const step = (n) => player.seek(player.frame + n);
 const toggle = () => (player.playing ? player.pause() : player.play(player.rate < 0 ? 1 : player.rate));
@@ -305,6 +359,14 @@ const muted = () => $("mute").getAttribute("aria-pressed") === "true";
 function transparency() {
   $("grid").setAttribute("aria-pressed", String($("sheet").classList.toggle("grid")));
 }
+const full = () => (document.fullscreenElement ? document.exitFullscreen() : $("view").requestFullscreen().catch(() => {})); // el navegador puede no dejar
+/** Se para donde se empezó a reproducir. */
+function back() {
+  if (!player.playing) return;
+  const { from } = player;
+  player.pause();
+  player.seek(from);
+}
 
 $("play").onclick = toggle;
 $("first").onclick = () => player.seek(player.range()[0]);
@@ -316,6 +378,7 @@ $("mark-in").onclick = () => mark("in");
 $("mark-out").onclick = () => mark("out");
 $("mark-clear").onclick = clear;
 $("grid").onclick = transparency;
+$("full").onclick = full;
 $("mute").onclick = () => setMuted(!muted());
 $("volume").oninput = () => (setMuted(false), saved.set("volume", Number($("volume").value)));
 $("frame").onchange = () => player.seek(Number($("frame").value));
@@ -336,7 +399,7 @@ function fit() {
   const { info } = player;
   if (!info) return;
   const view = $("view");
-  const pad = 32;
+  const pad = document.fullscreenElement ? 0 : 32;
   const zoom = $("zoom").value;
   const k = zoom === "fit" ? Math.min((view.clientWidth - pad) / info.width, (view.clientHeight - pad) / info.height) : Number(zoom) / devicePixelRatio;
   const sheet = $("sheet");
@@ -383,7 +446,15 @@ for (const [i, t] of TABS.entries()) {
     openTab(TABS[(to + TABS.length) % TABS.length], true);
   };
 }
-for (const [button, box] of [["toggle-side", "side"], ["toggle-panel", "panel"]]) $(button).onclick = () => $(button).setAttribute("aria-expanded", String($(box).classList.toggle("open")));
+/** En una ventana estrecha los paneles se abren encima, de uno en uno; null los cierra. */
+function open(name) {
+  for (const box of ["side", "panel"]) {
+    $(box).classList.toggle("open", box === name);
+    $(`toggle-${box}`).setAttribute("aria-expanded", String(box === name));
+  }
+}
+for (const box of ["side", "panel"]) $(`toggle-${box}`).onclick = () => open($(box).classList.contains("open") ? null : box);
+$("view").addEventListener("pointerdown", () => open(null));
 
 const root = document.documentElement;
 if (saved.get("theme")) root.dataset.theme = saved.get("theme");
@@ -396,6 +467,7 @@ $("theme").onclick = () => {
 const setTime = (px) => {
   const height = Math.round(Math.max(110, Math.min(innerHeight * 0.6, px)));
   root.style.setProperty("--time", `${height}px`);
+  $("resize").setAttribute("aria-valuenow", height);
   saved.set("time", height);
 };
 if (saved.get("time")) setTime(saved.get("time"));
@@ -419,17 +491,25 @@ const KEYS = [
   ["Space", "Play or pause"],
   ["← →", "Previous or next frame"],
   ["Shift ← →", "Back or forward one second"],
-  ["Home End", "First or last frame"],
+  ["Home End", "First or last frame. Also A and E"],
+  ["G", "Go to a frame"],
+  ["Enter", "Stop and go back to where it started playing"],
   ["J K L", "Play backwards, stop, play forwards. Press J or L again to go faster"],
   ["I O X", "Start the range here, end it here, clear it"],
   ["Shift L", "Loop"],
   ["M", "Mute"],
   ["+ − 0", "Zoom in, zoom out, fit"],
-  ["G", "Show transparency"],
+  ["F", "Full screen"],
+  ["T", "Show transparency"],
+  ["PgUp PgDn", "Previous or next composition"],
+  ["Ctrl+K", "Find a composition"],
+  ["R", "Render"],
   ["?", "This list"],
 ];
 $("keys").append(...KEYS.flatMap(([k, what]) => [h("dt", {}, k.split(" ").flatMap((x, i) => [i ? " " : "", h("kbd", {}, x)])), h("dd", {}, what)]));
 const help = () => $("help-dialog").showModal();
+// Al cerrar un cuadro, el foco no se puede quedar dentro: las teclas irían a un campo que no se ve.
+for (const box of document.querySelectorAll("dialog")) box.addEventListener("close", () => box.contains(document.activeElement) && document.activeElement.blur());
 $("help").onclick = help;
 
 const second = () => Math.round(player.info?.fps ?? 30);
@@ -439,6 +519,14 @@ const ACTIONS = {
   ArrowRight: (e) => step(e.shiftKey ? second() : 1),
   Home: () => player.seek(player.range()[0]),
   End: () => player.seek(player.range()[1]),
+  a: () => player.seek(player.range()[0]),
+  e: () => player.seek(player.range()[1]),
+  g: () => ($("frame").focus(), $("frame").select()),
+  Enter: back,
+  PageUp: () => neighbour(-1),
+  PageDown: () => neighbour(1),
+  r: () => $("render").click(),
+  f: full,
   j: () => shuttle(-1),
   k: () => player.pause(),
   l: (e) => (e.shiftKey ? loop() : shuttle(1)),
@@ -446,7 +534,7 @@ const ACTIONS = {
   o: () => mark("out"),
   x: clear,
   m: () => setMuted(!muted()),
-  g: transparency,
+  t: transparency,
   "+": () => zoomBy(1),
   "=": () => zoomBy(1),
   "-": () => zoomBy(-1),
@@ -454,12 +542,15 @@ const ACTIONS = {
   "?": help,
 };
 addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector("dialog[open]")) return;
+  if (document.querySelector("dialog[open]")) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") return e.preventDefault(), find();
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Escape") return open(null);
   const at = e.target;
-  // En un campo se escribe; en un botón, el espacio lo pulsa.
+  // En un campo se escribe; en un botón, el espacio y la tecla Entrar lo pulsan.
   if (at.matches?.("input:not([type=range], [type=checkbox]), textarea, select")) return;
   if (at.matches?.("input[type=range]") && /^(Arrow|Home|End)/.test(e.key)) return;
-  if (e.key === " " && at.matches?.("button, input, summary, a")) return;
+  if ((e.key === " " || e.key === "Enter") && at.matches?.("button, input, summary, a")) return;
   const act = ACTIONS[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (!act) return;
   e.preventDefault();

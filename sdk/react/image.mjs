@@ -2,7 +2,7 @@
 // OffscreenCanvas, createImageBitmap()... Solo se carga si algo lo usa.
 import { execFile } from "node:child_process";
 import { withFonts } from "./canvas-fonts.mjs";
-import { fetch, outputScale, track, warn } from "./env.mjs";
+import { currentAuthor, fetch, outputScale, track, warn } from "./env.mjs";
 import { GpuCanvas, webgpuOnDemand } from "./gpu.mjs";
 import { loadPackage } from "./optional.mjs";
 
@@ -97,14 +97,14 @@ function imageClass() {
 }
 
 /** Un contexto 2D con las fuentes del proyecto. Su drawImage() no puede leer un lienzo de WebGPU: se para antes de llegar a la clase nativa, que lo convertiría en uno de los suyos. */
-function guarded(ctx) {
+function guarded(ctx, el) {
   if (!ctx || Object.hasOwn(ctx, "drawImage")) return ctx;
   const native = ctx.drawImage;
   ctx.drawImage = function drawImage(image, ...rest) {
     if ((image?.gpu ?? image) instanceof GpuCanvas) throw Object.assign(new TypeError("drawImage() cannot draw a canvas painted with WebGPU here"), { gpuImage: true });
     return native.call(this, image, ...rest);
   };
-  return withFonts(ctx, napi);
+  return withFonts(ctx, napi, el);
 }
 
 const elements = new WeakSet();
@@ -115,6 +115,7 @@ export function createCanvas(width = 300, height = 150) {
   const native = el.getContext;
   elements.add(el);
   return Object.assign(el, {
+    author: currentAuthor(), // a quién se le apuntan sus avisos, que pueden salir cuando ya no corre su componente
     style: {},
     dataset: {},
     nodeName: "CANVAS",
@@ -124,10 +125,10 @@ export function createCanvas(width = 300, height = 150) {
       if (el.gpu) return el.gpu.getContext(kind);
       if (kind === "webgpu") return (el.gpu = new GpuCanvas(el.width, el.height, el)).getContext(kind);
       if (kind !== "2d") {
-        warn(`getContext("${kind}") is not supported: only "2d" and, with the npm package webgpu, "webgpu"`);
+        warn(`getContext("${kind}") is not supported: only "2d" and, with the npm package webgpu, "webgpu"`, el.author);
         return null;
       }
-      return guarded(native.call(el, kind, options));
+      return guarded(native.call(el, kind, options), el);
     },
     getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: el.width, bottom: el.height, width: el.width, height: el.height }),
     setAttribute: (k, v) => void ((k === "width" || k === "height") && (el[k] = Number(v))),

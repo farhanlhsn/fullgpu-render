@@ -6,7 +6,7 @@ import { warn } from "./env.mjs";
 import { AbsoluteFill, Sequence, seriesChildren, timeline } from "./remotion.mjs";
 import { average, centered, checkShutter } from "./motion-blur.mjs";
 import { useContext } from "./hooks.mjs";
-import { createContext, createElement as h, Fragment } from "./runtime.mjs";
+import { createContext, createElement as h, Fragment, passThrough } from "./runtime.mjs";
 
 // ---------- Tiempos ----------
 
@@ -264,3 +264,5 @@ export const zoomInOut = presentation(({ children, presentationDirection: dir, p
   const scale = Math.min(MOST, 1 / Math.max(near, 1e-6));
   return h(AbsoluteFill, { style: { overflow: "hidden", ...(dir === "entering" && t < 0.5 && { opacity: 0 }), ...(scale !== 1 && { transform: `scale(${scale})` }) } }, children);
 });
+
+passThrough(TransitionSeries, Scenes, Shown, Revealed);

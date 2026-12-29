@@ -7,20 +7,30 @@
 //   ]);
 import { dataFile, download, fromRoot, isData, isRemote, mediaPath } from "./media-cache.mjs";
 import { execFileSync } from "node:child_process";
-import { parseColor } from "./animation.mjs";
 import { bitmapStore } from "./bitmap.mjs";
+import { parseColor } from "./color.mjs";
 import { FontBook } from "./fonts.mjs";
+import { sizeReader } from "./media-size.mjs";
+import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
 /**
- * Rectángulo redondeado: { x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { y, blur, color, clip },
- * border: { width, color }, opacity }. Con border y sin color ni degradado solo se pinta el borde.
+ * Rectángulo redondeado: { x, y, width, height, radius, color | gradient, shadow, border, opacity }. Con border y sin color ni
+ * degradado solo se pinta el borde.
+ * radius: un número, o uno por esquina [arriba-izda., arriba-dcha., abajo-dcha., abajo-izda.], cada uno px o [x, y].
+ * gradient: { from, to, angle }, o { type: "linear" | "radial" | "conic", stops: [[0, "#f00"], [0.5, "#0f0"], ...] (o solo colores),
+ * angle, center, radius, repeat }. tile: { x, y, width, height, stepX, stepY } lo repite en baldosas.
+ * shadow: { x, y, blur, spread, color, clip, inset } o una lista (la primera, encima).
+ * border: { width, color, style: "solid" | "dashed" | "dotted" | "double" }; cada uno puede ser una lista [arriba, derecha, abajo, izquierda].
  */
 export const rect = (props) => ({ type: "rect", ...props });
 /**
  * Texto centrado en (x, y): { text, x, y, size, weight, color, font, align: "center" | "left", maxWidth, anchor: "center" | "bottom",
  * background, scale, opacity, lineHeight (px, o "normal": la de la fuente), textAlign (líneas partidas: "left" | "center" | "right"),
+ * gradient (como el de rect, visto a través de las letras), stroke: { width, color, under } (trazo del contorno; under: por debajo
+ * del relleno), features: { tnum: 1 } o ["tnum"] (OpenType), wordSpacing, indent, wrap: "word" | "glyph" (por defecto, entre palabras
+ * y, si una no cabe, por dentro), maxLines y ellipsis (con maxWidth: lo que no cabe acaba en "…"), balance (líneas parecidas),
  * italic, letterSpacing (px), shadow: { x, y, blur, color } o una lista (como `text-shadow`), decoration: "underline" |
  * "overline" | "line-through" | { line, color, thickness, offset } o una lista }. `text` también puede ser una lista de trozos,
  * cada uno un string o { text, ...estilo propio } con size, weight, color, font, italic, letterSpacing, lineHeight, opacity,
@@ -29,7 +39,11 @@ export const rect = (props) => ({ type: "rect", ...props });
  * animarlo no mueve a los demás ni crea textos nuevos. No se parte entre líneas, y compile() necesita `measure`.
  */
 export const text = (props) => ({ type: "text", ...props });
-/** Imagen: { src, x, y, width, height, radius, opacity }. Un `.svg` (o un `data:image/svg+xml`) se dibuja como svg(). */
+/**
+ * Imagen: { src, x, y, width, height, radius, fit, position, opacity }. fit: "fill" (por defecto, la estira), "cover", "contain",
+ * "none" o "scale-down"; position: [x, y] en px o en % ("50%"), como object-position. Un `.svg` (o un `data:image/svg+xml`) se
+ * dibuja como svg(). tile: { x, y, width, height, stepX, stepY } la repite en baldosas.
+ */
 export const image = (props) => ({ type: "image", ...props });
 /**
  * SVG: { svg: "<svg ...>" | src: "icono.svg", x, y, width, height, opacity, overflow }. Se rasteriza (en la CPU) al tamaño con
@@ -63,10 +77,6 @@ export const group = (props, children) => ({ type: "group", ...props, children }
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. `name`: cómo sale en el Studio. */
 export const sequence = ({ from = 0, durationInFrames = Infinity, name }, render) => ({ type: "sequence", from, durationInFrames, render, ...(name && { name }) });
 
-const rgba = (css) => {
-  const [r, g, b, a] = parseColor(css);
-  return [r / 255, g / 255, b / 255, a];
-};
 const byte = (v) => Math.round(v).toString(16).padStart(2, "0");
 const hex = (css) => "#" + parseColor(css).slice(0, 3).map(byte).join("");
 /** Color con su alfa, si lo tiene: "#rrggbb" o "#rrggbbaa". */
@@ -87,6 +97,15 @@ function svgSource({ svg, src = "" }) {
   }
 }
 
+/** Un group cuyo recorte tiene esquinas distintas: el motor las recorta con una máscara. */
+function boxed({ clip, mask, blur, ...node }) {
+  const { x, y, width, height } = clip;
+  const { radius, radii } = cornersOf(clip.radius, [0, 0, width ?? 0, height ?? 0]);
+  if (!radii) return { ...node, mask, blur, clip: { ...clip, radius } };
+  const box = { kind: "box", x, y, width, height, radii };
+  return mask ? { ...node, mask, children: group({ blur, mask: box }, node.children) } : { ...node, blur, mask: box };
+}
+
 const listOf = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
 /** decoration de un texto o de un trozo -> líneas del motor; `size`: tamaño de letra de quien la lleva, si no es el suyo. */
@@ -102,19 +121,32 @@ const decorations = (v) =>
 /** Carácter que ocupa el sitio de una caja en una línea de texto; permite partir la línea antes y después, como CSS. */
 export const HOLE = "\uFFFC";
 
-/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. */
-function textSpan(piece) {
+/** Trazo de un texto o de un trozo -> el del motor; `opacity`: la del trozo. */
+const strokeOf = ({ width, color, under }, opacity = 1) => {
+  const [r, g, b, a] = parseColor(color ?? "#000000");
+  return { width, color: hexa(`rgba(${r}, ${g}, ${b}, ${a * opacity})`), ...(under && { under: true }) };
+};
+/** Funciones OpenType -> { etiqueta: valor }. */
+const tagsOf = (v) => (Array.isArray(v) ? Object.fromEntries(v.map((t) => [t, 1])) : v);
+
+/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. `stroke`: el trazo del texto. */
+function textSpan(piece, stroke) {
   if (typeof piece !== "object") return { text: String(piece) };
   const span = { text: String(piece.text ?? "") };
   if (piece.size != null) span.fontSize = piece.size;
   const alpha = (piece.color == null ? 1 : parseColor(piece.color)[3]) * (piece.opacity ?? 1);
   if (piece.color != null) span.color = hex(piece.color);
   if (alpha !== 1) span.opacity = alpha;
-  for (const k of ["weight", "font", "italic", "letterSpacing"]) if (piece[k] != null) span[k] = piece[k];
+  for (const k of ["weight", "font", "italic", "letterSpacing", "lang"]) if (piece[k] != null) span[k] = piece[k];
   if (piece.lineHeight != null && piece.lineHeight !== "normal") span.lineHeight = piece.lineHeight;
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
   if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
   if (piece.decoration != null) span.decorations = decorations(piece.decoration);
+  // El color de un tramo lleva dentro su opacidad: la del trazo va en el suyo.
+  if (piece.stroke != null || (stroke && piece.opacity != null)) span.stroke = strokeOf(piece.stroke ?? stroke, piece.opacity);
+  if (piece.features) span.features = tagsOf(piece.features);
+  if (piece.wordSpacing != null) span.wordSpacing = piece.wordSpacing;
+  if (piece.rise) span.rise = piece.rise;
   return span;
 }
 
@@ -124,16 +156,22 @@ const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 export function textSpec(node) {
   // En una lista, como React: null, false, true y "" no pintan nada.
   const pieces = Array.isArray(node.text) ? node.text.filter((p) => p != null && typeof p !== "boolean" && p !== "") : [String(node.text)];
-  const spans = pieces.map(textSpan);
+  const spans = pieces.map((p) => textSpan(p, node.stroke));
   const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
+  if (node.lang) spec.lang = node.lang;
   if (node.lineHeight && node.lineHeight !== "normal") spec.lineHeight = node.lineHeight;
   if (node.textAlign) spec.textAlign = node.textAlign;
   if (node.italic) spec.italic = true;
   if (node.letterSpacing) spec.letterSpacing = node.letterSpacing;
   if (node.decoration != null) spec.decorations = decorations(node.decoration);
   if (node.flat && EMOJI.test(spec.text)) spec.flat = true;
+  if (node.stroke?.width > 0) spec.stroke = strokeOf(node.stroke);
+  if (node.features) spec.features = tagsOf(node.features);
+  for (const k of ["wordSpacing", "indent", "maxLines", "ellipsis", "balance"]) if (node[k]) spec[k] = node[k];
+  if (node.wrap) spec.wrap = node.wrap;
+  if (node.snap != null) spec.snap = node.snap; // interno: ver onPixel en react/layout.mjs
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
@@ -147,8 +185,8 @@ export function textSpec(node) {
 
 /** TextSpec para medir: la de pintar sin colores ni líneas, que no cambian el tamaño. */
 export function measureSpec(node) {
-  const { color, decorations, flat, ...spec } = textSpec(node);
-  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, ...s }) => s);
+  const { color, decorations, flat, stroke, ...spec } = textSpec(node);
+  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, stroke, ...s }) => s);
   return spec;
 }
 
@@ -157,6 +195,7 @@ export function measureSpec(node) {
  * `only` guardan su sitio sin pintarse.
  */
 function tinted(node, color, only = () => true) {
+  const edge = (v) => (v == null || color == null ? v : { ...v, color });
   const paint = (v) => (v == null || color == null ? v : listOf(v).map((d) => (typeof d === "string" || !d.color ? d : { ...d, color })));
   const piece = (p) => {
     if (p == null || typeof p === "boolean" || p === "" || p.box) return p;
@@ -164,11 +203,13 @@ function tinted(node, color, only = () => true) {
     if (!only(p)) return { ...rest, opacity: 0 };
     if (own != null) rest.color = color ?? own;
     if (decoration != null) rest.decoration = paint(decoration);
+    if (rest.stroke) rest.stroke = edge(rest.stroke);
     return rest;
   };
-  const { shadow, decoration, ...rest } = node;
+  const { shadow, decoration, gradient, through, ...rest } = node;
   const out = { ...rest, flat: true, color: color ?? node.color, text: Array.isArray(node.text) ? node.text.map(piece) : node.text };
   if (decoration != null) out.decoration = paint(decoration);
+  if (out.stroke) out.stroke = edge(out.stroke);
   return out;
 }
 
@@ -186,6 +227,7 @@ function placeMask({ kind, ...m }, { tx, ty, s }) {
   if (kind === "radial") return { kind, center: at(m.center), radius: size(m.radius), stops: list(m.stops, "stops") };
   if (kind === "ellipse") return { kind, center: at(m.center), radius: size(m.radius) };
   if (kind === "polygon") return { kind, points: list(m.points, "points").map(at) };
+  if (kind === "box") return { kind, rect: [...at([m.x ?? 0, m.y ?? 0]), m.width * s, m.height * s], radii: m.radii.map(size) };
   throw new Error(`unknown mask kind: ${kind} (use linear, radial, ellipse or polygon)`);
 }
 
@@ -194,10 +236,14 @@ function shadowed(node) {
   const shadowOf = (p) => JSON.stringify(listOf(p?.shadow === undefined ? node.shadow : p.shadow));
   const pieces = listOf(node.text).filter((p) => p != null && typeof p !== "boolean" && p !== "" && !p.box);
   const { scale = 1 } = node;
+  const outlined = [node, ...pieces].some((p) => p.stroke?.width > 0);
   const layers = [];
   for (const key of new Set(pieces.map(shadowOf))) {
     for (const { x = 0, y = 0, blur = 0, color } of JSON.parse(key).reverse()) {
-      const copy = { ...tinted(node, color, (p) => shadowOf(p) === key), x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
+      // Con trazo, letra y trazo hacen una sola silueta: se pinta opaca y el alfa va en todo el texto.
+      const [r, g, b, a] = parseColor(color ?? "#000000");
+      const [ink, opacity] = outlined && color != null && a < 1 ? [`rgb(${r}, ${g}, ${b})`, { opacity: (node.opacity ?? 1) * a }] : [color, {}];
+      const copy = { ...tinted(node, ink, (p) => shadowOf(p) === key), ...opacity, x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
       layers.push(blur > 0 ? group({ blur: (blur / 2) * scale }, copy) : copy);
     }
   }
@@ -208,6 +254,20 @@ function shadowed(node) {
   const pill = { ...tinted(node, "transparent", () => false), decoration: undefined };
   const clear = (n) => (n.type === "group" ? { ...n, children: clear(n.children) } : { ...n, background: { ...node.background, color: "transparent" } });
   return [pill, ...layers.map(clear), clear(main)];
+}
+
+/** Texto con `gradient` -> su degradado visto a través de las letras y, encima, los trozos que llevan su propio color. */
+function gradientText({ gradient, background, ...node }) {
+  const own = (p) => p != null && typeof p === "object" && p.color != null && !p.box;
+  const mixed = Array.isArray(node.text) && node.text.some(own);
+  // Con fondo, una copia sin letras lo pinta debajo; las demás solo guardan su sitio.
+  const letters = background ? { ...node, background: { ...background, color: "transparent" } } : node;
+  const pick = (keep) => tinted(letters, null, keep);
+  return [
+    ...(background ? [{ ...tinted({ ...node, background }, "transparent", () => false), decoration: undefined }] : []),
+    { ...(mixed ? pick((p) => !own(p)) : letters), flat: undefined, through: { type: "rect", gradient } },
+    ...(mixed ? [{ ...pick(own), flat: undefined, decoration: undefined }] : []),
+  ];
 }
 
 const hasShadow = (node) => listOf(node.shadow).length > 0 || (Array.isArray(node.text) && node.text.some((p) => listOf(p?.shadow).length > 0));
@@ -227,7 +287,7 @@ async function splitText(node, measure) {
     const { x: dx, y: dy, scale: s, rotate, blur, opacity: o, ...own } = p;
     const size = own.size ?? base.size ?? 48;
     const lineHeight = own.lineHeight ?? base.lineHeight ?? Math.ceil(size * (base.maxWidth ? 1.3 : 1.6)); // la de por defecto del motor
-    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration"].map((k) => [k, own[k] ?? base[k]]));
+    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration", "stroke", "features", "wordSpacing"].map((k) => [k, own[k] ?? base[k]]));
     const word = { type: "text", ...style, text: String(own.text ?? ""), lineHeight, exact: true, x: 0, y: 0 };
     const m = await measure(measureSpec(word));
     words.set(p, { word, m, move: { x: dx ?? 0, y: dy ?? 0, scale: s, rotate, blur, opacity: o } });
@@ -330,6 +390,52 @@ export function probeDuration(file) {
   }
 }
 
+/** Dibujos de un rect en la caja `r` del lienzo: sus sombras, su relleno, las sombras interiores y su borde, de atrás adelante. */
+function rectDraws(node, r, s, opacity) {
+  const draws = [];
+  const corners = cornersOf(node.radius, r, s);
+  const { radius } = corners;
+  const plain = corners.radii == null;
+  const shadows = listOf(node.shadow).toReversed(); // la primera va encima
+  for (const sh of shadows.filter((sh) => !sh.inset)) {
+    if (!plain || sh.spread) {
+      const d = outerShadow(sh, r, corners, s, opacity);
+      if (d) draws.push(d);
+      continue;
+    }
+    const at = [r[0] + (sh.x ?? 0) * s, r[1] + (sh.y ?? 0) * s, r[2], r[3]];
+    const blur = (sh.blur ?? 0) * s;
+    const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
+    const quad = [at[0] - m, at[1] - m, at[2] + 2 * m, at[3] + 2 * m];
+    const d = { kind: "shape", rect: at, quad, radius, softness: Math.max(1, blur), color: rgba(sh.color ?? "rgba(0,0,0,0.3)"), opacity };
+    // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
+    // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
+    if (sh.clip) d.cutout = r;
+    draws.push(d);
+  }
+  const { gradient } = node;
+  const border = borderOf(node.border, s);
+  if (!node.border || node.color || gradient) {
+    const above = coverOf(node, corners, s);
+    if (!plain || node.tile || (gradient && !isPlainGradient(gradient)) || above?.sides) draws.push(fillDraw(node, r, corners, s, opacity, above));
+    else {
+      const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(gradient?.from ?? node.color ?? "#ffffff"), opacity };
+      if (gradient) {
+        // Ángulo CSS: 0deg hacia arriba, 90deg hacia la derecha.
+        const a = ((gradient.angle ?? 180) * Math.PI) / 180;
+        d.gradient = { to: rgba(gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
+      }
+      if (above) d.under = [above.plain.width, above.plain.color[3]];
+      draws.push(d);
+    }
+  }
+  const widths = border?.sides?.widths ?? Array(4).fill(border?.plain?.width ?? 0);
+  for (const sh of shadows.filter((sh) => sh.inset)) draws.push(innerShadow(sh, r, corners, widths, s, opacity));
+  if (border?.plain && plain) draws.push({ kind: "shape", rect: r, quad: r, radius, softness: 1, color: border.plain.color, opacity, stroke: border.plain.width });
+  else if (border) draws.push(borderDraw(border, r, corners, opacity));
+  return draws;
+}
+
 /**
  * Dibujos que gasta el motor en una lista (su límite es por fotograma). Un group difuminado añade sus pasadas: una por cada
  * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla. Una opacidad, una máscara o
@@ -369,7 +475,7 @@ async function pixelsOf(node) {
 
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
- * de un vídeo (por defecto ffprobe). `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
+ * de un vídeo (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  * `frames: [[inicio, fin], ...]` (con el fin incluido) compila varios tramos, uno detrás de otro, y `every: n`, uno de cada n
@@ -382,7 +488,7 @@ async function pixelsOf(node) {
  * cierra con dispose() cuando el motor acaba. Sin él, los archivos duran lo que el proceso; con null ni se calculan (solo se
  * quiere el sonido).
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn, loadFonts = true, bitmaps = bitmapStore() } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn, loadFonts = true, bitmaps = bitmapStore() } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   // Una composición React trae ya las suyas, y mide con ellas.
   const book = comp.fonts instanceof FontBook ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
@@ -425,6 +531,39 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       svgs.push({ id: `svg${svgs.length}`, ...spec });
     }
     return svgIds.get(key);
+  };
+
+  /** Relleno de un rect o de una imagen, siempre como dibujos "paint": los que se pueden ver a través de un texto. */
+  const fillDraws = (node, q, s, opacity) => {
+    const corners = cornersOf(node.radius, q, s);
+    if (node.type !== "image") return [fillDraw(node, q, corners, s, opacity)];
+    const natural = node.tile ? null : sizeOf(node.src);
+    const tile = node.tile ?? fitted(natural ? node.fit : "fill", node.position, node.width, node.height, natural);
+    const source = svgSource(node);
+    const art = source ? { svg: { id: svgId({ ...source, width: tile.width, height: tile.height }), scale: s } } : { image: imageId(node.src) };
+    return [pictureDraw(art, tile, q, corners, s, opacity)];
+  };
+
+  /** Dibujos de una imagen o un SVG (`source`) en la caja `q` del lienzo. */
+  const pictureDraws = (node, source, q, s, opacity) => {
+    const corners = cornersOf(node.radius, q, s);
+    const { width: w, height: h, fit = "fill" } = node;
+    // Donde cae dentro de su caja, si no la llena estirada.
+    const natural = fit === "fill" || node.tile ? null : sizeOf(node.src);
+    const tile = node.tile ?? (natural && fitted(fit, node.position, w, h, natural));
+    const above = coverOf(node, corners, s);
+    const whole = !tile || (tile.x === 0 && tile.y === 0 && tile.width === w && tile.height === h && !tile.stepX && !tile.stepY);
+    if (!source) {
+      if (whole && !corners.radii && !above) return [{ kind: "image", id: imageId(node.src), quad: q, radius: corners.radius, opacity }];
+      return [pictureDraw({ image: imageId(node.src) }, tile, q, corners, s, opacity, above)];
+    }
+    const [width, height] = tile ? [tile.width, tile.height] : [w, h];
+    if (!(width > 0 && height > 0)) return [];
+    const id = svgId({ ...source, width, height, ...(node.overflow && { overflow: true }) });
+    if (corners.radii || tile?.stepX || tile?.stepY || above) return [pictureDraw({ svg: { id, scale: s } }, tile, q, corners, s, opacity, above)];
+    const d = { kind: "svg", id, x: q[0] + (tile?.x ?? 0) * s, y: q[1] + (tile?.y ?? 0) * s, scale: s, opacity };
+    const sticksOut = tile && (tile.x < 0 || tile.y < 0 || tile.x + width > w + 1e-6 || tile.y + height > h + 1e-6);
+    return [node.radius > 0 || sticksOut ? { kind: "group", clip: { rect: q, radius: corners.radius }, draws: [d] } : d];
   };
 
   /** Anota que un sonido está en este fotograma y con qué volumen. */
@@ -576,11 +715,12 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     const pt = (x, y) => [ctx.tx + x * ctx.s, ctx.ty + y * ctx.s];
     const box = (n) => [...pt(n.x ?? 0, n.y ?? 0), (n.width ?? 0) * ctx.s, (n.height ?? 0) * ctx.s];
     // Como CSS: el radio no pasa de la mitad del lado corto (si no, el SDF del motor deja de dibujar la forma).
-    const round = (n, r) => Math.min((n.radius ?? 0) * ctx.s, r[2] / 2, r[3] / 2);
+    const round = (n, r) => cornersOf(n.radius, r, ctx.s).radius ?? 0;
     const opacity = ctx.o * (node.opacity ?? 1);
 
     switch (node.type) {
       case "group": {
+        if (Array.isArray(node.clip?.radius)) return walk(boxed(node), ctx, draws);
         const [tx, ty] = pt(node.x ?? 0, node.y ?? 0);
         const s = ctx.s * (node.scale ?? 1);
         const angle = (((node.rotate ?? 0) % 360) * Math.PI) / 180;
@@ -627,31 +767,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "rect": {
-        const r = box(node);
-        const radius = round(node, r);
-        if (node.shadow) {
-          const sh = [r[0] + (node.shadow.x ?? 0) * ctx.s, r[1] + (node.shadow.y ?? 0) * ctx.s, r[2], r[3]];
-          const blur = (node.shadow.blur ?? 0) * ctx.s;
-          const m = 1.5 * blur; // 3 sigmas: más allá la gaussiana ya no se ve
-          const quad = [sh[0] - m, sh[1] - m, sh[2] + 2 * m, sh[3] + 2 * m];
-          const d = { kind: "shape", rect: sh, quad, radius, softness: Math.max(1, blur), color: rgba(node.shadow.color ?? "rgba(0,0,0,0.3)"), opacity };
-          // clip: como CSS, la sombra no se ve debajo de la caja (importa con fondos translúcidos). Sin clip también
-          // se ve, que es lo que usan los resplandores (un rect translúcido con una sombra grande).
-          if (node.shadow.clip) d.cutout = r;
-          draws.push(d);
-        }
-        if (!node.border || node.color || node.gradient) {
-          const d = { kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(node.gradient?.from ?? node.color ?? "#ffffff"), opacity };
-          if (node.gradient) {
-            // Ángulo CSS: 0deg hacia arriba, 90deg hacia la derecha.
-            const a = ((node.gradient.angle ?? 180) * Math.PI) / 180;
-            d.gradient = { to: rgba(node.gradient.to), dir: [Math.sin(a), -Math.cos(a)] };
-          }
-          draws.push(d);
-        }
-        if (node.border?.width > 0) {
-          draws.push({ kind: "shape", rect: r, quad: r, radius, softness: 1, color: rgba(node.border.color ?? "#000000"), opacity, stroke: node.border.width * ctx.s });
-        }
+        draws.push(...rectDraws(node, box(node), ctx.s, opacity));
         return;
       }
       case "text": {
@@ -664,10 +780,19 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           draws.push({ kind: "group", draws: inner, opacity });
           return;
         }
+        if (node.gradient) return walk(gradientText(node), ctx, draws);
         const [cx, cy] = pt(node.x ?? 0, node.y ?? 0);
-        const d = { kind: "text", id: textId(textSpec(node)), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
+        const { through } = node;
+        const spec = textSpec(through ? tinted(node, "#000000") : node);
+        const d = { kind: "text", id: textId(spec), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
         if (node.anchor === "bottom") d.anchorBottom = true;
         if (node.align === "left") d.align = "left";
+        if (through) {
+          // Solo se ve el fondo, y solo a través de las letras. Sin caja propia ocupa la del texto.
+          const fill = through.width == null ? [{ ...fillDraw(through, null, { radius: 0 }, ctx.s, opacity) }] : fillDraws(through, box(through), ctx.s, opacity);
+          draws.push(...fill.map((f) => ({ ...f, text: { ...d, opacity: 1 } })));
+          return;
+        }
         if (node.background) {
           const b = node.background;
           d.bg = { color: rgba(b.color ?? "#000000"), padX: (b.padX ?? 0) * ctx.s, padY: (b.padY ?? 0) * ctx.s, radius: (b.radius ?? 0) * ctx.s };
@@ -685,25 +810,20 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const q = box(node);
         const source = svgSource(node);
         if (node.type === "svg" && !source) throw new Error(`svg() needs svg: "<svg ...>" or the src of an .svg file (got ${node.src ?? "nothing"})`);
-        if (source) {
-          if (!(q[2] > 0 && q[3] > 0)) return;
-          const id = svgId({ ...source, width: node.width, height: node.height, ...(node.overflow && { overflow: true }) });
-          const d = { kind: "svg", id, x: q[0], y: q[1], scale: ctx.s, opacity };
-          draws.push(node.radius > 0 ? { kind: "group", clip: { rect: q, radius: round(node, q) }, draws: [d] } : d);
-          return;
-        }
-        draws.push({ kind: "image", id: imageId(node.src), quad: q, radius: round(node, q), opacity });
+        if (source && !(q[2] > 0 && q[3] > 0)) return;
+        draws.push(...pictureDraws(node, source, q, ctx.s, opacity));
         return;
       }
       case "bitmap": {
         const q = box(node);
         if (!bitmaps || !(q[2] > 0 && q[3] > 0)) return;
+        const { radii } = cornersOf(node.radius, q, ctx.s);
         const draw = { kind: "image", id: null, quad: q, radius: round(node, q), opacity }; // el id lo pone settle()
         // Con key puede que no haga falta; sin ella se empieza ya, que mientras tanto se prepara el fotograma siguiente.
         const pixels = node.key == null ? pixelsOf(node) : null;
         pixels?.catch(() => {});
         maps.push({ node, draw, pixels });
-        draws.push(draw);
+        draws.push(radii ? { kind: "group", mask: { kind: "box", rect: q, radii }, draws: [draw] } : draw);
         return;
       }
       case "video": {
@@ -721,7 +841,18 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];
-        if (node.fit === "contain") {
+        const corners = cornersOf(node.radius, r, ctx.s);
+        const outer = r;
+        if (node.position != null || node.fit === "none" || node.fit === "scale-down") {
+          // Se ve lo que cae dentro de la caja.
+          const [w, h] = [node.width, node.height];
+          const t = fitted(node.fit ?? "cover", node.position, w, h, src);
+          const [x0, y0, x1, y1] = [Math.max(0, t.x), Math.max(0, t.y), Math.min(w, t.x + t.width), Math.min(h, t.y + t.height)];
+          if (x1 <= x0 || y1 <= y0) return;
+          uv = [(x0 - t.x) / t.width, (y0 - t.y) / t.height, (x1 - t.x) / t.width, (y1 - t.y) / t.height];
+          visible = [uv[2] - uv[0], uv[3] - uv[1]];
+          r = [r[0] + x0 * ctx.s, r[1] + y0 * ctx.s, (x1 - x0) * ctx.s, (y1 - y0) * ctx.s];
+        } else if (node.fit === "contain") {
           const scale = Math.min(r[2] / src.w, r[3] / src.h);
           const [w, h] = [src.w * scale, src.h * scale];
           r = [r[0] + (r[2] - w) / 2, r[1] + (r[3] - h) / 2, w, h];
@@ -741,7 +872,9 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           s.h = even((s.w * src.h) / src.w);
         }
         used.add(s.id);
-        draws.push({ kind: "video", source: s.id, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv });
+        const d = { kind: "video", source: s.id, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv };
+        // Con esquinas distintas se recorta como una capa.
+        draws.push(corners.radii ? { kind: "group", mask: { kind: "box", rect: outer, radii: corners.radii }, draws: [d] } : d);
         return;
       }
       default:

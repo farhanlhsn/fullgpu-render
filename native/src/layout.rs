@@ -1,7 +1,9 @@
 //! Formato de entrada del motor (lo generan `scene/scene.mjs` y `timeline/compile.mjs`):
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
+use crate::paint::Paint;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use crate::export::Export;
 
@@ -129,6 +131,57 @@ pub struct TextSpec {
     /// Pinta la silueta de los emojis con el color del texto (la sombra de un texto).
     #[serde(default)]
     pub flat: bool,
+    /// Trazo por el contorno de las letras (`-webkit-text-stroke`).
+    pub stroke: Option<Stroke>,
+    /// Funciones de la fuente (OpenType): etiqueta de cuatro letras -> valor (0 la quita). Por ejemplo, tnum: cifras igual de anchas.
+    #[serde(default)]
+    pub features: BTreeMap<String, u32>,
+    /// Espacio extra en cada espacio, en px (`word-spacing`).
+    #[serde(default)]
+    pub word_spacing: f32,
+    /// Sangría de la primera línea, en px (`text-indent`).
+    #[serde(default)]
+    pub indent: f32,
+    /// Dónde se puede partir una línea que no cabe.
+    #[serde(default)]
+    pub wrap: Breaks,
+    /// Líneas que se ven como mucho; si hay más, la última acaba en puntos suspensivos (`line-clamp`).
+    pub max_lines: Option<usize>,
+    /// Con `max_width`: las líneas no se parten, y la que no cabe acaba en puntos suspensivos (`text-overflow: ellipsis`).
+    #[serde(default)]
+    pub ellipsis: bool,
+    /// Reparte el texto en líneas de ancho parecido (`text-wrap: balance`).
+    #[serde(default)]
+    pub balance: bool,
+    /// Fracción de píxel de la página en la que empieza el texto: cada línea base se redondea contando con ella, como en Chrome.
+    /// Sin ella se trunca.
+    pub snap: Option<f32>,
+    /// Idioma (`lang` de HTML): con `normal_line_height`, decide qué fuente de reserva sale en Linux y la forma de los ideogramas. Sin
+    /// él, inglés.
+    pub lang: Option<String>,
+}
+
+/// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
+/// se salga (lo normal en CSS); o en cualquier letra (`word-break: break-all`).
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Breaks {
+    #[default]
+    WordOrGlyph,
+    Word,
+    Glyph,
+}
+
+/// Trazo centrado en el contorno de cada letra.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Stroke {
+    /// Grosor en px.
+    pub width: f32,
+    pub color: String,
+    /// Va debajo del relleno (`paint-order: stroke`) y no encima.
+    #[serde(default)]
+    pub under: bool,
 }
 
 /// Tramo de un texto: lo que no diga lo toma del TextSpec.
@@ -136,6 +189,8 @@ pub struct TextSpec {
 #[serde(rename_all = "camelCase")]
 pub struct TextSpan {
     pub text: String,
+    /// Ver TextSpec::lang.
+    pub lang: Option<String>,
     pub font_size: Option<f32>,
     pub color: Option<String>,
     pub opacity: Option<f32>,
@@ -154,6 +209,13 @@ pub struct TextSpan {
     /// Hueco antes de su primera letra y después de la última (`padding` de un elemento en línea), pegado a ellas. Con
     /// él, aunque sea [0, 0], `--measure` dice qué ocupa el tramo en cada línea.
     pub pad: Option<[f32; 2]>,
+    /// Un trazo de grosor 0 quita el del texto.
+    pub stroke: Option<Stroke>,
+    pub features: Option<BTreeMap<String, u32>>,
+    pub word_spacing: Option<f32>,
+    /// Cuánto sube su línea base sobre la del texto, en px (`vertical-align`).
+    #[serde(default)]
+    pub rise: f32,
 }
 
 /// Una línea de `text-decoration`. Lo que no diga lo pone como Chrome.
@@ -202,6 +264,16 @@ impl Default for TextSpec {
             spans: vec![],
             decorations: vec![],
             flat: false,
+            stroke: None,
+            features: BTreeMap::new(),
+            word_spacing: 0.0,
+            indent: 0.0,
+            wrap: Breaks::default(),
+            max_lines: None,
+            ellipsis: false,
+            balance: false,
+            snap: None,
+            lang: None,
         }
     }
 }
@@ -343,6 +415,10 @@ pub enum Draw {
         /// Rectángulo (x, y, w, h, con el mismo radio) que se recorta de la forma: una sombra no se ve debajo de su caja.
         #[serde(default)]
         cutout: Option<[f32; 4]>,
+        /// Ancho y opacidad del borde que irá encima, por todo el canto: los dos se recortan a la vez y este relleno no asoma por
+        /// fuera.
+        #[serde(default)]
+        under: Option<[f32; 2]>,
     },
     /// `uv`: parte de la fuente que se muestra (u0, v0, u1, v1), para recortar como `object-fit: cover`.
     Video {
@@ -398,6 +474,8 @@ pub enum Draw {
         #[serde(default)]
         mask: Option<Mask>,
     },
+    /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
+    Paint(Box<Paint>),
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -417,6 +495,8 @@ pub enum Mask {
     /// Formas: se ve lo de dentro.
     Ellipse { center: [f32; 2], radius: [f32; 2] },
     Polygon { points: Vec<[f32; 2]> },
+    /// Caja con un radio [x, y] por esquina, desde la de arriba a la izquierda y en sentido horario.
+    Box { rect: [f32; 4], radii: [[f32; 2]; 4] },
 }
 
 impl Mask {

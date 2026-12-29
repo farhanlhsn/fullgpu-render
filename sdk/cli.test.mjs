@@ -1,7 +1,7 @@
 // Tests de la CLI `fullgpu`: argumentos, nombre del binario por plataforma, orden de búsqueda y diagnóstico.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
 
 test("parseArgs: render con composición, salida y carpeta de medios opcional", () => {
@@ -108,7 +108,7 @@ test("checkLayout busca las fuentes descargadas en su ruta absoluta, y los medio
   const layout = { streams: [{ file: "/clip.mp4" }], images: [], audio: null, fonts: [{ file: "/cache/a.font" }, { file: "b.woff2" }, { local: "Arial" }], frames: [{ draws: [] }] };
   const asked = [];
   checkLayout(layout, { exists: (f) => asked.push(f), mediaRoot: "/m" });
-  assert.deepEqual(asked, ["/m//clip.mp4", "/cache/a.font", "/m/b.woff2"]);
+  assert.deepEqual(asked, [join("/m", "clip.mp4"), "/cache/a.font", join("/m", "b.woff2")]);
 });
 
 test("checkLayout: medios que faltan y fotogramas con demasiadas primitivas", () => {
@@ -131,7 +131,6 @@ test("checkLayout: medios que faltan y fotogramas con demasiadas primitivas", ()
 test("la CLI arranca también a través de un enlace simbólico (npm link, instalación local, pnpm)", async () => {
   const { mkdtempSync, symlinkSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
   const { spawnSync } = await import("node:child_process");
   const { fileURLToPath } = await import("node:url");
   const link = join(mkdtempSync(join(tmpdir(), "fullgpu-link-")), "sdk");
@@ -174,7 +173,6 @@ test("parseArgs: lo que no existe es un error; lo de Remotion sin sentido aquí 
 
 test("parseArgs: --props también es la ruta de un archivo JSON", async () => {
   const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
-  const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-props-"));
   try {

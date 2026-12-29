@@ -14,6 +14,7 @@ import { bundledCss, cssBundle } from "./css-bundle.mjs";
 import { rejection, resetEnv, setOutputScale, setWarn, warn as note, watchRejections } from "./env.mjs";
 import { FONT_PACKAGES, fontBundle } from "./font-bundle.mjs";
 import { declaredFonts, resetFonts } from "./fonts.mjs";
+import { urlOf } from "./paint.mjs";
 import { createElement, getCompositions, Root, rootRegistered, setRoot } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { setProjectDir } from "./optional.mjs";
@@ -172,10 +173,24 @@ export async function loadProject(entry, { mediaRoot, inputProps, onBuild, sourc
   }
 }
 
-/** Deja en disco lo que pintan los <img> puestos a mano, que no pasan por el Img de remotion. */
+const CSS_URL = /url\(\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:[^"'()\\]|\\.)*)\s*\)/gs;
+/** Un fondo de CSS con lo que hay que descargar o buscar ya en la carpeta de los medios. */
+async function localBackground(value) {
+  if (typeof value !== "string" || !value.includes("url(")) return value;
+  const found = [...new Set(value.match(CSS_URL))].filter((u) => isForeign(urlOf(u)));
+  const files = new Map(await Promise.all(found.map(async (u) => [u, `url(${JSON.stringify(await resolveMedia(urlOf(u)))})`])));
+  return files.size ? value.replace(CSS_URL, (u) => files.get(u) ?? u) : value;
+}
+
+/** Deja en disco lo que pintan los <img> puestos a mano, que no pasan por el Img de remotion, y los fondos. */
 async function localize(nodes) {
   for (const n of nodes) {
     if (n.type === "img" && isForeign(n.props.src)) n.props = { ...n.props, src: await resolveMedia(n.props.src) };
+    for (const k of ["background", "backgroundImage"]) {
+      const value = n.props?.style?.[k];
+      const local = value && (await localBackground(value));
+      if (local !== value) n.props = { ...n.props, style: { ...n.props.style, [k]: local } };
+    }
     if (n.children?.length) await localize(n.children);
   }
 }
@@ -194,10 +209,11 @@ export async function projectFonts(info, options) {
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`. `track`: ver frameContexts() en runtime.mjs. `fonts`: las de
+ * da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)` da el tamaño natural de una imagen o un
+ * vídeo ({ w, h, ratio }), o null (ver media-size.mjs). `track`: ver frameContexts() en runtime.mjs. `fonts`: las de
  * projectFonts(). Los componentes siguen montados de un fotograma al siguiente.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, track, fonts = bookOf(info, { warn }) }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, track, fonts = bookOf(info, { warn }) }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -216,7 +232,7 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     const tree = await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }).catch((e) => Promise.reject(explain(e)));
     const { host, text } = await styled(tree);
     await localize(host);
-    return layoutFrame(host, { width, height, fps, measure, warn, text, scale });
+    return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale });
   });
   /** Desmonta los componentes: limpia sus efectos, que podrían dejar temporizadores en marcha. */
   return { ...comp, close: () => root.unmount() };

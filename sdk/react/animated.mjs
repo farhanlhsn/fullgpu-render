@@ -4,7 +4,7 @@ import { animation } from "../media-cache.mjs";
 import { localMedia, once, resolveMedia } from "./assets.mjs";
 import { activeEffects, EffectImage } from "./effect-chain.mjs";
 import { fromRoot, toFile, track } from "./env.mjs";
-import { createElement as h } from "./runtime.mjs";
+import { createElement as h, passThrough } from "./runtime.mjs";
 import { mediaFrame, timed, timeline } from "./remotion.mjs";
 
 /** Componente que pinta una imagen animada. `tag`: su nombre en los avisos. */
@@ -17,6 +17,7 @@ const animated = (tag) => (props) => {
 };
 export const AnimatedImage = animated("AnimatedImage");
 export const Gif = animated("Gif");
+passThrough(AnimatedImage, Gif, Picture);
 
 function Picture({ tag, src, width, height, fit = "fill", end, crop, style, effects, effectsOutputSize, onLoad, onError, requestInit, id, delayRenderTimeoutInMilliseconds, delayRenderRetries, ref, ...rest }) {
   if (src == null) throw new Error(`<${tag}> needs a src`);

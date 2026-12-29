@@ -1,10 +1,11 @@
 // Runtime JSX propio: evalúa un árbol de elementos React para un fotograma y devuelve nodos anfitrión:
-//   { type: "div" | "img" | "video" | "audio" | ..., props, children, media? }  y  { type: "#text", text, children: [] }
+//   { type: "div" | "img" | "video" | "audio" | ..., props, children, media?, owner? }  y  { type: "#text", text, children: [] }
+// `owner`: el nombre del componente que lo ha escrito, para los avisos.
 // No hay DOM. Cada fotograma vuelve a llamar a todos los componentes, pero lo que guardan sus hooks sigue mientras están en
 // el árbol, como en una pestaña de Remotion que pasa de un fotograma al siguiente. Los efectos corren después de evaluar; si
 // cambian el estado, o dejan un delayRender() o una carga pendiente, el mismo fotograma se espera y se evalúa otra vez: lo que
 // un componente carga está ya en el primer fotograma en que sale. Sin efectos no hay esperas ni segundas pasadas.
-import { effectFailed, pending, settle, throwIfCancelled, track, warn } from "./env.mjs";
+import { authored, effectFailed, pending, settle, throwIfCancelled, track, warn } from "./env.mjs";
 
 const ELEMENT = Symbol.for("react.transitional.element");
 export const Fragment = Symbol.for("react.fragment");
@@ -15,7 +16,7 @@ const MEMO = Symbol.for("react.memo");
 const FORWARD_REF = Symbol.for("react.forward_ref");
 const LAZY = Symbol.for("react.lazy");
 
-const element = (type, props, key = null) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key) });
+const element = (type, props, key = null, owner = current?.name) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key), owner });
 
 export function createElement(type, config, ...children) {
   const { key, ...props } = config ?? {};
@@ -34,7 +35,7 @@ export function cloneElement(el, config, ...children) {
   const merged = { ...el.props, ...props };
   if (children.length === 1) merged.children = children[0];
   else if (children.length > 1) merged.children = children;
-  return element(el.type, merged, key);
+  return element(el.type, merged, key, el.owner);
 }
 
 export function createContext(defaultValue) {
@@ -60,7 +61,7 @@ function flatten(children, out = [], path = "") {
   }
   children.forEach((c, i) => {
     if (Array.isArray(c)) flatten(c, out, `${path}.${i}:`);
-    else if (isValidElement(c)) out.push(element(c.type, c.props, c.key == null ? `${path}.${i}` : `${path}.$${c.key}`));
+    else if (isValidElement(c)) out.push(element(c.type, c.props, c.key == null ? `${path}.${i}` : `${path}.$${c.key}`, c.owner));
     else if (!isEmpty(c)) out.push(c);
   });
   return out;
@@ -247,12 +248,18 @@ function classElement(Type, props) {
 
 // ---------- Evaluación ----------
 
-/** Llama a un componente con sus hooks; `fn(...args)`. */
-function call(fiber, contexts, fn, ...args) {
+const thin = new WeakSet();
+/** Componentes que no cuentan como autores de lo que pintan: el que cuenta es quien los usa (los de Remotion). */
+export const passThrough = (...components) => components.forEach((c) => thin.add(c));
+
+/** Llama al componente de un elemento con sus hooks; `fn(...args)`. */
+function call(fiber, contexts, { type, owner }, fn, ...args) {
   const prev = current;
-  current = { contexts, fiber, next: 0 };
+  const name = (thin.has(type) ? null : nameOf(type)) || owner;
+  fiber.name = name;
+  current = { contexts, fiber, next: 0, name };
   try {
-    return fn(...args);
+    return authored(name, () => fn(...args));
   } finally {
     current = prev;
   }
@@ -334,12 +341,13 @@ function evaluateElement(node, contexts, fiber) {
     const { children, __media, ...rest } = props;
     const host = { type, props: rest, children: inside(fiber, children, contexts) };
     if (__media) host.media = __media;
+    if (node.owner) host.owner = node.owner;
     if (props.ref && (type === "canvas" || type === "video")) fiber.root.elements.push({ fiber, host, contexts, setRef });
     return [host];
   }
   if (typeof type === "function") {
-    if (type.prototype?.isReactComponent) return evaluateClass(type, props, contexts, fiber);
-    return inside(fiber, guard(fiber, () => call(fiber, contexts, type, props)), contexts);
+    if (type.prototype?.isReactComponent) return evaluateClass(node, contexts, fiber);
+    return inside(fiber, guard(fiber, () => call(fiber, contexts, node, type, props)), contexts);
   }
   switch (type?.$$typeof) {
     case CONTEXT: // React 19: <Context value={...}> es el Provider
@@ -352,23 +360,24 @@ function evaluateElement(node, contexts, fiber) {
       return inside(fiber, props.children(contexts.has(ctx) ? contexts.get(ctx) : ctx._default), contexts);
     }
     case MEMO:
-      return inside(fiber, element(type.type, props), contexts);
+      return inside(fiber, element(type.type, props, null, node.owner), contexts);
     case LAZY: {
       const own = guard(fiber, () => read(loading(type)));
-      return own ? inside(fiber, element(own, props), contexts) : [];
+      return own ? inside(fiber, element(own, props, null, node.owner), contexts) : [];
     }
     case FORWARD_REF: {
       const { ref = null, ...rest } = props;
-      return inside(fiber, guard(fiber, () => call(fiber, contexts, type.render, rest, ref)), contexts);
+      return inside(fiber, guard(fiber, () => call(fiber, contexts, node, type.render, rest, ref)), contexts);
     }
   }
   throw new Error(`Unsupported element type: ${String(type?.toString?.() ?? type)}`);
 }
 
-function evaluateClass(Type, given, contexts, fiber) {
+function evaluateClass(node, contexts, fiber) {
+  const { type: Type, props: given } = node;
   const props = Type.defaultProps ? { ...Type.defaultProps, ...given } : given;
   let own;
-  const render = () => inside(fiber, guard(fiber, () => call(fiber, contexts, () => (own = classElement(Type, props)).render())), contexts);
+  const render = () => inside(fiber, guard(fiber, () => call(fiber, contexts, node, () => (own = classElement(Type, props)).render())), contexts);
   try {
     return render();
   } catch (e) {
@@ -423,11 +432,11 @@ export class Root {
     for (const { cell: c, create, deps, fiber } of due) {
       c.deps = deps;
       try {
-        c.cleanup = create();
+        c.cleanup = authored(fiber.name, create);
       } catch (e) {
         throwIfCancelled();
         effectFailed();
-        warn(`an effect of <${nameOf(fiber.type) ?? "a component"}> failed, there is no browser DOM here: ${e.message}`);
+        warn(`an effect of <${nameOf(fiber.type) ?? "a component"}> failed, there is no browser DOM here: ${e.message}`, null);
       }
     }
     return due.length > 0;
