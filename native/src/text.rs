@@ -2152,6 +2152,7 @@ ii", 32.0) };
         std::fs::write(dir.join(&name), bytes).unwrap();
         let specs: Vec<_> = faces.iter().map(|(f, w, range)| fonts::FontSpec { family: f.to_string(), file: name.clone(), weight: fonts::Weights::One(*w), unicode_range: range.map(str::to_string), ..Default::default() }).collect();
         fonts::register(&specs, dir.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(dir.join(&name));
         family
     }
 
