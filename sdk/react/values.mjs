@@ -97,6 +97,30 @@ export const setViewport = (w, h) => {
   view = [w, h];
 };
 
+// Píxeles de la salida que ocupa cada px (--scale): lo ponen layoutFrame y elementSize, como el tamaño.
+let density = 1;
+export const setDensity = (v) => {
+  density = v;
+};
+export const pixelRatio = () => density;
+
+/** `v` px redondeados con `how` contando en píxeles de la salida. */
+export const inPixels = (v, how) => how(v * density) / density;
+
+// Chrome cuenta en 1/64 de píxel, y trunca.
+const units = (v) => Math.floor(v * density * 64 + 0.01);
+const whole = (units) => Math.floor(units / 64 + 0.5) / density;
+export const toUnit = (v) => units(v) / 64 / density;
+
+/** El píxel de la salida en el que Chrome pone lo que está en `v` px: el más cercano, y la mitad va hacia delante. */
+export const toPixel = (v) => whole(units(v));
+
+/** Lo que pinta Chrome de algo que va de `at` a `at + size` px -> [principio, largo]: de píxel a píxel, y al menos uno si se llega a ver. */
+export function pixelSpan(at, size) {
+  const [from, long] = [units(at), units(size)];
+  return [whole(from), Math.max(whole(from + long) - whole(from), long > 4 ? 1 / density : 0)];
+}
+
 /**
  * Un número con su unidad: { n } sin ella, { px, pct } de longitud, { deg } o { sec }. null si la unidad no se conoce. En `env`:
  * `fontSize` y `rootFontSize`; `ch`, lo que mide un "0" (null: no se sabe todavía); `lh` y `rlh`, una línea; `width` y `height` de la composición, y `size`, lo que

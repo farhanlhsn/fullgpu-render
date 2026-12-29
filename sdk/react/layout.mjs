@@ -138,6 +138,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
   const tell = warn;
   warn = (m) => tell(m, author);
   css.setViewport(width, height);
+  css.setDensity(scale);
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn, sizeOf);
   const root = { kind: "element", tag: "#root", style: { width, height }, ts: text ? inherit(ROOT_TEXT, text, warn) : { ...ROOT_TEXT }, children: [] };
@@ -146,6 +147,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
   for (let round = 0; round < ROUNDS; round++) {
     texts.round++;
     css.setViewport(width, height); // mientras se medía puede haber empezado otro render
+    css.setDensity(scale);
     const late = [];
     const node = yogaTree(root, texts, warn, late);
     author = undefined;
@@ -159,7 +161,8 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
 }
 
 /** Tamaño { width, height } de un elemento suelto, tan ancho como su contenido. `measure(specs)` responde sin esperar. */
-export function elementSize(host, { measure, warn = () => {} }) {
+export function elementSize(host, { measure, warn = () => {}, scale = 1 }) {
+  css.setDensity(scale);
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn, () => null);
   const root = { kind: "element", tag: "#root", style: {}, ts: { ...ROOT_TEXT }, children: [] };
@@ -1479,11 +1482,14 @@ const round2 = (v) => Math.round(v * 100) / 100;
 /** Altura de línea para el SDK: px, o "normal" (la calcula el motor con las fuentes que use cada línea). */
 const lineHeightOf = (ts) => (ts.lineHeight == null || ts.lineHeight === "normal" ? "normal" : lineHeightPx(ts));
 
+/** Con la salida ampliada, Chrome mide y coloca los textos en sus píxeles: el motor tiene que saber cuántos hay en cada px. */
+const dense = () => (css.pixelRatio() === 1 ? null : { density: css.pixelRatio() });
+
 /** Propiedades de un nodo text del SDK que deciden su tamaño. Las del texto con estilos incluyen la altura de línea. */
 function textProps(b) {
   const { ts, runs } = b;
   // exact: con las medidas de Chrome (ascendente y descendente redondeados uno a uno), también si la altura de línea es fija.
-  const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, exact: true };
+  const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, exact: true, ...dense() };
   if (ts.fontStyle === "italic") node.italic = true;
   if (ts.lang) node.lang = ts.lang;
   if (ts.letterSpacing) node.letterSpacing = ts.letterSpacing;
@@ -1682,11 +1688,12 @@ function roomForMarker(node, b, texts) {
 
 /** Alto de una línea `normal` con la letra de una caja, y dónde queda en ella su línea base. */
 function fontBox({ ts }, texts) {
-  const key = `font ${ts.fontSize} ${ts.fontWeight} ${ts.fontStyle} ${ts.fontFamily}`;
+  const ratio = css.pixelRatio();
+  const key = `font ${ts.fontSize} ${ts.fontWeight} ${ts.fontStyle} ${ratio} ${ts.fontFamily}`;
   if (texts.cache.has(key)) return texts.cache.get(key);
-  const spec = measureSpec({ text: "x", size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, italic: ts.fontStyle === "italic", lineHeight: "normal" });
+  const spec = measureSpec({ text: "x", size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, italic: ts.fontStyle === "italic", lineHeight: "normal", ...dense() });
   const { height, baseline, normalLineHeight } = texts.get(spec);
-  const out = { height: height ?? normalLineHeight, baseline: Math.round(baseline ?? ts.fontSize * 0.9) };
+  const out = { height: height ?? normalLineHeight, baseline: css.toPixel(baseline ?? ts.fontSize * 0.9) };
   if (texts.knows(spec)) texts.cache.set(key, out);
   return out;
 }
@@ -1706,16 +1713,15 @@ function markerNodes(b, [x, y, W], texts, opts) {
     top += next.node.getComputedTop() + (next.kind === "text" ? 0 : next.node.getComputedPadding(Edge.Top) + next.node.getComputedBorder(Edge.Top));
   }
   const [own, first] = [fontBox(b.marker, texts), fontBox(line, texts)];
-  const base = top + Math.floor((lineHeightPx(line.ts, first.height) - first.height) / 2) + first.baseline;
+  const base = top + css.inPixels((lineHeightPx(line.ts, first.height) - first.height) / 2, Math.floor) + first.baseline;
   const { type, inside, number: n, ts: letter } = b.marker;
   if (!lists.SYMBOLS.has(type)) {
     const ts = { ...letter, ...MARKER_TEXT, whiteSpace: "pre", textIndent: 0, textAlign: "left", lineHeight: "normal" };
-    const text = { kind: "text", text: lists.label(type, n), ts, style: {}, children: [], here: b.here, page: b.page };
+    const text = { kind: "text", text: lists.label(type, n), ts, style: {}, children: [], page: b.page };
     return textNode(text, x - measureText(text, texts, null).width, base - own.baseline, W, 0, texts, opts);
   }
   const { size, left, down } = lists.bullet(own.baseline);
-  const snap = (v, i) => Math.round(b.here[i] + v) - b.here[i];
-  const [bx, by] = [snap(inside ? x : x - left, 0), snap(base - own.baseline + down, 1)];
+  const [bx, by] = [css.toPixel(inside ? x : x - left), css.toPixel(base - own.baseline + down)];
   // La circunferencia es un trazo de 1 px a caballo del borde del punto.
   if (type === "circle") return [{ type: "rect", x: bx - 0.5, y: by - 0.5, width: size + 1, height: size + 1, radius: (size + 1) / 2, border: { width: 1, color: letter.color } }];
   return [{ type: "rect", x: bx, y: by, width: size, height: size, radius: type === "disc" ? size / 2 : 0, color: letter.color }];
@@ -1734,7 +1740,7 @@ function measureUnits(b, texts) {
   const { ts } = b;
   if (b.units.includes("ch")) ts.ch = texts.get(measureSpec(textProps({ ts, text: "0" }))).width;
   // Como Chrome, que redondea lo que mide una línea normal.
-  const line = (ts) => (ts.lineHeight === "normal" ? Math.round(fontBox({ ts }, texts).height) : lineHeightPx(ts));
+  const line = (ts) => (ts.lineHeight === "normal" ? css.toPixel(fontBox({ ts }, texts).height) : lineHeightPx(ts));
   if (b.units.includes("lh")) ts.lh = line(ts);
   if (b.units.includes("rlh")) ts.rlh = line(ROOT_TEXT);
 }
@@ -1817,8 +1823,11 @@ function radiusOf({ style, ts }, w, h, warn) {
   }
 }
 
-/** Si todo lo que hay dentro de una caja que recorta la llena sin salirse, así que con heredar su radio basta. */
-function filled(b, { x, y, width, height, radius }) {
+/**
+ * Si todo lo que hay dentro de una caja que recorta la llena sin salirse, así que con heredar su radio basta. `rest`: dónde está la
+ * esquina de la caja respecto del píxel del que sale.
+ */
+function filled(b, { x, y, width, height, radius }, rest) {
   if (b.text != null) return false;
   b.grid?.settle();
   return b.children.every((c) => {
@@ -1826,16 +1835,27 @@ function filled(b, { x, y, width, height, radius }) {
     if (c.kind === "text") return false;
     const [n, s] = [c.node, c.style];
     const [cx, cy] = c.cell ?? [0, 0];
-    const near = [[cx + n.getComputedLeft(), x], [cy + n.getComputedTop(), y], [n.getComputedWidth(), width], [n.getComputedHeight(), height]].every(([a, b]) => Math.abs(a - b) < 0.5);
+    const [left, top, w, h] = [cx + n.getComputedLeft(), cy + n.getComputedTop(), n.getComputedWidth(), n.getComputedHeight()];
+    // Tienen que acabar en los mismos píxeles.
+    const near = [[left, x, 0], [top, y, 1], [left + w, x + width, 0], [top + h, y + height, 1]].every(([a, b, i]) => Math.abs(css.toPixel(rest[i] + a) - css.toPixel(rest[i] + b)) < 1e-6);
     const round = radiusOf(c, width, height, () => {});
     const own = !look.isRound(round) || look.atLeast(round, radius);
     const still = ["transform", "rotate", "scale", "translate", "boxShadow", "outline", "filter", "backdropFilter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
-    return near && own && still && filled(c, { x: 0, y: 0, width, height, radius });
+    return near && own && still && filled(c, { x: 0, y: 0, width: w, height: h, radius }, [rest[0] + left, rest[1] + top]);
   });
 }
 
+/** Un clip-path de css.clipPath desplazado: cuenta desde la esquina de verdad de su caja, y sus bordes no se ajustan al píxel. */
+function shifted(cut, [dx, dy]) {
+  if (!cut || !(dx || dy)) return cut;
+  const { clip, mask } = cut;
+  if (clip) return { clip: { ...clip, x: clip.x + dx, y: clip.y + dy } };
+  const move = ([x, y]) => [x + dx, y + dy];
+  return { mask: { ...mask, ...(mask.center && { center: move(mask.center) }), ...(mask.points && { points: mask.points.map(move) }) } };
+}
+
 /** Pone en el group de una caja su clip-path y su máscara. Devuelve la lista en la que van sus hijos. */
-function masked(group, s, W, H, ts, warn) {
+function masked(group, s, W, H, rest, ts, warn) {
   const read = (parse, v) => {
     try {
       return parse(v, W, H, ts);
@@ -1844,7 +1864,7 @@ function masked(group, s, W, H, ts, warn) {
       return null;
     }
   };
-  const cut = read(css.clipPath, s.clipPath);
+  const cut = shifted(read(css.clipPath, s.clipPath), rest);
   const mask = read(css.maskImage, s.maskImage ?? s.WebkitMaskImage ?? s.mask ?? s.WebkitMask);
   if (mask && cut?.mask) {
     // CSS difumina, recorta y luego enmascara.
@@ -1950,39 +1970,41 @@ function emitBox(b, corners, texts, opts, stack) {
   const { warn } = opts;
   const n = b.node;
   author = b.host?.owner;
-  const [L, T] = spotOf(b);
+  // `corner`: la esquina de verdad de su padre. Como cada group sale de un píxel entero (ver placement), lo que se pinta dentro solo
+  // tiene que redondear sus propias coordenadas.
+  const [L, T] = spotOf(b).map((v, i) => v + (b.corner?.[i] ?? 0));
   const [W, H] = [n.getComputedWidth(), n.getComputedHeight()];
   b.grid?.settle();
   if (b.kind === "audio") return audioNode(b, opts);
-  // Dónde está en el lienzo (o en el último ancestro con transform): los <svg> se ajustan ahí al píxel.
-  const at = b.at ?? [0, 0];
-  b.here = at;
-  // Lo mismo, pero sin contar lo que mueven los transform: ahí se ajustan los textos (ver onPixel).
+  // Dónde está en la página, sin contar lo que mueven los transform: ahí se ajustan los textos (ver onPixel).
   b.page = b.pageAt ?? [0, 0];
   if (b.kind === "text") return textNode(b, 0, 0, W, H, texts, opts, { L, T });
 
   const s = b.style;
   const radius = radiusOf(b, W, H, warn) || corners;
   const has = familiesOf(s);
-  const { moved, place, page } = has & MOVED || b.view ? placement(s, { L, T, W, H, from: b.page }, b.view, b.ts, warn) : unmoved(L, T, W, H, b.page);
-  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, W, H, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
-
-  b.here = moved ? [0, 0] : [at[0] + L, at[1] + T];
+  const { place, rest, page } = has & MOVED || b.view ? placement(s, { L, T, W, H, from: b.page }, b.view, b.ts, warn) : unmoved(L, T, W, H, b.page);
+  const [dx, dy] = rest;
+  // Lo que miden su fondo, su borde, su sombra y lo que recorta: de píxel a píxel.
+  const [[, w], [, h]] = [css.pixelSpan(dx, W), css.pixelSpan(dy, H)];
+  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, w, h, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
   b.page = page;
 
-  const kids = has & SEEN ? masked(group, s, W, H, b.ts, warn) : group.children;
+  const kids = has & SEEN ? masked(group, s, W, H, rest, b.ts, warn) : group.children;
 
   const edges = edgesOf(b);
   const bw = paddingOf(b).map((v, i) => v + edges[i]);
-  const content = [bw[0], bw[1], W - bw[0] - bw[2], H - bw[1] - bw[3]];
+  const content = [dx + bw[0], dy + bw[1], W - bw[0] - bw[2], H - bw[1] - bw[3]];
   // Una caja oculta no pinta lo suyo, pero guarda su sitio y se ven los hijos que digan `visible`.
   const hidden = b.ts.visibility !== "visible";
   if (hidden) delete group.backdrop;
-  const { behind, front, through } = hidden || !(has & PAINTED) ? { behind: [], front: [], through: [] } : paint(b, W, H, radius, opts);
+  const { behind, front, through } = hidden || !(has & PAINTED) ? { behind: [], front: [], through: [] } : paint(b, w, h, radius, opts);
   kids.push(...behind);
 
   if (b.tag === "video" || b.tag === "img" || b.tag === "canvas" || b.tag === "svg") {
-    const inner = bw.some((v) => v) ? look.insetRadius(radius, W, H, [bw[1], bw[2], bw[3], bw[0]]) : radius;
+    const fine = bw.map(css.toUnit);
+    const content = [dx + fine[0], dy + fine[1], css.toUnit(W) - fine[0] - fine[2], css.toUnit(H) - fine[1] - fine[3]];
+    const inner = bw.some((v) => v) ? look.insetRadius(radius, w, h, [bw[1], bw[2], bw[3], bw[0]]) : radius;
     if (b.tag === "video") kids.push({ ...videoNode(b, content, inner, opts), ...(hidden && { opacity: 0 }) }); // se sigue oyendo
     else if (!hidden) kids.push(...(b.tag === "svg" ? svgNode(b, content, inner, warn) : b.tag === "canvas" ? canvasNode(b, content, inner, opts) : [imageNode(b, content, inner, opts)]));
     kids.push(...front);
@@ -1990,15 +2012,16 @@ function emitBox(b, corners, texts, opts, stack) {
   }
   const hides = ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
   const [bl, bt, br, bb] = edges;
-  const pad = { x: bl, y: bt, width: W - bl - br, height: H - bt - bb, radius: look.insetRadius(radius, W, H, [bt, br, bb, bl]) };
+  const pad = { x: bl, y: bt, width: w - bl - br, height: h - bt - bb, radius: look.insetRadius(radius, w, h, [bt, br, bb, bl]) };
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
-  const inherits = hides ? filled(b, pad) : look.isRound(corners);
+  const inherits = hides ? filled(b, { ...pad, width: W - bl - br, height: H - bt - bb }, rest) : look.isRound(corners);
   const inner = [];
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
   b.looks = viewOf(s, W, H, b.ts, warn);
+  if (b.looks) Object.assign(b.looks, { x: b.looks.x + dx, y: b.looks.y + dy });
   for (const c of b.children) {
-    c.at = b.here;
+    c.corner = rest;
     c.pageAt = b.page;
     c.view = b.looks;
   }
@@ -2039,7 +2062,7 @@ function paint(b, W, H, radius, { warn, sizeOf }) {
   if (bg) {
     const [left, top, right, bottom] = bg.layers.length && b.node ? paddingOf(b) : NOTHING;
     const padding = [top, right, bottom, left];
-    fills = look.backgroundNodes(bg, { w: W, h: H, at: b.here ?? [0, 0], radius, border: widths, padding, ts, sizeOf, warn });
+    fills = look.backgroundNodes(bg, { w: W, h: H, radius, border: widths, padding, ts, sizeOf, warn });
   }
   const through = fills.filter((f) => f.clip === "text").map((f) => f.node);
   fills = fills.filter((f) => f.clip !== "text");
@@ -2102,14 +2125,16 @@ function throughText(nodes, fill, dx = 0, dy = 0) {
  * contar el motor al redondear cada una.
  */
 function onPixel(page, y0, { lines, lh, height }) {
-  if (lines === 1 || (lh % 1 === 0 && height % 1 === 0)) return { top: Math.round(page + y0) - page };
-  const y = Math.floor(page + y0);
-  // En 1/64 de px, como Chrome. Al moverse, el texto solo cambia cuando salta alguna línea: así se pinta lo justo.
-  const units = (v) => Math.floor(v * 64 + 1e-3);
+  const ratio = css.pixelRatio();
+  const whole = (v) => Math.abs(v * ratio - Math.round(v * ratio)) < 1e-3;
+  if (lines === 1 || (whole(lh) && whole(height))) return { top: css.toPixel(page + y0) - page };
+  const y = css.inPixels(page + y0, Math.floor);
+  // En 1/64 de píxel, como Chrome. Al moverse, el texto solo cambia cuando salta alguna línea: así se pinta lo justo.
+  const units = (v) => Math.floor(v * ratio * 64 + 1e-3);
   const [from, line] = [units(page + y0 - y), units(lh)];
   const jumps = Array.from({ length: lines }, (_, i) => (((32 - i * line) % 64) + 64) % 64);
   const same = Math.abs(lines * lh - height) < 0.05;
-  return { top: y - page, snap: (same ? Math.max(0, ...jumps.filter((j) => j <= from)) : from) / 64 };
+  return { top: y - page, snap: (same ? Math.max(0, ...jumps.filter((j) => j <= from)) : from) / 64 / ratio };
 }
 
 function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
@@ -2161,10 +2186,8 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
     const at = m.boxes[hole++];
     if (at === null && m.extra) continue; // cae en lo que se recorta
     const [bx, by] = at ?? [0, 0];
-    const [hx, hy] = [x0 + bx, Math.round(b.page[1] + y0 + by) - b.page[1]];
-    const view = b.looks && { ...b.looks, x: b.looks.x - hx, y: b.looks.y - hy };
-    Object.assign(r.box, { at: [b.here[0] + hx, b.here[1] + hy], pageAt: [b.page[0] + hx, b.page[1] + hy], view });
-    boxes.push({ type: "group", x: hx, y: hy, opacity: r.opacity, isolate: "auto", children: emit(r.box, 0, texts, opts) });
+    Object.assign(r.box, { corner: [x0 + bx, y0 + by], pageAt: b.page, view: b.looks });
+    boxes.push({ type: "group", opacity: r.opacity, isolate: "auto", children: emit(r.box, 0, texts, opts) });
   }
   if (m.wraps) Object.assign(node, { maxWidth: round2(W), textAlign: align });
   if (m.extra) Object.assign(node, m.extra);
@@ -2202,17 +2225,18 @@ function inlineBoxes(b, parts, x0, y0, text, opts) {
       const outer = (list) => list.slice(0, list.indexOf(w));
       if (k === 0) left += sum(outer(runs[mine[0][0]].opens), "Left") + w.margin.Left;
       if (k === all.length - 1) right -= sum(outer(runs[mine.at(-1)[0]].closes), "Right") + w.margin.Right;
-      return { base, left: Math.round(x0 + left), right: Math.round(x0 + right) };
+      return { base, left: css.toPixel(x0 + left), right: css.toPixel(x0 + right) };
     });
     const total = rows.reduce((n, r) => n + r.right - r.left, 0);
-    const height = up + down + w.inset.Top + w.inset.Bottom;
+    const upright = (base) => css.pixelSpan(y0 + base - up - w.inset.Top, up + down + w.inset.Top + w.inset.Bottom);
+    const [, height] = upright(rows[0].base);
     if (w.ts.visibility !== "visible") return [];
     const { behind, front, through } = paint(w, total, height, radiusOf(w, total, height, warn), opts);
     const drawn = [...behind, ...front];
     if (!drawn.length && !through.length) return [];
     let used = 0;
     return rows.map((r, k) => {
-      const [x, y] = [r.left - used, Math.round(b.page[1] + y0 + r.base - up - w.inset.Top) - b.page[1]];
+      const [x, y] = [r.left - used, upright(r.base)[0]];
       used += r.right - r.left;
       const nodes = drawn.map((n) => ({ ...n, x: x + n.x, y: y + n.y }));
       if (through.length) {
@@ -2248,22 +2272,30 @@ function fitOf(b, fallback, warn) {
   return out;
 }
 
+/** Dónde se pinta un contenido (una imagen, un vídeo...) de w x h en (x, y): de píxel a píxel. */
+function inPlace(x, y, w, h) {
+  const [[left, width], [top, height]] = [css.pixelSpan(x, w), css.pixelSpan(y, h)];
+  return { x: left, y: top, width, height };
+}
+
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
   const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }) };
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+  return { type: "video", src: props.src, ...inPlace(x, y, w, h), radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
   if (!w || !h) warn("<Img> needs a width and height");
   const { fit, position } = fitOf(b, "fill", warn);
   const { src } = b.host.props;
-  const node = { type: "image", src, x, y, width: w, height: h, radius };
+  const node = { type: "image", src, ...inPlace(x, y, w, h), radius };
   if (fit === "fill" || !w || !h) return node;
   const natural = sizeOf(src);
   if (!natural) return { ...node, fit, ...(position && { position }) };
-  return { ...node, tile: look.snapped(fitted(fit, position, w, h, natural), b.here[0] + x, b.here[1] + y) };
+  const tile = fitted(fit, position, w, h, natural);
+  const { x: left, y: top, ...size } = look.snapped({ ...tile, x: x + tile.x, y: y + tile.y });
+  return { ...node, tile: { ...size, x: left - node.x, y: top - node.y } };
 }
 
 /** Un <canvas>: lo que han pintado los efectos del proyecto, o la biblioteca que lo lleva (`media.paint`), como un mapa de bits. */
@@ -2272,13 +2304,14 @@ function canvasNode(b, [x, y, w, h], radius, { warn, scale }) {
   if (!paint || !(w > 0 && h > 0)) return [];
   // `fluid`: tiene los píxeles que ocupa en la salida. Los demás, los suyos: si la salida es mayor, los amplía el motor.
   const own = canvasSize(b.host);
-  const [pixelWidth, pixelHeight] = fluid ? [w, h].map((v) => Math.max(1, Math.round(v * scale))) : [own.w, own.h];
+  const spot = inPlace(x, y, w, h);
+  const [pixelWidth, pixelHeight] = fluid ? [spot.width, spot.height].map((v) => Math.max(1, Math.round(v * scale))) : [own.w, own.h];
   const { fit, position } = fitOf(b, "fill", warn);
   // Se pinta al compilar el fotograma, no aquí: el layout puede dar varias vueltas.
-  const node = { type: "bitmap", data: () => authored(b.host.owner, () => paint(pixelWidth, pixelHeight, scale)), pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
+  const node = { type: "bitmap", data: () => authored(b.host.owner, () => paint(pixelWidth, pixelHeight, scale)), pixelWidth, pixelHeight, ...spot, radius };
   if (fit === "fill" || fluid) return [node];
   const inside = { ...node, ...fitted(fit, position, w, h, own), radius: 0 };
-  return [{ type: "group", x, y, clip: { x: 0, y: 0, width: w, height: h, radius }, children: [inside] }];
+  return [{ type: "group", x: node.x, y: node.y, clip: { x: 0, y: 0, width: node.width, height: node.height, radius }, children: [inside] }];
 }
 
 /** Un <svg>: Chrome pinta su contenido desde un píxel entero. */
@@ -2287,8 +2320,7 @@ function svgNode(b, [x, y, w, h], radius, warn) {
   if (!(width > 0 && height > 0)) return [];
   const { style } = b;
   const shown = [style.overflow ?? b.host.props.overflow, style.overflowX, style.overflowY].some((v) => /^visible\b/.test(v));
-  const snapped = (v, i) => v + Math.round(b.here[i] + v) - (b.here[i] + v);
-  const node = { type: "svg", svg: svgMarkup(b.host, { ts: b.ts, width, height, warn }), x: snapped(x, 0), y: snapped(y, 1), width, height };
+  const node = { type: "svg", svg: svgMarkup(b.host, { ts: b.ts, width, height, warn }), x: css.toPixel(x), y: css.toPixel(y), width, height };
   return [{ ...node, ...(shown ? { overflow: true } : look.isRound(radius) && { radius }) }];
 }
 
