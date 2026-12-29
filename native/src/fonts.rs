@@ -192,8 +192,10 @@ pub fn register(specs: &[FontSpec], root: &str) -> anyhow::Result<()> {
         let mut info = db.faces().find(|f| f.index == index).cloned().ok_or_else(|| anyhow::anyhow!("font {path}: not a font this engine can read (ttf, otf, woff or woff2)"))?;
         let italic = spec.style.as_deref().is_some_and(|s| s.starts_with("italic") || s.starts_with("oblique"));
         info.id = ID::dummy();
-        // Cuenta lo que declara el proyecto, no lo que dice el archivo.
-        info.style = if italic { Style::Italic } else { Style::Normal };
+        // Para elegir cuenta lo que declara el proyecto, no lo que dice el archivo; pero una que ya es cursiva o negrita no se finge.
+        if italic {
+            info.style = Style::Italic;
+        }
         info.stretch = cosmic_text::Stretch::Normal;
         r.faces.push(Arc::new(Face { spec: spec.clone(), italic, ranges: spec.unicode_range.as_deref().map(ranges).unwrap_or_default(), data, info }));
     }
@@ -205,7 +207,7 @@ pub struct Pick {
     pub index: usize,
     /// Peso con que se pinta: el pedido, si la cara lo tiene.
     pub weight: u16,
-    /// Se pide negrita y la cara no la tiene: Chrome engorda sus letras.
+    /// Se pide negrita y ni la cara ni su archivo la tienen: Chrome engorda sus letras.
     pub bold: bool,
     face: Arc<Face>,
 }
@@ -227,7 +229,7 @@ pub fn pick(family: &str, wanted: u16, italic: bool) -> Option<Vec<Pick>> {
     let best = own().filter(|(_, f)| fits(f)).map(|(_, f)| f.spec.weight.far(wanted)).min()?;
     let picks = own().filter(|(_, f)| fits(f) && f.spec.weight.far(wanted) == best).map(|(index, f)| {
         let (lo, hi) = f.spec.weight.ends();
-        Pick { index, weight: wanted.clamp(lo, hi), bold: wanted >= 600 && hi < 600, face: f.clone() }
+        Pick { index, weight: wanted.clamp(lo, hi), bold: wanted >= 600 && hi < 600 && f.info.weight.0 < 600, face: f.clone() }
     });
     Some(picks.collect::<Vec<_>>().into_iter().rev().collect())
 }
