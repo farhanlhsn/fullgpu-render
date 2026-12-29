@@ -201,7 +201,7 @@ async function loadEntry({ entry, mediaRoot, props }) {
   return { kind: "react", comps: await loadProject(file, { mediaRoot: mediaRootFor({ mediaRoot }, true), inputProps: props }) };
 }
 
-const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+const estimateText = (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
 async function textMeasurer({ download, warnings }) {
@@ -211,7 +211,7 @@ async function textMeasurer({ download, warnings }) {
   } catch (e) {
     if (download) throw e;
     warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
-    return { measure: estimateText, close: async () => {} };
+    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, close: async () => {} };
   }
   const { startMeasurer } = await import("./react/measure.mjs");
   return startMeasurer(exe);
@@ -233,15 +233,20 @@ async function prepare(args, { download }) {
     return { info, comp: info.comp, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
   }
 
+  const { reactComposition } = await import("./react/project.mjs");
+  const { setMeasurer } = await import("./react/env.mjs");
+  const { probeDuration } = await import("./compose.mjs");
+  const { measure, measureNow, close } = await textMeasurer({ download, warnings });
+  setMeasurer(measureNow); // calculateMetadata también puede medir textos
   let props = args.props;
-  if (info.calculateMetadata) {
-    const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: info.id });
+  try {
+    const meta = await info.calculateMetadata?.({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: info.id });
     Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
     if (meta?.props) props = meta.props;
+  } catch (e) {
+    await close();
+    throw e;
   }
-  const { reactComposition } = await import("./react/project.mjs");
-  const { probeDuration } = await import("./compose.mjs");
-  const { measure, close } = await textMeasurer({ download, warnings });
   const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)) });
   const done = async () => {
     comp.close();
