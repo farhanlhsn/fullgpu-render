@@ -36,15 +36,72 @@ it. A Remotion entry needs no `package.json`, `react`, `remotion` or `tsconfig` 
 Every command prints exactly one JSON object on stdout. Engine logs go to stderr.
 
 - `ok: true` plus the result, or `ok: false` plus `error` (a sentence that says what to change).
-- `render`: `{ ok, command, out, composition, frames, durationSeconds, width, height, fps, compileSeconds, renderFps, totalSeconds, warnings }`
-- `still`: `{ ok, command, composition, files: ["shot-0.png", ...], frames, warnings }`
+- `render`: `{ ok, command, out, composition, codec, pixelFormat, frames, durationSeconds, width, height, fps, files, compileSeconds,
+  renderFps, totalSeconds, warnings }`. `files` is the list of images of `--sequence`; `pixelFormat` is missing when there is no picture.
+- `still`: `{ ok, command, composition, files: ["shot-0.png", ...], frames, width, height, warnings }`
 - `compositions`: `{ ok, command, compositions: [{ id, width, height, fps, durationInFrames }] }`
 - `check`: `{ ok, command, composition, frames, durationSeconds, maxDraws, missing, errors, warnings }`. `ok` is false when it would not
-  render (missing media, too many draws in a frame); `warnings` are effects that will be skipped. If the engine is not
+  render (missing media or font files); `warnings` are effects that will be skipped. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
-Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments.
+Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments, 130 cancelled (Ctrl-C leaves no half-written file).
+
+## Output formats
+
+The extension of the output chooses the format, and `--codec` changes it. Impossible combinations fail before rendering and say what is valid.
+
+| Output | Codec | Drawn and encoded on |
+|---|---|---|
+| `.mp4`, `.mkv`, `.ts` | `h264` (default), `h265`, `av1` (not in `.ts`) | GPU |
+| `.mov` | `prores` (default, profile `hq`), `h264`, `h265` | ProRes: CPU |
+| `.webm` | `vp8` (default), `vp9`, `av1` | VP8, VP9: CPU, slower |
+| `.gif` | `gif` | CPU |
+| `.mp3`, `.wav`, `.aac`, `.m4a` | only the sound | CPU |
+| a folder, with `--sequence` | `png`, `jpeg` or `webp` images | CPU |
+
+- **Quality.** NVENC formats use 8 Mbit/s unless you pass `--crf` or `--video-bitrate`. `--crf` takes the usual x264, x265 and SVT-AV1
+  numbers (18 is close to lossless, 28 is small) and is translated to the NVENC setting that looks the same.
+- **Transparency.** ProRes `4444`, PNG and WebP keep it. VP8, VP9 and GIF keep it if the SDK composition has `background: "transparent"`, or with
+  `--pixel-format yuva420p` (`--image-format png` for a GIF). Everything else is painted over the background, or over black.
+- **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
+  frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched.
+- `calculateMetadata` may return `defaultCodec`, `defaultPixelFormat`, `defaultProResProfile`, `defaultVideoImageFormat` and `defaultSampleRate`.
+- Flags of Remotion that have no meaning here (`--gl`, `--concurrency`...) are accepted, so existing scripts keep working.
+
+## Rendering from JavaScript
+
+```js
+import { render, still, getCompositions } from "fullgpu-render";
+
+const abort = new AbortController();
+const comps = await getCompositions("src/index.tsx"); // [{ id, width, height, fps, durationInFrames }]
+await render({
+  entry: "src/index.tsx", id: "Promo", out: "out/promo.mp4",
+  props: { title: "Hello" }, codec: "h265", crf: 20, frames: "0-89",
+  onProgress: ({ progress, etaSeconds }) => console.log(progress, etaSeconds),
+  signal: abort.signal,
+});
+await still({ entry: "src/index.tsx", id: "Promo", out: "out/cover.png", frame: 45, scale: 2 });
+```
+
+- `render(options)` and `still(options)` (also exported as `renderVideo` and `renderStill`) take `entry` or `composition` (one made with
+  `composition()`), `id`, `out`, `props`, `publicDir`, `overwrite`, `onProgress`, `onLog`, `signal`, and every output flag of the CLI in camelCase
+  (`videoBitrate`, `pixelFormat`, `proResProfile`, `everyNthFrame`, `numberOfGifLoops`...). They resolve to the same object as `--json`, and throw on failure.
+- `getCompositions(entry)` lists what an entry registers.
+
+## Studio
+
+`npx fullgpu studio src/index.tsx` (alias `preview`) opens a live preview in the browser. The frames are drawn by the same native engine as the
+final video, so what you see is what `render` writes. It listens only on this computer, and reloads when a file of the project is saved.
+
+- Compositions and folders, play, step, seek, loop, speed (0.25x to 4x), volume, in and out points, zoom, transparency grid, and a timeline with the
+  nested sequences, videos and sounds.
+- A form for the props (from the zod `schema`, or guessed from `defaultProps`) and the same props as JSON.
+- Warnings and errors with file and line, a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
+- Keys: Space plays; arrows step (with Shift, one second); Home and End; J, K and L; I and O mark the range and X clears it; G is the grid;
+  + and - zoom and 0 fits; ? shows the rest.
+- For agents: the Studio is for people. To look at frames yourself use `still`.
 
 ## Workflow for agents
 
@@ -80,6 +137,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
 ```
 
 - `composition(config, render)`: config `{ width, height, fps = 30, durationInFrames, background = "#000000" }`.
+  `fonts: [{ family, src, weight, style }]` adds font files (see Fonts). `background: "transparent"` keeps transparency in the formats that have it.
   `render({ frame, fps, width, height, durationInFrames })` returns a node, an array (nested arrays are fine) or a
   Promise of them. Falsy children (`null`, `false`, `""`, `0`) are ignored. Must be pure: same frame, same output.
 - `rect({ x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { x, y, blur, color, clip }, border: { width, color }, opacity })`.
@@ -89,7 +147,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `color`/`gradient` only the border is drawn.
 - `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, italic, letterSpacing, shadow, decoration, anchor, background, scale, opacity })`.
   `(x, y)` is the **center** of the text box, or the left edge with `align: "left"`. `font` is a family or a CSS family
-  list (default Segoe UI, or the system sans-serif where it is missing); the font must be installed on the machine. On
+  list (default Segoe UI, or the system sans-serif where it is missing), from the composition's `fonts` or installed on the machine. On
   Linux, generic families and Arial, Times New Roman and Courier New use the same substitutes as Chrome (Liberation). `maxWidth` wraps lines; `textAlign`
   (`"left" | "center" | "right"`) aligns wrapped lines; `lineHeight` is in px, or `"normal"` for the font's own. `letterSpacing` is in px. To style single
   words, pass `text` as a list of strings and `{ text, size, weight, color, font, italic, letterSpacing, lineHeight,
@@ -122,7 +180,16 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `{ kind: "radial", center, radius, stops }`, `{ kind: "ellipse", center, radius }` or `{ kind: "polygon", points }`;
   `radius` is a number or `[rx, ry]`, and stops and points are at most 32. Both are in the children's coordinates and turn
   with them.
-- `sequence({ from, durationInFrames }, render)`: `render(localFrame)` runs only inside its span.
+  More options of `group`, which `rect`, `image`, `svg`, `video` and `text` take too:
+  - Transforms: `scale` (a number or `[sx, sy]`), `skew: [x, y]` or a number (degrees), `rotateX`, `rotateY` (degrees), `z` and `perspective` (px), or `matrix`
+    (6 or 16 numbers, as in CSS). `preserve3d: true` puts the children of a group in the same 3D space and paints them from back to front (a cube,
+    a card that flips); `backface: "hidden"` hides what looks away.
+  - `filter`: a CSS filter list, such as `"brightness(1.2) saturate(0) drop-shadow(0 4px 8px #0008)"`; every function except `url()`.
+  - `backdrop: { filter, x, y, width, height, radius }` filters what is already painted behind the box (frosted glass). On a leaf it is just the
+    filter string.
+  - `blend`: `"multiply"`, `"screen"`, `"overlay"`... (the CSS blend modes and `"plus-lighter"`), and `isolate: true` so that the children only blend with each
+    other. An `opacity` below 1 multiplies into the children; add `isolate: true` to fade them together as one layer.
+- `sequence({ from, durationInFrames, name }, render)`: `render(localFrame)` runs only inside its span. `name` is for the Studio's timeline.
 - `compile(comp, { mediaRoot, range, measure })`: turns a composition into the engine's layout JSON (used by the CLI).
   `measure` is only needed for text pieces that move on their own; the CLI passes it.
 - Animation helpers with Remotion's signatures, checked value by value against Remotion: `interpolate(input,
@@ -130,6 +197,17 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   mass, stiffness, overshootClamping }, from, to, durationInFrames, delay, reverse })`, `measureSpring({ fps, config })`,
   `Easing` (linear, ease, quad, cubic, poly, sin, circle, exp, bezier, elastic, back, bounce, in/out/inOut),
   `interpolateColors(input, inputRange, colors)`.
+
+### Fonts
+
+Fonts installed on the machine work by name. To bring your own, which also makes the video look the same on every machine:
+
+- SDK: `composition({ fonts: [{ family: "Inter", src: "fonts/Inter.woff2", weight: "100 900" }] }, ...)`. `src` is a path from the media folder, a URL, a data
+  URL or `{ local: "Full Font Name" }`; woff2, woff, ttf and otf, variable fonts included. `weight` is a number, `"bold"` or a range.
+- React: `@remotion/google-fonts/*`, `@remotion/fonts`, `@font-face` in a stylesheet, `@import url("https://fonts.googleapis.com/...")`, or `new FontFace()`
+  with `document.fonts.add()`.
+- Only the weights and character ranges that the texts use are downloaded. They are kept in the user's cache folder, so the next renders need no network.
+- A family that is neither declared nor installed gives a warning that names the font used instead.
 
 ## Remotion projects
 
@@ -212,11 +290,51 @@ Not supported yet (reported as warnings by `check` and skipped): `<canvas>`, 3D 
 layers, `clipPath` with `path()` or `url()`, `mixBlendMode`, `zIndex` ordering (paint order is tree order), `toneFrequency`,
 `audioStreamIndex`.
 
+## In a web page
+
+`npx fullgpu bundle src/index.tsx Promo --out public/promo` writes `player.js` (the player and the composition, without dependencies), `assets/` with the media it
+uses and an example `index.html`. It needs no GPU. The page draws the composition live in the visitor's browser, with the same shader as the engine:
+
+```html
+<script type="module" src="promo/player.js"></script>
+<fullgpu-player composition="Promo" props='{"title":"Hello"}' controls loop style="width: 100%"></fullgpu-player>
+```
+
+- Attributes: `src` (a `player.js`), `composition`, `props` (JSON), `base` (folder of the media), `controls`, `loop`, `autoplay`, `muted`, `volume`, `playbackrate`,
+  `initialframe`, `inframe`, `outframe`, `resolution` (`"auto"` or a factor), `noclick`, `nokeyboard`.
+- Methods: `play()`, `pause()`, `toggle()`, `seekTo(frame)`, `getCurrentFrame()`, `isPlaying()`, `setVolume()`, `mute()`, `unmute()`, `requestFullscreen()`... Events:
+  `loadedmetadata`, `frameupdate`, `timeupdate`, `play`, `pause`, `ended`, `seeked`, `waiting`, `error`...
+- In a React app, `import { Player, Thumbnail } from "fullgpu-render/player"` takes the props and `ref` methods of `@remotion/player`
+  (`component`, `inputProps`, `durationInFrames`, `fps`, `compositionWidth`, `compositionHeight`, `controls`...). The app's bundler must resolve `remotion` to
+  `fullgpu-render/remotion` and `@remotion/media` to `fullgpu-render/media`. React contexts outside the `Player` do not reach the composition: pass `inputProps`.
+- It needs WebGPU (Chrome, Edge, Safari 26, Firefox on Windows); elsewhere it shows the element's own children. Serve the page over HTTP, not `file://`.
+  `<Video>` needs a width and a height, and media from other sites needs CORS. If the props choose the media, bundle with `--all-assets`.
+
+## On other machines
+
+`npx fullgpu serve --entry promo=src/index.tsx` turns a machine with a GPU into a render server, and this renders on it from any other:
+
+```js
+import { renderOnServer } from "fullgpu-render/remote";
+
+await renderOnServer({
+  url: ["https://gpu-1.example", "https://gpu-2.example"], token: process.env.FULLGPU_TOKEN,
+  entry: "promo", composition: "Promo", props: { title: "Hello" }, out: "promo.mp4",
+  onProgress: ({ progress }) => console.log(progress),
+});
+```
+
+- With several servers each one renders a part, and the parts are joined here with ffmpeg without encoding again. On a single GPU splitting is slower.
+- A server only renders its `--entry` projects. `--allow-bundles` also accepts folders made with `fullgpu bundle` (`bundle: "out/web"` instead of `entry`): their
+  code runs on the server, so give the token only to people you trust.
+- It listens on this computer unless you pass `--host`, which then needs a token (`FULLGPU_TOKEN`). It speaks plain HTTP: put HTTPS or a VPN in front.
+- It does not download media from URLs that come in the props, unless started with `--allow-remote-media`.
+- [`examples/cloud`](https://github.com/WassimAarab08/fullgpu-render/tree/main/examples/cloud) has a Dockerfile and a worker for Runpod serverless, not tested yet on a real cloud.
+
 ## Limits and pitfalls
 
-- At most 512 draws per frame (a box with background, border and shadow is up to 3; an `<svg>` is 1 whatever it has inside; a mask or
-  a translucent group adds 1; a blurred layer adds 3 to 8). `check` reports the maximum.
-- Fonts come from the system. Use families that exist on the render machine, and give a fallback list.
-- Output is H.264 (NVENC) MP4 at the composition's size and fps, with the mixed audio if there is any.
+- There is no limit of elements per frame. What costs is layers as large as the frame: `filter`, `backdrop-filter`, blend modes other than `screen` and `plus-lighter`.
+- Fonts that are not in the project come from the system: declare them (see Fonts) or give a fallback list.
+- Intersecting planes in `preserve-3d` are sorted by depth, not cut where they cross.
 - Renders are deterministic: the same code, props and media give the same frames.
 - When the GPU is missing or busy the engine fails with an error from wgpu or ffmpeg; run `npx fullgpu doctor`.
