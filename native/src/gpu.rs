@@ -346,8 +346,12 @@ struct LayerTex {
     view: wgpu::TextureView,
 }
 
-/// Texturas de las capas por (profundidad, reducción, papel). Se conservan entre fotogramas y solo crecen.
-type LayerPool = HashMap<(usize, u32, u8), LayerTex>;
+/// Texturas de las capas por (profundidad, reducción, papel). Dentro de un fotograma solo crecen; cada uno empieza de nuevo,
+/// porque del tamaño depende cómo se redondea al leerlas y pintarlas, y tiene que salir igual venga detrás del que venga.
+type LayerPool = HashMap<LayerKey, LayerTex>;
+type LayerKey = (usize, u32, u8);
+/// Las que usó un fotograma, con su tamaño, para que las aproveche el siguiente.
+type SpareLayers = HashMap<(LayerKey, [u32; 2]), LayerTex>;
 
 struct Pass {
     view: wgpu::TextureView,
@@ -362,6 +366,7 @@ struct Recording<'a> {
     paints: Vec<PaintUniform>,
     passes: Vec<Pass>,
     layers: LayerPool,
+    used: SpareLayers,
     /// Buffers para `uniforms` y para `paints`, de CHUNK en CHUNK.
     chunks: Vec<wgpu::Buffer>,
     paint_chunks: Vec<wgpu::Buffer>,
@@ -419,7 +424,7 @@ pub struct Compositor {
     texts: HashMap<String, Vec<(u32, Text)>>,
     images: HashMap<String, (u32, u32, wgpu::TextureView)>,
     svgs: HashMap<(String, i32), Svg>,
-    layers: LayerPool,
+    layers: SpareLayers,
     /// Lo de effects.wgsl, que solo se compila si una escena lo usa.
     effects: OnceCell<wgpu::ShaderModule>,
     composites: RefCell<HashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>>,
@@ -1052,7 +1057,7 @@ impl Compositor {
     }
 
     /// Copia de la parte `area` del lienzo (en px enteros) de lo pintado en `from`. Fuera de `edges` sale reflejado lo de dentro.
-    fn grab(&self, rec: &mut Recording, from: &Target, area: [f32; 4], edges: [f32; 4], key: (usize, u32, u8)) -> LayerTex {
+    fn grab(&self, rec: &mut Recording, from: &Target, area: [f32; 4], edges: [f32; 4], key: LayerKey) -> LayerTex {
         let dims = [(area[2] - area[0]) as u32, (area[3] - area[1]) as u32];
         let copy = self.layer_tex(rec, key, dims);
         let quad = [0.0, 0.0, dims[0] as f32, dims[1] as f32];
@@ -1283,15 +1288,20 @@ impl Compositor {
     }
 
     /// Textura de una capa con sitio para `dims`; el contenido va como el lienzo (8 bits casi siempre) y lo difuminado en 16.
-    fn layer_tex(&self, rec: &mut Recording, key: (usize, u32, u8), [w, h]: [u32; 2]) -> LayerTex {
+    fn layer_tex(&self, rec: &mut Recording, key: LayerKey, [w, h]: [u32; 2]) -> LayerTex {
         let old = rec.layers.get(&key).map_or((0, 0), |t| (t.w, t.h));
         if old.0 < w || old.1 < h {
             use wgpu::TextureFormat as F;
             let limit = self.device.limits().max_texture_dimension_2d;
             let (w, h) = (w.next_multiple_of(256).min(limit).max(old.0), h.next_multiple_of(256).min(limit).max(old.1));
             let format = if (key.1, key.2) == (0, 0) { self.canvas } else { F::Rgba16Float };
-            let tex = texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-            rec.layers.insert(key, LayerTex { w, h, view: tex.create_view(&Default::default()) });
+            let new = || {
+                let tex = texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+                LayerTex { w, h, view: tex.create_view(&Default::default()) }
+            };
+            let tex = self.layers.get(&(key, [w, h])).cloned().unwrap_or_else(new);
+            rec.used.insert((key, [w, h]), tex.clone());
+            rec.layers.insert(key, tex);
         }
         rec.layers[&key].clone()
     }
@@ -1299,7 +1309,7 @@ impl Compositor {
     /// Compone un fotograma y deja sus planos en `dst` (ver Pixels::planes). `uploads` son fotogramas NV12
     /// que ya están en la GPU (mismo formato) y se copian antes a la textura de su fuente.
     pub fn submit(&mut self, draws: &[Draw], uploads: &[(&str, &wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
-        let (layers, [chunks, paint_chunks]) = (std::mem::take(&mut self.layers), std::mem::take(&mut self.chunks));
+        let [chunks, paint_chunks] = std::mem::take(&mut self.chunks);
         let canvas_view = self.frame.canvas.create_view(&Default::default());
         let [r, g, b, a] = self.background.map(|v| v as f64);
         let (r, g, b) = (r * a, g * a, b * a);
@@ -1309,11 +1319,11 @@ impl Compositor {
             .map(|(k, s)| (k.as_str(), (s.y.create_view(&Default::default()), s.uv.create_view(&Default::default()))))
             .collect();
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
-        let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers, chunks, paint_chunks };
+        let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers: HashMap::new(), used: HashMap::new(), chunks, paint_chunks };
         let (w, h) = (self.w as f32, self.h as f32);
         let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None, format: self.canvas, sums: false, behind: vec![] };
         self.record(&mut rec, draws, Turn::NONE, &to, 0);
-        let Recording { uniforms, paints, passes, layers, chunks, paint_chunks, .. } = rec;
+        let Recording { uniforms, paints, passes, used, chunks, paint_chunks, .. } = rec;
         write_chunks(&self.queue, &chunks, SLOT, &uniforms);
         write_chunks(&self.queue, &paint_chunks, paint::SLOT, &paints);
 
@@ -1371,7 +1381,7 @@ impl Compositor {
             );
         }
         let submission = self.queue.submit([enc.finish()]);
-        (self.layers, self.chunks) = (layers, [chunks, paint_chunks]);
+        (self.layers, self.chunks) = (used, [chunks, paint_chunks]);
         submission
     }
 

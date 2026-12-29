@@ -184,3 +184,45 @@ fn un_fotograma_puede_llevar_miles_de_dibujos() {
         assert!((0..N * N).all(|i| (got[i] > 0.99) == (i % N % 2 == 0 && i / N % 2 == 0)));
     }
 }
+
+#[test]
+#[ignore = "necesita una GPU NVIDIA"]
+fn un_fotograma_con_capas_no_depende_de_los_que_se_pintaron_antes() {
+    let frame = |k: usize, size: f32| {
+        let cards: Vec<String> = (0..12)
+            .map(|i| {
+                let (x, y) = (7.3 + (i % 4) as f32 * size * 1.37, 9.1 + (i / 4) as f32 * size * 1.21);
+                let tint = [0.13 + i as f32 * 0.07, 0.9 - i as f32 * 0.06, 0.37, 1.0];
+                let card = black([x, y, size, size * 0.7], "").replace("[0,0,0,1]", &format!("{tint:?}"));
+                let s = 0.9 + (i + k) as f32 * 0.61;
+                format!(
+                    r#"{{"kind":"group","blend":"{}","rotate":[{},{x},{y}],"filters":[{{"kind":"shadow","offset":[{},{}],"sigma":{s},"color":[0.2,0,0.4,0.7]}},{{"kind":"blur","sigma":{}}}],"draws":[{card}]}}"#,
+                    ["normal", "multiply", "screen"][i % 3],
+                    i as f32 * 0.12,
+                    3.17 + i as f32,
+                    2.71,
+                    s * 0.43
+                )
+            })
+            .collect();
+        serde_json::from_str::<Vec<Draw>>(&format!("[{}]", cards.join(","))).unwrap()
+    };
+    let new = || {
+        let mut c = Compositor::new(1280, 720, "#FFFFFF").unwrap();
+        c.output(Pixels::Rgba, Color::default());
+        c.resize(1280, 720, "#FFFFFF");
+        c
+    };
+    let shot = |c: &mut Compositor, draws: &[Draw]| {
+        c.render(draws, 0);
+        c.read(0).unwrap().to_vec()
+    };
+    let mut busy = new();
+    // La primera deja texturas de 768 px o más: entre potencias de dos, las cuentas salen exactas y no se nota.
+    for (k, size) in [610.0, 230.0, 61.0, 330.0, 140.0].into_iter().enumerate() {
+        let draws = frame(k, size);
+        let (got, want) = (shot(&mut busy, &draws), shot(&mut new(), &draws));
+        let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(off, 0, "fotograma {k}: valores distintos de los que da un motor recién abierto");
+    }
+}
