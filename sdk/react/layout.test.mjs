@@ -991,3 +991,24 @@ test("una caja absoluta sin ancho no pasa del borde de la que la sujeta: desde s
   assert.deepEqual(await abs({ left: "50%", maxWidth: 60 }), [100, 0, 60, 75]);
   assert.deepEqual(await abs({}, "aaaa bbbb cc", { paddingLeft: 90 }), [90, 0, 110, 50], "sin left, desde su sitio en el flujo");
 });
+
+test("<Img> en una línea se apoya en la línea base, y sola en su caja deja debajo el hueco de las letras", async () => {
+  const at = async (el) => (await place(el)).at(-1);
+  const boxes = (style, ...kids) => place(R({ ...PAGE, fontSize: 20, ...style }, ...kids));
+  const img = (style) => h(Img, { src: "photo.png", style });
+  // fakeMeasure: la línea normal son 25 px, con la línea base a 18.
+  assert.deepEqual(await boxes({}, img({ width: 60 })), [[0, 0, 400, 47], [0, 0, 60, 40]]);
+  assert.deepEqual(await boxes({}, img({ width: 60, height: 6 })), [[0, 0, 400, 25], [0, 12, 60, 6]]);
+  assert.deepEqual(await boxes({ lineHeight: 0 }, img({ width: 60 })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
+  assert.deepEqual(await boxes({}, img({ width: 60, verticalAlign: "top" })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
+  assert.deepEqual(await boxes({}, img({ width: 60, display: "block" })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
+  assert.deepEqual(await boxes({ display: "flex", alignItems: "center" }, img({ width: 60 })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
+  assert.deepEqual(await at(R({ ...PAGE, textAlign: "center" }, img({ width: 60 }))), [170, 0, 60, 40]);
+  assert.deepEqual(await at(R({ ...PAGE, height: 90 }, img({ width: "100%", height: "100%" }))), [0, 0, 400, 90], "llena su caja, como siempre");
+  assert.deepEqual(await boxes({}, R({ height: 10 }), img({ width: 60, height: "50%" }), R({ height: 10 })), [[0, 0, 400, 67], [0, 0, 400, 10], [0, 10, 60, 40], [0, 57, 400, 10]]);
+});
+
+test("lo que va seguido en línea entre bloques comparte su línea", async () => {
+  const texts = (await looks(R({ ...PAGE, fontSize: 20 }, "uno ", h("b", null, "dos"), R({ height: 10 }), h("span", { style: { background: "blue", padding: 3 } }, "tres"), R({ height: 5 })))).filter((n) => n.type === "text");
+  assert.deepEqual(texts.map((n) => [].concat(n.text).map((t) => t.text ?? t).join("")), ["uno dos", "tres"]);
+});

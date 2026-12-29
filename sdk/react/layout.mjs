@@ -341,7 +341,9 @@ const isOut = (style) => /^(absolute|fixed)$/.test(style?.position);
 const isBlock = (style) => isOut(style) || (style?.display != null && !/^(inline|none)/.test(style.display));
 // Un <svg> es como una letra grande: va en la línea salvo que su display diga otra cosa.
 const isInlineSvg = (n) => n.type === "svg" && !isBlock(n.props.style);
-const isInlineText = (n) => n.type === "#text" || isInlineBox(n.props?.style) || isInlineSvg(n) || (INLINE.has(n.type) && !isBlock(n.props?.style) && n.children.every(isInlineText));
+// Una imagen o un vídeo, también, apoyado en la línea base.
+const isPicture = (n) => (n.type === "img" || n.type === "video") && !isBlock(n.props.style);
+const isInlineText = (n) => n.type === "#text" || isInlineBox(n.props?.style) || isInlineSvg(n) || isPicture(n) || (INLINE.has(n.type) && !isBlock(n.props?.style) && n.children.every(isInlineText));
 
 // <br> se marca aparte: con white-space normal los saltos del texto son espacios, pero un <br> siempre parte la línea.
 const BR = " ";
@@ -364,7 +366,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
     }
     if (style.display === "none") continue;
     if (n.type === "q") warn("<q> is drawn without its quotation marks");
-    if (isInlineBox(style) || isInlineSvg(n)) {
+    if (isInlineBox(style) || isInlineSvg(n) || isPicture(n)) {
       const [b] = box(n, { ts, style: parent, exact: true }, warn);
       Object.assign(b, { rise: ts.rise, outer: ts });
       out.push({ text: HOLE, ts, opacity, box: b, wraps });
@@ -541,7 +543,7 @@ function box(n, parent, warn) {
   if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
   if (!flex && n.children.length && n.children.every(isInlineText)) {
-    Object.assign(b, inlineText(n.children, b.ts, warn, style));
+    line(b, n.children, warn);
     return [b];
   }
   b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
@@ -588,19 +590,33 @@ function number(list, warn) {
   });
 }
 
-const hasSvg = (n) => n.type === "svg" || n.children.some(hasSvg);
+/** Lo que lleva dentro una caja con todo en línea: un texto con sus trozos o, si solo hay una imagen, ella (`sole`: ver settle). */
+function line(b, nodes, warn) {
+  const ink = nodes.filter((n) => n.type !== "#text" || /\S/.test(n.text) || /^(pre|break)/.test(b.ts.whiteSpace));
+  if (ink.length === 1 && isPicture(ink[0])) {
+    b.children = box(ink[0], b, warn);
+    [b.sole] = b.children;
+  } else Object.assign(b, inlineText(nodes, b.ts, warn, b.style));
+}
 
-/** Hijos de un bloque: lo que va seguido en línea y lleva algún <svg> forma una línea entre los demás bloques. */
+/** Hijos de un bloque: lo que va seguido en línea forma una línea entre los demás bloques. */
 function flow(nodes, b, warn) {
   const out = [];
-  let line = [];
+  let row = [];
   const close = () => {
-    if (line.some(hasSvg)) out.push({ kind: "element", tag: "#line", host: { props: {} }, style: {}, ts: b.ts, exact: b.exact, children: [], ...inlineText(line, b.ts, warn, b.style) });
-    else out.push(...line.flatMap((n) => box(n, b, warn)));
-    line = [];
+    const ink = row.filter((n) => n.type !== "#text" || /\S/.test(n.text));
+    // Un solo texto, o un elemento que solo le cambia la letra, da igual que sea un bloque.
+    const [n] = ink;
+    if (ink.length === 1 && (n.type === "#text" || (INLINE.has(n.type) && !isInlineBox(n.props.style) && !Object.keys(n.props.style ?? {}).some(isBoxProp) && n.children.every((c) => c.type === "#text")))) out.push(...box(n, b, warn));
+    else if (ink.length) {
+      const inner = { kind: "element", tag: "#line", host: { props: {} }, style: {}, ts: b.ts, exact: b.exact, children: [] };
+      line(inner, row, warn);
+      if (inner.text || inner.sole) out.push(inner);
+    }
+    row = [];
   };
   for (const n of nodes) {
-    if (isInlineText(n)) line.push(n);
+    if (isInlineText(n)) row.push(n);
     else {
       close();
       out.push(...box(n, b, warn));
@@ -635,6 +651,7 @@ const holds = (s) => (s.position != null && s.position !== "static") || HOLDS.so
 function holder(b) {
   let p = b.parent;
   if (isOut(b.style)) while (p?.parent && !holds(p.style)) p = p.parent;
+  else if (p?.tag === "#line") return p.parent;
   return p;
 }
 
@@ -648,7 +665,7 @@ function flowOf(b) {
   const { style: s } = b;
   const own = b.margin ?? [0, 0];
   const display = s.display ?? "block";
-  const block = b.kind === "element" && b.text == null && !MEDIA.has(b.tag) && !EMPTY.has(b.tag) && !/flex|grid/.test(display);
+  const block = b.kind === "element" && b.text == null && !b.sole && !MEDIA.has(b.tag) && !EMPTY.has(b.tag) && !/flex|grid/.test(display);
   if (!block) return { block, own };
   // Un contexto de formato propio guarda dentro los márgenes de sus hijos.
   const apart = !inBlock(b) || clips(s) || /^(flow-root|inline-|table)/.test(display);
@@ -1012,7 +1029,7 @@ function applyStyle(node, b, warn, late) {
       continue;
     }
     // Los mínimos y máximos en % del eje en que se reparte el sitio, Yoga los saca de la caja de más afuera.
-    const px = loose || (prop[0] === "m" && axis === (b.parentFlex ? along(b) : 1));
+    const px = loose || (axis && b.parent?.tag === "#line") || (prop[0] === "m" && axis === (b.parentFlex ? along(b) : 1));
     set(prop, () => putLength(b, v, axis, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late, px));
   }
   const margin = boxSides(s, "margin");
@@ -1065,7 +1082,8 @@ function applyStyle(node, b, warn, late) {
 /** Un <img> o un <video> sin ancho o sin alto: lo que falta sale del tamaño de su archivo, sin deformarlo. */
 function naturalSize(node, b, sizeOf) {
   const s = b.style;
-  const auto = (k) => s[k] == null || s[k] === "auto";
+  const loose = b.parent != null && !isOut(s) && /%/.test(s.height) && !hasHeight(holder(b));
+  const auto = (k) => s[k] == null || s[k] === "auto" || (loose && k === "height");
   if ((!auto("width") && !auto("height")) || s.aspectRatio != null) return;
   const size = sizeOf(b.host.props.src);
   if (!size?.ratio) return;
@@ -1154,10 +1172,21 @@ function breaking(b) {
 
 const alignOf = (ts) => (ts.textAlign === "start" ? "left" : ts.textAlign === "end" ? "right" : ts.textAlign);
 
+/** vertical-align: top y bottom van con lo más alto de la línea, que puede ser otra caja (aquí, cualquiera del texto). */
+function toEdges(inline, b, texts) {
+  const edge = (r) => /^(top|bottom)$/.exec(r.box.style.verticalAlign)?.[0];
+  const rest = inline.filter((r) => !edge(r));
+  if (!rest.length || rest.length === inline.length) return;
+  const { up, down } = strut(b, texts);
+  const [above, below] = [Math.max(up, ...rest.map((r) => r.hole[2])), Math.max(down, ...rest.map((r) => r.hole[1] - r.hole[2]))];
+  for (const r of inline) if (edge(r)) r.hole[2] = round2(edge(r) === "top" ? above : r.hole[1] - below);
+}
+
 /** Medida de un texto dado el ancho disponible (o sin límite). `boxes`: dónde queda cada caja en línea. */
 function measureText(b, texts, maxWidth) {
   const inline = b.runs?.filter((r) => r.box) ?? [];
-  for (const r of inline) r.hole = layInline(r.box, maxWidth, texts);
+  for (const r of inline) r.hole = layInline(r.box, maxWidth, texts, b);
+  toEdges(inline, b, texts);
   // La alineación solo cambia dónde quedan las cajas y los fondos: sin ellos no se pide (y no se mide dos veces lo mismo).
   const base = inline.length || b.runs?.some((r) => r.pad) ? { ...measureSpec(textProps(b)), textAlign: alignOf(b.ts) } : (b.spec ??= measureSpec(textProps(b)));
   // Con algo por medir, las cajas pueden no tener aún su tamaño: el texto que las lleva espera a la ronda siguiente.
@@ -1176,8 +1205,13 @@ function measureText(b, texts, maxWidth) {
 
 /** Coloca una caja en línea: tan ancha como su contenido, sin pasar del ancho de la línea. -> [ancho, alto, línea base], con márgenes. */
 /** Línea base de una caja en línea de alto `h` según su vertical-align; `base`: la suya. */
-function raised(b, h, base, warn) {
+function raised(b, h, base, texts) {
   const v = b.style.verticalAlign ?? "baseline";
+  if (/^(text-)?(top|bottom)$/.test(v)) {
+    // Como si en la línea no hubiera nada más alto.
+    const { up, down, over, under } = strut({ ts: b.outer ?? b.ts }, texts);
+    return v === "top" ? up : v === "bottom" ? h - down : v === "text-top" ? over : h - under;
+  }
   if (v === "baseline") return base;
   if (v === "middle") return h / 2 + b.ts.fontSize / 4; // a media altura de una x, que suele ser de medio em
   if (v === "super") return base + (b.outer ?? b.ts).fontSize / 3 + 1;
@@ -1185,24 +1219,65 @@ function raised(b, h, base, warn) {
   try {
     return base + css.length(v, { fontSize: b.ts.fontSize });
   } catch {
-    warn(`verticalAlign ${v} is not supported yet: the box sits on the baseline`);
+    texts.warn(`verticalAlign ${v} is not supported yet: the box sits on the baseline`);
     return base;
   }
 }
 
-function layInline(b, avail, texts) {
+/** Lo que una línea sube y baja de su línea base con la letra de `b` aunque no haya nada escrito. */
+function strut(b, texts) {
+  const { height, baseline } = fontBox(b, texts);
+  const up = (lineHeightPx(b.ts, height) - height) / 2 + baseline;
+  return { up, down: lineHeightPx(b.ts, height) - up, over: baseline, under: height - baseline };
+}
+
+/** La única imagen de una caja se apoya en la línea base de su letra: debajo queda el hueco de las letras que bajan. */
+function settle(b, texts, late) {
+  const c = b.sole;
+  const { node, style: s } = c;
+  const m = boxSides(s, "margin");
+  const align = alignOf(b.ts);
+  if (align === "center" || align === "right") {
+    if (m.Left == null || m.Left === "auto") node.setMarginAuto(Edge.Left);
+    if (align === "center" && (m.Right == null || m.Right === "auto")) node.setMarginAuto(Edge.Right);
+  }
+  const [mt, mb] = ["Top", "Bottom"].map((k) => sizeAt(m[k], c.ts) ?? 0);
+  let gap = [0, 0];
+  const put = (height) => {
+    const h = height + mt + mb;
+    const { up, down } = strut(b, texts);
+    const above = raised(Object.assign(c, { outer: b.ts }), h, h, texts);
+    const next = [Math.max(up, above) - above, Math.max(down, h - above) - (h - above)];
+    if (next.every((v, i) => Math.abs(v - gap[i]) < 0.01)) return false;
+    gap = next;
+    node.setMargin(Edge.Top, mt + gap[0]);
+    node.setMargin(Edge.Bottom, mb + gap[1]);
+    return true;
+  };
+  const known = sizeAt(s.height, c.ts);
+  if (known != null && s.maxHeight == null) put(Math.max(known, sizeAt(s.minHeight, c.ts) ?? 0));
+  else late.push({ b: c, check: () => put(node.getComputedHeight()) });
+}
+
+function layInline(b, avail, texts, around) {
   if (b.round !== texts.round) {
     b.round = texts.round;
     texts.inline.push(yogaTree(b, texts, texts.warn, (b.late = [])));
   }
   const n = b.node;
   const outer = () => n.getComputedWidth() + n.getComputedMargin(Edge.Left) + n.getComputedMargin(Edge.Right);
-  calculate(n, b.late, undefined, undefined);
-  if (avail != null && (outer() > avail + 0.01 || /%/.test(b.style.width))) calculate(n, b.late, avail, undefined);
+  // Un alto en % sale del de la caja que lleva el texto, si lo dice en px.
+  const { height } = around.style;
+  const pad = boxSides(around.style, "padding");
+  const edges = () => ["Top", "Bottom"].reduce((v, k) => v + (sizeAt(pad[k], around.ts) ?? 0) + borderWidths(around)[k], 0);
+  const high = /%/.test(b.style.height) && sizeAt(height, around.ts) != null ? sizeAt(height, around.ts) - edges() : undefined;
+  if (/%/.test(b.style.height) && high == null && /%/.test(height)) texts.warn(`style.height ${b.style.height} on <${b.tag}> in a line of text is only supported in a box with a height in px`);
+  calculate(n, b.late, undefined, high);
+  if (avail != null && (outer() > avail + 0.01 || /%/.test(`${b.style.width} ${b.style.maxWidth} ${b.style.minWidth}`))) calculate(n, b.late, avail, high);
   const top = n.getComputedMargin(Edge.Top);
   const h = top + n.getComputedHeight() + n.getComputedMargin(Edge.Bottom);
   const base = baselineOf(b, texts);
-  return [outer(), h, raised(b, h, base == null ? h : top + base, texts.warn) + (b.rise ?? 0)].map(round2);
+  return [outer(), h, raised(b, h, base == null ? h : top + base, texts) + (b.rise ?? 0)].map(round2);
 }
 
 /** Línea base de una caja desde su borde superior: la de su última línea de texto (en flex, la del primer hijo), o null si no tiene. */
@@ -1308,6 +1383,7 @@ function yogaTree(b, texts, warn, late) {
     node.insertChild(yogaTree(c, texts, warn, late), i);
   });
   if (flex) keepContent(b, texts, late);
+  if (b.sole) settle(b, texts, late);
   return node;
 }
 
