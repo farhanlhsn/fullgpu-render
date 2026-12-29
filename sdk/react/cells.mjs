@@ -69,9 +69,13 @@ export class Cells {
     }
     calc(owner(w, "width", "minWidth", "maxWidth"));
     if (tall) n.setHeight(side(h, Edge.Top, Edge.Bottom));
-    // Sin decirle un ancho, Yoga estira la raíz: el de uno que no llena su sitio es el de su contenido, si cabe.
+    // Sin decirle un ancho, Yoga estira la raíz: el de uno que no llena su sitio es el de su contenido, partido si no cabe.
     const fill = fills("width", this.align(c, "justifySelf", "justifyItems"), "Left", "Right");
-    if (auto("width")) n.setWidth(fill ? side(w, Edge.Left, Edge.Right) : Math.min(n.getComputedWidth(), isReplaced(c) ? Infinity : side(w, Edge.Left, Edge.Right)));
+    if (auto("width")) {
+      const [own, room] = [n.getComputedWidth(), side(w, Edge.Left, Edge.Right)];
+      const least = fill || isReplaced(c) || own <= room ? 0 : this.narrow(c) - margins(n, Edge.Left, Edge.Right);
+      n.setWidth(fill ? room : isReplaced(c) ? own : Math.min(own, Math.max(room, least)));
+    }
     calc(w);
     return outer(n);
   }
@@ -147,8 +151,13 @@ export class Cells {
   /** Resuelve la rejilla para un contenido de `width` x `height` (null: el que salga). */
   size(width, height, tight = false) {
     const { justifyContent: justify, alignContent: align } = this.b.style;
+    // El mínimo de un elemento: el que dice su estilo o, si no, su contenido hasta donde dejan sus pistas.
+    const least = (c, floor, frame, around, { none, cap }, content) => {
+      if (pxOf(c, floor) != null) return Math.max(frame, pxOf(c, floor)) + around;
+      return clips(c.style) || none ? frame + around : Math.max(frame + around, Math.min(content(), cap));
+    };
     const ask = {
-      width: (i, tracks) => {
+      width: (i, crossed) => {
         const c = this.items[i];
         const [max] = this.lay(c, null, null);
         let narrow;
@@ -160,20 +169,17 @@ export class Cells {
           },
           get minimum() {
             if (pxOf(c, "width") != null) return max;
-            const least = pxOf(c, "minWidth");
-            if (least != null) return least + margins(c.node, Edge.Left, Edge.Right);
-            if (clips(c.style)) return edges(c.node, Edge.Left, Edge.Right) + margins(c.node, Edge.Left, Edge.Right);
-            // El mínimo automático no pasa de lo que miden sus pistas, si se sabe.
-            const cap = tracks.every((t) => t.max.kind === "px") ? tracks.reduce((v, t) => v + t.max.v, 0) : Infinity;
-            return Math.min(min(), cap);
+            const [frame, around] = [edges(c.node, Edge.Left, Edge.Right), margins(c.node, Edge.Left, Edge.Right)];
+            return least(c, "minWidth", frame, around, crossed, min);
           },
         };
       },
-      height: (i, w) => {
+      height: (i, w, crossed) => {
         const c = this.items[i];
         const [, h] = this.lay(c, w, null);
-        const least = clips(c.style) && pxOf(c, "height") == null ? edges(c.node, Edge.Top, Edge.Bottom) + margins(c.node, Edge.Top, Edge.Bottom) : h;
-        const out = { minimum: Math.max(least, pxOf(c, "minHeight") ?? 0), min: h, max: h };
+        const [frame, around] = [edges(c.node, Edge.Top, Edge.Bottom), margins(c.node, Edge.Top, Edge.Bottom)];
+        const minimum = pxOf(c, "height") != null ? h : least(c, "minHeight", frame, around, crossed, () => h);
+        const out = { minimum, min: h, max: h };
         if (this.align(c, "alignSelf", "alignItems") === "baseline") out.baseline = (this.first(c) ?? h) + c.node.getComputedMargin(Edge.Top);
         return out;
       },
@@ -189,7 +195,6 @@ export class Cells {
     if (width == null) {
       width = this.size(null, tall).width;
       if (wMode === MeasureMode.AtMost && width > w) width = Math.max(w, this.size(null, tall, true).width);
-      width = wMode === MeasureMode.AtMost ? Math.min(width, w) : width;
     }
     return { width, height: tall ?? this.size(width, null).height };
   }

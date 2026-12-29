@@ -173,3 +173,16 @@ test("display: grid centra un texto suelto", async () => {
   const find = (list, x, y) => list.flatMap((n) => (n.type === "group" ? find(n.children, x + n.x, y + n.y) : [[n.type, x + n.x, y + n.y]]));
   assert.deepEqual(find(nodes, 0, 0), [["text", 100, 50]]);
 });
+
+test("mínimos de los elementos, comprobados con Chrome", async () => {
+  const kid = (width, height) => h("div", { style: { width, height, flexShrink: 0 } });
+  // Uno que no llena su celda no baja de su contenido partido: se sale.
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "50px 50px" }, cell({ justifySelf: "start" }, kid(80, 10)), cell({}, kid(20, 10)))), ["100 50 80 10", "150 50 50 10"]);
+  // En varias pistas con alguna flexible, el mínimo automático es cero.
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "1fr 1fr 100px" }, cell({ gridColumn: "1 / 3" }, kid(150, 10)), cell({}, kid(10, 10)))), ["100 50 100 10", "200 50 100 10"]);
+  // Una fila con máximo fijo no crece más por su contenido; min-height sustituye al mínimo automático.
+  assert.deepEqual(await rects(grid({ gridTemplateRows: "minmax(auto, 30px)" }, cell({}, kid(10, 80)), cell({}, kid(10, 10)))), ["100 50 200 30", "100 80 200 10"]);
+  assert.deepEqual(await rects(grid({ gridTemplateRows: "minmax(auto, 60px)", height: 20, alignItems: "start" }, cell({ minHeight: 15 }, kid(10, 40)), cell({}, kid(10, 10)))), ["100 50 200 40", "100 65 200 10"]);
+  // Con el ancho del contenido, minmax(auto, 72px) mide 72 aunque lo de dentro, recortado, mida más.
+  assert.deepEqual(await rects(h("div", { style: { display: "grid", position: "absolute", background: "#00ff00", gridTemplateColumns: "88px minmax(auto, 72px)" } }, cell({}, kid(18, 50)), cell({ overflow: "hidden" }, kid(115, 60)))), ["0 0 160 60", "0 0 88 60", "88 0 72 60"]);
+});

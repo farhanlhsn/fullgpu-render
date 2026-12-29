@@ -381,10 +381,9 @@ function sizeTracks(tracks, items, avail, gap, { tight = false, stretch = true }
     const group = items.filter((it) => (n == null ? flexible(it) : !flexible(it) && it.span === n));
     const mine = (t) => n != null || t.fr != null;
     const weights = n == null;
-    // Buscando el tamaño del contenido, cuenta todo él y no solo lo que exige.
-    raise("base", group, (t) => mine(t) && INTRINSIC.has(t.lo), avail == null ? "min" : "minimum", weights);
+    raise("base", group, (t) => mine(t) && INTRINSIC.has(t.lo), "minimum", weights);
     raise("base", group, (t) => mine(t) && (t.lo === "min" || t.lo === "max"), "min", weights);
-    raise("base", group, (t) => mine(t) && (t.lo === "max" || (t.lo === "auto" && avail == null && !tight && t.fr == null)), "max", weights);
+    raise("base", group, (t) => mine(t) && t.lo === "max", "max", weights);
     fits();
     if (n == null) break;
     raise("limit", group, (t) => INTRINSIC.has(t.hi), "min");
@@ -438,7 +437,7 @@ function offsets(sizes, avail, gap, how = "normal") {
 
 /**
  * Tamaño y sitio de todo en una rejilla. `spec`: lo de `parse`. `width` y `height`: los de su contenido, o null si dependen de
- * él (`tight`: el ancho mínimo). `ask`: { width(i) -> { minimum, min, max }, height(i, ancho) -> { minimum, min, max } }, con márgenes.
+ * él (`tight`: el ancho mínimo). `ask`: { width(i, cruza) -> { minimum, min, max }, height(i, ancho, cruza) -> lo mismo }, con márgenes (`cruza`: ver `crossed`).
  * `keep`: { justify, align }, justify-content y align-content.
  * -> { width, height, cells: [{ x, y, width, height }] }, los de cada elemento, por orden.
  */
@@ -459,10 +458,20 @@ export function solve(spec, { width, height, tight = false }, ask, keep = {}) {
   const ys = tracksOf(items, "row", rows, rowCount, spec.autoRows);
   const stretches = (how) => how == null || how === "normal" || how === "stretch";
 
+  /** Lo que hace falta de las pistas de un elemento para su mínimo automático. */
+  const crossed = (tracks, { start, span }, avail, gap) => {
+    const mine = tracks.slice(start, start + span);
+    const tops = mine.map((t) => (t.fit ? null : fixed(t.max, avail)));
+    return {
+      // Cero si ninguna lo pide, o en varias con alguna flexible; y no más de lo que pueden medir, si se sabe.
+      none: !mine.some((t) => t.min.kind === "auto" || (t.min.kind === "percent" && avail == null)) || (span > 1 && mine.some((t) => t.max.kind === "fr")),
+      cap: tops.includes(null) ? Infinity : sum(tops) + gap * (span - 1),
+    };
+  };
   // Solo se mide lo que piden las pistas: con anchos fijos no hace falta mirar el contenido.
   const wants = items.map((it) => {
     let known;
-    const get = (k) => (known ??= ask.width(it.i, xs.slice(it.column.start, it.column.start + it.column.span)))[k];
+    const get = (k) => (known ??= ask.width(it.i, crossed(xs, it.column, width, columnGap)))[k];
     return { ...it.column, get minimum() { return get("minimum"); }, get min() { return get("min"); }, get max() { return get("max"); } };
   });
   const total = (sizes, gap) => sum(sizes) + gap * Math.max(0, sizes.length - 1);
@@ -473,7 +482,7 @@ export function solve(spec, { width, height, tight = false }, ask, keep = {}) {
     if (xs.some((t) => [t.min, t.max].some((s) => s.kind === "percent"))) widths = sizeTracks(xs, wants, width, columnGap, { stretch: stretches(keep.justify) });
   }
   const over = (sizes, gap, { start, span }) => sum(sizes.slice(start, start + span)) + gap * (span - 1);
-  const tall = items.map((it) => ({ ...it.row, i: it.i, ...ask.height(it.i, over(widths, columnGap, it.column)) }));
+  const tall = items.map((it) => ({ ...it.row, i: it.i, ...ask.height(it.i, over(widths, columnGap, it.column), crossed(ys, it.row, height, rowGap)) }));
   // Lo alineado por la línea base baja hasta la más honda de su fila, y necesita ese sitio de más.
   const shift = tall.map((t) => {
     if (t.baseline == null) return 0;
