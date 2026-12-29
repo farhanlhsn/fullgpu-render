@@ -231,11 +231,12 @@ color tags of the file are honored.
 | File | Decoded on |
 |---|---|
 | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, MJPEG | GPU. Some 10-bit, 4:2:2 and 4:4:4 files only on some GPUs |
-| ProRes, DNxHD, GIF, animated WebP, other codecs, anything with transparency, stored as RGB or with an odd height, and very small videos | CPU: slower, with a warning |
+| ProRes, DNxHD, GIF, animated WebP, other codecs, MPEG-4 with B-frames (Xvid, DivX), anything with transparency, stored as RGB or with an odd height, and very small videos | CPU: slower, with a warning |
 
 - To make a slow file fast, if it needs no transparency: `ffmpeg -i in.mov -c:v libx264 -crf 16 -pix_fmt yuv420p out.mp4`.
 - **Transparency** of WebM (VP8, VP9), ProRes 4444, QuickTime Animation, GIF and animated WebP. The SDK keeps it unless `transparent: false`; in React,
   `<OffthreadVideo>` needs `transparent`, as in Remotion, and the other components always keep it. Without it, a WebM is decoded on the GPU.
+- 4:2:2 and 4:4:4 videos keep all their color and, in a 10-bit output, their 10 bits. In 4K they are the slowest ones: a ProRes 422 renders at about 35 fps on an RTX 5060.
 - **HDR** (HLG and PQ) and BT.2020 colors are converted to SDR as Chrome does. `toneMapped: false` (`toneMapped={false}` in React) leaves them as stored.
   Dolby Vision profile 5 and HDR in a video with transparency are not converted: a warning says so.
 - **Problems.** A file that cannot be read stops the render, and is an error of `check`. A damaged file, one that is cut short (its last picture stays on screen) and one
