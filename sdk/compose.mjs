@@ -5,7 +5,7 @@
 //     rect({ x: 0, y: 0, width: 1920, height: 1080, gradient: { from: "#0b1020", to: "#1d3a8a", angle: 135 } }),
 //     text({ text: "Hola", x: 960, y: 540, size: 120, opacity: interpolate(frame, [0, 20], [0, 1]) }),
 //   ]);
-import { execFileSync } from "node:child_process";
+import { ffprobe, decodeBase64 } from "#platform";
 import { parseColor } from "./animation.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
@@ -68,7 +68,7 @@ function svgSource({ svg, src = "" }) {
   if (svg != null) return { svg: String(svg) };
   const [, base64, data] = /^data:image\/svg\+xml[^,]*?(;base64)?,(.*)$/s.exec(src) ?? [];
   if (data == null) return /\.svg$/i.test(src) ? { file: src } : null;
-  if (base64) return { svg: Buffer.from(data, "base64").toString("utf8") };
+  if (base64) return { svg: decodeBase64(data) };
   try {
     return { svg: decodeURIComponent(data) };
   } catch {
@@ -302,16 +302,16 @@ function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileSh
 const even = (v) => Math.max(2, Math.ceil(v / 2) * 2);
 
 export function probeSize(file) {
-  const out = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", file]);
-  const [w, h] = String(out).trim().split("x").map(Number);
+  const out = ffprobe(["-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", file]);
+  const [w, h] = out.trim().split("x").map(Number);
   return { w, h };
 }
 
 /** Segundos que dura un vídeo o un audio; null si ffprobe no lo sabe leer. */
 export function probeDuration(file) {
   try {
-    const out = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file], { stdio: ["ignore", "pipe", "ignore"] });
-    return Number.parseFloat(String(out)) || null;
+    const out = ffprobe(["-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file], { stdio: ["ignore", "pipe", "ignore"] });
+    return Number.parseFloat(out) || null;
   } catch {
     return null;
   }

@@ -6,9 +6,9 @@ import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { composition } from "../compose.mjs";
-import { createElement, renderFrame, getCompositions, setRoot } from "./runtime.mjs";
-import { layoutFrame } from "./layout.mjs";
+import { getCompositions, setRoot } from "./runtime.mjs";
+
+export { reactComposition } from "./composition.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIMS = {
@@ -57,22 +57,4 @@ export async function loadProject(entry) {
   setRoot(null);
   await import(pathToFileURL(outfile).href);
   return getCompositions();
-}
-
-/**
- * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`.
- */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null }) {
-  const { width, height, fps, durationInFrames } = info;
-  const all = { ...info.defaultProps, ...props };
-  const known = new Map();
-  const duration = (src) => {
-    if (!known.has(src)) known.set(src, sourceDuration(src));
-    return known.get(src);
-  };
-  return composition({ width, height, fps, durationInFrames, background: "#000000" }, async ({ frame }) => {
-    const host = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
-    return layoutFrame(host, { width, height, fps, measure, warn });
-  });
 }

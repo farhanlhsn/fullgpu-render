@@ -18,6 +18,12 @@
   "bin": {
     "fullgpu": "sdk/cli.mjs"
   },
+  "imports": {
+    "#platform": {
+      "browser": "./sdk/platform.browser.mjs",
+      "default": "./sdk/platform.mjs"
+    }
+  },
   "exports": {
     ".": "./sdk/index.mjs"
   },
