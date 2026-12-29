@@ -26,6 +26,7 @@ const SHIMS = {
   "react-dom/server": "react-dom.mjs",
   "@remotion/media": "media.mjs",
   "@remotion/gif": "gif.mjs",
+  "@remotion/transitions": "transitions.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
 const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
@@ -40,7 +41,7 @@ const shims = {
   name: "fullgpu-react",
   setup(b) {
     b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, (a) => {
-      const own = SHIMS[a.path];
+      const own = SHIMS[a.path] ?? SHIMS[a.path.match(/^@remotion\/transitions(?=\/)/)?.[0]];
       if (own) return { path: pathToFileURL(join(HERE, own)).href, external: true };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
       if (!name || BUNDLED.has(name)) return null;
