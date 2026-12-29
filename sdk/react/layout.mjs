@@ -2,10 +2,12 @@
 // del SDK (rect, text, image, video, audio, group). Los textos se miden con el mismo rasterizador que los pinta
 // (`fullgpu-render --measure`), en rondas: Yoga pide tamaños, los que faltan se miden y se vuelve a calcular.
 // Lo que el motor no sabe pintar se avisa una vez por `warn` y se omite.
-import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, MeasureMode, PositionType, Wrap } from "yoga-layout";
+import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, MeasureMode, Overflow, PositionType, Wrap } from "yoga-layout";
 import * as css from "./css.mjs";
 import * as look from "./paint.mjs";
 import * as lists from "./lists.mjs";
+import * as margins from "./margins.mjs";
+import { share } from "./flex.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
@@ -109,6 +111,8 @@ const isBoxProp = (k) => INLINE_BOX.some((r) => r.test(k));
 // Etiquetas que un navegador pinta de una manera que aquí no se sabe: sin avisar faltaría algo en el vídeo.
 const UNDRAWN = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "button", "progress", "meter", "math", "picture", "details", "dialog", "fieldset", "table", "ruby"]);
 const EMPTY = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "progress", "meter"]); // ni su contenido
+
+const MEDIA = new Set(["img", "video", "svg"]);
 
 const TRANSFORMS = new Set(["transform", "transformOrigin", "rotate"]);
 
@@ -615,31 +619,77 @@ config.setPointScaleFactor(0); // sin redondeo a píxel entero, como el layout f
  * Aplica con `put` una longitud a un nodo. Yoga solo entiende px y %: las que mezclan los dos ("calc(100% - 20px)") se apuntan en
  * `late` y se ponen en px cuando se sabe cuánto mide la caja que lo contiene (ver calculate). `axis`: 0 a lo ancho, 1 a lo alto.
  */
-function putLength(b, v, axis, put, late) {
+function putLength(b, v, axis, put, late, px = false) {
   if (typeof v === "number") return put(v);
   const l = css.length(v, b.ts);
   if (l instanceof css.Mixed) late.push({ b, l, axis, put });
+  else if (px && typeof l === "object") late.push({ b, l: { at: (size) => (l.percent * size) / 100 }, axis, put }); // aquí no vale un %
   else put(typeof l === "object" ? `${l.percent}%` : l);
+}
+
+/** Si los descendientes con position: absolute se colocan respecto a esta caja. */
+const HOLDS = ["transform", "rotate", "scale", "translate", "filter", "backdropFilter", "perspective"];
+const holds = (s) => (s.position != null && s.position !== "static") || HOLDS.some((k) => set(s[k])) || (s.willChange != null && /transform|filter|perspective/.test(s.willChange));
+
+/** La caja respecto a la que se mide y se coloca otra: su padre o, fuera del flujo, el ancestro que la sujeta. */
+function holder(b) {
+  let p = b.parent;
+  if (isOut(b.style)) while (p?.parent && !holds(p.style)) p = p.parent;
+  return p;
+}
+
+/** Si una caja es un bloque dentro de otro: ahí no valen las propiedades flex y los márgenes se funden. La raíz de Remotion es un flex. */
+const inBlock = (b) => b.parent != null && !b.parentFlex && b.parent.tag !== "#root" && !isOut(b.style);
+
+const nothing = (v) => v == null || parseFloat(v) === 0;
+const clips = (s) => ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^(visible|clip)\b/.test(s[k]));
+/** Lo que margins.collapse necesita saber de una caja. */
+function flowOf(b) {
+  const { style: s } = b;
+  const own = b.margin ?? [0, 0];
+  const display = s.display ?? "block";
+  const block = b.kind === "element" && b.text == null && !MEDIA.has(b.tag) && !EMPTY.has(b.tag) && !/flex|grid/.test(display);
+  if (!block) return { block, own };
+  // Un contexto de formato propio guarda dentro los márgenes de sus hijos.
+  const apart = !inBlock(b) || clips(s) || /^(flow-root|inline-|table)/.test(display);
+  const pad = boxSides(s, "padding");
+  const border = borderOf(b, () => {});
+  const auto = (s.height == null || s.height === "auto" || (/%/.test(s.height) && !hasHeight(b.parent))) && s.aspectRatio == null;
+  const closed = [apart || !nothing(pad.Top) || border?.[0].width > 0, apart || !nothing(pad.Bottom) || border?.[2].width > 0 || !auto];
+  const flow = b.children.filter((c) => c.kind !== "audio");
+  for (const c of flow) c.out = c.kind === "element" && isOut(c.style);
+  const empty = !closed[0] && (!closed[1] || (nothing(s.height) && !(!nothing(pad.Bottom) || border?.[2].width > 0))) && nothing(s.minHeight) && b.marker == null;
+  return { block, flow, closed, empty, own, drop: b.fold?.grown || (!apart && !auto) };
 }
 
 /** Si el alto de una caja se sabe sin mirar lo que lleva dentro; si no, los % de sus hijos no valen (como `auto`). */
 function hasHeight(b) {
   const { style: s, parent, parentFlex } = b;
   if (!parent) return true;
-  if (s.height != null && s.height !== "auto") return !/%/.test(s.height) || hasHeight(parent);
+  if (s.aspectRatio != null && s.aspectRatio !== "auto") return true;
+  if (s.height != null && s.height !== "auto") return !/%/.test(s.height) || hasHeight(holder(b));
   if (isOut(s)) return s.top != null && s.bottom != null;
-  if (!parentFlex || !hasHeight(parent)) return false;
-  return /^column/.test(parent.style.flexDirection) ? s.flex != null || s.flexGrow > 0 : /^(stretch|normal)$/.test(s.alignSelf ?? parent.style.alignItems ?? "stretch");
+  if (!parentFlex) return false;
+  // Lo que mide un hijo de un flex después de repartir el sitio (o de estirarlo) ya vale para los % de los suyos.
+  return /^column/.test(parent.style.flexDirection) ? hasHeight(parent) && (s.flex != null || s.flexGrow > 0) : /^(stretch|normal)$/.test(s.alignSelf ?? parent.style.alignItems ?? "stretch");
 }
 
 /** calculateLayout, y otra vez hasta que lo que depende de otras cajas (`late`) deje de moverse. */
 function calculate(node, late, width, height) {
+  // Sin márgenes que fundir ni cajas que los busquen no hace falta mirar.
+  if (late.margins) margins.collapse(node.box, flowOf);
   node.calculateLayout(width, height, Direction.LTR);
   for (let turn = 0; late.length && turn < 10; turn++) {
     let moved = false;
     for (const e of late) {
-      const p = e.b.parent?.node;
-      if (e.axis && !(e.b.parent && hasHeight(e.b.parent))) continue;
+      if (e.check) {
+        moved = e.check() || moved;
+        continue;
+      }
+      const parent = holder(e.b);
+      const p = parent?.node;
+      // Lo que está fuera del flujo se calcula al final: para él, el alto siempre se sabe.
+      if (e.axis && !isOut(e.b.style) && !(parent && hasHeight(parent))) continue;
       const side = e.axis ? [Edge.Top, Edge.Bottom] : [Edge.Left, Edge.Right];
       // Fuera del flujo cuenta también el padding.
       const inner = (n) => side.reduce((v, k) => v - n.getComputedBorder(k) - (isOut(e.b.style) ? 0 : n.getComputedPadding(k)), e.axis ? n.getComputedHeight() : n.getComputedWidth());
@@ -650,6 +700,7 @@ function calculate(node, late, width, height) {
       moved = true;
     }
     if (!moved) return;
+    if (late.margins) margins.collapse(node.box, flowOf);
     node.calculateLayout(width, height, Direction.LTR);
   }
 }
@@ -683,6 +734,224 @@ const borderWidths = (b, warn) => Object.fromEntries(Object.keys(EDGES).map((sid
 /** Eje principal de la caja flex que contiene a otra. */
 const along = (b) => (/^column/.test(b.parent?.style.flexDirection) ? 1 : 0);
 
+/** Lo que baja una caja absoluta sin top ni bottom: se queda donde estaría en el flujo, y Yoga la deja arriba del todo. */
+function fallen(b) {
+  if (!b.fold?.before || !isOut(b.style) || (b.style.top ?? "auto") !== "auto" || (b.style.bottom ?? "auto") !== "auto") return 0;
+  const { prev, gap } = b.fold.before;
+  if (!prev) return gap;
+  const n = b.parent.node;
+  // Lo que `position: relative` mueve a la de antes no mueve a las que la siguen.
+  const { style: s, ts } = prev;
+  const moved = s?.position === "relative" ? (sizeAt(s.top, ts, n.getComputedHeight()) ?? -(sizeAt(s.bottom, ts, n.getComputedHeight()) ?? 0)) : 0;
+  return prev.node.getComputedTop() - moved + prev.node.getComputedHeight() + gap - n.getComputedPadding(Edge.Top) - n.getComputedBorder(Edge.Top);
+}
+
+/** Mira después de calcular si a una caja en bloque le ha pasado algo que cambia cómo se calcula (como mucho una vez). */
+function watch(b, late) {
+  const { style: s, node } = b;
+  const fold = margins.foldOf(b);
+  fold.watched = true;
+  let flat = false;
+  late.push({ b, check() {
+    let changed = false;
+    const last = fold.last?.node;
+    if (!last) return false;
+    const [top, bottom] = [Edge.Top, Edge.Bottom].map((e) => node.getComputedPadding(e) + node.getComputedBorder(e));
+    const height = node.getComputedHeight();
+    // Con márgenes negativos puede quedarse sin alto: ver setOverflow en applyStyle.
+    if (!flat && height - top - bottom < 0.01) changed = flat = (node.setOverflow(Overflow.Scroll), true);
+    // Si min-height la hace más alta que lo que lleva dentro, el último margen no sale.
+    if (!fold.grown && !nothing(s.minHeight) && height - bottom - last.getComputedTop() - last.getComputedHeight() - last.getComputedMargin(Edge.Bottom) > 0.01) changed = fold.grown = true;
+    return changed;
+  } });
+}
+
+/** Una medida de estilo en px; `room`: de qué se calcula un %. null si no la dice (auto, o un % de algo que no se sabe). */
+function sizeAt(v, ts, room = null) {
+  if (v == null || typeof v === "number") return v;
+  try {
+    const l = /auto|none|content/.test(v) ? null : css.length(v, ts);
+    if (l == null || typeof l === "number") return l;
+    return room == null ? null : l instanceof css.Mixed ? l.at(room) : (l.percent * room) / 100;
+  } catch {
+    return null; // ya se avisa al aplicarlo
+  }
+}
+const marginsOf = (b, i) => {
+  const m = b.kind === "text" ? {} : boxSides(b.style, "margin");
+  return (sizeAt(m[SIDES[i][0]], b.ts) ?? 0) + (sizeAt(m[SIDES[i][1]], b.ts) ?? 0);
+};
+const SIDES = [["Left", "Right"], ["Top", "Bottom"]];
+const edgesOf = ({ node }, i) => SIDES[i].reduce((v, k) => v + node.getComputedPadding(EDGES[k]) + node.getComputedBorder(EDGES[k]), 0);
+const inFlow = (b) => b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
+const isColumn = (s) => /^column/.test(s.flexDirection);
+
+/**
+ * Ancho de una caja (con padding y borde) según lo que lleva dentro: con `max`, sin partir ninguna línea; sin él, partiéndolas todas.
+ * `loose`: un texto que ya cabe entero cuenta entero; así solo se miden sus palabras si hace falta. Después de calcular.
+ */
+function contentWidth(b, texts, max, loose = false, own = true) {
+  if (b.kind === "text") return textWidth(b, texts, max, loose);
+  const { style: s, ts } = b;
+  const edges = edgesOf(b, 0);
+  let w = own ? sizeAt(s.width, ts) : null;
+  if (w != null) w = Math.max(w, edges);
+  else if (MEDIA.has(b.tag)) w = /%/.test(s.width) ? 0 : b.node.getComputedWidth();
+  else if (b.text != null) w = edges + textWidth(b, texts, max, loose);
+  else {
+    const flow = inFlow(b);
+    const all = flow.map((c) => contentWidth(c, texts, max, loose) + marginsOf(c, 0));
+    const line = /flex$/.test(s.display) && !isColumn(s) && (max || !/^wrap/.test(s.flexWrap));
+    w = edges + (line ? all.reduce((x, y) => x + y, (sizeAt(s.columnGap ?? s.gap, ts) ?? 0) * Math.max(0, all.length - 1)) : Math.max(0, ...all));
+  }
+  return Math.max(Math.min(w, sizeAt(s.maxWidth, ts) ?? Infinity), sizeAt(s.minWidth, ts) ?? 0);
+}
+
+/** Lo que mide de largo un texto entero, o su palabra más larga. */
+function textWidth(b, texts, max, loose) {
+  const all = measureText(b, texts, null).width;
+  if (max || nowrap(b.ts) || (loose && all <= b.node.getComputedWidth() - edgesOf(b, 0) + 0.01)) return all;
+  const boxes = (b.runs ?? []).filter((r) => r.box).map((r) => contentWidth(r.box, texts, false) + marginsOf(r.box, 0));
+  // Un poco más, en 1/64 px como Chrome: que al redondear no se parta la palabra.
+  return Math.min(all, (Math.ceil(Math.max(measureText(b, texts, 1).width, ...boxes) * 64) + 1) / 64);
+}
+
+/** Alto de una caja según lo que lleva dentro, con los anchos ya calculados. */
+function contentHeight(b, texts, own = true) {
+  const { style: s, ts, node } = b;
+  const edges = b.kind === "text" ? 0 : edgesOf(b, 1);
+  const px = own && b.kind !== "text" ? sizeAt(s.height, ts) : null;
+  let h;
+  if (px != null) h = Math.max(px, edges);
+  else if (MEDIA.has(b.tag) || b.grid) h = node.getComputedHeight();
+  else if (b.text != null) h = edges + measureText(b, texts, nowrap(ts) ? null : node.getComputedWidth() - (b.kind === "text" ? 0 : edgesOf(b, 0))).height;
+  else {
+    const all = inFlow(b).map((c) => contentHeight(c, texts) + c.node.getComputedMargin(Edge.Top) + c.node.getComputedMargin(Edge.Bottom));
+    const flex = /flex$/.test(s.display);
+    if (flex && !isColumn(s) && /^wrap/.test(s.flexWrap)) return node.getComputedHeight();
+    h = edges + (flex && !isColumn(s) ? Math.max(0, ...all) : all.reduce((x, y) => x + y, flex ? (sizeAt(s.rowGap ?? s.gap, ts) ?? 0) * Math.max(0, all.length - 1) : 0));
+  }
+  return b.kind === "text" ? h : Math.max(Math.min(h, sizeAt(s.maxHeight, ts) ?? Infinity), sizeAt(s.minHeight, ts) ?? 0);
+}
+
+/**
+ * Una caja absoluta sin ancho mide lo que su contenido, pero no más que el sitio que queda desde su `left` (o `right`) hasta el otro
+ * lado de la que la sujeta; Yoga le deja todo el ancho. Con `left: 50%`, por ejemplo, el texto se parte a la mitad.
+ */
+function keepInside(b, texts, late) {
+  const { style: s, ts, node } = b;
+  const auto = (v) => v == null || v === "auto";
+  if (!isOut(s) || !auto(s.width) || (!auto(s.left) && !auto(s.right)) || MEDIA.has(b.tag)) return;
+  // En su sitio del flujo, solo si está pegada a la izquierda.
+  const centred = b.parentFlex && !/^(flex-start|start|left|stretch|normal)$/.test(isColumn(b.parent.style) ? (s.alignSelf ?? b.parent.style.alignItems ?? "stretch") : (b.parent.style.justifyContent ?? "start"));
+  if (auto(s.left) && auto(s.right) && centred) return;
+  let [room, full] = [null, null];
+  late.push({ b, check() {
+    const by = holder(b).node;
+    const width = by.getComputedWidth() - by.getComputedBorder(Edge.Left) - by.getComputedBorder(Edge.Right);
+    let start = sizeAt(auto(s.left) ? s.right : s.left, ts, width);
+    if (start == null) {
+      start = node.getComputedLeft() - node.getComputedMargin(Edge.Left) - by.getComputedBorder(Edge.Left);
+      for (let p = b.parent; p.node !== by; p = p.parent) start += p.node.getComputedLeft();
+    }
+    const left = width - start - marginsOf(b, 0);
+    const most = sizeAt(s.maxWidth, ts, width) ?? Infinity;
+    if (room == null ? node.getComputedWidth() < Math.min(most, left + 0.02) - 0.01 : Math.abs(left - room) < 0.01) return false;
+    // Como ancho, y no como máximo: con un máximo, Yoga deja el alto que tenía sin él.
+    full ??= node.getComputedWidth();
+    room = left;
+    node.setWidth(Math.min(most, Math.max(Math.min(full, room), contentWidth(b, texts, false, false, false))));
+    return true;
+  } });
+}
+
+/** Cómo crece y encoge una caja dentro de un flex: { grow, shrink, basis }. */
+function flexOf(s) {
+  let [grow, shrink, basis] = [0, 1, "auto"];
+  if (s.flex === "none") shrink = 0;
+  else if (s.flex != null) {
+    const parts = css.splitTop(String(s.flex), " ");
+    const isNumber = (v) => !Number.isNaN(Number(v));
+    const numbers = parts.filter(isNumber).map(Number);
+    [grow = 1, shrink = 1] = numbers;
+    basis = parts.find((v) => !isNumber(v)) ?? numbers[2] ?? 0;
+  }
+  return { grow: Number(s.flexGrow ?? grow), shrink: Number(s.flexShrink ?? shrink), basis: s.flexBasis ?? basis };
+}
+
+/**
+ * En CSS lo que va en un flex no encoge por debajo de su contenido (min-width: auto) salvo que recorte lo que se sale; en Yoga, sí.
+ * Se mira después de calcular: si a alguno le ha pasado, el reparto se hace aquí (ver flex.mjs) y Yoga recibe lo que mide cada uno.
+ */
+function keepContent(b, texts, late) {
+  const i = isColumn(b.style) ? 1 : 0;
+  const [size, min, max] = [["width", "minWidth", "maxWidth"], ["height", "minHeight", "maxHeight"]][i];
+  const auto = (v) => v == null || v === "auto";
+  const items = inFlow(b);
+  // Una columna con el alto de su contenido no aprieta a nadie.
+  if (!items.length || (i && b.style.maxHeight == null && !hasHeight(b))) return;
+  const free = (c) => auto(c.style[min]) && !clips(c.style) && c.tag !== "svg";
+  // El alto de lo que no dice el suyo ya es el de su contenido.
+  if (i) for (const c of items) if (free(c) && auto(c.style.height) && auto(c.style.flexBasis) && c.style.flex == null && c.style.maxHeight == null) c.node.setFlexShrink(0);
+  const single = !/^wrap/.test(b.style.flexWrap);
+  const content = (c, loose) => (i ? contentHeight(c, texts, false) : contentWidth(c, texts, false, loose, false));
+  const natural = (c) => {
+    const n = texts.sizeOf(c.host.props.src);
+    if (!n?.ratio) return 0;
+    const cross = i ? "width" : "height";
+    const stretched = auto(c.style[cross]) && (i || hasHeight(b)) && /^(stretch|normal|auto)$/.test(c.style.alignSelf ?? b.style.alignItems ?? "stretch");
+    const other = stretched ? (i ? c.node.getComputedWidth() : c.node.getComputedHeight()) : sizeAt(c.style[cross], c.ts);
+    return other != null ? other * (i ? 1 / n.ratio : n.ratio) : ((i ? n.h : n.w) ?? 0);
+  };
+  const now = (c) => (i ? c.node.getComputedHeight() : c.node.getComputedWidth());
+  const isMedia = (c) => c.tag === "img" || c.tag === "video";
+  let [shared, given] = [false, null];
+  late.push({ b, check() {
+    const room = (i ? b.node.getComputedHeight() : b.node.getComputedWidth()) - edgesOf(b, i);
+    const at = (c, k) => sizeAt(c.style[k], c.ts, room);
+    /** Mínimo de una caja; con `loose`, basta con que no pase de lo que mide si ya le vale. */
+    const least = (c, loose) => (free(c) ? Math.min(at(c, size) ?? Infinity, at(c, max) ?? Infinity, isMedia(c) ? natural(c) : content(c, loose)) : (at(c, min) ?? 0));
+    if (!shared) {
+      const short = items.filter((c) => (free(c) ? now(c) < Math.min(at(c, size) ?? Infinity, at(c, max) ?? Infinity) - 0.01 && least(c, true) > now(c) + 0.01 : single && at(c, min) > 0 && flexOf(c.style).grow > 0));
+      if (!short.length) return false;
+      if (!single) {
+        for (const c of short) i ? c.node.setMinHeight(least(c)) : c.node.setMinWidth(least(c));
+        return (shared = true);
+      }
+    } else if (!single) return false;
+    const gaps = (sizeAt((i ? b.style.rowGap : b.style.columnGap) ?? b.style.gap, b.ts, room) ?? 0) * (items.length - 1);
+    const outer = items.reduce((v, c) => {
+      const m = c.kind === "text" ? {} : boxSides(c.style, "margin");
+      return SIDES[i].reduce((w, k) => w + (m[k] == null || m[k] === "auto" ? 0 : c.node.getComputedMargin(EDGES[k])), v);
+    }, gaps);
+    shared = true;
+    const lines = items.map((c) => {
+      const { grow, shrink, basis } = flexOf(c.style);
+      const frame = c.kind === "text" ? 0 : edgesOf(c, i);
+      const own = sizeAt(basis, c.ts, room) ?? at(c, size) ?? (isMedia(c) || c.tag === "svg" ? now(c) : i ? contentHeight(c, texts, false) : contentWidth(c, texts, true, false, false));
+      return { base: Math.max(own, frame), min: Math.max(least(c), frame), max: at(c, max) ?? Infinity, grow, shrink, frame };
+    });
+    const sizes = share(lines, room - outer);
+    if (sizes.every((v, k) => Math.abs(v - (given?.[k] ?? now(items[k]))) < 0.01)) return false;
+    given = sizes;
+    items.forEach(({ node }, k) => (node.setFlexBasis(sizes[k]), node.setFlexGrow(0), node.setFlexShrink(0)));
+    return true;
+  } });
+}
+
+/** En CSS un mínimo gana a un máximo y al propio tamaño; en Yoga, no siempre. Lo que hay que corregir, si está todo en px. */
+function bounds(s) {
+  if (s.minWidth == null && s.minHeight == null) return null;
+  const out = {};
+  for (const k of ["Width", "Height"]) {
+    const [min, max, own] = [s[`min${k}`], s[`max${k}`], s[k.toLowerCase()]].map((v) => (typeof v === "number" ? v : typeof v === "string" && /^[\d.]+px$/.test(v) ? parseFloat(v) : null));
+    if (min == null) continue;
+    if (max != null && max < min) out[`max${k}`] = min;
+    if (own != null && own < min) out[k.toLowerCase()] = min;
+  }
+  return out;
+}
+
 const SIZES = [["width", "setWidth", 0], ["height", "setHeight", 1], ["minWidth", "setMinWidth", 0], ["minHeight", "setMinHeight", 1], ["maxWidth", "setMaxWidth", 0], ["maxHeight", "setMaxHeight", 1]];
 
 function applyStyle(node, b, warn, late) {
@@ -705,15 +974,27 @@ function applyStyle(node, b, warn, late) {
   };
   node.setAlignItems(flex ? pick("alignItems", ALIGN, Align.Stretch) : Align.Stretch);
   if (flex && s.justifyContent) node.setJustifyContent(pick("justifyContent", JUSTIFY, Justify.FlexStart));
-  if (s.alignSelf) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
+  const block = inBlock(b);
+  // Yoga da por vacío lo que va dentro de una caja sin alto; con scroll no mira el de fuera, que en un bloque no cuenta.
+  if (s.height != null && s.height !== "auto" && b.text == null && (!flex || (/^column/.test(s.flexDirection) && parseFloat(s.height) < 1))) node.setOverflow(Overflow.Scroll);
+  if (s.alignSelf && (b.parentFlex || (!block && !isOut(s)))) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
   if (s.alignContent) node.setAlignContent(pick("alignContent", ALIGN, Align.Stretch));
   if (s.flexWrap) node.setFlexWrap(pick("flexWrap", WRAP, Wrap.NoWrap));
-  if (s.position === "absolute" || s.position === "fixed") node.setPositionType(PositionType.Absolute);
-  for (const side of ["top", "right", "bottom", "left"]) {
+  if (isOut(s)) {
+    node.setPositionType(PositionType.Absolute);
+    if (!b.parentFlex && s.top == null && s.bottom == null) late.margins = true; // hay que saber dónde caería
+  }
+  else if (b.parent != null && !holds(s)) node.setPositionType(PositionType.Static);
+  // Sin `position` no cuentan, y una caja sticky, sin nada que se desplace, no se mueve de su sitio.
+  if (s.position != null && !/^(static|sticky)$/.test(s.position)) for (const side of ["top", "right", "bottom", "left"]) {
     if (s[side] != null) set(side, () => putLength(b, s[side], side === "top" || side === "bottom" ? 1 : 0, (v) => node.setPosition(EDGES[side[0].toUpperCase() + side.slice(1)], v), late));
   }
+  const bound = bounds(s);
+  // flex: 1 es partir de 0%: en una columna sin alto cuenta como el contenido, diga lo que diga `height`.
+  const free = b.parentFlex && s.flex != null && along(b) === 1 && s.flexBasis == null && !hasHeight(b.parent) && flexOf(s).basis === 0;
   for (const [prop, fn, axis] of SIZES) {
-    const v = s[prop];
+    const v = bound?.[prop] ?? s[prop];
+    if (free && prop === "height") continue;
     if (v == null || (v === "none" || v === "auto") && prop.startsWith("m")) continue;
     const content = typeof v === "string" && /^(-webkit-)?(fit|max|min)-content$/.test(v);
     if (prop === "width" && content) {
@@ -723,27 +1004,47 @@ function applyStyle(node, b, warn, late) {
       continue;
     }
     if (content) continue;
-    set(prop, () => putLength(b, v, axis, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late));
+    // Un % de un alto que no se sabe no dice nada: como `auto`, y como 0 o ninguno en los mínimos y máximos.
+    const loose = axis && typeof v === "string" && v.includes("%") && b.parent != null && !hasHeight(holder(b));
+    if (loose && !isOut(s)) {
+      // Pero al no ser `auto`, un flex no la estira.
+      if (prop === "height" && b.parentFlex && !along(b) && /^(stretch|normal|auto)$/.test(s.alignSelf ?? b.parent.style.alignItems ?? "stretch")) node.setAlignSelf(Align.FlexStart);
+      continue;
+    }
+    // Los mínimos y máximos en % del eje en que se reparte el sitio, Yoga los saca de la caja de más afuera.
+    const px = loose || (prop[0] === "m" && axis === (b.parentFlex ? along(b) : 1));
+    set(prop, () => putLength(b, v, axis, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late, px));
   }
-  for (const [side, v] of Object.entries(boxSides(s, "margin"))) {
+  const margin = boxSides(s, "margin");
+  if (block) {
+    // Los de arriba y abajo se funden con los de las cajas vecinas (ver margins.mjs); los automáticos son 0.
+    b.margin = [0, 0];
+    for (const [i, side] of ["Top", "Bottom"].entries()) {
+      const v = margin[side];
+      if (v == null) continue;
+      late.margins = true;
+      delete margin[side];
+      if (v !== "auto") set("margin", () => putLength(b, v, 0, (l) => (b.margin[i] = l), late, true));
+      if (typeof v === "number" ? v < 0 : /-/.test(v)) for (let p = b.parent; p?.parent && !p.fold?.watched; p = p.parent) watch(p, late);
+    }
+    if (!nothing(s.minHeight) && !flex && b.text == null) watch(b, late);
+    // Sin ancho, una caja en bloque llena la suya aunque sus márgenes sean automáticos: solo la centran si max-width la encoge.
+    if ((s.width == null || s.width === "auto") && (margin.Left === "auto" || margin.Right === "auto")) {
+      const other = [margin.Left, margin.Right].find((v) => v != null && v !== "auto");
+      set("margin", () => putLength(b, other == null ? "100%" : `calc(100% - ${typeof other === "number" ? `${other}px` : other})`, 0, (l) => node.setWidth(l), late));
+    }
+  }
+  for (const [side, v] of Object.entries(margin)) {
     set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : putLength(b, v, 0, (l) => node.setMargin(EDGES[side], l), late)));
   }
   for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => putLength(b, v, 0, (l) => node.setPadding(EDGES[side], l), late));
   if (borderOf(b, warn)) for (const [side, w] of Object.entries(borderWidths(b, warn))) node.setBorder(EDGES[side], w);
-  if (s.flex != null) {
-    set("flex", () => {
-      const parts = typeof s.flex === "number" ? [s.flex] : css.splitTop(String(s.flex), " ");
-      if (parts[0] === "none") return (node.setFlexGrow(0), node.setFlexShrink(0));
-      if (parts[0] === "auto") return (node.setFlexGrow(1), node.setFlexShrink(1), node.setFlexBasis("auto"));
-      node.setFlexGrow(Number(parts[0]));
-      node.setFlexShrink(parts[1] != null ? Number(parts[1]) : 1);
-      if (parts[2] != null) putLength(b, parts[2], along(b), (l) => node.setFlexBasis(l), late);
-      else node.setFlexBasis(0);
-    });
+  if (!block && (s.flex ?? s.flexGrow ?? s.flexShrink ?? s.flexBasis) != null) {
+    const { grow, shrink, basis } = flexOf(s);
+    node.setFlexGrow(grow);
+    if (b.parentFlex || s.flex != null || s.flexShrink != null) node.setFlexShrink(shrink);
+    if (basis !== "auto") set("flexBasis", () => putLength(b, basis, along(b), (l) => node.setFlexBasis(l), late));
   }
-  if (s.flexGrow != null) node.setFlexGrow(Number(s.flexGrow));
-  if (s.flexShrink != null) node.setFlexShrink(Number(s.flexShrink));
-  if (s.flexBasis != null) set("flexBasis", () => putLength(b, s.flexBasis, along(b), (l) => node.setFlexBasis(l), late));
   const gap = (v) => (v === "normal" ? 0 : css.along(v, 0, b.ts));
   if (s.gap != null) {
     set("gap", () => {
@@ -780,7 +1081,7 @@ function naturalSize(node, b, sizeOf) {
     return { width, height: width / ratio };
   });
   // En flex no encoge por debajo de su tamaño; en un bloque no se estira.
-  if (s.flexShrink == null && s.flex == null) node.setFlexShrink(0);
+  if (s.flexShrink == null && s.flex == null && !clips(s) && s[along(b) ? "minHeight" : "minWidth"] == null) node.setFlexShrink(0);
   if (!b.parentFlex && s.alignSelf == null) node.setAlignSelf(Align.FlexStart);
 }
 
@@ -969,7 +1270,10 @@ function markerNodes(b, [x, y, W], texts, opts) {
 
 function yogaTree(b, texts, warn, late) {
   const node = Yoga.Node.create(config);
+  // Lo que se va sabiendo al calcular vale para este nodo: cada ronda empieza de cero.
   b.node = node;
+  b.fold = null;
+  node.box = b;
   if (b.tag === "#root") {
     node.setWidth(b.style.width);
     node.setHeight(b.style.height);
@@ -987,10 +1291,12 @@ function yogaTree(b, texts, warn, late) {
     if (b.marker) roomForMarker(node, b, texts);
   }
 
+  if (b.kind === "element" && b.tag !== "#root") keepInside(b, texts, late);
   if (b.kind === "text" || b.text != null) {
     node.setMeasureFunc((w, wMode) => {
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);
-      const width = wMode === MeasureMode.Exactly ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
+      // Un texto que se parte ocupa todo el ancho que tenía, aunque ninguna de sus líneas llegue.
+      const width = wMode === MeasureMode.Exactly || (wMode === MeasureMode.AtMost && m.wraps) ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
       return { width, height: m.height };
     });
     return node;
@@ -1001,6 +1307,7 @@ function yogaTree(b, texts, warn, late) {
     c.parent = b;
     node.insertChild(yogaTree(c, texts, warn, late), i);
   });
+  if (flex) keepContent(b, texts, late);
   return node;
 }
 
@@ -1089,7 +1396,6 @@ function layerOf(s, parent, warn) {
 }
 
 const PAINTS = /^(background|border|boxShadow|outline)/;
-const MEDIA = new Set(["img", "video", "svg"]);
 function paints(b) {
   if (b.text != null || b.marker != null || MEDIA.has(b.tag)) return true;
   for (const k in b.style) if (PAINTS.test(k)) return true;
@@ -1142,7 +1448,7 @@ function emit(b, corners, texts, opts, stack) {
 function emitBox(b, corners, texts, opts, stack) {
   const { warn } = opts;
   const n = b.node;
-  const [L, T, W, H] = [n.getComputedLeft(), n.getComputedTop(), n.getComputedWidth(), n.getComputedHeight()];
+  const [L, T, W, H] = [n.getComputedLeft(), n.getComputedTop() + fallen(b), n.getComputedWidth(), n.getComputedHeight()];
   if (b.kind === "audio") return audioNode(b, opts);
   // Dónde está en el lienzo (o en el último ancestro con transform): los <svg> se ajustan ahí al píxel.
   const at = b.at ?? [0, 0];

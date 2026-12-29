@@ -908,3 +908,86 @@ test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe 
   assert.equal(warnings.length, 2, warnings.join("; "));
   assert.match(warnings[1], /^textShadow: unknown color/);
 });
+
+// Los números de estos tests son los de getBoundingClientRect en Chrome.
+const PAGE = { position: "absolute", left: 0, top: 0, width: 400 };
+
+test("los márgenes de las cajas en bloque se funden: hermanas, padre e hijo, cajas vacías y negativos", async () => {
+  const tops = async (...kids) => (await place(R(PAGE, ...kids))).map((r) => [r[1], r[3]]);
+  // Entre hermanas, el mayor; con uno negativo, la suma; dentro de una caja absoluta no se sale ninguno.
+  assert.deepEqual(await tops(R({ height: 10, marginTop: 5, marginBottom: 30 }), R({ height: 10, marginTop: 20 })), [[0, 55], [5, 10], [45, 10]]);
+  assert.deepEqual(await tops(R({ height: 10, marginBottom: 30 }), R({ height: 10, marginTop: -20 })), [[0, 30], [0, 10], [20, 10]]);
+  assert.deepEqual(await tops(R({ height: 10, marginBottom: -4 }), R({ height: 10, marginTop: -7 })), [[0, 13], [0, 10], [3, 10]]);
+  // El del primer y el último hijo salen de su padre, salvo que algo los separe.
+  const nested = (style) => tops(R({ height: 10 }), R({ marginTop: 5, ...style }, R({ height: 10, marginTop: 20, marginBottom: 15 })), R({ height: 10 }));
+  assert.deepEqual(await nested({}), [[0, 65], [0, 10], [30, 10], [30, 10], [55, 10]]);
+  assert.deepEqual(await nested({ paddingTop: 1 }), [[0, 71], [0, 10], [15, 31], [36, 10], [61, 10]]);
+  for (const style of [{ overflow: "hidden" }, { display: "flow-root" }, { display: "flex", flexDirection: "column" }]) assert.deepEqual(await nested(style), [[0, 70], [0, 10], [15, 45], [35, 10], [60, 10]], JSON.stringify(style));
+  // Con alto propio, el margen del último hijo no cuenta.
+  assert.deepEqual(await nested({ height: 12 }), [[0, 52], [0, 10], [30, 12], [30, 10], [42, 10]]);
+  // A través de una caja vacía se funden todos.
+  assert.deepEqual((await tops(R({ height: 10, marginBottom: 8 }), R({ marginTop: 30, marginBottom: 12 }), R({ height: 10, marginTop: 20 }))).filter((r) => r[1]), [[0, 50], [0, 10], [40, 10]]);
+});
+
+test("en un flex, y en lo que Remotion pone en su raíz, los márgenes no se funden", async () => {
+  const kids = [R({ height: 10, marginBottom: 30 }), R({ height: 10, marginTop: 20 })];
+  assert.equal((await place(R({ ...PAGE, display: "flex", flexDirection: "column" }, ...kids)))[2][1], 60);
+  const root = await place([R({ height: 10, marginBottom: 30 }), R({ height: 10, marginTop: 20 }, R({ height: 5, marginTop: 7 }))]);
+  assert.deepEqual(root.map((r) => r[1]), [0, 60, 67]);
+});
+
+test("un margen en % sale del ancho, y el automático de arriba y abajo es 0", async () => {
+  assert.deepEqual((await place(R({ ...PAGE, height: 300 }, R({ height: 10, marginTop: "10%", marginBottom: "auto" }), R({ height: 10, marginTop: "auto" })))).map((r) => r[1]), [0, 40, 50]);
+});
+
+test("márgenes automáticos a los lados: llenan, y con max-width centran", async () => {
+  const [, a, b, c] = await place(R(PAGE, R({ height: 10, margin: "0 auto", maxWidth: 100 }), R({ height: 10, margin: "0 auto" }), R({ height: 10, width: 50, marginLeft: "auto" })));
+  assert.deepEqual([a, b, c], [[150, 0, 100, 10], [0, 10, 400, 10], [350, 20, 50, 10]]);
+});
+
+test("una caja absoluta se coloca respecto al ancestro con posición, y sin top se queda en su sitio del flujo", async () => {
+  const [, , , a, b] = await place(R({ ...PAGE, height: 200 }, R({ height: 40 }), R({ marginTop: 10, padding: 5 }, R({ position: "absolute", left: 7, top: 8, width: "50%", height: "50%" }), R({ position: "absolute", width: 10, height: 10 }))));
+  assert.deepEqual([a, b], [[7, 8, 200, 100], [5, 55, 10, 10]]);
+  // Un transform también la sujeta; `left` sin posición no hace nada.
+  const [, held, inner] = await place(R({ ...PAGE, height: 200 }, R({ height: 40, marginTop: 10, left: 9, transform: "translate(0px, 0px)" }, R({ position: "absolute", right: 0, bottom: 0, width: 10, height: 10 }))));
+  assert.deepEqual([held, inner], [[0, 10, 400, 40], [390, 40, 10, 10]]);
+});
+
+/** Como fakeMeasure, pero parte entre palabras. */
+const wordMeasure = async (specs) => specs.map((s) => {
+  const [size, words] = [s.fontSize * 0.5, String(s.text).split(" ")];
+  const rows = [];
+  for (const w of words) rows.length && s.maxWidth != null && (rows.at(-1) + 1 + w.length) * size > s.maxWidth ? rows.push(w.length) : rows.length ? (rows[rows.length - 1] += 1 + w.length) : rows.push(w.length);
+  return { width: Math.max(...rows) * size, lines: rows.length, normalLineHeight: s.fontSize * 1.25 };
+});
+const fits = async (el) => resolve(await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: wordMeasure, sizeOf: (src) => SIZES[src] ?? null })).filter((n) => n.type !== "text").map((n) => [n.x, n.y, n.width, n.height].map(Math.round));
+
+test("lo que va en un flex no encoge por debajo de su contenido, salvo que recorte o diga su mínimo", async () => {
+  const row = async (style, ...kids) => (await fits(R({ ...PAGE, width: 200, fontSize: 20, display: "flex", ...style }, ...kids))).slice(1).map((r) => r[2]);
+  const rigid = R({ width: 150, flexShrink: 0, height: 5 });
+  assert.deepEqual(await row({}, R({}, "aaaaaaaa bb"), rigid), [80, 150], "la palabra más larga");
+  assert.deepEqual(await row({}, R({ width: 60 }, "aaaaaaaa bb"), rigid), [60, 150], "sin pasar de su ancho");
+  assert.deepEqual(await row({}, R({ overflow: "hidden" }, "aaaaaaaa bb"), rigid), [50, 150]);
+  assert.deepEqual(await row({}, R({ minWidth: 0 }, "aaaaaaaa bb"), rigid), [50, 150]);
+  assert.deepEqual(await row({}, R({ flex: 1 }, "aaaaaaaaaaaa"), R({ flex: 1 }, "b")), [120, 80]);
+  assert.deepEqual(await row({}, R({ padding: 4 }, R({ marginLeft: 3 }, "aaaaaaaa bb")), rigid), [91, 80, 150]);
+  assert.deepEqual(await row({}, h(Img, { src: "photo.png", style: { width: 120, height: 80 } }), R({ width: 190, height: 5 })), [120, 80], "una imagen no se aplasta");
+  // En una columna, el alto del contenido.
+  const column = async (...kids) => (await fits(R({ ...PAGE, height: 60, fontSize: 20, display: "flex", flexDirection: "column" }, ...kids))).slice(1).map((r) => r[3]);
+  assert.deepEqual(await column(R({ padding: 5 }, "a"), R({ height: 50 }), R({ flex: 1 }, "b")), [35, 0, 25]);
+  assert.deepEqual(await column(R({ height: 50 }, "a"), R({ height: 50 }, "b")), [30, 30]);
+});
+
+test("maxWidth en % dentro de un flex sale de esa caja, y no de la de fuera", async () => {
+  assert.equal((await fits(R({ ...PAGE, width: 200, display: "flex" }, R({ maxWidth: "50%", width: 180, height: 5 }))))[1][2], 100);
+});
+
+test("una caja absoluta sin ancho no pasa del borde de la que la sujeta: desde su left, el texto se parte", async () => {
+  const abs = async (style, text = "aaaa bbbb cc", outer = {}) => (await fits(R({ ...PAGE, width: 200, height: 200, fontSize: 20, ...outer }, R({ position: "absolute", ...style }, text))))[1];
+  assert.deepEqual(await abs({ left: 0 }), [0, 0, 120, 25], "cabe");
+  assert.deepEqual(await abs({ left: "50%" }), [100, 0, 100, 50], "se parte a la mitad, y mide todo el sitio que tenía");
+  assert.deepEqual(await abs({ left: 170 }), [170, 0, 40, 75], "ni menos que su palabra más larga");
+  assert.deepEqual(await abs({ right: 110, padding: 5 }), [0, 0, 90, 60]);
+  assert.deepEqual(await abs({ left: "50%", maxWidth: 60 }), [100, 0, 60, 75]);
+  assert.deepEqual(await abs({}, "aaaa bbbb cc", { paddingLeft: 90 }), [90, 0, 110, 50], "sin left, desde su sitio en el flujo");
+});
