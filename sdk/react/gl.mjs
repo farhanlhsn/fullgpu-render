@@ -99,29 +99,30 @@ export function openGl(el, kind, attributes) {
   return null;
 }
 
+const EMPTY = { data: new Uint8Array(4), width: 1, height: 1 };
 const DRAWS = ["clear", "drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements", "clearBufferfv", "clearBufferiv", "clearBufferuiv", "clearBufferfi", "blitFramebuffer"];
 const UPLOADS = ["texImage2D", "texSubImage2D", "texImage3D", "texSubImage3D"];
 const DRAWING_EXTENSIONS = /^(ANGLE_instanced_arrays|WEBGL_multi_draw)$/i;
 
-/** Lo que pinta en un <canvas> con WebGL: su contexto, `read()` da sus píxeles y `dispose()` lo suelta. */
+/** Lo que pinta en un <canvas> con WebGL: su contexto, `read()` y `show()` dan sus píxeles y `dispose()` lo suelta. */
 export class GlCanvas {
   constructor(el, canvas, gl) {
-    Object.assign(this, { el, canvas, gl, idle: [], stale: false, attributes: gl.getContextAttributes() });
+    Object.assign(this, { el, canvas, gl, idle: [], buffers: [], pending: new Set(), stale: false, attributes: gl.getContextAttributes() });
     for (const side of ["width", "height"]) {
       Object.defineProperty(el, side, { configurable: true, enumerable: true, get: () => canvas[side], set: (v) => void ((canvas[side] = Math.max(0, Math.trunc(v)) || 0), (this.stale = false)) });
     }
     Object.defineProperty(gl, "canvas", { value: el, configurable: true });
     for (const name of UPLOADS) if (gl[name]) this.wrap(gl, name, (native, args) => native(...args.map(asSource)));
-    if (!this.attributes.preserveDrawingBuffer) {
-      const draw = (native, args) => (this.stale && this.fresh(), native(...args));
-      for (const name of DRAWS) if (gl[name]) this.wrap(gl, name, draw);
-      const seen = new Set();
-      this.wrap(gl, "getExtension", (native, [name]) => {
-        const ext = native(name);
-        if (ext && DRAWING_EXTENSIONS.test(name) && !seen.has(ext)) for (const k in seen.add(ext) && ext) if (typeof ext[k] === "function" && /draw/i.test(k)) this.wrap(ext, k, draw);
-        return ext;
-      });
-    }
+    this.blit = gl.blitFramebuffer?.bind(gl);
+    const draw = (native, args) => (this.stale && this.fresh(), native(...args));
+    for (const name of DRAWS) if (gl[name]) this.wrap(gl, name, draw);
+    const seen = new Set();
+    this.wrap(gl, "getExtension", (native, [name]) => {
+      if (this.closed && /^WEBGL_lose_context$/i.test(name)) return { loseContext() {}, restoreContext() {} }; // Three.js se queja si no está
+      const ext = native(name);
+      if (ext && DRAWING_EXTENSIONS.test(name) && !seen.has(ext)) for (const k in seen.add(ext) && ext) if (typeof ext[k] === "function" && /draw/i.test(k)) this.wrap(ext, k, draw);
+      return ext;
+    });
     live.add((this.ref = new WeakRef(this)));
     this.tidy();
   }
@@ -171,44 +172,119 @@ export class GlCanvas {
     if (bound) gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, bound);
   }
 
-  /** Sus píxeles, de arriba abajo: { data, width, height, premultiplied, release }. `shown`: es lo que se ve en el fotograma, y lo siguiente se pinta en un lienzo vacío. */
-  read(shown = true) {
-    const { gl, attributes } = this;
-    const [width, height] = [gl.drawingBufferWidth, gl.drawingBufferHeight];
-    if (this.closed || !this.canvas.width || !this.canvas.height || gl.isContextLost()) return { data: new Uint8Array(4), width: 1, height: 1 };
-    const size = width * height * 4;
-    let data = this.idle.pop();
-    if (data?.length !== size) data = new Uint8Array(size);
-    this.pixels(data, width, height);
-    if (shown) this.stale = !attributes.preserveDrawingBuffer;
-    return { data, width, height, premultiplied: attributes.alpha && attributes.premultipliedAlpha, ...(gl.drawingBufferColorSpace === "display-p3" && { p3: true }), release: () => void (this.closed || this.idle.push(data)) };
+  /** Sus píxeles, de arriba abajo: { data, width, height, premultiplied, release }. */
+  read() {
+    if (this.blank()) return { ...EMPTY };
+    const [data, width, height] = this.room();
+    this.fetch(width, height, data);
+    return this.picture(data, width, height);
+  }
+  /**
+   * Lo que se ve de él en el fotograma. Con WebGL2 la GPU lo deja en un búfer y llega luego, mientras se prepara el fotograma siguiente.
+   * Lo próximo que se pinte irá en un lienzo vacío.
+   */
+  show() {
+    const { gl } = this;
+    this.stale = !this.attributes.preserveDrawingBuffer;
+    if (!gl.fenceSync || this.blank()) return this.read();
+    const [data, width, height] = this.room();
+    let buffer = this.buffers.pop();
+    if (buffer?.size !== data.length) {
+      if (buffer) gl.deleteBuffer(buffer.on);
+      buffer = { on: gl.createBuffer(), size: data.length, fresh: true };
+    }
+    this.turn(width, height);
+    this.fetch(width, height, buffer, this.turned.out.on);
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    return new Promise((resolve) => {
+      const end = () => {
+        this.pending.delete(end);
+        const bound = gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, buffer.on);
+        gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, data);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, bound);
+        gl.deleteSync(sync);
+        this.buffers.push(buffer);
+        resolve(this.picture(data, width, height, true));
+      };
+      this.pending.add(end);
+      const look = () => this.pending.has(end) && (gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.SIGNALED ? end() : setImmediate(look));
+      setImmediate(look);
+    });
   }
 
-  pixels(data, width, height) {
+  blank() {
+    return this.closed || !this.canvas.width || !this.canvas.height || this.gl.isContextLost();
+  }
+  /** Dónde dejar sus píxeles, y su tamaño. */
+  room() {
+    const { drawingBufferWidth: width, drawingBufferHeight: height } = this.gl;
+    const data = this.idle.pop();
+    return [data?.length === width * height * 4 ? data : new Uint8Array(width * height * 4), width, height];
+  }
+  /** Copia lo pintado, ya sin el suavizado pendiente y dado la vuelta, a otro framebuffer: girar las filas en la CPU cuesta más. */
+  turn(width, height) {
+    const { gl } = this;
+    const [read, draw, bound, scissor] = [gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), gl.getParameter(gl.RENDERBUFFER_BINDING), gl.isEnabled(gl.SCISSOR_TEST)];
+    const target = () => {
+      const [on, pixels] = [gl.createFramebuffer(), gl.createRenderbuffer()];
+      gl.bindRenderbuffer(gl.RENDERBUFFER, pixels);
+      gl.renderbufferStorage(gl.RENDERBUFFER, this.attributes.alpha ? gl.RGBA8 : gl.RGB8, width, height);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, on);
+      gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, pixels);
+      return { on, pixels };
+    };
+    if (this.turned?.width !== width || this.turned.height !== height) {
+      for (const { on, pixels } of this.turned ? [this.turned.flat, this.turned.out] : []) (gl.deleteFramebuffer(on), gl.deleteRenderbuffer(pixels));
+      this.turned = { width, height, flat: target(), out: target() }; // un framebuffer con varias muestras se copia sin girar
+      gl.bindRenderbuffer(gl.RENDERBUFFER, bound);
+    }
+    const { flat, out } = this.turned;
+    if (scissor) gl.disable(gl.SCISSOR_TEST);
+    const copy = (from, to, ...y) => {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to);
+      this.blit(0, 0, width, height, 0, y[0], width, y[1], gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    };
+    copy(null, flat.on, 0, height);
+    copy(flat.on, out.on, height, 0);
+    if (scissor) gl.enable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw);
+  }
+  /** Los píxeles que ha dado WebGL, con la primera fila arriba: la suya es la de abajo, salvo que ya estén girados (`turned`). */
+  picture(data, width, height, turned = false) {
+    const { gl, attributes } = this;
+    const row = width * 4;
+    const held = new Uint8Array(row);
+    for (let a = 0, b = turned ? 0 : (height - 1) * row; a < b; a += row, b -= row) {
+      held.set(data.subarray(a, a + row));
+      data.copyWithin(a, b, b + row);
+      data.set(held, b);
+    }
+    return { data, width, height, premultiplied: attributes.alpha && attributes.premultipliedAlpha, ...(gl.drawingBufferColorSpace === "display-p3" && { p3: true }), release: () => void (this.closed || this.idle.push(data)) };
+  }
+  /** Copia lo pintado (en el lienzo, o en `source`) a `to`, una lista de bytes o un búfer de WebGL2, y deja el estado como estaba. */
+  fetch(width, height, to, source = null) {
     const { gl } = this;
     const two = !!gl.PIXEL_PACK_BUFFER;
     const target = two ? gl.READ_FRAMEBUFFER : gl.FRAMEBUFFER;
     const bound = gl.getParameter(two ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
     const packs = [gl.PACK_ALIGNMENT, ...(two ? [gl.PACK_ROW_LENGTH, gl.PACK_SKIP_PIXELS, gl.PACK_SKIP_ROWS] : [])].map((k) => [k, gl.getParameter(k)]);
     const buffer = two ? gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING) : null;
-    if (bound) gl.bindFramebuffer(target, null);
-    if (buffer) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    if (bound !== source) gl.bindFramebuffer(target, source);
+    if (buffer || to.on) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, to.on ?? null);
+    if (to.fresh) gl.bufferData(gl.PIXEL_PACK_BUFFER, to.size, gl.STREAM_READ);
+    to.fresh = false;
     const from = two ? gl.getParameter(gl.READ_BUFFER) : 0;
-    if (two && from !== gl.BACK) gl.readBuffer(gl.BACK);
+    if (two && !source && from !== gl.BACK) gl.readBuffer(gl.BACK);
     packs.forEach(([k], i) => gl.pixelStorei(k, i ? 0 : 4));
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, to.on ? 0 : to);
     for (const [k, v] of packs) gl.pixelStorei(k, v);
-    if (two && from !== gl.BACK) gl.readBuffer(from);
-    if (buffer) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
-    if (bound) gl.bindFramebuffer(target, bound);
-    // La primera fila de WebGL es la de abajo.
-    const row = width * 4;
-    const held = new Uint8Array(row);
-    for (let a = 0, b = (height - 1) * row; a < b; a += row, b -= row) {
-      held.set(data.subarray(a, a + row));
-      data.copyWithin(a, b, b + row);
-      data.set(held, b);
-    }
+    if (two && !source && from !== gl.BACK) gl.readBuffer(from);
+    if (buffer || to.on) gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+    if (bound !== source) gl.bindFramebuffer(target, bound);
     this.use();
   }
 
@@ -223,6 +299,7 @@ export class GlCanvas {
   }
   dispose() {
     if (this.closed) return;
+    for (const end of this.pending) end(); // lo ya pintado que aún no ha llegado
     this.closed = true;
     this.idle = [];
     live.delete(this.ref);

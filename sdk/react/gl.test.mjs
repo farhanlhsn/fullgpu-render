@@ -145,7 +145,7 @@ test("borrar lo del fotograma anterior no cambia el estado que ha puesto el proy
   gl.enable(gl.SCISSOR_TEST);
   gl.clearColor(0.25, 0.5, 0.75, 1);
   gl.depthMask(false);
-  el.gpu.read();
+  const shown = el.gpu.show();
   gl.clear(gl.COLOR_BUFFER_BIT); // en la textura: lo del lienzo sigue
   assert.equal(gl.getParameter(gl.FRAMEBUFFER_BINDING), target);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -156,6 +156,10 @@ test("borrar lo del fotograma anterior no cambia el estado que ha puesto el proy
   near(at(pixels, 1, 6), [64, 0, 191, 0]);
   near(at(pixels, 5, 5), [0, 0, 0, 0]);
   assert.deepEqual(state(), [true, 3, 2, [true, false, true, false], true, [0.25, 0.5, 0.75, 1], false]);
+  assert.deepEqual([...at(await shown, 1, 6)], [0, 0, 0, 0]);
+  near(at(await el.gpu.show(), 1, 6), [64, 0, 191, 0]);
+  assert.deepEqual(state(), [true, 3, 2, [true, false, true, false], true, [0.25, 0.5, 0.75, 1], false]);
+  assert.deepEqual([gl.getParameter(gl.READ_FRAMEBUFFER_BINDING), gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING), gl.getParameter(gl.RENDERBUFFER_BINDING)], [null, null, null]);
   assert.equal(gl.getError(), 0);
 });
 

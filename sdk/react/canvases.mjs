@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadCanvasKit } from "./canvaskit.mjs";
+import { glMissing } from "./gl.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -55,10 +56,10 @@ export const SkiaCanvas = skiaCanvas(Canvas);`,
   "@remotion/three/webgpu": three("ThreeWebGPUCanvas", true),
 };
 
-// Efectos escritos en GLSL sobre el WebGLRenderer: sus componentes no pintan nada, y se avisa.
+// Efectos escritos en GLSL sobre el WebGLRenderer: si aquí no hay WebGL (`why`), sus componentes no pintan nada, y se avisa.
 const POST = /^(@react-three\/postprocessing|postprocessing)$/;
-const NOTHING = (name) => `const { warn } = require("fullgpu:env");
-const nothing = (k) => Object.defineProperty(() => (warn(${JSON.stringify(`${name} is not supported: its effects are GLSL shaders and Three.js runs on WebGPU here, so the scene is drawn without them`)}), null), "name", { value: k });
+const NOTHING = (name, why) => `const { warn } = require("fullgpu:env");
+const nothing = (k) => Object.defineProperty(() => (warn(${JSON.stringify(`the effects of ${name} are not drawn: they are GLSL shaders, and WebGL ${why}`)}), null), "name", { value: k });
 module.exports = Object.create(new Proxy({}, { get: (o, k) => (typeof k !== "string" || k === "__esModule" ? undefined : (o[k] ??= nothing(k))) }));`; // en el prototipo: esbuild copia solo lo propio
 
 // Tienen un reconciliador, que solo funciona con el React de verdad. El resto usa el sustituto, también dentro de un lienzo.
@@ -143,8 +144,8 @@ export const canvases = ({ web = false, ownPrefix, onAsset, importedName, onKit 
     });
     b.onResolve({ filter: /^@remotion\/(three|skia|rive)($|\/)/ }, (a) => (MODULES[a.path] ? { path: a.path, namespace: "fullgpu-canvas", pluginData: { dir: a.resolveDir } } : null));
     b.onResolve({ filter: /^(file|fullgpu-own):/ }, (a) => ({ path: a.path, external: true }));
-    if (!web) b.onResolve({ filter: POST }, (a) => ({ path: a.path, namespace: "fullgpu-nothing" }));
-    b.onLoad({ filter: /.*/, namespace: "fullgpu-nothing" }, ({ path }) => ({ contents: NOTHING(path), loader: "js" }));
+    if (!web) b.onResolve({ filter: POST }, (a) => (glMissing() ? { path: a.path, namespace: "fullgpu-nothing" } : null));
+    b.onLoad({ filter: /.*/, namespace: "fullgpu-nothing" }, ({ path }) => ({ contents: NOTHING(path, glMissing()), loader: "js" }));
     b.onLoad({ filter: /.*/, namespace: "fullgpu-canvas" }, ({ path, pluginData: { dir } }) => {
       const { needs, code, via } = MODULES[path];
       const from = (via && find(dir, `${via}/package.json`)) ?? join(dir, "_");

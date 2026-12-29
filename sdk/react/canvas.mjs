@@ -34,7 +34,7 @@ export const createElement = (...args) => document.createElement(...args);
 export const createElementNS = (...args) => document.createElementNS(...args);
 
 /** Lo que hay pintado en un <canvas>, como lo quiere bitmap(). */
-export const readCanvas = (el) => (el.gpu ? el.gpu.read() : image.pixelsOfImage(el));
+export const readCanvas = (el) => (el.gpu ? (el.gpu.show?.() ?? el.gpu.read()) : image.pixelsOfImage(el));
 
 /** La `image` de una textura de Three.js con lo que da videoFrame(). */
 export const videoImage = (pixels) => ({ width: pixels.width, height: pixels.height, pixels });

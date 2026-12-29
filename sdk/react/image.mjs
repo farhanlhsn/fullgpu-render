@@ -114,7 +114,7 @@ function guarded(ctx, el) {
 /** Lo pintado con WebGL, en un lienzo 2D; lo demás, como viene. */
 function paintedOf(image) {
   if (!(image?.gpu instanceof GlCanvas)) return image;
-  const { data, width, height, premultiplied, release } = image.gpu.read(false);
+  const { data, width, height, premultiplied, release } = image.gpu.read();
   const copy = napi.createCanvas(width, height);
   copy.getContext("2d").putImageData(new napi.ImageData(new Uint8ClampedArray((premultiplied ? straight(data) : data).buffer), width, height), 0, 0);
   release?.();
@@ -124,10 +124,10 @@ function paintedOf(image) {
 const EXPORTS = ["toDataURL", "toDataURLAsync", "toBlob", "convertToBlob", "toBuffer", "encode", "encodeSync", "data"];
 
 const elements = new WeakSet();
-/** Un <canvas>: el lienzo 2D nativo con lo que le falta para pasar por un elemento. */
-export function createCanvas(width = 300, height = 150) {
-  if (!napi) throw new Error("the 2D canvas is not loaded");
-  const el = napi.createCanvas(width, height);
+/** Un <canvas>: el lienzo 2D nativo con lo que le falta para pasar por un elemento. `any`: sin el paquete, uno que solo vale para WebGL. */
+export function createCanvas(width = 300, height = 150, any = false) {
+  if (!napi && !any) throw new Error("the 2D canvas is not loaded");
+  const el = napi ? napi.createCanvas(width, height) : { width, height, getContext: () => null };
   const native = el.getContext;
   let flat = false; // ya tiene un contexto 2D
   elements.add(el);
@@ -233,7 +233,7 @@ export function pixelsOfImage(source) {
   if (!source) return null;
   if (source.pixels) return source.pixels;
   if (source.picture) return pixelsOfImage(source.picture);
-  if (source.gpu instanceof GlCanvas) return source.gpu.read(false);
+  if (source.gpu instanceof GlCanvas) return source.gpu.read();
   const { width, height } = source;
   if (napi && source instanceof napi.Image) {
     const canvas = napi.createCanvas(source.naturalWidth || width, source.naturalHeight || height);
