@@ -8,6 +8,7 @@ import { fontWeight, four, isLength } from "./css.mjs";
 import { FONT_SIZES, LISTS, ROOT_TEXT, uaStyle } from "./layout.mjs";
 import { listStyle } from "./lists.mjs";
 import { SVG_STYLE } from "./svg.mjs";
+import { ATTRIBUTES, cellHints, UA as TABLES } from "./table.mjs";
 import { pixels, resolveValue, split, substitute } from "./values.mjs";
 
 const SIDES = ["Top", "Right", "Bottom", "Left"];
@@ -56,7 +57,7 @@ for (const [axis, start, end] of [["Inline", "Left", "Right"], ["Block", "Top", 
 const UNPREFIXED = /^Webkit(Mask.*|BackgroundClip|BackdropFilter|BoxShadow|Transform(Origin)?|Filter|BorderRadius|BoxSizing|ClipPath|TextDecoration.*|Flex.*|AlignItems|JustifyContent|UserSelect|PerspectiveOrigin|Perspective|BackfaceVisibility|FontFeatureSettings|Hyphens)$/;
 
 /** Lo que no cambia un fotograma: nada que avisar. */
-const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
+const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
 
 /** Valores que ya son los de cualquier elemento: no se le pasan al layout, que tendría que mirarlos (o avisaría de ellos). */
 const INITIAL = {
@@ -207,6 +208,7 @@ class Element {
     this.tag = node.type.toLowerCase();
     this.id = props.id == null ? null : String(props.id);
     this.classes = new Set(String(props.className ?? props.class ?? "").split(/\s+/).filter(Boolean));
+    this.cells = this.tag === "table" ? cellHints(props) : (parent?.cells ?? null);
     this.lists = (parent?.lists ?? 0) + (parent && LISTS.has(parent.tag) ? 1 : 0);
     this.inSvg = parent != null && (parent.tag === "svg" || parent.inSvg) && parent.tag !== "foreignobject";
     this.kids = new Map();
@@ -327,6 +329,7 @@ export class Styler {
       if (v != null) key += `|${a}=${v}`;
     }
     if (n.type === "a" && props.href != null) key += "|link";
+    if (n.type in TABLES) for (const a of ATTRIBUTES) if (props[a] != null) key += `|${a}=${props[a]}`;
     if (uses.index) key += `|${index}/${count}`;
     else {
       if (uses.first && index === 1) key += "|first";
@@ -491,7 +494,7 @@ export class Styler {
 
   /** Lo que el navegador da a un elemento, con los atajos deshechos como los de las hojas. */
   #defaults(el) {
-    const style = el.tag.startsWith("::") ? null : this.ua(el.node, el.lists);
+    const style = el.tag.startsWith("::") ? null : this.ua(el.node, el.lists, el.cells);
     if (!style) return {};
     let out = this.defaults.get(style);
     if (!out) {
