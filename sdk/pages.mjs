@@ -33,6 +33,8 @@ const WEBGL = ["--enable-unsafe-swiftshader"]; // por CPU
 const CLOSED = ["--proxy-server=http://fullgpu.invalid:1", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic"];
 
 const REPLACED = "it replaces the page that shows it";
+const STUCK = "it does not answer, as if one of its scripts never ended";
+const MARGIN = 10_000; // ms de más, para el navegador, antes de dar una página por colgada
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const unzip = promisify(inflate);
@@ -209,7 +211,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       return path; // un % que no es de una URL
     }
   };
-  const notFound = (url) => `${pathOf(url)} is not found in the media folder (${mediaRoot})`;
+  const notFound = (url) => `${pathOf(url)} is not found in the media folder${request ? "" : ` (${mediaRoot})`}`;
 
   /** Lo que contesta HOME a una petición; `null` si no lo hay. */
   async function local(url, headers) {
@@ -220,6 +222,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
     const name = pathOf(url);
     const file = own ?? resolve(root, name);
     if (!own && !file.startsWith(root + sep)) return null;
+    if (!own && request && /(^|[\\/])\./.test(name)) return null; // un .env: la página la puede haber elegido otro
     const res = await fetchFile(checkFile(file), name, { headers: headers.Range ? { range: headers.Range } : {} });
     return res.status === 404 ? null : res;
   }
@@ -361,7 +364,10 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
     if (at < 0) return;
     own.tabs.splice(at, 1);
     tab.stop?.();
-    if (tab.id) own.chrome.send("Target.closeTarget", { targetId: tab.id }).catch(() => {});
+    if (!tab.id) return;
+    // Primero sus scripts: con uno que no acaba, no se cierra.
+    for (const session of tab.sessions) own.chrome.send("Runtime.terminateExecution", {}, session).catch(() => {});
+    own.chrome.send("Target.closeTarget", { targetId: tab.id }).catch(() => {});
   }
 
   /**
@@ -470,7 +476,9 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
     const most = Math.min(SIDE / Math.max(width, height), Math.sqrt(LARGEST / (width * height))) / scale;
     const zoom = Math.min(asked, most);
     const tab = await take(own, JSON.stringify([attributes, colorScheme]));
+    let timer;
     const turn = tab.last.then(async () => {
+      timer = setTimeout(() => tab.fail(new Error(STUCK)), (spec.timeout ?? LOAD) * ((spec.retries ?? 0) + 1) + patience + MARGIN);
       await tab.guard(tab.ready);
       const [w, h] = [width * zoom, height * zoom].map((v) => Math.ceil(v) + 1);
       const metrics = `${w}x${h}@${scale}`;
@@ -495,6 +503,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       drop(own, tab);
       throw e;
     } finally {
+      clearTimeout(timer);
       tab.busy--;
       tab.used = performance.now();
       own.waiting.shift()?.();
@@ -538,7 +547,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
           return shot;
         } catch (e) {
           if (shut) throw e;
-          if (tries > 2 || /addresses are not loaded/.test(e.message)) return { notes: [`${nameOf(spec)} could not be drawn: ${/navigated or closed/.test(e.message) ? REPLACED : e.message}`] };
+          if (tries > 2 || e.message === STUCK || /addresses are not loaded/.test(e.message)) return { notes: [`${nameOf(spec)} could not be drawn: ${/navigated or closed/.test(e.message) ? REPLACED : e.message}`] };
         }
       }
     } catch (e) {

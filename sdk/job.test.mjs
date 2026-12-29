@@ -1,7 +1,7 @@
 // Tests de los trabajos en su propio proceso. Los renders de verdad necesitan una GPU: aquí solo se pregunta por la composición.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -224,4 +224,55 @@ test("fetch() del código: cada redirección y la dirección de verdad pasan por
   const count = s.lookups();
   await s.ask(OWNER, "http://api.example:PORT/once");
   assert.equal(s.lookups(), count + 1, "el nombre se resuelve una vez, al conectar: no puede cambiar después de mirarlo");
+});
+
+// ---------- Páginas de <iframe> ----------
+
+test("lo que piden las páginas de los <iframe> solo llega a internet, aunque la dirección privada esté en el código", async (t) => {
+  const s = await api(t, 'const a = <iframe src="http://inside.example:PORT/panel" />; const b = <iframe src={`http://api.example:PORT/${id}`} />;', { isPublic: true, names: { "inside.example": "127.0.0.2" } });
+  const page = (how, props, url, init) => mediaRules(how, { props, dir: join(dir, "m"), project: { mediaRoot: join(dir, "public"), code: join(dir, `api-${s.port}.mjs`) }, net: { lookup: (name, o, done) => done(null, [{ address: name === "inside.example" ? "127.0.0.2" : "127.0.0.1", family: 4 }]), isAllowed: (a) => a === "127.0.0.1" } }).page(url.replace("PORT", s.port), init);
+  for (const how of [OWNER, { trusted: true, allow: true }, {}]) {
+    for (const props of [undefined, { x: 1 }]) {
+      assert.equal((await page(how, props, "http://cdn.example:PORT/a.js")).status, 200);
+      const before = s.hits.length;
+      for (const url of ["http://inside.example:PORT/panel", "http://169.254.169.254/latest", "http://127.0.0.2:PORT/", `http://api.example:PORT/go?${encodeURIComponent(`http://inside.example:${s.port}/panel`)}`]) await assert.rejects(page(how, props, url), /public address/, url);
+      assert.ok(s.hits.slice(before).every((h) => /go\?/.test(h)), "ni se ha conectado");
+    }
+  }
+  // Escribir, solo en los sitios del código y si no ha podido elegirlos el cliente.
+  const post = { method: "POST", body: "x" };
+  assert.equal((await page(OWNER, undefined, "http://cdn.example:PORT/api", post)).status, 200);
+  assert.equal((await page(OWNER, { x: 1 }, "http://api.example:PORT/api", post)).status, 200);
+  await assert.rejects(page(OWNER, { x: 1 }, "http://cdn.example:PORT/api", post), /only reads/);
+  await assert.rejects(page({}, undefined, "http://api.example:PORT/api", post), /only reads/);
+});
+
+test("un <iframe> en un encargo: solo con permiso, y su página no sale de la carpeta de medios ni de internet", { skip: process.platform === "win32" && "necesita ejecutar un script", timeout: 60_000 }, async (t) => {
+  const root = join(dir, "web");
+  mkdirSync(root, { recursive: true });
+  for (const [name, text] of [[".env", "CLAVE=1"], ["blue.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>']]) writeFileSync(join(root, name), text);
+  writeFileSync(join(dir, "fuera.html"), "secreto");
+  const engine = join(dir, "engine.cjs");
+  writeFileSync(engine, `#!${process.execPath}\nrequire("readline").createInterface({ input: process.stdin }).on("line", (l) => JSON.parse(l).end && (console.log("{}"), process.exit(0)));`, { mode: 0o755 });
+  const file = join(dir, "web.jsx");
+  writeFileSync(file, `import { Composition, registerRoot, IFrame } from "remotion";
+registerRoot(() => <Composition id="C" component={({ html }) => <IFrame srcDoc={html} />} width={100} height={50} fps={30} durationInFrames={1} />);`);
+  const hits = [];
+  const server = createServer((req, res) => (hits.push(req.url), res.end("x")));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { FULLGPU_BIN, FULLGPU_CHROME } = process.env;
+  const put = (k, v) => (v == null ? delete process.env[k] : (process.env[k] = v));
+  t.after(() => (server.close(), put("FULLGPU_BIN", FULLGPU_BIN), put("FULLGPU_CHROME", FULLGPU_CHROME)));
+  put("FULLGPU_BIN", engine);
+  const inside = `http://127.0.0.1:${server.address().port}`;
+  const html = `<img src="blue.svg"><img src=".env"><img src="${inside}/a.png"><img src="file://${join(dir, "fuera.html")}"><iframe src="${inside}/panel"></iframe><script>fetch("${inside}/b").catch(() => {})</script>`;
+  const ask = async (remote) => (await startJob({ task: "still", entry: file, mediaRoot: root, composition: "C", props: { html }, options: {}, out: join(dir, "web.png"), remote: { trusted: true, ...remote } }).done).warnings;
+  put("FULLGPU_CHROME", join(dir, "no-hay")); // sin permiso ni se busca
+  assert.deepEqual(await ask({}), ["<iframe>: this server does not draw web pages (its operator can allow it with --allow-iframes)"]);
+  if (!FULLGPU_CHROME) return;
+  put("FULLGPU_CHROME", FULLGPU_CHROME);
+  const warnings = (await ask({ pages: true })).join("\n");
+  assert.deepEqual(hits, []);
+  for (const why of [/127\.0\.0\.1:\d+\/a\.png is not a public address/, /127\.0\.0\.1:\d+\/panel is not a public address/, /\.env is not found/, /fuera\.html/]) assert.match(warnings, why);
+  assert.ok(!warnings.includes("blue.svg") && !warnings.includes(dir), warnings);
 });

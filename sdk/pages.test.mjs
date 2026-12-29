@@ -198,14 +198,14 @@ test("se espera a lo que la página pinta con un script después de cargar", wit
 });
 
 test("una que no para de cambiar sale como esté, y las siguientes ya no esperan tanto", withChrome, async () => {
-  const cam = camera({ patience: 400 });
+  const cam = camera({ patience: 2000 });
   const page = (n) => body("", `<canvas width=20 height=10></canvas><script>const c = document.querySelector("canvas").getContext("2d"); let n = ${n}; (function go() { c.fillStyle = "rgb(" + (n++ % 200) + ",0,0)"; c.fillRect(0, 0, 20, 10); requestAnimationFrame(go) })()</script>`);
   const first = await shoot({ srcDoc: page(0) }, cam);
   assert.match(first.notes[0], /moves by itself/);
   assert.equal(at(first, 5, 5)[3], 255);
   const from = performance.now();
   await shoot({ srcDoc: page(1) }, cam);
-  assert.ok(performance.now() - from < 350, `${performance.now() - from} ms`);
+  assert.ok(performance.now() - from < 1500, `${performance.now() - from} ms`);
 });
 
 test("lo que no carga: se dice por qué y no se pinta la página de error del navegador", withChrome, async () => {
@@ -240,6 +240,17 @@ test("lo que no carga: se dice por qué y no se pinta la página de error del na
     server.closeAllConnections();
     server.close();
   }
+});
+
+test("una página que no suelta el procesador no para el render", withChrome, async () => {
+  const cam = camera();
+  const t0 = performance.now();
+  const { data, notes } = await shoot({ srcDoc: "<script>for (;;);</script>", timeout: 300 }, cam);
+  assert.equal(data, undefined);
+  assert.match(notes[0], /^the page in srcDoc could not be drawn: it does not answer/);
+  assert.ok(performance.now() - t0 < 20_000);
+  assert.deepEqual(at(await shoot({ srcDoc: body("background:rgb(1,1,1)") }, cam), 5, 5), [1, 1, 1, 255]);
+  await cam.close();
 });
 
 test("un alert() no lo para, ni una página que se va a otra dirección", withChrome, async () => {
