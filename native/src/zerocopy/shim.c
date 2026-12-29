@@ -426,8 +426,9 @@ typedef struct {
     AVPacket *pkt;
     AVFrame *raw, *out;
     char filters[512];
+    char said[256];  // la última queja del decodificador
     int64_t offset; // desplazamiento de -ss, en unidades de AV_TIME_BASE
-    int st, w, h, have, eof_in, eof_dec;
+    int st, w, h, have, eof_in, eof_dec, started;
 } Dec;
 
 void fg_dec_free(Dec *d) {
@@ -442,6 +443,23 @@ void fg_dec_free(Dec *d) {
     if (d->base) stream_free(d->base, d->stream);
     av_buffer_unref(&d->base);
     av_free(d);
+}
+
+/// Las quejas de nuestros decodificadores se guardan, para contarlas con el nombre del archivo; lo demás, como siempre.
+static void listen(void *from, int level, const char *fmt, va_list args) {
+    if (from && *(const AVClass **)from == avcodec_get_class()) {
+        Dec *d = ((AVCodecContext *)from)->opaque;
+        if (d) {
+            if (level <= AV_LOG_ERROR) vsnprintf(d->said, sizeof d->said, fmt, args);
+            return;
+        }
+    }
+    av_log_default_callback(from, level, fmt, args);
+}
+
+/// La última queja del decodificador, o vacío.
+const char *fg_dec_said(const Dec *d) {
+    return d->said;
 }
 
 static enum AVPixelFormat pick_cuda(AVCodecContext *x, const enum AVPixelFormat *fmts) {
@@ -518,6 +536,11 @@ static int pull(Dec *d, Err e) {
             avcodec_send_packet(d->dec, NULL);
             continue;
         }
+        // Sin índice se cae en cualquier paquete, y NVDEC no empieza sin un fotograma clave.
+        if (!d->started && !(d->started = d->pkt->flags & AV_PKT_FLAG_KEY)) {
+            av_packet_unref(d->pkt);
+            continue;
+        }
         int64_t off = av_rescale_q(d->offset, AV_TIME_BASE_Q, d->in->streams[d->st]->time_base);
         if (d->pkt->pts != AV_NOPTS_VALUE) d->pkt->pts += off;
         if (d->pkt->dts != AV_NOPTS_VALUE) d->pkt->dts += off;
@@ -527,9 +550,9 @@ static int pull(Dec *d, Err e) {
     }
 }
 
-/// Mismo resultado que `decode_args` en ffmpeg.rs: -ss/-t de entrada (con su trim) y los mismos filtros, sin hwdownload.
-/// Decodifica ya el primer fotograma, para que un códec sin NVDEC falle aquí y no a mitad del render.
-Dec *fg_dec_open(AVBufferRef *base, const char *path, double start, double dur, double rate, const char *fps, int w, int h, char *err, int errlen) {
+/// Mismo resultado que `decode_args` en ffmpeg.rs: -noaccurate_seek -ss y los mismos filtros, sin hwdownload. Decodifica ya el
+/// primer fotograma, para que un códec sin NVDEC falle aquí y no a mitad del render.
+Dec *fg_dec_open(AVBufferRef *base, const char *path, int track, double start, const char *filters, int w, int h, char *err, int errlen) {
     Err e = {err, errlen};
     int ret;
     Dec *d = av_mallocz(sizeof *d);
@@ -543,13 +566,17 @@ Dec *fg_dec_open(AVBufferRef *base, const char *path, double start, double dur, 
     if (!(d->hw = with_stream(base, &d->stream, e))) goto done;
     if ((ret = avformat_open_input(&d->in, path, NULL, NULL)) < 0 || (ret = avformat_find_stream_info(d->in, NULL)) < 0) goto bad;
     const AVCodec *codec = NULL;
-    if ((ret = d->st = av_find_best_stream(d->in, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0)) < 0) goto bad;
+    if ((ret = d->st = av_find_best_stream(d->in, AVMEDIA_TYPE_VIDEO, track, -1, &codec, 0)) < 0) goto bad;
     AVStream *st = d->in->streams[d->st];
+    // El que ffmpeg prefiere para AV1 es de CPU; NVDEC va con el suyo.
+    if (st->codecpar->codec_id == AV_CODEC_ID_AV1 && avcodec_find_decoder_by_name("av1")) codec = avcodec_find_decoder_by_name("av1");
     for (unsigned i = 0; i < d->in->nb_streams; i++)
         if ((int)i != d->st) d->in->streams[i]->discard = AVDISCARD_ALL;
 
     int64_t ts = llrint(start * AV_TIME_BASE);
-    if (d->in->start_time != AV_NOPTS_VALUE) ts += d->in->start_time;
+    // Como ffmpeg: en MPEG-TS y PS el tiempo empieza con la pista que se lee, y en lo demás, con el archivo.
+    if (d->in->iformat->flags & AVFMT_TS_DISCONT && st->start_time != AV_NOPTS_VALUE) ts += av_rescale_q(st->start_time, st->time_base, AV_TIME_BASE_Q);
+    else if (d->in->start_time != AV_NOPTS_VALUE) ts += d->in->start_time;
     int64_t seek = ts;
     if (!(d->in->iformat->flags & AVFMT_SEEK_TO_PTS) && st->codecpar->video_delay) seek -= 3 * AV_TIME_BASE / 23; // como ffmpeg
     if (start > 0 && (ret = avformat_seek_file(d->in, -1, INT64_MIN, seek, seek, 0)) < 0) goto bad;
@@ -560,10 +587,10 @@ Dec *fg_dec_open(AVBufferRef *base, const char *path, double start, double dur, 
     d->dec->pkt_timebase = st->time_base;
     d->dec->hw_device_ctx = av_buffer_ref(d->hw);
     d->dec->get_format = pick_cuda;
+    d->dec->opaque = d;
+    av_log_set_callback(listen);
     if ((ret = avcodec_open2(d->dec, codec, NULL)) < 0) goto bad;
-    snprintf(d->filters, sizeof d->filters,
-             "trim=starti=0:durationi=%lldus,setpts=(PTS-STARTPTS)/%.17g,%s,scale_cuda=w=%d:h=%d:interp_algo=bicubic:format=nv12",
-             (long long)llrint(dur * AV_TIME_BASE), rate, fps, w, h);
+    snprintf(d->filters, sizeof d->filters, "%s", filters);
     if ((ret = pull(d, e)) < 0) goto done;
     if (!ret) {
         fail(e, 0, "no frames in %s", path);

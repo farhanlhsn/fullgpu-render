@@ -55,7 +55,9 @@ export const image = (props) => ({ type: "image", ...props });
 export const svg = (props) => ({ type: "svg", ...props });
 /**
  * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
- * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio.
+ * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio. Si el
+ * archivo tiene transparencia (WebM con alfa, ProRes 4444, GIF) se ve lo de detrás; transparent: false la quita. El HDR se pasa a
+ * SDR, salvo con toneMapped: false.
  * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
  */
 export const video = (props) => ({ type: "video", ...props });
@@ -146,7 +148,7 @@ function textSpan(piece, stroke) {
   const alpha = (piece.color == null ? 1 : parseColor(piece.color)[3]) * (piece.opacity ?? 1);
   if (piece.color != null) span.color = hex(piece.color);
   if (alpha !== 1) span.opacity = alpha;
-  for (const k of ["weight", "font", "italic", "letterSpacing"]) if (piece[k] != null) span[k] = piece[k];
+  for (const k of ["weight", "font", "italic", "letterSpacing", "lang"]) if (piece[k] != null) span[k] = piece[k];
   if (piece.lineHeight != null && piece.lineHeight !== "normal") span.lineHeight = piece.lineHeight;
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
   if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
@@ -169,6 +171,7 @@ export function textSpec(node) {
   const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
+  if (node.lang) spec.lang = node.lang;
   if (node.lineHeight && node.lineHeight !== "normal") spec.lineHeight = node.lineHeight;
   if (node.textAlign) spec.textAlign = node.textAlign;
   if (node.italic) spec.italic = true;
@@ -498,10 +501,28 @@ function follows(times, at, gap) {
   return times.length < (back ? RAMP.backward : RAMP.forward);
 }
 
+/** Tamaño { w, h } con el que se ve un vídeo, o null si solo tiene sonido. */
 export function probeSize(file) {
-  const out = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", file]);
-  const [w, h] = String(out).trim().split("x").map(Number);
-  return { w, h };
+  try {
+    return shownSize(JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-select_streams", "v", "-of", "json", file], { stdio: ["ignore", "pipe", "pipe"] })));
+  } catch (e) {
+    const why = String(e.stderr ?? "").trim().split("\n").at(-1).replace(`${file}: `, "");
+    throw new Error(`could not read the video ${file}: ${why || e.message}`);
+  }
+}
+
+/**
+ * El tamaño, de lo que dice ffprobe: con el giro del archivo (los vídeos de móvil en vertical) y con la forma de sus píxeles. La
+ * pista es la primera que no es una carátula, la misma que decodifica el motor (native/src/source.rs).
+ */
+export function shownSize({ streams = [] }) {
+  const track = streams.find((s) => (s.codec_type ?? "video") === "video" && !s.disposition?.attached_pic);
+  if (!track) return null;
+  let { width: w, height: h } = track;
+  const [n, d] = (track.sample_aspect_ratio ?? "1:1").split(":").map(Number);
+  if (n > 0 && d > 0) [w, h] = n > d ? [(w * n) / d, h] : [w, (h * d) / n];
+  const angle = track.side_data_list?.find((s) => s.rotation != null)?.rotation ?? 0;
+  return Math.abs(Math.round(angle / 90)) % 2 ? { w: h, h: w } : { w, h };
 }
 
 /** Segundos que dura un vídeo o un audio; null si ffprobe no lo sabe leer. */
@@ -606,7 +627,7 @@ function oneClip(a, b) {
 
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
- * de un vídeo (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
+ * de un vídeo, o null si no tiene imagen (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `warn(mensaje)` oye lo que no va a salir. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  * `frames: [[inicio, fin], ...]` (con el fin incluido) compila varios tramos, uno detrás de otro, y `every: n`, uno de cada n
@@ -616,7 +637,7 @@ function oneClip(a, b) {
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn, loadFonts = true } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   // Una composición React trae ya las suyas, y mide con ellas.
   const book = comp.fonts instanceof FontBook ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
@@ -736,14 +757,24 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const pairs = new Map(); // transiciones de las que ya ha salido una escena
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
-  const placed = ({ id, file, w, h, times, began, ...s }) => {
-    if (times) return { id, file, srcStartSec: Math.min(times[0], times.at(-1)), rate: 1, from: began, frames: times.length, w, h, times };
+  const placed = ({ id, file, w, h, look, near, times, began, srcW, srcH, ...s }) => {
+    const own = { id, file, w, h, ...look };
+    // Si nunca llega a la mitad de su tamaño, un navegador leería su mipmap más pequeño que aún tenga un píxel por cada uno del lienzo
+    // (ver level en compose.wgsl). Se decodifica al doble de ese, partiéndolo por la mitad, y lo que falta lo junta el shader: el
+    // color viene a la mitad que la luz, y así no pierde nada.
+    if (near > 2.002) {
+      const halve = Math.floor(Math.log2(near) + 1e-3) - 1;
+      [own.w, own.h] = [srcW, srcH].map((v) => Array.from({ length: halve }).reduce((n) => even(n / 2), even(v)));
+      if (halve) own.halve = halve;
+      own.shrink = near; // el Studio, que lo compila fotograma a fotograma, busca con él dónde se ve más grande
+    }
+    if (times) return { ...own, srcStartSec: Math.min(times[0], times.at(-1)), rate: 1, from: began, frames: times.length, times };
     const { first, last, at } = s.span;
     const skipped = Math.ceil((Math.max(first, Math.ceil(s.from)) - first) / every);
     const start = first + skipped * every;
     const end = Math.min(Math.ceil(s.from + s.frames - 1e-6), parts.length > 1 ? last : Infinity);
     const srcStartSec = start > s.from ? s.srcStartSec + ((start - s.from) / fps) * s.rate : s.srcStartSec;
-    return { id, file, srcStartSec, rate: s.rate, from: at + skipped, frames: Math.ceil((end - start) / every), w, h, ...(every > 1 && { step: every }) };
+    return { ...own, srcStartSec, rate: s.rate, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
   };
 
   const frames = [];
@@ -809,6 +840,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       s.uses++;
       s.last = frameCount;
       if (v.w > s.w) [s.w, s.h] = [v.w, v.h];
+      s.near = Math.min(s.near, v.near);
       for (const d of v.draws) d.source = s.id;
       playing.set(v.key, s);
     };
@@ -820,7 +852,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     }
     for (const [v, own] of fresh) {
       // La misma fuente un momento después (o antes): el vídeo cambia de velocidad.
-      const gone = (s) => s && !taken.has(s) && s.file === v.file && s.span === span && s.last === frameCount - 1 && !sent.streams.has(s.id) && (s.times || s.uses === 1);
+      const gone = (s) => s && !taken.has(s) && s.file === v.file && Object.keys(s.look).join() === Object.keys(v.look).join() && s.span === span && s.last === frameCount - 1 && !sent.streams.has(s.id) && (s.times || s.uses === 1);
       const goes = (s) => gone(s) && follows(s.times ?? [s.at], v.at, RAMP.gap * every);
       const s = goes(own) ? own : streams.findLast(goes);
       if (s) {
@@ -832,8 +864,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       if (lone) lone.times ??= [lone.at]; // da un salto: de lo de antes solo se ve ese fotograma
       // Uno que se empieza a ver con el vídeo en marcha se decodifica desde ahí.
       const from = f > Math.ceil(v.from - 1e-6) ? f : v.from;
-      const { file, rate, at, srcW, srcH } = v;
-      streams.push({ id: `v${streams.length}`, file, srcStartSec: v.startFrom + ((from - v.from) / fps) * rate, rate, from, frames: v.from + v.frames - from, w: 2, h: 2, srcW, srcH, at, span, began: frameCount - 1, uses: 0, times: v.ramp ? [at] : null });
+      const { file, look, rate, at, srcW, srcH } = v;
+      streams.push({ id: `v${streams.length}`, file, look, near: Infinity, srcStartSec: v.startFrom + ((from - v.from) / fps) * rate, rate, from, frames: v.from + v.frames - from, w: 2, h: 2, srcW, srcH, at, span, began: frameCount - 1, uses: 0, times: v.ramp ? [at] : null });
       join(streams.at(-1), v);
     }
     return used;
@@ -954,11 +986,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (absFrame < from || absFrame >= from + frames - 1e-6) return;
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
-        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}`}`;
+        const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }) };
+        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}|${Object.keys(look)}`}`;
         if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
         if (!sizes.has(node.src)) sizes.set(node.src, await probe(node.src));
         const src = sizes.get(node.src);
+        if (!src) return warn(`${node.src} has no video track, so it shows nothing`);
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];
@@ -983,8 +1017,9 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
         const at = node.at ?? startFrom + (node.slack ?? 0) + ((absFrame - from) / fps) * rate;
-        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: startFrom + (node.slack ?? 0), rate, from, frames, at, ramp: node.at != null, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
+        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: startFrom + (node.slack ?? 0), rate, from, frames, at, ramp: node.at != null, look, near: Infinity, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
         const v = shown.get(key);
+        v.near = Math.min(v.near, src.w / (r[2] / visible[0]), src.h / (r[3] / visible[1]));
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.
         const w = Math.min(src.w, r[2] / visible[0]);
         if (w > v.w) {

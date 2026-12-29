@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile, composition, group, image, text, video } from "../compose.mjs";
-import { packFrame, streamId, soundWindow } from "./frame.mjs";
+import { compile, composition, group, image, text, video, transition } from "../compose.mjs";
+import { alongTimes, packFrame, ramps, streamId, soundWindow } from "./frame.mjs";
 import { describeError } from "./errors.mjs";
 
 const probe = async () => ({ w: 1920, h: 1080 });
 const comp = composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => [
-  video({ src: "a.mp4", x: 0, y: 0, width: 320 + frame, height: 180, startFrom: 2, playbackRate: 1.5 }),
+  video({ src: "a.mp4", x: 0, y: 0, width: 960 + frame, height: 540, startFrom: 2, playbackRate: 1.5 }),
   frame > 10 && text({ text: "uno", x: 10, y: 10 }),
   group({ blur: 3 }, [text({ text: "dos", x: 10, y: 10 }), image({ src: "logo.png", x: 0, y: 0, width: 10, height: 10 })]),
 ]);
@@ -42,11 +42,51 @@ test("un archivo que cambia en el disco tiene otro id", async () => {
   assert.deepEqual(a.files.sort(), ["a.mp4", "logo.png"]);
 });
 
+test("streamId distingue el mismo vídeo sin su transparencia o con sus colores tal cual", () => {
+  const id = (more) => streamId({ file: "v.webm", rate: 1, srcStartSec: 0, ...more }, { frame: 0, fps: 30, stamp: () => "1" });
+  assert.equal(new Set([id({}), id({ opaque: true }), id({ raw: true }), id({ opaque: true, raw: true })]).size, 4);
+});
+
 test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", async () => {
   const whole = await compile(comp, { probe });
   const [s] = whole.streams;
   assert.equal(streamId(s, { frame: s.from, fps: 30, stamp: () => "1" }), (await packed(33)).streams[0].id);
-  assert.equal(s.w, 410, "en el layout entero ya se sabe el tamaño mayor");
+  assert.equal(s.w, 1050, "en el layout entero ya se sabe el tamaño mayor");
+});
+
+test("un vídeo que cambia de velocidad es el mismo de un fotograma a otro, y dos del mismo archivo no se confunden", async () => {
+  const ramp = (frame, phase) => video({ src: "a.mp4", x: 0, y: 0, width: 960, height: 540, id: `r${phase}`, at: phase + (frame / 30) ** 2 });
+  const two = composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => [ramp(frame, 1), ramp(frame, 9)]);
+  const at = async (f) => packFrame(await compile(two, { probe, range: [f, f + 1] }), { frame: f, stamp: () => "1" });
+  const [a, b] = [await at(20), await at(21)];
+  assert.deepEqual(a.streams.map((s) => s.id), b.streams.map((s) => s.id));
+  assert.notEqual(a.streams[0].id, a.streams[1].id);
+  assert.deepEqual(b.streams.map((s) => s.times), [[1.49], [9.49]]);
+});
+
+test("fotograma a fotograma, un vídeo cuya velocidad cambia se reconoce por el anterior", async () => {
+  const stamp = () => "1";
+  const pack = async (rate, f) => packFrame(await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => video({ src: "a.mp4", x: 0, y: 0, width: 960, height: 540, playbackRate: rate(frame) })), { probe, range: [f, f + 1] }), { frame: f, stamp });
+  const [a, b] = [await pack((f) => 1 + f / 20, 20), await pack((f) => 1 + f / 20, 21)];
+  assert.notEqual(a.streams[0].id, b.streams[0].id);
+  const files = new Set(ramps(a, b));
+  assert.deepEqual([...files], ["a.mp4"]);
+  const [c, d] = [a, b].map((p) => alongTimes(p, { files, stamp }));
+  assert.equal(c.streams[0].id, d.streams[0].id);
+  assert.deepEqual(d.streams[0].times, [b.streams[0].srcStartSec]);
+  assert.ok(d.json.includes(`"source":"${d.streams[0].id}"`) && !d.json.includes(b.streams[0].id));
+  // A velocidad constante no hace falta, y un corte a otro momento del archivo es otro vídeo.
+  assert.deepEqual(ramps(await pack(() => 1.5, 20), await pack(() => 1.5, 21)), []);
+  assert.deepEqual(ramps(await pack(() => 1, 20), await pack(() => 4, 21)), []);
+});
+
+test("los dibujos de una transición también se renombran", async () => {
+  const scene = (name) => [text({ text: name, x: 10, y: 10 }), video({ src: `${name}.mp4`, x: 0, y: 0, width: 960, height: 540 })];
+  const c = composition({ width: 640, height: 360, fps: 30, durationInFrames: 9 }, () => transition({ effect: "dissolve", progress: 0.5, x: 0, y: 0, width: 640, height: 360 }, scene("a"), scene("b")));
+  const { json, streams } = packFrame(await compile(c, { probe, range: [3, 4] }), { frame: 3, stamp: () => "1" });
+  const { scene: { texts }, frames: [{ draws: [d] }] } = JSON.parse(`{${json}}`);
+  assert.equal(d.kind, "transition");
+  assert.deepEqual([d.before, d.after].map((list) => list.map((x) => x.id ?? x.source)), [0, 1].map((k) => [texts[k].id, streams[k].id]));
 });
 
 test("soundWindow deja los tramos que suenan entre dos instantes, empezando cerca", () => {

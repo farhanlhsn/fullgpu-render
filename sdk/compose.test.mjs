@@ -1,7 +1,7 @@
 // Tests del SDK de composición: nodos (rect, text, image, video, group, sequence) -> formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composition, rect, text, image, svg, video, audio, group, sequence, transition, compile, drawCount, measureSpec } from "./compose.mjs";
+import { composition, rect, text, image, svg, video, audio, group, sequence, transition, compile, drawCount, measureSpec, probeSize, shownSize } from "./compose.mjs";
 import * as mat from "./matrix.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
@@ -130,9 +130,22 @@ test("video: flujo con inicio absoluto (dentro de una sequence), velocidad y rec
   const v = out.frames[5].draws.find((d) => d.kind === "video");
   assert.equal(v.source, s.id);
   assert.deepEqual(v.uv, [0, 0.25, 1, 0.75]);
-  // Decodifica a la resolución que se ve: 100 px de ancho visibles = toda la fuente a 100 px de ancho.
-  assert.deepEqual([s.w, s.h], [100, 200]);
   assert.equal(out.frames[2].draws.length, 0, "antes de su inicio no se dibuja");
+});
+
+test("un vídeo se decodifica a la resolución que se ve; por debajo de la mitad, partiéndolo por la mitad las veces que haga falta", async () => {
+  // Fuente de 1000x2000 vista entera a lo ancho.
+  const size = async (...widths) => {
+    const { streams: [s] } = await compile(comp(({ frame }) => video({ src: "v.mp4", x: 0, y: 0, width: widths[frame % widths.length], height: 100 })), { probe });
+    return [s.w, s.h, s.halve];
+  };
+  assert.deepEqual(await size(600), [600, 1200, undefined]);
+  assert.deepEqual(await size(500), [500, 1000, undefined]);
+  // La última mitad la hace el shader con varias lecturas, que así ve todo el color de la fuente.
+  assert.deepEqual(await size(400), [1000, 2000, undefined]);
+  assert.deepEqual(await size(240), [500, 1000, 1]);
+  assert.deepEqual(await size(100), [250, 500, 2]);
+  assert.deepEqual(await size(100, 600), [600, 1200, undefined], "manda la vez que se ve más grande");
 });
 
 test("video con fit fill no recorta", async () => {
@@ -290,6 +303,12 @@ test("un relleno redondo sabe qué borde lleva encima, para no asomar por fuera 
   // Uno que se pinta aparte (varios fondos en React).
   assert.deepEqual(await under(rect({ ...box, color: "red", under: { width: 2, color: "#000" } })), [2, 1]);
   assert.deepEqual((await under(image({ ...box, src: "a.png", under: { width: 2, color: "#000" } }))).widths, [2, 2, 2, 2]);
+});
+
+test("text: lang va al motor, también en un trozo", async () => {
+  const comp = composition({ ...small }, () => [text({ x: 0, y: 0, size: 40, text: ["直", { text: "骨", lang: "zh-Hans" }], lang: "ja" })]);
+  const [spec] = (await compile(comp)).scene.texts;
+  assert.deepEqual([spec.lang, spec.spans], ["ja", [{ text: "直" }, { text: "骨", lang: "zh-Hans" }]]);
 });
 
 test("rect: border dibuja un trazo encima del relleno; sin color ni degradado solo el trazo", async () => {
@@ -805,6 +824,38 @@ test("compile con signal: se para aunque la composición no espere a nada", asyn
   setTimeout(() => c.abort(new Error("ya basta")), 5);
   await assert.rejects(compile(composition({ ...small, durationInFrames: 1e9 }, () => (n++, [])), { signal: c.signal, sink: async () => {} }), /ya basta/);
   assert.ok(n < 1e7);
+});
+
+test("probeSize: el tamaño con el que se ve, con el giro y la forma de los píxeles", () => {
+  const of = (track, ...more) => shownSize({ streams: [{ codec_type: "video", width: 1920, height: 1080, ...track }, ...more] });
+  assert.deepEqual(of({}), { w: 1920, h: 1080 });
+  for (const rotation of [90, -90, 270]) assert.deepEqual(of({ side_data_list: [{ side_data_type: "CPB" }, { rotation }] }), { w: 1080, h: 1920 });
+  assert.deepEqual(of({ side_data_list: [{ rotation: -180 }] }), { w: 1920, h: 1080 });
+  assert.deepEqual(of({ width: 720, height: 576, sample_aspect_ratio: "16:15" }), { w: 768, h: 576 });
+  assert.deepEqual(of({ width: 640, height: 360, sample_aspect_ratio: "1:2" }), { w: 640, h: 720 });
+  assert.deepEqual(of({ sample_aspect_ratio: "0:1" }), { w: 1920, h: 1080 }, "sin declarar");
+  const cover = { disposition: { attached_pic: 1 } };
+  assert.deepEqual(of({ ...cover, width: 600, height: 600 }, { width: 320, height: 180 }), { w: 320, h: 180 });
+  assert.equal(of(cover), null, "una canción con carátula");
+  assert.throws(() => probeSize("no-existe.mp4"), /could not read the video no-existe\.mp4: No such file/);
+});
+
+test("video: sin imagen avisa y no pinta nada, pero se sigue oyendo", async () => {
+  const warned = [];
+  const out = await compile(comp(() => video({ src: "a.m4a", x: 0, y: 0, width: 10, height: 10, volume: 1 })), { probe: async () => null, warn: (m) => warned.push(m) });
+  assert.deepEqual([out.streams.length, out.frames[0].draws.length, out.audio.clips.length], [0, 0, 1]);
+  assert.ok(warned.length > 0 && new Set(warned).size === 1);
+  assert.match(warned[0], /a\.m4a has no video track/);
+});
+
+test("video: transparent y toneMapped solo llegan al motor cuando quitan algo", async () => {
+  const one = async (props) => (await compile(comp(() => video({ src: "v.webm", x: 0, y: 0, width: 10, height: 10, ...props })), { probe })).streams[0];
+  const plain = await one({ transparent: true, toneMapped: true });
+  assert.ok(!("opaque" in plain) && !("raw" in plain));
+  const bare = await one({ transparent: false, toneMapped: false });
+  assert.deepEqual([bare.opaque, bare.raw], [true, true]);
+  const both = await compile(comp(() => [video({ src: "v.webm", x: 0, y: 0, width: 10, height: 10 }), video({ src: "v.webm", x: 0, y: 0, width: 10, height: 10, transparent: false })]), { probe });
+  assert.equal(both.streams.length, 2);
 });
 
 // ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------

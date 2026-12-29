@@ -17,7 +17,7 @@ import { forgetFailure, setMeasurer, setWarn } from "../react/env.mjs";
 import { syncMeasurer } from "../react/measure.mjs";
 import { describeError } from "./errors.mjs";
 import { describeFields } from "./fields.mjs";
-import { packFrame, soundWindow, streamId } from "./frame.mjs";
+import { alongTimes, packFrame, ramps, soundWindow, streamId } from "./frame.mjs";
 import { sdkTracks, tracks } from "./timeline.mjs";
 
 process.setSourceMapsEnabled(true);
@@ -185,6 +185,7 @@ async function select({ comp: id, props }) {
     full: make(list.root),
     frames: new Map(),
     sizes: new Map(),
+    ramps: new Set(),
     errors: new Map(),
     pass: null, // promesa del repaso
     audio: undefined, // undefined: aún no se sabe
@@ -263,22 +264,33 @@ async function frame(p, f) {
   for (const s of packed.streams) grow(p, s.id, s);
   fontsOf(p);
   p.frames.set(f, packed);
+  for (const near of [p.frames.get(f - 1), p.frames.get(f + 1)]) if (near) for (const file of ramps(near, packed)) p.ramps.add(file);
   if (p.frames.size > KEEP) p.frames.delete(p.frames.keys().next().value);
   return packed;
 }
 
-const grow = (p, id, { w, h }) => {
-  if (w > (p.sizes.get(id)?.w ?? 0)) p.sizes.set(id, { w, h });
+// Por debajo de la mitad (`shrink`) se decodifica a más tamaño del que se ve: manda cuánto encoge.
+const rank = ({ w, shrink }) => (shrink ? -shrink : w);
+const grow = (p, id, { w, h, halve, shrink }) => {
+  const now = p.sizes.get(id);
+  if (!now || rank({ w, shrink }) > rank(now)) p.sizes.set(id, { w, h, halve, shrink });
 };
 // Suelto, un vídeo se decodifica al tamaño de ese fotograma, como en `still`; seguido, al mayor que va a tener, como en `render`.
 const sized = (p, s, live) => (live ? { ...s, ...p.sizes.get(s.id) } : s);
+
+/** En reproducción, un vídeo que cambia de velocidad es uno solo. */
+function moving(p, packed) {
+  const now = alongTimes(packed, { files: p.ramps, stamp });
+  if (now !== packed) for (const s of now.streams) grow(p, s.id, s);
+  return now;
+}
 
 /** Vídeos que empiezan en los próximos fotogramas ya calculados, para que el motor los vaya abriendo. */
 function upcoming(p, f, streams) {
   const seen = new Set(streams.map((s) => s.id));
   const soon = [];
   for (let k = f + 1; k <= f + AHEAD; k++) {
-    for (const s of p.frames.get(k)?.streams ?? []) {
+    for (const s of p.frames.has(k) ? moving(p, p.frames.get(k)).streams : []) {
       if (seen.has(s.id)) continue;
       seen.add(s.id);
       soon.push(sized(p, s, true));
@@ -289,7 +301,8 @@ function upcoming(p, f, streams) {
 
 async function frameJob({ sel, frame: f, live, pace = 1 }) {
   const p = of(sel);
-  const { json, streams } = await frame(p, f);
+  const still = await frame(p, f);
+  const { json, streams } = live ? moving(p, still) : still;
   if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace };
   return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [], fonts: fontsOf(p) };
 }

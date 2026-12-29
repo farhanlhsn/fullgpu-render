@@ -2,14 +2,17 @@
 //! Los fotogramas cruzan por tuberías en NV12 crudo; la composición la hace wgpu.
 
 use crate::picture;
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::{BufRead, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::feed::{Aborted, Cancel};
-use crate::layout::rational;
-
-use crate::layout::Stream;
+use crate::layout::{rational, Stream};
+use crate::source::{complaints, reason};
+use crate::warn::warn;
 
 pub fn nv12_size(w: u32, h: u32) -> usize {
     (w * h * 3 / 2) as usize
@@ -27,68 +30,48 @@ pub fn strip_rows(src: &[u8], row: usize, padded: usize, rows: usize, dst: &mut 
     }
 }
 
-/// Filtro que muestrea una fuente a `fps`; con `step`, a `fps * step`, y se queda uno de cada `step` fotogramas.
+/// Filtro que muestrea una fuente a `fps` desde el tiempo 0: en cada instante, el último fotograma que ya haya llegado, como un
+/// reproductor. Con `step`, a `fps * step`, y se queda uno de cada `step` fotogramas.
 pub fn sampling(fps: f64, step: usize) -> String {
     let (n, d) = rational(fps * step as f64);
-    if step > 1 { format!("fps={n}/{d},framestep={step}") } else { format!("fps={n}/{d}") }
+    let fps = format!("fps={n}/{d}:start_time=0:round=up");
+    if step > 1 { format!("{fps},framestep={step}") } else { fps }
 }
 
-/// Lo que hay que decodificar de un plano (los argumentos de `decode_args`) y cuál de esos fotogramas va en cada uno de la salida.
-pub struct Cut {
-    pub start: f64,
-    pub dur: f64,
-    pub fps: String,
-    pub frames: usize,
-    pub picks: Vec<usize>,
+/// Un plano que enseña los fotogramas de la fuente uno a uno, desde el `first`.
+pub fn from_frame(s: &Stream, first: usize, frames: usize, fps: f64) -> Stream {
+    let src = &s.source;
+    // En medio de cada uno: así da igual cómo estén redondeados sus tiempos.
+    Stream { src_start_sec: src.start + (first as f64 + 0.5) / src.fps, rate: fps / src.fps, step: 1, frames, times: None, ..s.clone() }
 }
 
-impl Cut {
-    /// `fps` son los de la salida.
-    pub fn new(s: &Stream, path: &str, fps: f64) -> anyhow::Result<Self> {
-        // Se sacan todos los fotogramas de la fuente, y de cada momento se ve el último que ya ha empezado, como en un navegador.
-        let (n, d) = probe_fps(path)?;
-        let rate = n / d;
-        let index = |t: f64| t.max(0.0) * rate + 1e-4;
-        // A velocidad fija, de fotograma a fotograma se avanzan siempre `step` de la fuente desde `zero`.
-        let (zero, step) = (index(s.src_start_sec), s.rate * rate / fps);
-        let at: Vec<_> = match &s.times {
-            Some(times) => times.iter().map(|&t| index(t).floor() as usize).collect(),
-            None => (0..s.frames).map(|k| (zero + k as f64 * step).floor() as usize).collect(),
-        };
-        let (first, last) = (*at.iter().min().unwrap_or(&0), *at.iter().max().unwrap_or(&0));
-        let start = ((first as f64 - 0.5) / rate).max(0.0);
-        let dur = (last - first + 1) as f64 / rate;
-        if s.times.is_none() && step > 1.0 + 1e-9 {
-            // Más deprisa que la salida sobran fotogramas: se quitan antes de escalarlos.
-            let zero = zero - first as f64;
-            let fps = format!("fps={n}/{d},select='lt({zero}+ceil((n-{zero})/{step})*{step},n+1)',setpts=N");
-            return Ok(Self { start, dur, fps, frames: s.frames, picks: (0..s.frames).collect() });
-        }
-        Ok(Self {
-            // Medio fotograma antes: el primero que sale es el que toca, aunque su tiempo esté redondeado.
-            start,
-            dur,
-            fps: format!("fps={n}/{d}"),
-            frames: last - first + 1,
-            picks: at.iter().map(|k| k - first).collect(),
-        })
-    }
-
-    pub fn args(&self, path: &str, w: u32, h: u32) -> Vec<String> {
-        decode_args(path, self.start, self.dur, 1.0, &self.fps, self.frames, w, h)
-    }
+/// Un plano que cambia de velocidad (`times`), como uno que saca todos los fotogramas de la fuente por los que pasa, y cuál de ellos va
+/// en cada uno de la salida. None si su velocidad es fija.
+pub fn unroll(s: &Stream, fps: f64) -> Option<(Stream, Vec<usize>)> {
+    let at: Vec<usize> = s.times.as_ref()?.iter().map(|&t| s.source.frame_at(t)).collect();
+    let (first, last) = (*at.iter().min()?, *at.iter().max()?);
+    Some((from_frame(s, first, last - first + 1, fps), at.iter().map(|k| k - first).collect()))
 }
 
-/// Reparte lo que da `next` entre los fotogramas de la salida según `picks`; None es el mismo que el anterior. Acaba cuando `send`
-/// da false o no queda nada: desde ahí vale el último.
-pub fn deal(picks: &[usize], mut next: impl FnMut() -> Option<Vec<u8>>, mut send: impl FnMut(Option<Vec<u8>>) -> bool) {
+/// Un fotograma decodificado para uno de la salida; None es el mismo que en el anterior.
+pub type Shown = anyhow::Result<Option<Vec<u8>>>;
+
+/// Reparte unos fotogramas de la fuente entre los de la salida según `picks`. Acaba cuando `send` da false o no queda nada: desde ahí
+/// vale el último.
+fn deal(picks: &[usize], mut frames: impl Iterator<Item = anyhow::Result<Vec<u8>>>, mut send: impl FnMut(Shown) -> bool) {
     if picks.last() < picks.first() {
-        let mut kept: Vec<Option<Vec<u8>>> = std::iter::from_fn(&mut next).take(picks[0] + 1).map(Some).collect();
+        let mut kept: Vec<_> = match frames.take(picks[0] + 1).collect::<anyhow::Result<Vec<_>>>() {
+            Ok(all) => all.into_iter().map(Some).collect(),
+            Err(e) => {
+                send(Err(e));
+                return;
+            }
+        };
         let Some(last) = kept.len().checked_sub(1) else { return };
         let mut shown = None;
         for pick in picks.iter().map(|&k| k.min(last)) {
             let same = shown.replace(pick) == Some(pick);
-            if !send(if same { None } else { kept[pick].take() }) {
+            if !send(Ok(if same { None } else { kept[pick].take() })) {
                 return;
             }
         }
@@ -98,31 +81,43 @@ pub fn deal(picks: &[usize], mut next: impl FnMut() -> Option<Vec<u8>>, mut send
     for &pick in picks {
         let mut frame = None;
         while out <= pick {
-            let Some(f) = next() else { break };
-            frame = Some(f);
+            match frames.next().transpose() {
+                Ok(Some(f)) => frame = Some(f),
+                Ok(None) => break,
+                Err(e) => {
+                    send(Err(e));
+                    return;
+                }
+            }
             out += 1;
         }
-        if (frame.is_none() && out <= pick) || !send(frame) {
+        if (frame.is_none() && out <= pick) || !send(Ok(frame)) {
             return;
         }
     }
 }
 
-/// Decodifica un plano: `frames` fotogramas a `fps` desde `start` a velocidad `rate` (setpts + fps), escalado
-/// (`fps` es el filtro de `sampling`) en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
-#[allow(clippy::too_many_arguments)]
-pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, frames: usize, w: u32, h: u32) -> Vec<String> {
-    let vf = format!(
-        "setpts=(PTS-STARTPTS)/{rate},{fps},scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
-    );
-    [
-        "-v", "error", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-        "-ss", &start.to_string(), "-t", &src_dur.to_string(), "-i", path,
-        "-vf", &vf, "-frames:v", &frames.to_string(), "-f", "rawvideo", "-",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+/// Decodifica un plano entero por una tubería y da a `send` lo que va en cada fotograma de la salida, hasta que devuelva false.
+pub fn play(path: &str, s: &Stream, fps: f64, mut send: impl FnMut(Shown) -> bool) {
+    let ramp = unroll(s, fps);
+    let mut frames = match Frames::open(path, ramp.as_ref().map_or(s, |(all, _)| all), fps) {
+        Ok(frames) => frames,
+        Err(e) => {
+            send(Err(e));
+            return;
+        }
+    };
+    match ramp {
+        Some((_, picks)) => deal(&picks, frames, send),
+        None => {
+            let _ = frames.all(|frame| send(frame.map(Some)));
+        }
+    }
+}
+
+/// Tamaño al que se decodifica un plano: el suyo, tumbado si la fuente está guardada así.
+pub fn stored_size(s: &Stream) -> (u32, u32) {
+    if s.source.sideways() { (s.h, s.w) } else { (s.w, s.h) }
 }
 
 /// Ruta de un medio: `file` va desde `root`. En Windows, lo que está en otro disco solo se puede decir con su ruta absoluta.
@@ -133,9 +128,85 @@ pub fn media_path(root: &str, file: &str) -> String {
     }
 }
 
-/// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
-pub fn quick_args(path: &str, start: f64, w: u32, h: u32) -> Vec<String> {
-    strings(&["-v", "error", "-ss", &start.to_string(), "-i", path, "-an", "-vf", &format!("scale={w}:{h}:flags=bicubic,format=nv12"), "-frames:v", "1", "-f", "rawvideo", "-"])
+/// Bytes de cada fotograma decodificado.
+pub fn frame_bytes(s: &Stream) -> usize {
+    if s.source.rgba() { (s.w * s.h * 4) as usize } else { nv12_size(s.w, s.h) }
+}
+
+/// En qué segundo de la fuente se empieza a leer un plano, y cuánto falta desde ahí hasta su principio.
+pub fn seek(s: &Stream) -> (f64, f64) {
+    let at = s.src_start_sec - s.source.late;
+    let mut start = (at - s.source.back).max(0.0);
+    let tick = s.source.tick();
+    if tick > COARSE {
+        start = (start / tick).floor() * tick; // ffmpeg redondea el desplazamiento a esta unidad
+    }
+    (start, at - start)
+}
+
+/// Unidad de tiempo, en segundos, de los contenedores que cuentan fotogramas (AVI, Ogg).
+const COARSE: f64 = 0.002;
+
+/// Pone los fotogramas en el tiempo del plano: el 0 es `src_start_sec`, y antes queda lo que se haya leído de más.
+fn timing(s: &Stream) -> String {
+    let (n, d) = s.source.tick;
+    // En milésimas de la unidad del contenedor: un tiempo dividido por la velocidad no cabe en una entera.
+    let fine = if d <= 2_000_000 { 1000 } else { 1 };
+    // Lo que se desvía un fotograma puntual por el redondeo del contenedor (Matroska, a 1 ms) y del desplazamiento.
+    let slack = match s.source.tick() {
+        t if t > COARSE => 0,
+        t if t > 0.0005 => fine,
+        _ => fine * 6 / 10,
+    };
+    let (_, lead) = seek(s);
+    let lead = if lead == 0.0 { String::new() } else { format!("{:+}/TB", -lead) };
+    format!("settb={n}/{},setpts=(PTS-{slack}{lead})/{}", d * fine, s.rate)
+}
+
+/// Filtro que deja la fuente en `w` x `h`, en la GPU. Con `halve`, partiéndola por la mitad ese número de veces, cada píxel la media de
+/// cuatro, como los mipmaps de una imagen: de golpe, por debajo de la mitad se saltaría píxeles.
+fn scaling(w: u32, h: u32, halve: u32) -> String {
+    if halve == 0 {
+        return format!("scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12");
+    }
+    let half = "scale_cuda=w=ceil(iw/4)*2:h=ceil(ih/4)*2:interp_algo=bilinear,".repeat(halve as usize - 1);
+    format!("{half}scale_cuda=w={w}:h={h}:interp_algo=bilinear:format=nv12")
+}
+
+/// Filtros que sacan los fotogramas de un plano: a su velocidad, a los fps de la composición y a su tamaño, en la GPU con
+/// scale_cuda (`gpu`) o en la CPU.
+pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
+    let (src, (w, h)) = (&s.source, stored_size(s));
+    let timed = format!("{},{}", timing(s), sampling(fps, s.step));
+    if gpu {
+        return format!("{timed},{}", scaling(w, h, s.halve));
+    }
+    let how = if s.halve > 0 { "area" } else { "bicubic" };
+    let (matrix, range) = (src.matrix.name(), if src.full_range { "full" } else { "limited" });
+    let read = format!("in_color_matrix={matrix}:in_range={range}");
+    match (src.rgba(), src.alpha) {
+        (false, _) => format!("{timed},scale=w={w}:h={h}:flags={how}:{read}:out_color_matrix={matrix}:out_range={range},format=nv12"),
+        // Premultiplicado antes de escalar: si no, asoma en los bordes el color de lo que no se ve.
+        (true, true) => format!("{timed},scale={read}:out_range=full:flags=accurate_rnd+full_chroma_int,format=gbrap,premultiply=inplace=1,scale=w={w}:h={h}:flags={how},format=rgba"),
+        (true, false) => format!("{timed},scale=w={w}:h={h}:{read}:out_range=full:flags={how}+accurate_rnd+full_chroma_int,format=gbrp,format=rgba"),
+    }
+}
+
+/// Decodifica un plano con NVDEC (`gpu`) o con la CPU y lo saca crudo por stdout: en NV12, o en RGBA (Source::rgba).
+pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
+    let src = &s.source;
+    let mut args = strings(&["-v", "error"]);
+    if gpu {
+        args.extend(strings(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]));
+    } else if let Some(decoder) = src.decoder {
+        args.extend(strings(&["-c:v", decoder]));
+    }
+    // La orientación la pone la GPU, venga de donde venga el fotograma.
+    args.extend(strings(&["-noautorotate", "-noaccurate_seek", "-ss", &seek(s).0.to_string()]));
+    let download = if gpu { ",hwdownload,format=nv12" } else { "" };
+    let vf = format!("{}{download}", filters(s, fps, gpu));
+    args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string(), "-f", "rawvideo", "-"]));
+    args
 }
 
 pub fn strings(v: &[&str]) -> Vec<String> {
@@ -205,50 +276,174 @@ fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     Ok(picture::with_levels(picture::upright(crate::text::TextImage { w, h, rgba, bleed: [0, 0] }, turn)))
 }
 
-/// true si la fuente es de rango completo (color_range=pc, p. ej. yuvj420p).
-pub fn probe_full_range(path: &str) -> anyhow::Result<bool> {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_range,pix_fmt", "-of", "csv=p=0", path])
-        .output()?;
-    anyhow::ensure!(out.status.success(), "ffprobe falló con {path}");
-    let s = String::from_utf8_lossy(&out.stdout);
-    Ok(s.contains("pc") || s.contains("yuvj"))
-}
-
-/// Fotogramas por segundo de un vídeo, como fracción.
-fn probe_fps(path: &str) -> anyhow::Result<(f64, f64)> {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,avg_frame_rate", "-of", "default=nw=1:nk=1", path])
-        .output()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    // r_frame_rate es el de la base de tiempos en algunos archivos: si no es creíble, vale la media.
-    text.lines()
-        .filter_map(|l| l.split_once('/'))
-        .filter_map(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
-        .find(|(n, d)| *n > 0.0 && *d > 0.0 && n / d <= 480.0)
-        .ok_or_else(|| anyhow::anyhow!("could not read the frame rate of {path}"))
-}
-
 /// Segundos que dura un archivo.
 pub fn probe_duration(path: &str) -> anyhow::Result<f64> {
     let out = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]).output()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| anyhow::anyhow!("could not read the duration of {path}"))
 }
 
+/// Último fotograma de un vídeo, para un plano que empieza cuando ya ha terminado: un render desde el principio se habría quedado en
+/// él. El sonido puede durar más que la imagen, así que se busca cada vez más atrás.
+pub fn ending(path: &str, s: &Stream, fps: f64, gpu: bool) -> Option<Vec<u8>> {
+    let end = probe_duration(path).ok()?;
+    for back in [1.0, 10.0, f64::INFINITY] {
+        let at = (end - back).max(0.0);
+        let tail = Stream { src_start_sec: at, rate: 1.0, step: 1, frames: i32::MAX as usize, ..s.clone() };
+        let mut dec = Decoder::spawn(&decode_args(path, &tail, fps, gpu), frame_bytes(s)).ok()?;
+        let mut last = None;
+        while let Ok(Some(frame)) = dec.next_frame() {
+            last = Some(frame);
+        }
+        if last.is_some() || at == 0.0 {
+            return last;
+        }
+    }
+    None
+}
+
+/// Archivos que NVDEC no ha podido con ellos.
+static CPU_ONLY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Los fotogramas de un plano, por una tubería de ffmpeg. Si NVDEC no puede con el archivo, los decodifica la CPU.
+pub struct Frames {
+    path: String,
+    stream: Stream,
+    fps: f64,
+    gpu: bool,
+    dec: Decoder,
+    got: usize,
+    done: bool,
+}
+
+impl Frames {
+    pub fn open(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
+        let known = CPU_ONLY.lock().unwrap().as_ref().is_some_and(|all| all.contains(path));
+        let gpu = !known && stream.source.cpu_only().is_none();
+        if !gpu {
+            on_cpu(path, stream);
+        }
+        let dec = Decoder::spawn(&decode_args(path, stream, fps, gpu), frame_bytes(stream))?;
+        Ok(Self { path: path.into(), stream: stream.clone(), fps, gpu, dec, got: 0, done: false })
+    }
+
+    /// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
+    pub fn quick(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
+        let stream = Stream { frames: 1, ..stream.clone() };
+        let dec = Decoder::spawn(&decode_args(path, &stream, fps, false), frame_bytes(&stream))?;
+        Ok(Self { path: path.into(), stream, fps, gpu: false, dec, got: 0, done: false })
+    }
+
+    fn pull(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(frame) = self.dec.next_frame()? {
+                self.got += 1;
+                return Ok(Some(frame));
+            }
+            let (ok, said) = self.dec.finish()?;
+            let Self { path, stream: s, fps, gpu, .. } = self;
+            if self.got > 0 {
+                cut_short(path, s, *fps, self.got);
+                damaged(path, s, &said);
+                return Ok(None);
+            }
+            if ok {
+                // El plano empieza cuando el vídeo ya ha terminado.
+                if let Some(last) = ending(path, s, *fps, *gpu) {
+                    return Ok(Some(last));
+                }
+            } else if *gpu {
+                *gpu = false;
+                CPU_ONLY.lock().unwrap().get_or_insert_default().insert(path.clone());
+                on_cpu(path, s);
+                self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s))?;
+                continue;
+            } else if let Some(decoder) = s.source.decoder {
+                warn(format!("{}: its transparency is lost, because this ffmpeg has no {decoder} decoder", name(path)));
+                s.source = std::sync::Arc::new(crate::source::Source { decoder: None, ..(*s.source).clone() });
+                self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s))?;
+                continue;
+            }
+            anyhow::bail!("could not decode any picture of {path} ({}): {}", s.source.format, reason(&said, path));
+        }
+    }
+}
+
+impl Iterator for Frames {
+    type Item = anyhow::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let next = self.pull().transpose();
+        // Tras un error, o tras el último fotograma de un vídeo ya terminado, no hay más.
+        self.done = !matches!(next, Some(Ok(_))) || self.got == 0;
+        next
+    }
+}
+
+/// Nombre de un archivo para los avisos.
+pub fn name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn on_cpu(path: &str, s: &Stream) {
+    let why = s.source.cpu_only().unwrap_or("the GPU cannot decode it");
+    warn(format!("{} ({}) is decoded on the CPU, which is slower: {why}", name(path), s.source.format));
+}
+
+/// Avisa si un plano se acaba bastante antes de lo que dice durar su archivo.
+pub fn cut_short(path: &str, s: &Stream, fps: f64, got: usize) {
+    let Some(end) = s.source.end else { return };
+    let each = s.rate / fps;
+    let due = (((end - s.src_start_sec) / each) as usize).min(s.frames);
+    if (due.saturating_sub(got)) as f64 * each > 0.25 {
+        let last = s.src_start_sec + got as f64 * each;
+        warn(format!("{} is cut short: it ends at {last:.1} s of the {end:.1} s it declares, and its last picture stays on screen", name(path)));
+    }
+}
+
+/// Avisa si ffmpeg se ha quejado al decodificar un plano.
+pub fn damaged(path: &str, s: &Stream, said: &str) {
+    // Sin índice se empieza en un fotograma cualquiera, y es normal que falten los de antes.
+    if complaints(said).next().is_some() && (s.source.back == 0.0 || s.src_start_sec == 0.0) {
+        warn(format!("{} is damaged, so some of its pictures may be wrong: {}", name(path), reason(said, path)));
+    }
+}
+
 pub struct Decoder {
     child: Child,
     out: ChildStdout,
     frame_bytes: usize,
+    said: Option<JoinHandle<String>>,
 }
 
+/// Líneas de los mensajes de ffmpeg que se guardan.
+const SAID: usize = 40;
+
 impl Decoder {
-    pub fn spawn(args: &[String], w: u32, h: u32) -> anyhow::Result<Self> {
-        let mut child = Command::new("ffmpeg").args(args).stdout(Stdio::piped()).spawn()?;
-        let out = child.stdout.take().unwrap();
-        Ok(Self { child, out, frame_bytes: nv12_size(w, h) })
+    pub fn spawn(args: &[String], frame_bytes: usize) -> anyhow::Result<Self> {
+        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let said = thread::spawn(move || {
+            let mut kept = Vec::new();
+            for line in std::io::BufReader::new(err).split(b'\n').map_while(Result::ok) {
+                if kept.len() < SAID {
+                    kept.push(String::from_utf8_lossy(&line).into_owned());
+                }
+            }
+            kept.join("\n")
+        });
+        Ok(Self { child, out, frame_bytes, said: Some(said) })
     }
 
-    /// Siguiente fotograma NV12, o None al final del archivo.
+    /// Tras el último fotograma: si ffmpeg ha terminado bien, y sus mensajes.
+    pub fn finish(&mut self) -> anyhow::Result<(bool, String)> {
+        let ok = self.child.wait()?.success();
+        Ok((ok, self.said.take().and_then(|t| t.join().ok()).unwrap_or_default()))
+    }
+
+    /// Siguiente fotograma, o None al final del archivo.
     pub fn next_frame(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         let mut buf = vec![0u8; self.frame_bytes];
         let mut got = 0;
@@ -305,14 +500,8 @@ impl Drop for Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[ignore = "necesita ffprobe y media/ (tools/make-sample-media.sh)"]
-    fn detecta_el_rango_de_color_de_las_entradas() {
-        let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/");
-        assert!(probe_full_range(&format!("{media}tablet.mp4")).unwrap(), "tablet es yuvj420p (pc)");
-        assert!(!probe_full_range(&format!("{media}phone.mp4")).unwrap(), "phone es tv");
-    }
+    use crate::source::{Matrix, Source};
+    use std::sync::Arc;
 
     #[test]
     #[ignore = "necesita ffmpeg"]
@@ -352,25 +541,142 @@ mod tests {
         assert_eq!(dst, [9, 1, 2, 3, 4]);
     }
 
+    fn stream(start: f64, rate: f64, frames: usize, w: u32, h: u32, source: Source) -> Stream {
+        Stream { src_start_sec: start, rate, frames, w, h, source: Arc::new(source), ..Default::default() }
+    }
+
     #[test]
     fn decodifica_un_plano_a_su_velocidad_y_escala_en_la_gpu_nvidia() {
-        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, &sampling(30.0, 1), 162, 360, 796).join(" ");
+        let a = decode_args("in.mp4", &stream(2.0, 1.5, 162, 360, 796, Source::default()), 30.0, true).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda"));
-        assert!(a.contains("-ss 2 -t 7.55 -i in.mp4"));
+        assert!(a.contains("-ss 2 -i in.mp4 -map 0:0"), "{a}");
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
-        assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30/1,scale_cuda=w=360:h=796:interp_algo=bicubic"));
+        assert!(a.contains("settb=1/90000000,setpts=(PTS-600)/1.5,fps=30/1:start_time=0:round=up,scale_cuda=w=360:h=796:interp_algo=bicubic"), "{a}");
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
+        assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1:start_time=0:round=up,framestep=7");
+        // Muy pequeño se parte por la mitad varias veces, también en la GPU.
+        assert_eq!(scaling(480, 270, 1), "scale_cuda=w=480:h=270:interp_algo=bilinear:format=nv12");
+        assert_eq!(scaling(240, 136, 3).matches("scale_cuda=w=ceil(iw/4)*2").count(), 2);
         // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
-        assert!(decode_args("in.mp4", 0.0, 1.0, 1.0, &sampling(60.0, 1), 60, 360, 796).join(" ").contains(",fps=60/1,"));
-        assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1,framestep=7");
+        assert!(decode_args("in.mp4", &stream(0.0, 1.0, 60, 360, 796, Source::default()), 60.0, true).join(" ").contains(",fps=60/1:"));
+    }
+
+    #[test]
+    fn decodifica_en_la_cpu_lo_que_no_es_nv12() {
+        let args = |source: Source| decode_args("in", &stream(1.0, 1.0, 9, 360, 640, source), 30.0, false).join(" ");
+        let turned = args(Source { turn: [0, 1, -1, 0], matrix: Matrix::Bt601, ..Default::default() });
+        assert!(!turned.contains("cuda") && turned.contains("-noautorotate"));
+        assert!(turned.contains("scale=w=640:h=360:flags=bicubic:in_color_matrix=bt601:in_range=limited:out_color_matrix=bt601:out_range=limited,format=nv12"), "{turned}");
+        let film = |tick, back, late| args(Source { tick, back, late, ..Default::default() });
+        assert!(film((1, 1000), 0.0, 0.0).contains("settb=1/1000000,setpts=(PTS-1000)/1,fps"));
+        let avi = film((3, 10), 0.0, 0.0);
+        assert!(avi.contains("-ss 0.89") && avi.contains("settb=3/10000,setpts=(PTS-0-0.1"), "{avi}");
+        let ts = film((1, 90000), 10.0, 0.0);
+        assert!(ts.contains("-ss 0 -i") && ts.contains("setpts=(PTS-600-1/TB)/1,fps"), "{ts}");
+        assert!(film((1, 90000), 10.0, 1.5).contains("setpts=(PTS-600+0.5/TB)/1,fps"));
+        let overlay = args(Source { alpha: true, decoder: Some("libvpx-vp9"), ..Default::default() });
+        assert!(overlay.contains("-c:v libvpx-vp9") && overlay.contains("premultiply=inplace=1,scale=w=360:h=640") && overlay.contains("format=rgba"), "{overlay}");
+    }
+
+    fn make(name: &str, args: &[&str]) -> String {
+        let path = format!("{}/target/{name}", env!("CARGO_MANIFEST_DIR"));
+        let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i"]).args(args).arg(&path).status().unwrap();
+        assert!(made.success(), "{name}");
+        path
+    }
+
+    fn frames(path: &str, start: f64, frames: usize, w: u32, h: u32) -> Vec<anyhow::Result<Vec<u8>>> {
+        let s = stream(start, 1.0, frames, w, h, Source::probe(path).unwrap());
+        Frames::open(path, &s, 30.0).unwrap().collect()
+    }
+
+    fn said(file: &str) -> String {
+        crate::warn::all().into_iter().filter(|w| w.starts_with(file)).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn lo_que_no_puede_nvdec_lo_decodifica_la_cpu_y_avisa() {
+        let path = make("test-prores.mov", &["color=c=0x808080:s=320x240:r=30:d=0.5", "-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"]);
+        let got = frames(&path, 0.0, 10, 160, 120);
+        assert_eq!(got.len(), 10);
+        let frame = got[0].as_ref().unwrap();
+        assert_eq!((frame.len(), frame[9000]), (nv12_size(160, 120), 126));
+        assert!(said("test-prores.mov").contains("(prores yuv422p10le) is decoded on the CPU"), "{}", said("test-prores.mov"));
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg con libvpx-vp9"]
+    fn la_transparencia_llega_premultiplicada() {
+        let path = make("test-alfa.webm", &["color=c=0xff8000@0.5:s=64x64:r=30:d=0.2,format=yuva420p", "-c:v", "libvpx-vp9", "-crf", "5", "-b:v", "0", "-colorspace", "bt709"]);
+        let got = frames(&path, 0.0, 3, 64, 64);
+        let p = &got[1].as_ref().unwrap()[8000..8004];
+        // El conversor de color de lavfi codifica con BT.601: basta con ver que el alfa está y que el rojo no lo supera.
+        assert!((p[3] as i32 - 128).abs() <= 2 && (p[0] as i32 - 128).abs() <= 6 && p[2] < 12, "{p:?}");
+        assert!(said("test-alfa.webm").contains("it has transparency"));
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn avisa_de_un_video_cortado_y_falla_con_uno_que_no_se_puede_leer() {
+        let whole = make("test-entero.mp4", &["testsrc2=s=320x240:r=30:d=3", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+        let bytes = std::fs::read(&whole).unwrap();
+        let cut = whole.replace("entero", "cortado");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        let got = frames(&cut, 0.0, 90, 320, 240).into_iter().filter(|f| f.is_ok()).count();
+        assert!((10..85).contains(&got), "{got}");
+        assert!(said("test-cortado.mp4").contains("is cut short"), "{}", said("test-cortado.mp4"));
+        assert_eq!(frames(&whole, 0.0, 200, 320, 240).len(), 90, "un plano más largo que su vídeo no es un corte");
+        assert_eq!(said("test-entero.mp4"), "");
+        let text = whole.replace("entero.mp4", "texto.mp4");
+        std::fs::write(&text, "no es un vídeo").unwrap();
+        assert!(Source::probe(&text).unwrap_err().to_string().contains("could not read the video"));
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn en_cada_instante_se_ve_el_ultimo_fotograma_que_ha_llegado() {
+        // Cada fotograma tiene su luma: 20 + su número.
+        let luma = |r: &str| format!("color=c=black:s=64x64:r={r}:d=3,format=yuv420p,geq=lum='20+N':cb=128:cr=128");
+        let level = |f: &anyhow::Result<Vec<u8>>| f.as_ref().unwrap()[2000] as i32 - 20;
+        let at = |path: &str, start: f64| frames(path, start, 30, 64, 64).iter().map(level).collect::<Vec<_>>();
+        let sound = make("test-tono.wav", &["sine=d=3"]);
+        let late = make("test-tarde.mkv", &[&luma("30"), "-c:v", "ffv1", "-output_ts_offset", "0.5"]);
+        let both = late.replace("tarde", "tarde-av");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-i", &sound, "-copyts", "-i", &late, "-map", "0:a", "-map", "1:v", "-c:v", "copy", &both]).status().unwrap().success());
+        let got = at(&both, 0.0);
+        assert_eq!((got[0], got[14], got[16], got[29]), (0, 0, 1, 14), "hasta 0,5 s se ve el primero");
+        assert_eq!(at(&both, 1.0)[0], 15);
+        // De 60 fps solo quedan los fotogramas 0, 40, 50, 100...: en 1 s se ve el 50.
+        let uneven = make("test-irregular.mkv", &[&format!("{},select='eq(n,0)+eq(n,40)+eq(n,50)+gte(n,100)'", luma("60")), "-fps_mode", "vfr", "-c:v", "ffv1"]);
+        let got = at(&uneven, 1.0);
+        assert_eq!((got[0], got[19], got[20], got[21]), (50, 50, 100, 102));
+        // Con otros fps, lo mismo que vería un reproductor, empiece donde empiece el plano.
+        for file in ["test-24.mkv", "test-24.avi", "test-24.mov"] {
+            let film = make(file, &[&luma("24"), "-c:v", "ffv1"]);
+            let whole = at(&film, 0.0);
+            assert_eq!(whole, (0..30).map(|k| k * 24 / 30).collect::<Vec<_>>(), "{file}");
+            for k in [1, 7, 13] {
+                assert_eq!(at(&film, k as f64 / 30.0)[..10], whole[k..k + 10], "{file} desde el fotograma {k}");
+            }
+            let fast = stream(0.0, 1.5, 30, 64, 64, Source::probe(&film).unwrap());
+            let got: Vec<_> = Frames::open(&film, &fast, 30.0).unwrap().map(|f| level(&f)).collect();
+            assert_eq!(got, (0..30).map(|k| k * 36 / 30).collect::<Vec<_>>(), "{file} a 1,5x");
+        }
+        // Sin índice: el fotograma clave anterior está 6 s antes.
+        let ts = make("test-sin-indice.ts", &["color=c=black:s=320x240:r=30:d=9,format=yuv420p,geq=lum='16+219*mod(floor(N/pow(2,floor(X/40))),2)':cb=128:cr=128", "-c:v", "libx264", "-g", "999", "-crf", "12"]);
+        let code = |f: &[u8]| (0..8).map(|b| ((f[120 * 320 + b * 40 + 20] > 127) as usize) << b).sum::<usize>();
+        let got: Vec<_> = frames(&ts, 6.0, 3, 320, 240).into_iter().map(|f| code(&f.unwrap())).collect();
+        assert_eq!(got, [180, 181, 182]);
+        assert_eq!(said("test-sin-indice.ts"), "");
     }
 
     #[test]
     fn reparte_los_fotogramas_de_un_plano_que_cambia_de_velocidad() {
         let deal = |picks: &[usize], n: u8| {
-            let (mut k, mut out) = (0..n, Vec::new());
-            super::deal(picks, || k.next().map(|v| vec![v]), |f| {
-                out.push(f.map(|v| v[0]));
+            let mut out = Vec::new();
+            super::deal(picks, (0..n).map(|v| Ok(vec![v])), |f| {
+                out.push(f.unwrap().map(|v| v[0]));
                 true
             });
             out
@@ -381,33 +687,43 @@ mod tests {
         assert_eq!(deal(&[4, 4, 2, 0], 9), [Some(4), None, Some(2), Some(0)], "hacia atrás");
         assert_eq!(deal(&[6, 5, 1], 3), [Some(2), None, Some(1)], "hacia atrás desde después del final");
         assert_eq!(deal(&[2, 0], 0), []);
+        // Un error llega una vez, y no sigue nada detrás.
+        for picks in [&[0, 1, 2][..], &[2, 1, 0]] {
+            let mut errors = 0;
+            super::deal(picks, [Ok(vec![0]), Err(anyhow::anyhow!("roto")), Ok(vec![2])].into_iter(), |f| {
+                errors += f.is_err() as usize;
+                true
+            });
+            assert_eq!(errors, 1);
+        }
     }
 
     #[test]
     #[ignore = "necesita ffmpeg"]
-    fn un_plano_con_momentos_saca_la_fuente_a_su_ritmo() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-ritmo.mp4");
-        assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x36:r=25:d=4", path]).status().unwrap().success());
-        let stream = |times: &str| serde_json::from_str::<Stream>(&format!(r#"{{"id":"a","file":"x","srcStartSec":1,"rate":1,"from":0,"frames":4,"w":64,"h":36{times}}}"#)).unwrap();
-        // 25 fps: 1,0 s es el fotograma 25; 1,05, el 26; 1,3, el 32.
-        let c = Cut::new(&stream(r#","times":[1,1.05,1.07,1.3]"#), path, 30.0).unwrap();
-        assert_eq!((c.picks.as_slice(), c.frames, c.fps.as_str(), c.start, c.dur), ([0, 1, 1, 7].as_slice(), 8, "fps=25/1", 0.98, 0.32));
-        let c = Cut::new(&stream(r#","times":[1.3,1.05,1]"#), path, 30.0).unwrap();
-        assert_eq!((c.picks.as_slice(), c.frames), ([7, 1, 0].as_slice(), 8));
-        // A velocidad fija: 1,0, 1,033, 1,067 y 1,1 s.
-        let c = Cut::new(&stream(""), path, 30.0).unwrap();
-        assert_eq!((c.picks.as_slice(), c.start), ([0, 0, 1, 2].as_slice(), 0.98));
-        // Al triple sobran: de 25 a 30 fps se avanzan 2,5 fotogramas de la fuente cada vez (25, 27, 30, 32...).
-        let of = |vf: String, frames: usize| {
-            let raw = Command::new("ffmpeg").args(["-v", "error", "-ss", "0.98", "-t", "0.32", "-i", path, "-vf", &vf, "-frames:v", &frames.to_string(), "-f", "rawvideo", "-pix_fmt", "gray", "-"]).output().unwrap().stdout;
-            raw.chunks(64 * 36).map(<[u8]>::to_vec).collect::<Vec<_>>()
+    fn un_plano_con_momentos_ensena_el_fotograma_de_cada_uno() {
+        let luma = |r: &str| format!("color=c=black:s=64x64:r={r}:d=3,format=yuv420p,geq=lum='20+N':cb=128:cr=128");
+        let shown = |path: &str, times: &[f64]| {
+            let s = Stream { times: Some(times.to_vec()), ..stream(0.0, 1.0, times.len(), 64, 64, Source::probe(path).unwrap()) };
+            let mut all: Vec<i32> = vec![];
+            play(path, &s, 30.0, |f| {
+                all.push(f.unwrap().map_or(-1, |f| f[2000] as i32 - 20));
+                true
+            });
+            all
         };
-        let mut fast = stream("");
-        fast.rate = 3.0;
-        let c = Cut::new(&fast, path, 30.0).unwrap();
-        assert_eq!((c.picks.as_slice(), c.start, c.dur), ([0, 1, 2, 3].as_slice(), 0.98, 0.32));
-        let (all, some) = (of("fps=25/1".into(), 8), of(c.fps, 4));
-        assert_eq!(some, [0, 2, 5, 7].map(|k| all[k].clone()));
+        for file in ["test-ritmo.mkv", "test-ritmo.avi", "test-ritmo.mov"] {
+            let path = make(file, &[&luma("25"), "-c:v", "ffv1"]);
+            // 25 fps: 1,0 s es el fotograma 25; 1,05, el 26; 1,3, el 32.
+            assert_eq!(shown(&path, &[1.0, 1.05, 1.07, 1.3]), [25, 26, -1, 32], "{file}");
+            assert_eq!(shown(&path, &[1.3, 1.05, 1.07, 1.0]), [32, 26, -1, 25], "{file} hacia atrás");
+            assert_eq!(shown(&path, &[2.9, 2.96, 3.1, 4.0]), [72, 74], "{file}: al acabarse se queda en el último");
+            assert_eq!(shown(&path, &[5.0, 5.1]), [74], "{file}: después del final");
+        }
+        // Una pista que empieza tarde, y otra sin un ritmo fijo (de 60 fps, los fotogramas 0, 40, 50, 100...).
+        let late = make("test-ritmo-tarde.mkv", &["sine=d=3", "-itsoffset", "0.5", "-f", "lavfi", "-i", &luma("30"), "-c:v", "ffv1", "-c:a", "pcm_s16le"]);
+        assert_eq!(shown(&late, &[0.0, 0.4, 0.55, 1.0, 1.5]), [0, -1, 1, 15, 30]);
+        let uneven = make("test-ritmo-irregular.mkv", &[&format!("{},select='eq(n,0)+eq(n,40)+eq(n,50)+gte(n,100)'", luma("60")), "-fps_mode", "vfr", "-c:v", "ffv1"]);
+        assert_eq!(shown(&uneven, &[0.5, 0.7, 1.0, 1.7]), [0, 40, 50, 102]);
     }
 
     #[test]
@@ -433,6 +749,28 @@ mod tests {
         let center = (h / 2 * w + w / 2) as usize;
         let uv = (w * h + h / 4 * w + w / 2) as usize;
         assert_eq!([out.stdout[center], out.stdout[uv], out.stdout[uv + 1]], yuv);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_plano_que_empieza_tras_el_final_se_queda_en_el_ultimo_fotograma() {
+        // La imagen dura 1 s y el sonido 4: el último fotograma no está cerca del final del archivo.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-ending.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1", "-f", "lavfi", "-i", "sine=d=4", "-pix_fmt", "yuv420p", path])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let s = |start: f64| stream(start, 1.0, 999, 320, 240, Source::probe(path).unwrap());
+        let all = |start: f64| {
+            let mut dec = Decoder::spawn(&decode_args(path, &s(start), 30.0, true), nv12_size(320, 240)).unwrap();
+            std::iter::from_fn(|| dec.next_frame().unwrap()).collect::<Vec<_>>()
+        };
+        let whole = all(0.0);
+        assert_eq!((whole.len(), all(2.0).len()), (30, 0), "tras el final, ffmpeg no da nada");
+        assert!(ending(path, &s(2.0), 30.0, true).as_ref() == whole.last(), "no es el último");
+        assert!(ending("no-existe.mp4", &s(0.0), 30.0, true).is_none());
+        assert!(frames(path, 2.0, 5, 320, 240).pop().unwrap().ok().as_ref() == whole.last());
     }
 
     #[test]

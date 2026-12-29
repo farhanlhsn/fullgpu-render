@@ -296,6 +296,7 @@ async function run(options, plan, out, choose) {
     release();
     const compileMs = performance.now() - t0;
     const stats = await engine.finish();
+    for (const w of stats.warnings ?? []) p.warnings.add(w);
     told.done();
     return { p, plan, config, compileMs, stats, totalMs: performance.now() - t0 };
   } catch (e) {
