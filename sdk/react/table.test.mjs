@@ -150,6 +150,30 @@ test("un borde fundido discontinuo o doble conserva su estilo, y en las esquinas
   assert.ok(at.black.includes("22 0 40 10"), at.black.join(", "));
 });
 
+test("con leyenda, overflow: hidden recorta la tabla entera por dentro de su borde, y el borde queda fuera", async () => {
+  const cuts = async (style) => {
+    const said = {};
+    const walk = (nodes, x, y, cut) => {
+      for (const n of nodes) {
+        const at = [x + (n.x ?? 0), y + (n.y ?? 0)];
+        if (n.type === "group") walk(n.children, ...at, n.clip ? [at[0] + n.clip.x, at[1] + n.clip.y, n.clip.width, n.clip.height, n.clip.radius].map((v) => (typeof v === "number" ? round(v) : v)) : cut);
+        else if (n.border || n.color === "gold") said.box = cut;
+        else if (n.color) said[n.color] = cut;
+      }
+    };
+    const el = h("table", { style: { borderSpacing: 0, background: "gold", ...style } }, h("caption", null, div("flex", { height: 20, background: "red" })), h("tbody", null, h("tr", null, h("td", { style: { padding: 0, background: "blue", width: 100, height: 40 } }))));
+    walk(await layoutFrame(renderFrame(h("div", { style: { position: "absolute", top: 0, left: 0, width: 1280, height: 720 } }, el), { ...CONFIG, frame: 0 }), { ...CONFIG, measure, warn: assert.fail }), 0, 0, null);
+    return said;
+  };
+  const style = { overflow: "hidden", borderRadius: 10 };
+  const all = [0, 0, 100, 60, 10];
+  assert.deepEqual(await cuts(style), { red: all, blue: all, box: null });
+  const inner = [4, 4, 100, 60, 6];
+  assert.deepEqual(await cuts({ ...style, border: "4px solid black" }), { red: inner, blue: inner, box: null });
+  assert.deepEqual(await cuts({ ...style, border: "4px solid black", captionSide: "bottom" }), { red: inner, blue: inner, box: null });
+  assert.deepEqual(await cuts({ borderRadius: 10 }), { red: null, blue: null, box: null });
+});
+
 test("con esquinas redondas y overflow: hidden, se recorta por el borde de la tabla", async () => {
   const [clip] = (await layoutFrame(renderFrame(h("div", null, table({ borderCollapse: "collapse", borderRadius: 12, overflow: "hidden", background: "gold" }, [lined(4, "red")])), { ...CONFIG, frame: 0 }), { ...CONFIG, measure })).flatMap(function deep(n) { return n.clip ? [n.clip] : (n.children ?? []).flatMap(deep); });
   assert.deepEqual([clip.x ?? 0, clip.y ?? 0, clip.width, clip.height, clip.radius], [0, 0, 28, 28, 12]);

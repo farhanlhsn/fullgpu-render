@@ -2089,6 +2089,13 @@ function familiesOf(style) {
   return all;
 }
 
+const hidesOf = (s) => ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
+/** Lo que recorta una caja, por dentro de su borde. `y` y `h`: de píxel a píxel; `W` y `H`: lo que mide. */
+function clipOf(b, y, w, h, W, H, radius) {
+  const [bl, bt, br, bb] = b.trim ?? edgesOf(b);
+  return { x: bl, y: y + bt, width: w - bl - br, height: h - bt - bb, radius: look.insetRadius(radius ?? radiusOf(b, W, H, () => {}), w, h, [bt, br, bb, bl]) };
+}
+
 function emitBox(b, corners, texts, opts, stack) {
   const { warn } = opts;
   const n = b.node;
@@ -2134,11 +2141,15 @@ function emitBox(b, corners, texts, opts, stack) {
     kids.push(...front);
     return [group];
   }
-  const hides = ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
-  const [bl, bt, br, bb] = b.trim ?? edges;
-  const pad = { x: bl, y: bt, width: w - bl - br, height: h - bt - bb, radius: look.insetRadius(radius, w, h, [bt, br, bb, bl]) };
+  const hides = hidesOf(s);
+  // Una tabla con leyenda son dos cajas (ver split en table.mjs): el `overflow` de la de sus filas recorta la tabla entera.
+  const whole = hides && b.inside?.table?.core === b ? b.inside.node.getComputedHeight() : null;
+  const over = whole == null ? null : css.pixelSpan(dy - spotOf(b)[1], whole);
+  const pad = !over ? clipOf(b, 0, w, h, W, H, radius) : clipOf(b, over[0], w, over[1], W, whole);
+  const legend = b.table && b.table.core !== b && hidesOf(b.table.core.style) ? clipOf(b.table.core, 0, w, h, W, H) : null;
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
-  const inherits = hides ? filled(b, { ...pad, width: W - bl - br, height: H - bt - bb }, rest) : look.isRound(corners);
+  const [bl, bt, br, bb] = b.trim ?? edges;
+  const inherits = hides ? whole == null && filled(b, { ...pad, width: W - bl - br, height: H - bt - bb }, rest) : look.isRound(corners);
   const extra = hidden ? null : b.extra?.(b, rest, opts);
   const inner = extra ? [...extra.under] : [];
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
@@ -2153,7 +2164,10 @@ function emitBox(b, corners, texts, opts, stack) {
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts, undefined, layers));
-  for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers));
+  for (const c of b.children) {
+    const nodes = emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers);
+    inner.push(...(legend && c !== b.table.core && nodes.length ? [{ type: "group", clip: legend, children: nodes }] : nodes));
+  }
   if (extra) inner.push(...extra.over);
   const clips = hides && !inherits;
   if (own) inner.splice(0, inner.length, ...stacked(layers, inner));
