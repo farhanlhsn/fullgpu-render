@@ -4,7 +4,8 @@
 import { interpolate, measureSpring, spring } from "../animation.mjs";
 import { warn } from "./env.mjs";
 import { AbsoluteFill, Sequence, seriesChildren, timeline } from "./remotion.mjs";
-import { createContext, createElement as h, useContext } from "./runtime.mjs";
+import { average, centered, checkShutter } from "./motion-blur.mjs";
+import { createContext, createElement as h, Fragment, useContext } from "./runtime.mjs";
 
 // ---------- Tiempos ----------
 
@@ -48,8 +49,9 @@ function plan(children, fps) {
     if (items[i]?.type !== Transition) return null;
     const { timing, presentation = slide(), motionBlur } = items[i].props;
     if (!timing) throw new Error("<TransitionSeries.Transition> needs a timing, such as linearTiming({ durationInFrames: 30 })");
-    if (motionBlur) warn("motionBlur on <TransitionSeries.Transition> is not supported yet: the transition is drawn without it");
-    return { timing, presentation, length: timing.getDurationInFrames({ fps }) };
+    const blur = motionBlur && { shutterAngle: 180, samples: 16, ...motionBlur };
+    if (blur) checkShutter(blur);
+    return { timing, presentation, blur, length: timing.getDurationInFrames({ fps }) };
   };
   const [scenes, overlays] = [[], []];
   let end = 0; // en que acaba la última escena
@@ -91,23 +93,29 @@ function Scenes({ children }) {
   const { frame, config } = timeline();
   const { fps } = config;
   const { scenes, overlays } = plan(children, fps);
-  const progressOf = (t, at) => (at < 0 ? 0 : t.timing.getProgress({ frame: at, fps }));
+  // El desenfoque es solo del movimiento de la transición: en todas las copias las escenas están en el mismo fotograma.
+  const blur = scenes.map(({ from, entering }) => (entering && frame >= from && frame < from + entering.length ? entering.blur : null)).find(Boolean) ??
+    scenes.map(({ from, length, exiting }) => (exiting && frame >= from + length - exiting.length && frame < from + length ? exiting.blur : null)).find(Boolean);
+  const layer = (shift) => scenes.map((s) => h(Shown, { key: `s${s.key}`, scene: s, frame, shift, fps }));
   return [
-    ...scenes.map(({ key, from, durationInFrames, length, rest, content, entering, exiting }) => {
-      const at = frame - from;
-      const both = !!(entering && exiting);
-      const [enter, exit] = [entering ? progressOf(entering, at) : 1, exiting ? progressOf(exiting, at - (length - exiting.length)) : 0];
-      let el = content;
-      if (at >= 0 && at < length) {
-        if (entering) el = present(el, entering, "entering", enter, both);
-        if (exiting) el = present(el, exiting, "exiting", exit, both);
-        if (entering || exiting) el = h(Progress.Provider, { value: { entering: enter, exiting: exit, isInTransitionSeries: true } }, el);
-      }
-      return h(Sequence, { ...rest, key: `s${key}`, from, durationInFrames }, el);
-    }),
+    blur ? h(Fragment, { key: "blur" }, average(blur.samples, (i) => layer(centered(i, blur.samples, blur.shutterAngle)))) : h(Fragment, { key: "scenes" }, layer(0)),
     // Encima de las escenas entre las que están.
     ...overlays.map(({ key, from, durationInFrames, rest }) => h(Sequence, { ...rest, key: `o${key}`, from, durationInFrames })),
   ];
+}
+
+/** Una escena con sus presentaciones, `shift` fotogramas antes o después. */
+function Shown({ scene: { from, durationInFrames, length, rest, content, entering, exiting }, frame, shift, fps }) {
+  const at = frame - from;
+  if (at < 0 || at >= length) return h(Sequence, { ...rest, from, durationInFrames });
+  const progress = (t, f) => (f <= 0 ? 0 : t.timing.getProgress({ frame: f, fps }));
+  const both = !!(entering && exiting);
+  const [enter, exit] = [entering ? progress(entering, at + shift) : 1, exiting ? progress(exiting, at + shift - (length - exiting.length)) : 0];
+  let el = content;
+  if (entering) el = present(el, entering, "entering", enter, both);
+  if (exiting) el = present(el, exiting, "exiting", exit, both);
+  if (entering || exiting) el = h(Progress.Provider, { value: { entering: enter, exiting: exit, isInTransitionSeries: true } }, el);
+  return h(Sequence, { ...rest, from, durationInFrames }, el);
 }
 
 export const TransitionSeries = ({ children, ...props }) => h(Sequence, props, h(Scenes, null, children));
