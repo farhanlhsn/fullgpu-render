@@ -77,7 +77,8 @@ async function inBrowser({ body, args, make = () => {}, video = VIDEO, width = 8
   }
 }
 
-const near = (got, want) => got.every((c, i) => c.every((v, j) => Math.abs(v - want[i][j]) <= 2));
+// Algunos navegadores (Helium, ungoogled-chromium) cambian un poco algún píxel cuando se lee un lienzo, para que no sirva de huella.
+const near = (got, want) => got.every((c, i) => c.every((v, j) => Math.abs(v - want[i][j]) <= 4));
 
 test("pinta, salta, reproduce hasta el final y se maneja con el teclado", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
   inBrowser({ body: `<fullgpu-player src="player.js" controls style="width: 80px"></fullgpu-player>` }, async (page) => {
