@@ -6,6 +6,7 @@ import { renderFrame } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { transform } from "./css.mjs";
 import { origin } from "./effects.mjs";
+import { frameStyles } from "./styles.mjs";
 import { compile } from "../compose.mjs";
 import { homography, compose, FLAT } from "../matrix.mjs";
 
@@ -266,4 +267,53 @@ test("opacity en un trozo de texto con fondo: se avisa de que se ve a través de
   assert.match((await warned(span({ background: "red" }))).join(), /opacity on <span> with a background .*"inline-block"/);
   assert.deepEqual(await warned(span({})), []);
   assert.deepEqual(await warned(span({ background: "red", display: "inline-block" })), []);
+});
+
+test("desde una hoja de estilos: las cadenas de var() de Tailwind dan los mismos dibujos que el style equivalente", async () => {
+  const sheet = `
+    @layer base { *, ::before, ::after { box-sizing: border-box; border: 0 solid } }
+    .t { --tx: calc(4px * 4); --ty: calc(calc(1 / 4 * 100%) * -1); translate: var(--tx) var(--ty) }
+    .s { --sx: 110%; --sy: 60%; --sz: 200%; scale: var(--sx) var(--sy) var(--sz) }
+    .r { rotate: 1 1 0 40deg }
+    .k { --rx: rotateX(30deg); --ry: rotateY(45deg); transform: var(--rx,) var(--ry,) var(--rz,) var(--kx,) }
+    .p { --p-dist: 300px; perspective: var(--p-dist) }
+    .d { transform-style: preserve-3d }
+    .h { -webkit-backface-visibility: hidden; backface-visibility: hidden }
+    .f { --blur: blur(4px); --hue: hue-rotate(calc(90deg * -1)); --drop: drop-shadow(0 4px 4px color-mix(in oklab, #0ff 50%, transparent)); filter: var(--blur,) var(--bright,) var(--hue,) var(--drop,) }
+    .g { --b: blur(12px); --o: opacity(80%); -webkit-backdrop-filter: var(--b,) var(--o,); backdrop-filter: var(--b,) var(--o,) }
+    .m { mix-blend-mode: plus-lighter }
+    .i { isolation: isolate }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(4px * 2) }
+    .span { grid-column: span 2 / span 2; order: calc(1 * -1) }
+    .full { grid-column: 1 / -1 }`;
+  const box = { width: 160, height: 80, backgroundColor: "#ff0000" };
+  const both = async (classes, style, children = () => [], outer = [undefined, undefined]) => {
+    const tree = (named) => h("div", named ? { className: outer[0], style: { width: 600 } } : { style: { width: 600, ...outer[1] } }, h("div", named ? { className: classes, style: box } : { style: { ...box, ...style } }, ...children(named)));
+    const warnings = [];
+    const render = (named) => async ({ frame }) => {
+      const warn = (m) => warnings.push(m);
+      const { host, text } = await frameStyles({ css: named ? sheet : "", ...CONFIG, warn })(renderFrame(tree(named), { ...CONFIG, frame }));
+      return layoutFrame(host, { ...CONFIG, measure, warn, text });
+    };
+    const out = [];
+    for (const named of [true, false]) out.push((await compile({ ...CONFIG, background: "#000000", render: render(named) }, { range: [0, 1] })).frames[0].draws);
+    assert.deepEqual(warnings, [], classes);
+    assert.deepEqual(out[0], out[1], classes);
+    return out[0];
+  };
+  await both("t", { translate: "16px -25%" });
+  await both("s", { scale: "1.1 0.6 2" });
+  await both("t s k", { translate: "16px -25%", scale: "1.1 0.6 2", transform: "rotateX(30deg) rotateY(45deg)" });
+  await both("t s r", { translate: "16px -25%", scale: "1.1 0.6 2", rotate: "1 1 0 40deg" }, undefined, ["p", { perspective: 300 }]);
+  const [turned] = await both("r", { rotate: "1 1 0 40deg" }, undefined, ["p", { perspective: 300 }]);
+  assert.equal(turned.matrix.length, 9, "con perspectiva");
+  const inside = (named) => [h("div", named ? { className: "h k", style: box } : { style: { ...box, backfaceVisibility: "hidden", transform: "rotateX(30deg) rotateY(45deg)" } })];
+  await both("d k", { transformStyle: "preserve-3d", transform: "rotateX(30deg) rotateY(45deg)" }, inside, ["p", { perspective: 300 }]);
+  const [f] = await both("f", { filter: "blur(4px) hue-rotate(-90deg) drop-shadow(0 4px 4px rgba(0, 255, 255, 0.5))" });
+  assert.deepEqual(f.filters.map((s) => s.kind), ["blur", "color", "shadow"]);
+  await both("g m", { backdropFilter: "blur(12px) opacity(0.8)", mixBlendMode: "plus-lighter" });
+  await both("i", { isolation: "isolate" }, (named) => [h("div", named ? { className: "m", style: box } : { style: { ...box, mixBlendMode: "plus-lighter" } })]);
+  const cells = (named) => ["", "span", "full"].map((c, i) => h("div", { key: i, ...(named && { className: c }), style: { height: 10, backgroundColor: "#00ff00", ...(!named && [{}, { gridColumn: "span 2", order: -1 }, { gridColumn: "1 / -1" }][i]) } }));
+  const grid = await both("grid", { display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }, cells);
+  assert.equal(grid.length, 4);
 });
