@@ -27,7 +27,14 @@ const cssColor = ([r, g, b, a]) => `rgba(${r}, ${g}, ${b}, ${a})`;
 const lineHeightOf = (spec, size = spec.fontSize) => spec.lineHeight ?? Math.ceil(size * (spec.maxWidth != null ? 1.3 : 1.6));
 
 /** Textos que no van por el camino sencillo del motor (TextRasterizer::is_styled): sus líneas miden lo que manda CSS. */
-export const isStyled = (s) => !!(s.italic || s.letterSpacing || s.normalLineHeight || s.spans?.length || s.decorations?.length);
+export const isStyled = (s) =>
+  !!(s.italic || s.letterSpacing || s.normalLineHeight || s.spans?.length || s.decorations?.length || s.stroke || (s.features && Object.keys(s.features).length)
+    || s.wordSpacing || s.indent || s.maxLines != null || s.ellipsis || s.balance || s.textAlign === "justify");
+
+/** Dónde se puede partir una línea que no cabe (`wrap` de un texto), en CSS. */
+const BREAKS = { wordOrGlyph: { "overflow-wrap": "break-word" }, word: { "overflow-wrap": "normal" }, glyph: { "word-break": "break-all" } };
+/** Chrome cuenta el alto de las líneas en 1/64 de px. */
+const sixtyFourth = (y) => Math.floor(y * 64 + 0.01) / 64;
 
 /** Parte de una línea por encima y por debajo de la línea base, con el redondeo de Chrome. */
 export function lineBox([ascent, descent, gap], lineHeight) {
@@ -60,6 +67,7 @@ export function runsOf(spec, metrics) {
     const color = s?.color ? rgba(s.color) : [...base];
     color[3] *= s?.opacity ?? 1;
     const own = s ? s.lineHeight : spec.lineHeight;
+    const stroke = s?.stroke ?? spec.stroke;
     const rules = [
       ...(spec.decorations ?? []).map((d) => ruleOf(d, px(d.fontSize ?? spec.fontSize)[0], d.fontSize ?? spec.fontSize, base)),
       ...(s?.decorations ?? []).map((d) => ruleOf(d, px(d.fontSize ?? size)[0], d.fontSize ?? size, color)),
@@ -69,6 +77,11 @@ export function runsOf(spec, metrics) {
       metrics: px(size),
       font: `${face.style} ${face.weight} ${size}px ${face.family}`,
       letterSpacing: s?.letterSpacing ?? spec.letterSpacing ?? 0,
+      wordSpacing: s?.wordSpacing ?? spec.wordSpacing ?? 0,
+      features: Object.entries(s?.features ?? spec.features ?? {}).map(([tag, value]) => `"${tag}" ${value}`).join(", "),
+      stroke: stroke?.width > 0 ? { width: stroke.width, color: rgba(stroke.color), under: !!stroke.under } : null,
+      rise: s?.rise ?? 0,
+      lang: s?.lang ?? spec.lang ?? "en", // y no el de la página
       // null: la de la fuente (`line-height: normal`). Lo que no trae la suya hereda la del texto; la de por defecto es un factor.
       lineHeight: own ?? (spec.normalLineHeight ? null : (spec.lineHeight ?? lineHeightOf(spec, size))),
       hole: s?.box ?? null,
@@ -186,7 +199,7 @@ export class TextEngine {
     for (const line of p.lines) {
       p.runs.forEach((r, i) => {
         const own = r.pad ? line.frags.filter((f) => f.run === i) : [];
-        if (own.length) parts.push([i - 1, Math.min(...own.map((f) => f.cell[0])), Math.max(...own.map((f) => f.cell[1])), line.base, r.metrics[0], r.metrics[1]]);
+        if (own.length) parts.push([i - 1, Math.min(...own.map((f) => f.cell[0])), Math.max(...own.map((f) => f.cell[1])), line.base - r.rise, r.metrics[0], r.metrics[1]]);
       });
     }
     return { ...common, normalLineHeight: p.runs[0].metrics.reduce((a, b) => a + b), height: p.height, baseline: p.lines.at(-1).base, boxes: p.holes, parts };
@@ -219,7 +232,8 @@ export class TextEngine {
   lineMetrics(text, run) {
     const own = run.ratios.map((v) => v * run.size);
     if (PLAIN.test(text)) return own;
-    const { height, lines } = this.flow([[{ run: 0, text }]], [{ ...run, lineHeight: null }], { width: null, align: "left" });
+    const runs = [{ ...run, lineHeight: null }];
+    const { height, lines } = settle(this.flow([[{ run: 0, text }]], runs, { width: null, align: "left" }), runs);
     const [above, below] = [lines[0].base, height - lines[0].base];
     return above + below > run.metrics[0] + run.metrics[1] + 1 ? [above, below] : own;
   }
@@ -230,8 +244,16 @@ export class TextEngine {
   }
 
   style(ctx, run) {
+    const { canvas } = ctx;
+    if (run.features || canvas.style.fontFeatureSettings) {
+      // Un canvas no tiene dónde pedir funciones de la fuente: coge las de su elemento, si está en la página.
+      if (!canvas.isConnected) this.root().append(canvas);
+      canvas.style.fontFeatureSettings = run.features;
+    }
+    if (ctx.lang !== run.lang) ctx.lang = run.lang;
     ctx.font = run.font;
     ctx.letterSpacing = `${run.letterSpacing}px`;
+    ctx.wordSpacing = `${run.wordSpacing}px`;
     ctx.textRendering = this.rendering;
   }
 
@@ -254,29 +276,66 @@ export class TextEngine {
   layout(spec) {
     const styled = isStyled(spec);
     const runs = runsOf(spec, (f) => this.metrics(f));
-    const align = { left: "left", start: "left", right: "right", end: "right" }[spec.textAlign] ?? "center";
+    const align = { left: "left", start: "left", right: "right", end: "right", justify: "justify" }[spec.textAlign] ?? "center";
     const pieces = spec.spans?.length ? spec.spans.map((s, i) => ({ run: i + 1, text: s.text })) : [{ run: 0, text: spec.text }];
     const paragraphs = split(pieces);
     const last = runs.at(-1);
-    const simple = paragraphs.length === 1 && pieces.length === 1 && !last.hole && !last.pad && (last.lineHeight != null || PLAIN.test(pieces[0].text));
-    const { maxWidth } = spec;
+    const simple = paragraphs.length === 1 && pieces.length === 1 && !last.hole && !last.pad && !spec.indent && (last.lineHeight != null || PLAIN.test(pieces[0].text));
+    const { maxWidth, indent = 0, snap } = spec;
 
     if (simple) {
       const { run, text } = pieces[0];
       const width = this.width(text, runs[run]);
       if (maxWidth == null || width <= maxWidth) {
         const lines = [{ base: 0, frags: text ? [{ run, text, x: 0, cell: [0, width] }] : [], rtl: RTL.test(text) }];
-        return this.finish({ styled, runs, lines, holes: [], width, boxW: width, height: stack(lines, runs) }, spec);
+        return this.finish({ styled, runs, lines, width, boxW: width }, spec);
       }
     }
     // Sin alineación pedida, las líneas de los saltos explícitos quedan a la izquierda y las partidas, centradas.
-    let p = this.flow(paragraphs, runs, { width: null, align: spec.textAlign ? align : "left" });
-    if (maxWidth != null && p.width > maxWidth) p = this.flow(paragraphs, runs, { width: maxWidth, align });
-    return this.finish({ styled, runs, ...p }, spec);
+    let p = this.flow(paragraphs, runs, { width: null, align: spec.textAlign ? align : "left", indent });
+    const { maxLines, ellipsis } = spec;
+    if (maxWidth != null && p.width > maxWidth) p = this.flow(paragraphs, runs, { width: maxWidth, align, indent, wrap: ellipsis && maxLines == null ? null : (spec.wrap ?? "wordOrGlyph"), balance: spec.balance });
+    const limit = maxLines == null ? p.lines.length : Math.max(1, maxLines);
+    const more = p.lines.length > limit;
+    const usual = Math.abs(stack(p.lines.map((l) => ({ ...l })), runs) - p.height) < 0.51; // ver settle()
+    if (more) Object.assign(p, { lines: p.lines.slice(0, limit), next: p.lines[limit] });
+    const whole = p.lines;
+    p.lines = p.lines.map((line, i) => {
+      const goesOn = more && i === limit - 1;
+      if (!goesOn && !(ellipsis && maxWidth != null && line.width > maxWidth + 0.01)) return line;
+      return { ...this.ellipsis(line, runs, { width: p.boxW, align: goesOn ? align : "left", more: goesOn }), base: line.base };
+    });
+    if (p.lines.some((l, i) => l !== whole[i])) {
+      p.width = Math.max(0, ...p.lines.map((l) => l.width));
+      if (usual) Object.assign(p, { height: null, next: null });
+    }
+    return this.finish({ styled, runs, ...settle(p, runs, snap) }, spec);
+  }
+
+  /** Una línea que no cabe en `width`, o tras la que hay más texto (`more`), recortada para que quepan unos puntos suspensivos con la letra del texto. */
+  ellipsis(line, runs, { width, align, more }) {
+    const frags = line.frags.map((f) => ({ ...f }));
+    if (more && frags.length) frags.at(-1).text = frags.at(-1).text.trimEnd();
+    // Se corta entre letras enteras, y un hueco es una.
+    const ends = frags.flatMap((f, i) => (runs[f.run].hole ? [[i, 1]] : letters(f.text).map((n) => [i, n])));
+    const cut = ([last, n]) => frags.slice(0, last + 1).map((f, i) => (i < last ? f : { ...f, text: runs[f.run].hole ? "\ufffc" : f.text.slice(0, n), last: f.last && n === f.text.length }));
+    const wide = (all) => all.reduce((w, { run, text, first, last }) => {
+      const { hole, pad } = runs[run];
+      return w + (hole ? hole[0] : this.width(text, runs[run]) + (first ? (pad?.[0] ?? 0) : 0) + (last ? (pad?.[1] ?? 0) : 0));
+    }, line.indent);
+    const dots = { run: 0, text: "\u2026", first: true, last: true };
+    let [lo, hi] = [0, ends.length];
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (wide([...cut(ends[mid - 1]), dots]) <= width + 0.01) lo = mid;
+      else hi = mid - 1;
+    }
+    return this.flow([[...(lo ? cut(ends[lo - 1]) : []), dots]], runs, { width, align, indent: line.indent, wrap: null, rtl: line.rtl }).lines[0];
   }
 
   /** Sin estilos, el motor reparte las líneas a una altura fija y con las medidas de la fuente sin redondear. */
   finish(p, spec) {
+    if (p.height == null) Object.assign(p, settle(p, p.runs, spec.snap));
     if (p.styled) return p;
     const lh = lineHeightOf(spec);
     p.lines.forEach((line, i) => {
@@ -290,6 +349,7 @@ export class TextEngine {
     if (!this.host?.isConnected) {
       this.host = this.element("div", { position: "fixed", left: 0, top: 0, width: 0, height: 0, overflow: "hidden", visibility: "hidden", "pointer-events": "none", contain: "layout style" });
       this.host.setAttribute("aria-hidden", "true");
+      this.host.lang = "en";
       this.ruler = this.element("div", { position: "absolute", width: "1000px", height: "1px" });
       this.host.append(this.ruler);
       this.document.body.append(this.host);
@@ -308,19 +368,27 @@ export class TextEngine {
     return el;
   }
 
-  /** Reparte unos párrafos en líneas con el DOM; `width`: el de la caja, o null si no se parten. */
-  flow(paragraphs, runs, { width, align }) {
-    const css = (r) => ({ font: r.font, "line-height": r.lineHeight == null ? "normal" : `${r.lineHeight}px`, "letter-spacing": `${r.letterSpacing}px`, "text-rendering": this.rendering });
-    const wrap = { "white-space": width == null ? "pre" : "pre-wrap", "overflow-wrap": "break-word" };
+  /**
+   * Reparte unos párrafos en líneas con el DOM: { lines, width, boxW, height }, que coloca settle(). `width`: el de la caja, o null si
+   * no la hay; `wrap`: ver BREAKS, o null si no se parten; `rtl`: el sentido, si no lo dice la primera letra.
+   */
+  flow(paragraphs, runs, { width, align, indent = 0, wrap: breaks = null, balance = false, rtl: given }) {
+    const css = (r) => ({
+      font: r.font, "line-height": r.lineHeight == null ? "normal" : `${r.lineHeight}px`, "letter-spacing": `${r.letterSpacing}px`, "word-spacing": `${r.wordSpacing}px`,
+      "font-feature-settings": r.features || "normal", "text-rendering": this.rendering,
+    });
+    const wrap = breaks == null ? { "white-space": "pre" } : { "white-space": "pre-wrap", ...BREAKS[breaks], ...(balance && { "text-wrap": "balance" }) };
     const box = this.element("div", { ...css(runs[0]), ...wrap, display: "block", position: "absolute", left: 0, top: 0, width: width == null ? "max-content" : `${width}px`, "text-align": align });
     const pieces = [];
     for (const [line, paragraph] of paragraphs.entries()) {
-      const p = this.element("div", { ...css(runs[0]), ...wrap, display: "block", "text-align": align });
-      const rtl = RTL.test(/\p{L}/u.exec(paragraph.map((s) => s.text).join(""))?.[0] ?? "");
+      const p = this.element("div", { ...css(runs[0]), ...wrap, display: "block", "text-align": align, ...(line === 0 && indent && { "text-indent": `${indent}px` }) });
+      p.lang = runs[0].lang;
+      const rtl = given ?? RTL.test(/\p{L}/u.exec(paragraph.map((s) => s.text).join(""))?.[0] ?? "");
       if (rtl) p.style.direction = "rtl";
       for (const { run, text, first, last } of paragraph) {
         const r = runs[run];
-        const span = this.element("span", { ...css(r), ...wrap });
+        const span = this.element("span", { ...css(r), ...wrap, ...(r.rise && { "vertical-align": `${r.rise}px` }) });
+        span.lang = r.lang;
         if (r.hole) {
           const [w, h, base] = r.hole;
           span.style.cssText += `; display: inline-block; width: ${w}px; height: ${h}px; vertical-align: ${base - h}px`;
@@ -336,20 +404,19 @@ export class TextEngine {
     }
     this.root().append(box);
     try {
-      return this.read(box, pieces, runs, width);
+      return this.read(box, pieces, runs, { width, indent, words: align === "justify" });
     } finally {
       box.remove();
     }
   }
 
-  /** Dónde ha dejado el DOM cada trozo. */
-  read(box, pieces, runs, boxWidth) {
+  /** Dónde ha dejado el DOM cada trozo; con `words`, palabra a palabra: los espacios no miden todos lo mismo. */
+  read(box, pieces, runs, { width: boxWidth, indent, words }) {
     const unit = this.unit();
     const at = box.getBoundingClientRect();
     const rel = (r) => ({ x0: (r.left - at.left) / unit, x1: (r.right - at.left) / unit, y: (r.top - at.top) / unit, h: r.height / unit });
     const range = this.document.createRange();
     const rows = [...box.children].map((p) => ({ ...rel(p.getBoundingClientRect()), lines: [] }));
-    const holes = [];
     for (const { run, text, span, paragraph, rtl, first, last } of pieces) {
       const r = runs[run];
       const { lines } = rows[paragraph];
@@ -361,7 +428,6 @@ export class TextEngine {
       };
       if (r.hole) {
         const b = rel(span.getBoundingClientRect());
-        holes.push([b.x0, b.y]);
         lineAt(b.y + r.hole[2]).frags.push({ run, text: "", x: b.x0, cell: [b.x0, b.x1] });
         continue;
       }
@@ -373,26 +439,24 @@ export class TextEngine {
         const all = [...range.getClientRects()].filter((b) => b.width > 0 || b.height > 0).map(rel);
         return all.length ? { x0: Math.min(...all.map((b) => b.x0)), x1: Math.max(...all.map((b) => b.x1)), y: all[0].y } : null;
       };
-      for (const [from, to] of cutLines(text, rect)) {
+      const cuts = cutLines(text, rect);
+      for (const [from, to] of words ? cuts.flatMap(([from, to]) => wordsOf(text, from, to)) : cuts) {
         const b = rect(from, to);
         if (!b) continue;
-        const pad = [first && from === 0 ? (r.pad?.[0] ?? 0) : 0, last && to === text.length ? (r.pad?.[1] ?? 0) : 0];
-        lineAt(b.y + r.metrics[0]).frags.push({ run, text: text.slice(from, to), x: b.x0, cell: rtl ? [b.x0 - pad[1], b.x1 + pad[0]] : [b.x0 - pad[0], b.x1 + pad[1]], from, to, rect });
+        const [starts, ends] = [first && from === 0, last && to === text.length];
+        const pad = [starts ? (r.pad?.[0] ?? 0) : 0, ends ? (r.pad?.[1] ?? 0) : 0];
+        lineAt(b.y + r.metrics[0] + r.rise).frags.push({ run, text: text.slice(from, to), first: starts, last: ends, x: b.x0, cell: rtl ? [b.x0 - pad[1], b.x1 + pad[0]] : [b.x0 - pad[0], b.x1 + pad[1]], from, to, rect });
       }
     }
     const lines = rows.flatMap(({ lines, y, h }) => (lines.length ? lines.sort((a, b) => a.base - b.base) : [{ base: y + this.emptyBase(runs[0], h), frags: [], rtl: false }]));
     const natural = Math.max(0, ...rows.map((r) => r.x1 - r.x0));
     if (boxWidth != null) for (const line of lines) trimLine(line);
-    const wide = (l) => (l.frags.length ? Math.max(...l.frags.map((f) => f.cell[1])) - Math.min(...l.frags.map((f) => f.cell[0])) : 0);
-    for (const l of lines) for (const f of l.frags) delete f.rect;
-    let height = at.height / unit;
-    // Las líneas miden lo que dicen las fuentes pedidas, con el redondeo del motor. Si no cuadra con lo que ocupa el bloque es que
-    // alguna letra ha salido de otra fuente más alta, y entonces manda el DOM.
-    const bases = lines.map((l) => l.base);
-    const own = stack(lines, runs);
-    if (Math.abs(own - height) < 0.51) height = own;
-    else lines.forEach((l, i) => (l.base = bases[i]));
-    return { lines, holes, width: boxWidth == null ? natural : Math.max(0, ...lines.map(wide)), boxW: boxWidth ?? natural, height };
+    lines.forEach((l, i) => {
+      l.indent = i === 0 ? indent : 0;
+      l.width = l.frags.length ? Math.max(...l.frags.map((f) => f.cell[1])) - Math.min(...l.frags.map((f) => f.cell[0])) + l.indent : 0;
+      for (const f of l.frags) delete f.rect;
+    });
+    return { lines, width: boxWidth == null ? natural : Math.max(0, ...lines.map((l) => l.width)), boxW: boxWidth ?? natural, height: at.height / unit };
   }
 
   emptyBase(run, height) {
@@ -408,11 +472,12 @@ export class TextEngine {
     const p = this.place({ color: "#FFFFFF", ...spec });
     const { runs } = p;
     const most = (f) => Math.ceil(Math.max(0, ...runs.map(f)));
-    let bleed = [0, 0];
+    let bleed = [Math.ceil(Math.max(0, p.width - p.boxW)), 0]; // una palabra que no cabe
     let top = spec.lineHeight != null ? vpad(spec.fontSize) : 0;
     if (p.styled) {
       const below = most((r) => Math.max(0, ...r.rules.map((d) => d.top + d.height)));
-      bleed = [most((r) => (r.italic ? r.size * 0.35 : 0)) + most((r) => -r.letterSpacing), Math.max(vpad(most((r) => r.size)), below)];
+      const stroke = most((r) => 2 * (r.stroke?.width ?? 0)); // las puntas llegan a cuatro medios grosores
+      bleed = [bleed[0] + most((r) => (r.italic ? r.size * 0.35 : 0)) + most((r) => -r.letterSpacing) + stroke, Math.max(vpad(most((r) => r.size)), below) + stroke];
       top = bleed[1];
     }
     const size = [Math.ceil(p.boxW) + 2 * (PAD + bleed[0]), Math.ceil(p.height) + 2 * top];
@@ -424,9 +489,9 @@ export class TextEngine {
     const row = (base) => Math.round((Math.trunc(p.styled ? Math.round(base) : base) + top) * k) / k;
 
     for (const line of p.lines) {
-      const y = row(line.base);
+      const y = (rise = 0) => row(line.base - rise);
       const strokes = p.styled ? strokesOf(line, runs) : [];
-      const draw = (over) => strokes.filter(([r]) => (r.line === "line-through") === over).forEach((s) => this.rule(ctx, line, runs, { k, left, y, w }, s));
+      const draw = (over) => strokes.filter(([r]) => (r.line === "line-through") === over).forEach((s) => this.rule(ctx, line, runs, { k, left, y: y(), w }, s));
       draw(false);
       ctx.setTransform(k, 0, 0, k, left * k, 0);
       this.glyphs(ctx, line, runs, y);
@@ -443,15 +508,24 @@ export class TextEngine {
     return { canvas, w, h, size, bleed, k };
   }
 
+  /** `y(rise)`: la línea base de lo que sube `rise` px sobre la de la línea. `color`: todo de uno, y sin trazo. */
   glyphs(ctx, line, runs, y, color) {
     ctx.textBaseline = "alphabetic";
     ctx.textAlign = "left";
     ctx.direction = line.rtl ? "rtl" : "ltr";
     for (const f of line.frags) {
-      if (!f.text || runs[f.run].hole) continue;
-      this.style(ctx, runs[f.run]);
-      ctx.fillStyle = color ?? cssColor(runs[f.run].color);
-      ctx.fillText(f.text, f.x, y);
+      const r = runs[f.run];
+      if (!f.text || r.hole) continue;
+      this.style(ctx, r);
+      const stroke = color ? null : r.stroke;
+      const outline = () => {
+        Object.assign(ctx, { lineWidth: stroke.width, lineJoin: "miter", miterLimit: 4, strokeStyle: cssColor(stroke.color) });
+        ctx.strokeText(f.text, f.x, y(r.rise));
+      };
+      if (stroke?.under) outline();
+      ctx.fillStyle = color ?? cssColor(r.color);
+      ctx.fillText(f.text, f.x, y(r.rise));
+      if (stroke && !stroke.under) outline();
     }
   }
 
@@ -484,7 +558,7 @@ export class TextEngine {
     this.band ??= this.document.createElement("canvas");
     const { ctx } = this.surface(w, h, this.band);
     ctx.setTransform(k, 0, 0, k, left * k, -from);
-    this.glyphs(ctx, { ...line, frags: line.frags.filter((f) => !CJK.test(f.text)) }, runs, y, "#000");
+    this.glyphs(ctx, { ...line, frags: line.frags.filter((f) => !CJK.test(f.text)) }, runs, () => y, "#000");
     const { data } = ctx.getImageData(0, 0, w, h);
     const out = [];
     for (let x = 0; x < w; x++) {
@@ -499,16 +573,59 @@ export class TextEngine {
   }
 }
 
-/** Pone a cada línea su línea base, una debajo de otra, y da el alto de todas: cada una mide lo que su contenido más alto. */
-export function stack(lines, runs) {
+/** Pone a cada línea su línea base, una debajo de otra, y da el alto de todas: cada una mide lo que su contenido más alto. `snap`: ver TextSpec. */
+export function stack(lines, runs, snap) {
   let y = 0;
   for (const line of lines) {
-    const boxes = [runs[0], ...line.frags.map((f) => runs[f.run])].map((r) => (r.hole ? [r.hole[2], r.hole[1] - r.hole[2]] : lineBox(r.metrics, r.lineHeight)));
+    const boxes = [runs[0], ...line.frags.map((f) => runs[f.run])].map((r) => {
+      if (r.hole) return [r.hole[2], r.hole[1] - r.hole[2]];
+      const [above, below] = lineBox(r.metrics, r.lineHeight);
+      return [above + (r.rise ?? 0), below - (r.rise ?? 0)];
+    });
     line.base = y + Math.max(...boxes.map((b) => b[0]));
     y = line.base + Math.max(...boxes.map((b) => b[1]));
+    if (snap == null) continue;
+    y = sixtyFourth(y);
+    line.base = Math.round(line.base + snap);
   }
   return y;
 }
+
+/**
+ * Lo que da flow() con las líneas en su sitio y dónde quedan los huecos. Las líneas miden lo que dicen las fuentes pedidas, con el
+ * redondeo del motor. Si no cuadra con lo que ocupa el bloque es que alguna letra ha salido de otra fuente más alta, y entonces
+ * manda el DOM. `next`: la primera línea que ya no se enseña, si hay más texto.
+ */
+function settle({ next, ...p }, runs, snap) {
+  const bases = p.lines.map((l) => l.base);
+  if (next) {
+    // Recortado, el alto es hasta donde empezaba esa línea.
+    const first = { ...next };
+    stack([first], runs);
+    p.height = next.base - first.base;
+  }
+  let height = stack(p.lines, runs, snap);
+  if (p.height != null && Math.abs(height - p.height) >= 0.51) {
+    height = p.height;
+    p.lines.forEach((l, i) => (l.base = snap == null ? bases[i] : Math.round(bases[i] + snap)));
+  }
+  const holes = runs.flatMap((r, i) => {
+    if (!r.hole) return [];
+    const line = p.lines.find((l) => l.frags.some((f) => f.run === i));
+    return [line ? [line.frags.find((f) => f.run === i).x, line.base - r.hole[2]] : null]; // null: se ha recortado con el texto
+  });
+  return { ...p, holes, height };
+}
+
+/** Dónde acaba cada letra de un texto, con sus acentos y demás marcas. */
+function letters(text) {
+  const all = globalThis.Intl?.Segmenter ? Array.from(new Intl.Segmenter().segment(text), (s) => s.segment) : [...text];
+  let at = 0;
+  return all.map((s) => (at += s.length));
+}
+
+/** Las palabras y los espacios de un trozo de texto, como [desde, hasta). */
+const wordsOf = (text, from, to) => [...text.slice(from, to).matchAll(/\s+|\S+/g)].map((m) => [from + m.index, from + m.index + m[0].length]);
 
 /** Trozos de un texto separados en párrafos por sus saltos de línea; `first` y `last`: si ahí empieza y acaba el tramo. */
 export function split(pieces) {
