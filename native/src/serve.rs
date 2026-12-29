@@ -1,0 +1,727 @@
+//! Modo servidor (`--serve <carpeta de medios>`), para la vista previa: la GPU, las fuentes, las texturas y los vídeos siguen
+//! abiertos entre peticiones y cualquier fotograma sale en unos milisegundos.
+//!
+//! Por stdin, una petición JSON por línea:
+//! - { id, layout, divide, png, live, scrub, ahead }: un layout de un solo fotograma. Los ids de textos, imágenes, SVG y vídeos
+//!   valen para toda la sesión: el mismo id es siempre el mismo contenido, y lo que ya está en la GPU no se rehace. El
+//!   `srcStartSec` de cada vídeo es el segundo que se ve en este fotograma. `divide`: reduce la imagen 2, 3... veces. `live`:
+//!   en reproducción, sigue decodificando hacia delante. `scrub`: vale una decodificación rápida, no exacta. `ahead`: vídeos
+//!   que saldrán pronto, para abrirlos ya.
+//! - { id, audio, start, samples }: tramo del sonido ya mezclado, en muestras de 48 kHz.
+//! - { cancel: id }: lo pedido antes de `id` que no haya empezado ya no hace falta.
+//!
+//! Por stdout, en el orden en que se acaban, una línea JSON { id, bytes, ... } seguida de esos bytes: RGBA (o PNG), o f32 estéreo
+//! entrelazado. Un fallo es { id, bytes: 0, error }; lo cancelado, { id, bytes: 0, cancelled: true }.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::audio;
+use crate::feed::{Part, Planner, Step};
+use crate::ffmpeg::{self, padded_row};
+use crate::gpu::Compositor;
+use crate::layout::{Audio, Layout, Scene, Stream};
+use crate::rasters::{Rasters, BUDGET};
+#[cfg(feature = "zerocopy")]
+use crate::zerocopy::{self, Cuda, SharedBuffer};
+
+const PREVIEW: &str = include_str!("../../shaders/preview.wgsl");
+/// Lecturas de la GPU en vuelo.
+const SHOTS: usize = 3;
+/// Hasta tantos fotogramas por delante, un vídeo ya abierto llega antes decodificando que saltando.
+const REACH: f64 = 90.0;
+/// Vídeos abiertos a la vez; cada uno ocupa memoria de la GPU.
+const TAPES: usize = 8;
+/// Sin peticiones durante este tiempo se cierran los vídeos.
+const REST: Duration = Duration::from_secs(20);
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Ask {
+    id: u64,
+    layout: Option<Layout>,
+    divide: Option<u32>,
+    png: bool,
+    live: bool,
+    scrub: bool,
+    ahead: Vec<Stream>,
+    audio: Option<Audio>,
+    start: usize,
+    samples: usize,
+    cancel: Option<u64>,
+}
+
+/// Un fotograma pedido, con sus texturas ya en camino.
+struct Shot {
+    ask: Ask,
+    scene: Scene,
+    streams: Vec<Stream>,
+    step: Step,
+    /// Su número para `Rasters`.
+    n: usize,
+}
+
+/// Lo que se escribe en stdout.
+enum Reply {
+    Bytes(Value, Vec<u8>),
+    /// Un fotograma que la GPU está acabando de dejar en `buf`.
+    Shot { head: Value, buf: wgpu::Buffer, done: wgpu::SubmissionIndex, w: u32, h: u32, png: bool, asked: Instant },
+}
+
+fn failure(id: u64, e: impl std::fmt::Display) -> Reply {
+    Reply::Bytes(json!({ "id": id, "error": e.to_string() }), vec![])
+}
+
+pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write + Send + 'static) -> anyhow::Result<()> {
+    let mut comp = Compositor::open()?;
+    let rasters = Rasters::new(comp.max_side(), BUDGET);
+    let cancelled = Arc::new(AtomicU64::new(0));
+    let (shot_tx, shots) = channel();
+    let (replies, reply_rx) = channel();
+    let (free_tx, free) = channel();
+    let device = comp.device().clone();
+    let writer = thread::spawn(move || write(out, &device, &reply_rx, &free_tx));
+    {
+        let (root, rasters, cancelled, replies) = (root.to_string(), rasters.clone(), cancelled.clone(), replies.clone());
+        thread::spawn(move || read(input, &root, rasters, &cancelled, &shot_tx, &replies));
+    }
+    let mut painter = Painter { view: Preview::new(comp.device()), videos: Videos::new(&comp, root), size: None, free, made: 0 };
+    loop {
+        let shot: Shot = match shots.recv_timeout(REST) {
+            Ok(s) => s,
+            Err(RecvTimeoutError::Timeout) => {
+                painter.videos.keep(&mut comp, 0);
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let (id, n) = (shot.ask.id, shot.n);
+        let reply = if id < cancelled.load(Ordering::Relaxed) {
+            Reply::Bytes(json!({ "id": id, "cancelled": true }), vec![])
+        } else {
+            // Un layout imposible no puede dejar sin vista previa a los demás.
+            catch_unwind(AssertUnwindSafe(|| painter.paint(&mut comp, &rasters, shot)))
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("the engine failed on this frame: {}", panic_text(&*e))))
+                .unwrap_or_else(|e| failure(id, format!("{e:#}")))
+        };
+        rasters.painted(n + 1);
+        if replies.send(reply).is_err() {
+            break;
+        }
+    }
+    rasters.close();
+    drop((painter, replies));
+    let _ = writer.join();
+    Ok(())
+}
+
+fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "unknown error".into())
+}
+
+/// Lee peticiones hasta que se cierra stdin. Las texturas se piden aquí, así que varias peticiones seguidas se preparan a la vez.
+fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &AtomicU64, shots: &Sender<Shot>, replies: &Sender<Reply>) {
+    let mut planner = Planner::new(root, rasters, Arc::new(AtomicUsize::new(0)));
+    let mut ranges: HashMap<(String, Option<SystemTime>), bool> = HashMap::new();
+    for line in input.lines() {
+        let Ok(line) = line else { return };
+        let mut ask: Ask = match serde_json::from_str(&line) {
+            Ok(a) => a,
+            Err(e) => {
+                // El id se puede leer casi siempre, aunque el layout no valga.
+                let id = serde_json::from_str::<Value>(&line).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0);
+                let _ = replies.send(failure(id, format!("invalid request: {e}")));
+                continue;
+            }
+        };
+        if let Some(id) = ask.cancel {
+            cancelled.fetch_max(id, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(audio) = ask.audio.take() {
+            let (root, replies) = (root.to_string(), replies.clone());
+            thread::spawn(move || {
+                let reply = match audio::window(&root, &audio, ask.start, ask.samples) {
+                    Ok(pcm) => Reply::Bytes(json!({ "id": ask.id, "rate": 48000, "samples": ask.samples }), bytemuck::cast_slice(&pcm).to_vec()),
+                    Err(e) => failure(ask.id, format!("{e:#}")),
+                };
+                let _ = replies.send(reply);
+            });
+            continue;
+        }
+        let id = ask.id;
+        let mut prepare = || -> anyhow::Result<Shot> {
+            let (scene, mut part) = Part::split(ask.layout.take().ok_or_else(|| anyhow::anyhow!("nothing to do: no layout, audio or cancel"))?);
+            anyhow::ensure!(scene.width > 1 && scene.height > 1 && scene.width % 2 == 0 && scene.height % 2 == 0, "the size must be even, got {}x{}", scene.width, scene.height);
+            let mut streams = part.take_streams();
+            for s in streams.iter_mut().chain(&mut ask.ahead) {
+                let path = format!("{root}/{}", s.file);
+                let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+                s.full_range = match ranges.get(&key) {
+                    Some(known) => *known,
+                    None => {
+                        let full = ffmpeg::probe_full_range(&path)?;
+                        ranges.insert(key, full);
+                        full
+                    }
+                };
+            }
+            planner.forget();
+            let mut step = None;
+            planner.plan(part, |s| {
+                step.get_or_insert(s);
+                true
+            })?;
+            let step = step.ok_or_else(|| anyhow::anyhow!("the layout has no frame"))?;
+            Ok(Shot { ask: std::mem::take(&mut ask), scene, streams, step, n: planner.planned() - 1 })
+        };
+        let sent = match prepare() {
+            Ok(shot) => shots.send(shot).is_ok(),
+            Err(e) => replies.send(failure(id, format!("{e:#}"))).is_ok(),
+        };
+        if !sent {
+            return;
+        }
+    }
+}
+
+/// Escribe las respuestas; las de la GPU, según las acaba, directamente desde su memoria.
+fn write(mut out: impl Write, device: &wgpu::Device, replies: &Receiver<Reply>, free: &Sender<wgpu::Buffer>) -> anyhow::Result<()> {
+    for reply in replies {
+        match reply {
+            Reply::Bytes(mut head, data) => {
+                head["bytes"] = data.len().into();
+                writeln!(out, "{head}")?;
+                out.write_all(&data)?;
+            }
+            Reply::Shot { mut head, buf, done, w, h, png, asked } => {
+                buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map_async"));
+                device.poll(wgpu::PollType::Wait { submission_index: Some(done), timeout: None })?;
+                {
+                    let data = buf.slice(..).get_mapped_range()?;
+                    let (row, padded) = (w as usize * 4, padded_row(w * 4) as usize);
+                    let rows = || data.chunks(padded).take(h as usize).map(|r| &r[..row]);
+                    head["ms"] = ((asked.elapsed().as_secs_f64() * 1e4).round() / 10.0).into();
+                    if png {
+                        let file = encode_png(&rows().collect::<Vec<_>>().concat(), w, h)?;
+                        head["bytes"] = file.len().into();
+                        writeln!(out, "{head}")?;
+                        out.write_all(&file)?;
+                    } else {
+                        head["bytes"] = (row * h as usize).into();
+                        writeln!(out, "{head}")?;
+                        if row == padded {
+                            out.write_all(&data[..row * h as usize])?;
+                        } else {
+                            rows().try_for_each(|r| out.write_all(r))?;
+                        }
+                    }
+                }
+                buf.unmap();
+                let _ = free.send(buf);
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn encode_png(rgba: &[u8], w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
+    let mut file = Vec::new();
+    let mut enc = png::Encoder::new(&mut file, w, h);
+    // Sin transparencia, como los PNG de `still`, no hace falta el cuarto canal.
+    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Fast);
+    let mut w = enc.write_header()?;
+    if opaque {
+        w.write_image_data(&rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>())?;
+    } else {
+        w.write_image_data(rgba)?;
+    }
+    w.finish()?;
+    Ok(file)
+}
+
+/// Copia del lienzo, quizá reducida, a un buffer que se puede leer.
+struct Preview {
+    shader: wgpu::ShaderModule,
+    pipes: HashMap<u32, wgpu::RenderPipeline>,
+    target: Option<wgpu::Texture>,
+}
+
+impl Preview {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("preview"), source: wgpu::ShaderSource::Wgsl(PREVIEW.into()) });
+        Self { shader, pipes: HashMap::new(), target: None }
+    }
+
+    fn copy(&mut self, comp: &Compositor, divide: u32, w: u32, h: u32, dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
+        let (device, format) = (comp.device(), wgpu::TextureFormat::Rgba8Unorm);
+        let pipe = self.pipes.entry(divide).or_insert_with(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("preview"),
+                layout: None,
+                vertex: wgpu::VertexState { module: &self.shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs_preview"),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: &[("N", divide as f64)], ..Default::default() },
+                    targets: &[Some(format.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        if self.target.as_ref().is_none_or(|t| t.size() != size) {
+            self.target = Some(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("preview"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }));
+        }
+        let target = self.target.as_ref().expect("recién creada");
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&comp.canvas_view()) }],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.create_view(&Default::default()),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row(w * 4)), rows_per_image: None };
+        enc.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: dst, layout }, size);
+        comp.queue().submit([enc.finish()])
+    }
+}
+
+struct Painter {
+    view: Preview,
+    videos: Videos,
+    /// Tamaño y fondo que tiene el compositor, y dónde deja el NV12, que aquí no se usa.
+    size: Option<(u32, u32, String, wgpu::Buffer)>,
+    free: Receiver<wgpu::Buffer>,
+    made: usize,
+}
+
+impl Painter {
+    fn paint(&mut self, comp: &mut Compositor, rasters: &Rasters, shot: Shot) -> anyhow::Result<Reply> {
+        let asked = Instant::now();
+        let Shot { ask, scene, streams, step, n } = shot;
+        let (w, h) = (scene.width, scene.height);
+        if self.size.as_ref().is_none_or(|(a, b, bg, _)| (*a, *b, bg) != (w, h, &scene.background)) {
+            comp.resize(w, h, &scene.background);
+            let nv12 = comp.device().create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (padded_row(w) * h * 3 / 2) as u64,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.size = Some((w, h, scene.background.clone(), nv12));
+        }
+        let divide = ask.divide.unwrap_or(1).clamp(1, 16);
+        let (pw, ph) = (w.div_ceil(divide), h.div_ceil(divide));
+        // Antes que los vídeos: con esto en la mano, la GPU ya ha acabado con lo que se decodificó hace SHOTS fotogramas.
+        let buf = self.readback(comp, (padded_row(pw * 4) * ph) as u64);
+        let uploads = self.videos.show(comp, &streams, &ask, scene.fps, n)?;
+        rasters.show(comp, n, &step.needs)?;
+        let (_, _, _, nv12) = self.size.as_ref().expect("recién puesto");
+        let uploads: Vec<(&str, &wgpu::Buffer)> = uploads.iter().map(|(id, b)| (id.as_str(), b)).collect();
+        comp.submit(&step.frame.draws, &uploads, nv12);
+        let done = self.view.copy(comp, divide, pw, ph, &buf);
+        let head = json!({ "id": ask.id, "width": pw, "height": ph, "format": if ask.png { "png" } else { "rgba" } });
+        self.videos.prepare(comp, &ask.ahead, scene.fps, n);
+        Ok(Reply::Shot { head, buf, done, w: pw, h: ph, png: ask.png, asked })
+    }
+
+    /// Un buffer de lectura libre; espera si están todos en vuelo.
+    fn readback(&mut self, comp: &Compositor, size: u64) -> wgpu::Buffer {
+        loop {
+            let old = if self.made < SHOTS { self.free.try_recv().ok() } else { self.free.recv().ok() };
+            match old {
+                Some(b) if b.size() == size => return b,
+                Some(_) => self.made -= 1,
+                None => {
+                    self.made += 1;
+                    let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+                    return comp.device().create_buffer(&wgpu::BufferDescriptor { label: Some("preview"), size, usage, mapped_at_creation: false });
+                }
+            }
+        }
+    }
+}
+
+/// De dónde salen los fotogramas de un vídeo abierto.
+enum Source {
+    /// Un ffmpeg aparte, leído en su hilo.
+    Pipe(Receiver<Vec<u8>>),
+    /// NVDEC en este proceso, a unos buffers que se turnan (los que retiene la GPU más uno).
+    #[cfg(feature = "zerocopy")]
+    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize },
+}
+
+/// Un fotograma decodificado.
+enum Picture {
+    Bytes(Vec<u8>),
+    #[cfg(feature = "zerocopy")]
+    Shared(wgpu::Buffer),
+}
+
+impl Source {
+    fn next(&mut self, #[allow(unused)] w: u32) -> anyhow::Result<Option<Picture>> {
+        match self {
+            Self::Pipe(rx) => Ok(rx.recv().ok().map(Picture::Bytes)),
+            #[cfg(feature = "zerocopy")]
+            Self::Shared { dec, bufs, turn } => {
+                *turn = (*turn + 1) % bufs.len();
+                Ok(dec.next(&bufs[*turn], padded_row(w))?.then(|| Picture::Shared(bufs[*turn].buf.clone())))
+            }
+        }
+    }
+}
+
+/// Un vídeo abierto: por dónde va y qué segundo de la fuente se ve ahora en su textura.
+struct Tape {
+    w: u32,
+    h: u32,
+    /// Segundos de fuente entre fotogramas.
+    step: f64,
+    source: Source,
+    next: f64,
+    shown: Option<f64>,
+    exact: bool,
+    used: usize,
+}
+
+struct Videos {
+    root: String,
+    tapes: HashMap<String, Tape>,
+    #[cfg(feature = "zerocopy")]
+    cuda: Option<Arc<Cuda>>,
+}
+
+impl Videos {
+    fn new(#[allow(unused)] comp: &Compositor, root: &str) -> Self {
+        #[cfg(feature = "zerocopy")]
+        let cuda = if std::env::var("FULLGPU_ZEROCOPY").is_ok_and(|v| v == "0") {
+            None
+        } else {
+            Cuda::open(comp.device()).map_err(|e| eprintln!("zero-copy unavailable, using ffmpeg pipes: {e:#}")).ok()
+        };
+        Self {
+            root: root.into(),
+            tapes: HashMap::new(),
+            #[cfg(feature = "zerocopy")]
+            cuda,
+        }
+    }
+
+    /// Deja en la textura de cada plano su fotograma. Devuelve los que ya están en la GPU, que se copian al pintar.
+    fn show(&mut self, comp: &mut Compositor, streams: &[Stream], ask: &Ask, fps: u32, n: usize) -> anyhow::Result<Vec<(String, wgpu::Buffer)>> {
+        // Primero se abren todos: si hay varios, sus ffmpeg arrancan a la vez.
+        for s in streams {
+            if !self.tapes.get(&s.id).is_some_and(|t| t.reaches(s, ask, fps)) {
+                self.open(comp, s, ask.scrub, fps, n)?;
+            }
+        }
+        #[allow(unused_mut)]
+        let mut uploads = vec![];
+        for s in streams {
+            let tape = self.tapes.get_mut(&s.id).expect("recién abierto");
+            tape.used = n;
+            let at = s.src_start_sec;
+            if tape.shown.is_some_and(|t| (t - at).abs() < tape.step * 0.01) {
+                continue;
+            }
+            let mut last = None;
+            for _ in 0..=((at - tape.next) / tape.step).round().max(0.0) as usize {
+                match tape.source.next(tape.w)? {
+                    Some(p) => last = Some(p),
+                    None => break, // si da menos fotogramas de los previstos, se queda en el último
+                }
+            }
+            if last.is_none() && tape.shown.is_none() {
+                last = self.ending(comp, s, fps)?;
+            }
+            let tape = self.tapes.get_mut(&s.id).expect("sigue abierto");
+            (tape.next, tape.shown) = (at + tape.step, Some(at));
+            match last {
+                Some(Picture::Bytes(nv12)) => comp.upload(&s.id, &nv12),
+                #[cfg(feature = "zerocopy")]
+                Some(Picture::Shared(buf)) => uploads.push((s.id.clone(), buf)),
+                None => {}
+            }
+        }
+        // En reproducción se guardan un rato los que acaban de salir; buscando fotogramas sueltos, cada salto abre otros.
+        let recent = if ask.live { 60 } else { 4 };
+        self.tapes.retain(|id, t| {
+            let keep = n - t.used < recent;
+            if !keep {
+                comp.remove_source(id);
+            }
+            keep
+        });
+        self.keep(comp, TAPES.max(streams.len()));
+        Ok(uploads)
+    }
+
+    /// Abre ya los vídeos que saldrán pronto: así el corte no espera a su decodificador.
+    fn prepare(&mut self, comp: &mut Compositor, ahead: &[Stream], fps: u32, n: usize) {
+        for s in ahead {
+            match self.tapes.get_mut(&s.id) {
+                Some(t) => t.used = n,
+                None => {
+                    if let Err(e) = self.open(comp, s, false, fps, n) {
+                        eprintln!("{}: {e:#}", s.file); // si sigue fallando, el error saldrá en su fotograma
+                    }
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, comp: &mut Compositor, s: &Stream, scrub: bool, fps: u32, n: usize) -> anyhow::Result<()> {
+        let at = s.src_start_sec;
+        let source = self.source(comp, s, at, scrub, fps)?;
+        let exact = !(scrub && matches!(source, Source::Pipe(_)));
+        comp.add_source(&s.id, s.w, s.h, s.full_range);
+        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps as f64, source, next: at, shown: None, exact, used: n });
+        Ok(())
+    }
+
+    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, at: f64, scrub: bool, fps: u32) -> anyhow::Result<Source> {
+        let (path, dur) = (format!("{}/{}", self.root, s.file), s.src_duration(fps));
+        #[cfg(feature = "zerocopy")]
+        if let Some(cuda) = &self.cuda {
+            match zerocopy::Decoder::open(cuda, &path, at, dur, s.rate, s.w, s.h, fps) {
+                Ok(dec) => {
+                    let size = (padded_row(s.w) * s.h * 3 / 2) as u64;
+                    let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
+                    return Ok(Source::Shared { dec, bufs, turn: 0 });
+                }
+                Err(e) if e.to_string().contains("no frames") => return Ok(Source::Pipe(channel().1)), // ya se ha acabado
+                Err(e) => eprintln!("{path}: decoding through a pipe: {e:#}"),
+            }
+        }
+        let args = if scrub { ffmpeg::quick_args(&path, at, s.w, s.h) } else { ffmpeg::decode_args(&path, at, dur, s.rate, s.frames, s.w, s.h, fps) };
+        let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h)?;
+        let (tx, rx) = sync_channel(4);
+        thread::spawn(move || {
+            while let Ok(Some(frame)) = dec.next_frame() {
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Source::Pipe(rx))
+    }
+
+    /// Último fotograma de un vídeo que ya ha terminado en `s.src_start_sec`: es lo que se ve en el render.
+    fn ending(&self, comp: &Compositor, s: &Stream, fps: u32) -> anyhow::Result<Option<Picture>> {
+        let end = ffmpeg::probe_duration(&format!("{}/{}", self.root, s.file))?.min(s.src_start_sec);
+        for back in [0.1, 0.5, 2.0, 10.0] {
+            let at = (end - back).max(0.0);
+            let all = Stream { src_start_sec: at, frames: 1_000_000, ..s.clone() };
+            let mut source = self.source(comp, &all, at, false, fps)?;
+            let mut last = None;
+            while let Some(p) = source.next(s.w)? {
+                last = Some(p);
+            }
+            #[cfg(feature = "zerocopy")]
+            if let Some(Picture::Shared(buf)) = &last {
+                // El buffer se suelta con su fuente: se copia ya a la textura.
+                comp.fill(&s.id, buf);
+                return Ok(None);
+            }
+            if last.is_some() || at == 0.0 {
+                return Ok(last);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Cierra los que llevan más tiempo sin usarse hasta que queden `n`.
+    fn keep(&mut self, comp: &mut Compositor, n: usize) {
+        while self.tapes.len() > n {
+            let Some(id) = self.tapes.iter().min_by_key(|(_, t)| t.used).map(|(id, _)| id.clone()) else { return };
+            self.tapes.remove(&id);
+            comp.remove_source(&id);
+        }
+    }
+}
+
+impl Tape {
+    /// Si este vídeo puede dar el fotograma de `s` sin volver a abrirse.
+    fn reaches(&self, s: &Stream, ask: &Ask, fps: u32) -> bool {
+        // En reproducción vale otro tamaño parecido: un vídeo que crece poco a poco no se abre en cada fotograma.
+        let size = (self.w, self.h) == (s.w, s.h) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
+        if !size || (self.step - s.rate / fps as f64).abs() > 1e-9 || !(self.exact || ask.scrub) {
+            return false;
+        }
+        if self.shown.is_some_and(|t| (t - s.src_start_sec).abs() < self.step * 0.01) {
+            return true;
+        }
+        let ahead = (s.src_start_sec - self.next) / self.step;
+        self.exact && ahead > -0.01 && ahead < REACH && (ahead - ahead.round()).abs() < 0.01
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Manda estas peticiones y devuelve las respuestas por id.
+    fn ask(root: &str, lines: &[Value]) -> HashMap<u64, (Value, Vec<u8>)> {
+        let sink = Sink::default();
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        serve(root, std::io::Cursor::new(input.into_bytes()), sink.clone()).unwrap();
+        let out = std::mem::take(&mut *sink.0.lock().unwrap());
+        let (mut all, mut rest) = (HashMap::new(), &out[..]);
+        while !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == b'\n').unwrap();
+            let head: Value = serde_json::from_slice(&rest[..end]).unwrap();
+            let n = head["bytes"].as_u64().unwrap() as usize;
+            all.insert(head["id"].as_u64().unwrap(), (head, rest[end + 1..end + 1 + n].to_vec()));
+            rest = &rest[end + 1 + n..];
+        }
+        all
+    }
+
+    fn layout(draws: Value, streams: Value) -> Value {
+        json!({ "scene": { "width": 64, "height": 32, "fps": 30, "background": "#102030", "texts": [] }, "streams": streams, "audio": null, "frames": [{ "draws": draws }] })
+    }
+
+    fn square(color: [f32; 4]) -> Value {
+        json!({ "kind": "shape", "quad": [0, 0, 16, 16], "rect": [0, 0, 16, 16], "radius": 0, "softness": 0.001, "color": color, "opacity": 1 })
+    }
+
+    fn pixel(data: &[u8], w: usize, x: usize, y: usize) -> [u8; 4] {
+        data[(y * w + x) * 4..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn da_el_lienzo_exacto_reducido_o_en_png_y_sigue_tras_un_error() {
+        let red = square([1.0, 0.0, 0.0, 1.0]);
+        let lost = json!({ "kind": "image", "id": "no", "quad": [0, 0, 8, 8], "radius": 0, "opacity": 1 });
+        let mut broken = layout(json!([lost]), json!([]));
+        broken["images"] = json!([{ "id": "no", "file": "no-existe.png" }]);
+        let many: Vec<Value> = (0..600).map(|_| red.clone()).collect();
+        let r = ask("/tmp", &[
+            json!({ "id": 1, "layout": layout(json!([red]), json!([])) }),
+            json!({ "id": 2, "layout": layout(json!([red]), json!([])), "divide": 2 }),
+            json!({ "id": 3, "layout": broken }),
+            json!({ "id": 4, "layout": layout(json!(many), json!([])) }),
+            json!({ "id": 5, "nada": true }),
+            json!({ "id": 6, "layout": 7 }),
+            json!({ "id": 7, "layout": layout(json!([red]), json!([])), "png": true }),
+        ]);
+        let (head, data) = &r[&1];
+        assert_eq!((head["width"].as_u64(), head["height"].as_u64(), data.len()), (Some(64), Some(32), 64 * 32 * 4));
+        assert_eq!((pixel(data, 64, 4, 4), pixel(data, 64, 40, 20)), ([255, 0, 0, 255], [16, 32, 48, 255]));
+        let (head, half) = &r[&2];
+        assert_eq!((head["width"].as_u64(), half.len()), (Some(32), 32 * 16 * 4));
+        assert_eq!((pixel(half, 32, 2, 2), pixel(half, 32, 20, 10)), ([255, 0, 0, 255], [16, 32, 48, 255]));
+        let error = |id: u64| r[&id].0["error"].as_str().unwrap().to_string();
+        assert!(error(3).contains("no-existe.png"), "{}", error(3));
+        assert!(error(4).contains("the engine failed on this frame"), "{}", error(4));
+        assert!(error(5).contains("nothing to do") && error(6).contains("invalid request"));
+        let mut png = png::Decoder::new(std::io::Cursor::new(&r[&7].1)).read_info().unwrap();
+        let mut rgb = vec![0; png.output_buffer_size().unwrap()];
+        png.next_frame(&mut rgb).unwrap();
+        assert!(rgb.chunks(3).zip(data.chunks(4)).all(|(a, b)| a == &b[..3]));
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn lo_cancelado_no_se_pinta() {
+        let one = |id: u64| json!({ "id": id, "layout": layout(json!([]), json!([])) });
+        let r = ask("/tmp", &[json!({ "cancel": 3 }), one(1), one(2), one(3)]);
+        assert_eq!([1, 2, 3].map(|id| r[&id].0["cancelled"] == json!(true)), [true, true, false]);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y media/ (tools/make-sample-media.sh)"]
+    fn un_video_da_lo_mismo_buscando_que_reproduciendo() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../media");
+        let video = json!({ "kind": "video", "source": "v", "quad": [0, 0, 64, 32], "rect": [0, 0, 64, 32], "radius": 0, "softness": 0.001, "opacity": 1 });
+        let at = |id: u64, name: &str, sec: f64, live: bool| {
+            let mut v = video.clone();
+            v["source"] = json!(name);
+            let stream = json!({ "id": name, "file": "phone.mp4", "srcStartSec": sec, "rate": 1, "from": 0, "frames": 60, "w": 64, "h": 138 });
+            json!({ "id": id, "live": live, "layout": layout(json!([v]), json!([stream])) })
+        };
+        let f = |n: u32| 3.0 + n as f64 / 30.0;
+        let r = ask(root, &[
+            at(1, "a", f(0), true),
+            at(2, "a", f(1), true),
+            at(3, "a", f(20), true), // salta hacia delante sin volver a abrir
+            at(4, "a", f(20), false),
+            at(5, "b", f(1), false),
+            at(6, "c", f(20), false),
+            at(7, "a", f(1), false), // hacia atrás
+            at(8, "d", 500.0, false), // más allá del final: se queda en el último
+            at(9, "e", 130.0 - 1.0 / 30.0, false),
+        ]);
+        let same = |a: u64, b: u64| r[&a].1 == r[&b].1;
+        assert!(r.values().all(|(h, _)| h["error"].is_null()), "{:?}", r.values().map(|(h, _)| h).collect::<Vec<_>>());
+        assert!(!same(1, 2) && !same(2, 3), "el vídeo avanza");
+        assert!(same(3, 4) && same(2, 5) && same(3, 6) && same(2, 7));
+        assert!(same(8, 9), "tras el final se queda en el último fotograma");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn mezcla_un_tramo_del_sonido() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.5:s=48000:d=3", "-ac", "1", &format!("{root}/test-serve.wav")])).unwrap();
+        let audio = json!({ "file": "test-serve.wav", "clips": [{ "fromSec": 1, "srcStartSec": 0, "durationSec": 1, "volume": 0.5 }] });
+        let r = ask(root, &[json!({ "id": 1, "audio": audio, "start": 24000, "samples": 48000 })]);
+        let pcm: Vec<f32> = r[&1].1.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect();
+        assert_eq!((pcm.len(), pcm[2 * 23990], pcm[2 * 24010 + 1]), (96000, 0.0, 0.25));
+    }
+}

@@ -419,14 +419,17 @@ impl Compositor {
         Ok(s)
     }
 
-    #[cfg(feature = "zerocopy")]
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    #[cfg(all(test, feature = "zerocopy"))]
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    /// El lienzo tal como lo deja el último `submit`, sin convertir.
+    pub fn canvas_view(&self) -> wgpu::TextureView {
+        self.frame.canvas.create_view(&Default::default())
     }
 
     pub fn resize(&mut self, w: u32, h: u32, background: &str) {
@@ -505,6 +508,24 @@ impl Compositor {
         let y_len = (s.w * s.h) as usize;
         self.write(&s.y, &nv12[..y_len], s.w, s.w, s.h);
         self.write(&s.uv, &nv12[y_len..], s.w, s.w / 2, s.h / 2);
+    }
+
+    /// Copia ya un fotograma NV12 de la GPU (filas de `padded_row(w)` bytes) a la textura de una fuente.
+    #[cfg(feature = "zerocopy")]
+    pub fn fill(&self, name: &str, buffer: &wgpu::Buffer) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.copy_source(&mut enc, name, buffer);
+        self.queue.submit([enc.finish()]);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    fn copy_source(&self, enc: &mut wgpu::CommandEncoder, name: &str, buffer: &wgpu::Buffer) {
+        let s = &self.sources[name];
+        let row = padded_row(s.w);
+        for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
+            let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None };
+            enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, tex.as_image_copy(), tex.size());
+        }
     }
 
     fn bind(&self, pipe: &wgpu::RenderPipeline, slot: u64, extra: &[(u32, wgpu::BindingResource)]) -> wgpu::BindGroup {
@@ -773,18 +794,7 @@ impl Compositor {
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {
-            let s = &self.sources[*name];
-            let row = padded_row(s.w);
-            for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
-                enc.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None },
-                    },
-                    tex.as_image_copy(),
-                    tex.size(),
-                );
-            }
+            self.copy_source(&mut enc, name, buffer);
         }
         for p in passes.iter().filter(|p| p.clear.is_some() || !p.draws.is_empty()) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {

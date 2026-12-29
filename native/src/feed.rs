@@ -36,7 +36,7 @@ pub struct Header {
 /// Un trozo del layout.
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Part {
+pub struct Part {
     texts: Vec<TextSpec>,
     images: Vec<ImageSpec>,
     svgs: Vec<SvgSpec>,
@@ -45,6 +45,18 @@ struct Part {
     audio: Option<Audio>,
     end: bool,
     abort: bool,
+}
+
+impl Part {
+    /// Un layout entero, aparte de su escena.
+    pub fn split(mut layout: Layout) -> (Scene, Self) {
+        let texts = std::mem::take(&mut layout.scene.texts);
+        (layout.scene, Self { texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false })
+    }
+
+    pub fn take_streams(&mut self) -> Vec<Stream> {
+        std::mem::take(&mut self.streams)
+    }
 }
 
 /// Quien calculaba el layout lo ha dejado: no es un error del motor.
@@ -62,7 +74,7 @@ impl std::error::Error for Aborted {}
 /// Un fotograma y las texturas que usa, ya pedidas.
 pub struct Step {
     pub frame: Frame,
-    needs: Vec<Key>,
+    pub needs: Vec<Key>,
 }
 
 /// Adónde va cada cosa que se lee.
@@ -113,14 +125,15 @@ pub struct Feed {
     pub shots: usize,
     /// Tiempo esperando a que lleguen fotogramas con sus texturas.
     pub wait: Duration,
+    /// Cuándo se contó por última vez cuántos van; None si nadie lo ha pedido.
+    reported: Option<Instant>,
 }
 
 impl Feed {
     /// Un layout entero.
-    pub fn whole(mut layout: Layout, root: &str, max_side: u32, budget: u64) -> Self {
-        let texts = std::mem::take(&mut layout.scene.texts);
-        let part = Part { texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false };
-        Self::start(layout.scene, root, max_side, budget, move |to| to.deal(part))
+    pub fn whole(layout: Layout, root: &str, max_side: u32, budget: u64) -> Self {
+        let (scene, part) = Part::split(layout);
+        Self::start(scene, root, max_side, budget, move |to| to.deal(part))
     }
 
     /// Lo que queda de stdin detrás de la primera línea.
@@ -152,7 +165,7 @@ impl Feed {
         let (step_tx, steps) = sync_channel(WINDOW);
         let rasters = Rasters::new(max_side, budget);
         let texts = Arc::new(AtomicUsize::new(0));
-        let mut planner = Planner { root: root.into(), rasters: rasters.clone(), count: texts.clone(), texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 };
+        let mut planner = Planner::new(root, rasters.clone(), texts.clone());
         thread::spawn(move || {
             for part in part_rx {
                 let sent = part.and_then(|p| planner.plan(p, |step| step_tx.send(Ok(step)).is_ok()));
@@ -166,17 +179,27 @@ impl Feed {
                 }
             }
         });
-        Self { root: root.into(), scene, steps, streams, waiting: vec![], audio: Some(audio), rasters, texts, frames: 0, shots: 0, wait: Duration::ZERO }
+        let reported = std::env::var("FULLGPU_PROGRESS").is_ok_and(|v| v == "1").then(Instant::now);
+        Self { root: root.into(), scene, steps, streams, waiting: vec![], audio: Some(audio), rasters, texts, frames: 0, shots: 0, wait: Duration::ZERO, reported }
     }
 
     /// El siguiente fotograma. El anterior tiene que estar ya enviado a pintar.
     pub fn next(&mut self) -> anyhow::Result<Option<Step>> {
         let t = Instant::now();
         self.rasters.painted(self.frames);
+        self.report();
         let Ok(step) = self.steps.recv() else { return Ok(None) };
         self.wait += t.elapsed();
         self.frames += 1;
         step.map(Some)
+    }
+
+    /// Con FULLGPU_PROGRESS=1, cuenta por stderr los fotogramas pintados (`progress 120`), como mucho diez veces por segundo.
+    fn report(&mut self) {
+        if self.reported.is_some_and(|t| t.elapsed() >= Duration::from_millis(100)) {
+            eprintln!("progress {}", self.frames);
+            self.reported = Some(Instant::now());
+        }
     }
 
     /// Espera a tener en la GPU las texturas del fotograma que ha dado `next`.
@@ -215,7 +238,7 @@ impl Drop for Feed {
 }
 
 /// Convierte partes en fotogramas con las texturas ya pedidas.
-struct Planner {
+pub struct Planner {
     root: String,
     rasters: Arc<Rasters>,
     count: Arc<AtomicUsize>,
@@ -226,8 +249,22 @@ struct Planner {
 }
 
 impl Planner {
+    pub fn new(root: &str, rasters: Arc<Rasters>, count: Arc<AtomicUsize>) -> Self {
+        Self { root: root.into(), rasters, count, texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 }
+    }
+
+    /// Olvida lo que traían las partes anteriores (no las texturas ya hechas).
+    pub fn forget(&mut self) {
+        (self.texts, self.images, self.svgs) = Default::default();
+    }
+
+    /// Fotogramas previstos hasta ahora.
+    pub fn planned(&self) -> usize {
+        self.next
+    }
+
     /// false si quien pinta ya no está.
-    fn plan(&mut self, part: Part, mut send: impl FnMut(Step) -> bool) -> anyhow::Result<bool> {
+    pub fn plan(&mut self, part: Part, mut send: impl FnMut(Step) -> bool) -> anyhow::Result<bool> {
         self.count.fetch_add(part.texts.len(), Ordering::Relaxed);
         self.texts.extend(part.texts.into_iter().map(|t| (t.id.clone(), Arc::new(t))));
         self.images.extend(part.images.into_iter().map(|i| (i.id, format!("{}/{}", self.root, i.file))));

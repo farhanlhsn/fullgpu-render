@@ -37,6 +37,11 @@ pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usiz
     .collect()
 }
 
+/// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
+pub fn quick_args(path: &str, start: f64, w: u32, h: u32) -> Vec<String> {
+    strings(&["-v", "error", "-ss", &start.to_string(), "-i", path, "-an", "-vf", &format!("scale={w}:{h}:flags=bicubic,format=nv12"), "-frames:v", "1", "-f", "rawvideo", "-"])
+}
+
 pub fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -99,6 +104,12 @@ pub fn probe_full_range(path: &str) -> anyhow::Result<bool> {
     Ok(s.contains("pc") || s.contains("yuvj"))
 }
 
+/// Segundos que dura un archivo.
+pub fn probe_duration(path: &str) -> anyhow::Result<f64> {
+    let out = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]).output()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| anyhow::anyhow!("could not read the duration of {path}"))
+}
+
 pub struct Decoder {
     child: Child,
     out: ChildStdout,
@@ -130,6 +141,7 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait(); // en un proceso que dura (serve.rs) se acumularían los terminados
     }
 }
 

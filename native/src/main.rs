@@ -2,6 +2,7 @@
 //! con el audio mezclado aparte (audio.rs) y unido al final sin recodificar.
 //! Uso: fullgpu-render <layout.json> <carpeta raíz de medios> <salida.mp4>
 //!      fullgpu-render --stream    (el layout por stdin, línea a línea, mientras se calcula: ver feed.rs)
+//!      fullgpu-render --serve <carpeta raíz de medios>   (fotogramas sueltos bajo demanda, para la vista previa: ver serve.rs)
 //!      fullgpu-render --measure   (mide textos para el layout: una línea JSON por texto)
 //! Imprime en stdout un JSON con las métricas.
 
@@ -11,6 +12,7 @@ mod ffmpeg;
 mod gpu;
 mod layout;
 mod rasters;
+mod serve;
 mod sharp;
 mod svg;
 mod text;
@@ -34,9 +36,11 @@ fn main() -> anyhow::Result<()> {
             Err(e) if e.is::<feed::Aborted>() => std::process::exit(1),
             other => other,
         },
+        Some("--serve") if args.len() == 3 => serve::serve(&args[2], std::io::BufReader::new(std::io::stdin()), std::io::stdout()),
         _ => {
             anyhow::ensure!(args.len() == 4, "usage: fullgpu-render <layout.json> <media root> <out.mp4>
        fullgpu-render --stream   (layout as JSON lines on stdin)
+       fullgpu-render --serve <media root>  (requests as JSON lines on stdin)
        fullgpu-render --measure  (TextSpec JSON lines on stdin)");
             let t = Instant::now();
             let layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;

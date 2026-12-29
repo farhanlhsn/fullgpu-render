@@ -381,6 +381,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "cosmic-text",
+ "png",
  "pollster",
  "resvg",
  "serde",
