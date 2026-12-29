@@ -748,11 +748,37 @@ test("objectFit y objectPosition de <Img>, en píxeles enteros; <Video> con none
   assert.deepEqual([c.fit, c.position.length, warnings], ["scale-down", 2, []]);
 });
 
+test("muchos textos con cajas en línea se miden a la vez, y no uno por ronda", async () => {
+  let rounds = 0;
+  const measure = async (specs) => (rounds++, fakeMeasure(specs));
+  const line = (i) => h("div", { key: i }, `text ${i} `, h("span", { style: { display: "inline-block", padding: i } }, `box ${i}`));
+  await draw(h("div", null, Array.from({ length: 40 }, (_, i) => line(i))), { measure });
+  assert.ok(rounds <= 4, `${rounds} rondas`);
+});
+
+test("una caja en línea se aparta lo que miden el margen y el padding del <span> que la lleva", async () => {
+  const measure = async (specs) => (await fakeMeasure(specs)).map((r, i) => (specs[i].spans?.some((s) => s.box) ? { ...r, boxes: [[10, 0]] } : r));
+  const mark = h("i", { style: { display: "inline-block", width: 13, height: 13, background: "red" } });
+  const out = await draw(h("div", null, "ab", h("span", { style: { marginLeft: 16, padding: "0 4px" } }, mark, " light")), { measure });
+  const xs = [];
+  const walk = (n, x) => (n.type === "rect" && n.width === 13 && xs.push(x + n.x), n.children?.forEach((c) => walk(c, x + (n.x ?? 0))));
+  out.forEach((n) => walk(n, 0));
+  assert.deepEqual(xs, [30]); // 10 de "ab" + 16 + 4
+});
+
+test("vertical-align: middle mira la letra de la línea, no la de la caja", async () => {
+  const asked = [];
+  const measure = async (specs) => (asked.push(...specs), fakeMeasure(specs));
+  const at = (fontSize) => h("div", { style: { fontSize: 40 } }, "ab", h("i", { style: { display: "inline-block", width: 13, height: 20, fontSize, verticalAlign: "middle" } }));
+  await draw(h("div", null, at(40), at(10)), { measure });
+  assert.deepEqual([...new Set(asked.flatMap((s) => s.spans?.filter((r) => r.box).map((r) => r.box[2]) ?? []))], [20]);
+});
+
 test("una etiqueta que no se dibuja avisa", async () => {
   const warnings = [];
-  await looks(h("div", null, h("iframe", { width: 10, height: 10 }), h("button", null, "a"), h("table", null)), warnings);
+  await looks(h("div", null, h("iframe", { width: 10, height: 10 }), h("ruby", null, "a"), h("table", null)), warnings);
   assert.match(warnings.join("\n"), /<iframe> is not drawn yet/);
-  assert.match(warnings.join("\n"), /<button> is laid out like a plain <div>/);
+  assert.match(warnings.join("\n"), /<ruby> is laid out like a plain <div>/);
 });
 
 test("backgroundClip: text -> el fondo se ve a través de las letras, también en un trozo de una línea", async () => {

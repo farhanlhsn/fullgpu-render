@@ -5,6 +5,7 @@
 // etiqueta, clases y ancestros) es un solo `Element` con sus reglas, y su estilo calculado se guarda en el contexto de su padre.
 import { toColor } from "../color.mjs";
 import { fontWeight, four, isLength } from "./css.mjs";
+import { FORM_PROPS, formKey, isForm, partStyle } from "./forms.mjs";
 import { FONT_SIZES, LISTS, ROOT_TEXT, uaStyle } from "./layout.mjs";
 import { listStyle } from "./lists.mjs";
 import { SVG_STYLE } from "./svg.mjs";
@@ -56,7 +57,7 @@ for (const [axis, start, end] of [["Inline", "Left", "Right"], ["Block", "Top", 
 const UNPREFIXED = /^Webkit(Mask.*|BackgroundClip|BackdropFilter|BoxShadow|Transform(Origin)?|Filter|BorderRadius|BoxSizing|ClipPath|TextDecoration.*|Flex.*|AlignItems|JustifyContent|UserSelect|PerspectiveOrigin|Perspective|BackfaceVisibility|FontFeatureSettings|Hyphens)$/;
 
 /** Lo que no cambia un fotograma: nada que avisar. */
-const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
+const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
 
 /** Valores que ya son los de cualquier elemento: no se le pasan al layout, que tendría que mirarlos (o avisaría de ellos). */
 const INITIAL = {
@@ -208,6 +209,8 @@ class Element {
     this.id = props.id == null ? null : String(props.id);
     this.classes = new Set(String(props.className ?? props.class ?? "").split(/\s+/).filter(Boolean));
     this.lists = (parent?.lists ?? 0) + (parent && LISTS.has(parent.tag) ? 1 : 0);
+    this.form = isForm(node);
+    this.off = Boolean(parent?.off || (this.tag === "fieldset" && props.disabled)); // apaga los controles que lleva dentro
     this.inSvg = parent != null && (parent.tag === "svg" || parent.inSvg) && parent.tag !== "foreignobject";
     this.kids = new Map();
     this.rules = null;
@@ -327,6 +330,7 @@ export class Styler {
       if (v != null) key += `|${a}=${v}`;
     }
     if (n.type === "a" && props.href != null) key += "|link";
+    if (isForm(n)) key += `|${formKey(n)}`;
     if (uses.index) key += `|${index}/${count}`;
     else {
       if (uses.first && index === 1) key += "|first";
@@ -369,6 +373,8 @@ export class Styler {
     if (style.display === "none" || n.props.dangerouslySetInnerHTML) return;
     this.#children(n.children, el, made.ctx);
     if (made.marker) n.marker = made.marker;
+    if (made.parts) n.parts = made.parts;
+    if (made.styled) n.styled = true;
     for (const [which, at] of [["before", 0], ["after", Infinity]]) {
       const p = made[which];
       if (p) n.children.splice(at, 0, { type: "span", props: { style: p.style }, children: p.text ? [{ type: "#text", text: p.text, children: [] }] : [] });
@@ -430,7 +436,12 @@ export class Styler {
     const rules = (el.rules ??= this.sheets.match(el));
     const { style, urgent, own, once } = this.#cascade(rules.own, ctx, inline, el);
     const made = { style, urgent, ctx: own, once };
-    if (/^(img|video|audio|svg|br|input|canvas|iframe|hr)$/.test(el.tag) || el.inSvg) return made;
+    if (el.form) {
+      // Con un fondo o un borde de una hoja, aunque sea ninguno, un control pierde el aspecto del navegador (ver forms.mjs).
+      made.styled = [...(rules.own?.normal ?? []), ...(rules.own?.urgent ?? [])].some(([k]) => /^(background|border)/.test(k));
+      for (const which in rules.parts) (made.parts ??= {})[which] = this.#cascade(rules.parts[which], own, null, { ...el, tag: `::${which}`, attr: (a) => el.attr(a) }).style;
+    }
+    if (/^(img|video|audio|svg|br|canvas|iframe|hr)$/.test(el.tag) || (el.tag === "input" && !/^(checkbox|radio)$/i.test(el.attr("type"))) || el.inSvg) return made;
     for (const which of ["before", "after"]) {
       const r = rules[which];
       if (!r || !(r.normal.some(([k]) => k === "content") || r.urgent.some(([k]) => k === "content"))) continue;
@@ -491,7 +502,7 @@ export class Styler {
 
   /** Lo que el navegador da a un elemento, con los atajos deshechos como los de las hojas. */
   #defaults(el) {
-    const style = el.tag.startsWith("::") ? null : this.ua(el.node, el.lists);
+    const style = el.tag.startsWith("::") ? partStyle(el.tag.slice(2)) : this.ua(el.node, el.lists, el.parent?.off);
     if (!style) return {};
     let out = this.defaults.get(style);
     if (!out) {
@@ -582,7 +593,7 @@ export class Styler {
       if (settle(k) === undefined) map.delete(k);
     }
     for (const [k, raw] of map) {
-      if (NO_EFFECT.test(k)) continue;
+      if (NO_EFFECT.test(k) && !(el.form && FORM_PROPS.has(k))) continue;
       const where = `<${el.tag}${el.classes?.size ? ` class="${[...el.classes].slice(0, 3).join(" ")}"` : ""}>`;
       if (/^(Webkit)?(animation|transition)/.test(k)) {
         if (/^(Webkit)?(animation|animationName)$/.test(k) && raw !== "none") this.warn(`CSS animations do not run (${where}): animate from useCurrentFrame()`);

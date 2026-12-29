@@ -103,6 +103,7 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Set `fontFamily` (React) or `font` (SDK). For fonts that are not installed use `@remotion/google-fonts/Inter` or `@font-face` in React, and
   `composition({ fonts: [{ family, src }] })` in the SDK. React text without a family renders in Times New Roman, as in a browser.
 - `className`, stylesheets and Tailwind work in React components (install `tailwindcss` in the project). `@keyframes` and `transition` do not run.
+- Form elements (`<button>`, `<input>`, `<select>`...) are drawn as in Chrome. Drive `value` and `checked` from the frame; there is no focus or caret, so draw it with a `<span>`.
 - Give `<Video>` and `<Img>` a size. `<Video>` defaults to `objectFit: "contain"`; use `cover` for screens.
 - Audio: any number of `<Audio>` files play together, with `volume` (a number, or a function of the frame for fades),
   `playbackRate` and `loop`. A `<Video>` plays its own sound: pass `muted` if you do not want it, and do not add an `<Audio>`

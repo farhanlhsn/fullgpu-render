@@ -41,8 +41,9 @@ async function localize(nodes, sizeOf) {
       if (local !== value) n.props = { ...n.props, style: { ...n.props.style, [k]: local } };
       if (sizeOf.load && value) for (const u of urlsIn(local)) await sizeOf.load(urlOf(u));
     }
-    if (n.type === "img" && isForeign(n.props.src)) n.props = { ...n.props, src: await resolveMedia(n.props.src) };
-    if (sizeOf.load && (n.type === "img" || n.type === "video") && n.props.src) await sizeOf.load(n.props.src);
+    const picture = n.type === "img" || (n.type === "input" && n.props.type === "image");
+    if (picture && isForeign(n.props.src)) n.props = { ...n.props, src: await resolveMedia(n.props.src) };
+    if (sizeOf.load && (picture || n.type === "video") && n.props.src) await sizeOf.load(n.props.src);
     if (n.children?.length) await localize(n.children, sizeOf);
   }
 }

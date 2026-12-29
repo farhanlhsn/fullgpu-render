@@ -2,6 +2,7 @@
 // @media y @supports se resuelven al leerlas, porque el tamaño del vídeo no cambia.
 import postcss from "postcss";
 import selectorParser from "postcss-selector-parser";
+import { isChecked, isDisabled, isForm } from "./forms.mjs";
 import { closing, pixels, split } from "./values.mjs";
 
 // ---------- @media y @supports ----------
@@ -88,8 +89,20 @@ const supports = (query) =>
 const NEVER = () => false;
 const ALWAYS = () => true;
 /** Pseudoclases que en un vídeo no se dan nunca o siempre. */
-const STATES = { root: (el) => el.tag === "html", scope: (el) => el.tag === "html", "any-link": (el) => /^(a|area)$/.test(el.tag) && el.attr("href") != null, defined: ALWAYS, enabled: (el) => /^(button|input|select|textarea)$/.test(el.tag) && el.attr("disabled") == null, disabled: (el) => /^(button|input|select|textarea)$/.test(el.tag) && el.attr("disabled") != null, checked: (el) => el.attr("checked") != null || el.attr("selected") != null };
+const STATES = { root: (el) => el.tag === "html", scope: (el) => el.tag === "html", "any-link": (el) => /^(a|area)$/.test(el.tag) && el.attr("href") != null, defined: ALWAYS, checked: (el) => (el.tag === "input" ? isChecked(el.node) : el.attr("selected") != null),
+  disabled: (el) => isDisabled(el.node, el.parent?.off), enabled: (el) => /^(button|input|select|textarea|fieldset|option|optgroup)$/.test(el.tag) && !isDisabled(el.node, el.parent?.off),
+  required: (el) => isField(el) && el.attr("required") != null, optional: (el) => isField(el) && el.attr("required") == null,
+  "read-write": (el) => /^(input|textarea)$/.test(el.tag) && el.attr("readonly") == null && !STATES.disabled(el), "read-only": (el) => !STATES["read-write"](el),
+  "placeholder-shown": (el) => /^(input|textarea)$/.test(el.tag) && Boolean(el.attr("placeholder")) && !(el.attr("value") ?? el.attr("defaultvalue")),
+  indeterminate: (el) => el.tag === "progress" && el.attr("value") == null, open: (el) => /^(details|dialog)$/.test(el.tag) && el.attr("open") != null };
 STATES.link = STATES["any-link"];
+const isField = (el) => /^(input|select|textarea)$/.test(el.tag);
+/** Los atributos que miran algunas. */
+const READS = { required: ["required"], optional: ["required"], "read-write": ["readonly"], "read-only": ["readonly"], "placeholder-shown": ["placeholder", "value", "defaultvalue"], indeterminate: ["value"], checked: ["selected"] };
+
+/** Las partes de un control que se pueden cambiar desde una hoja, y sus otros nombres. */
+const PART = /^(placeholder|file-selector-button|-webkit-(slider|progress|meter|color|search|inner|details)-.*)$/;
+const ALIASES = { "-webkit-input-placeholder": "placeholder", "-webkit-file-upload-button": "file-selector-button" };
 
 /** an+b -> [a, b]. */
 function anb(s) {
@@ -164,6 +177,7 @@ function compileOne(sel, parents, uses, warn, nested) {
       const name = n.value.toLowerCase();
       if (name.startsWith("::") || /^:(before|after|first-line|first-letter)$/.test(name)) {
         pseudo = name.replace(/^:+/, "");
+        pseudo = ALIASES[pseudo] ?? pseudo;
         weight += 1;
       } else {
         const r = pseudoClass(name.slice(1), n, parents, uses, warn);
@@ -265,6 +279,7 @@ function pseudoClass(name, n, parents, uses, warn) {
     case "global": // :global(...) de los módulos, si se queda en la hoja
       return { test: ((list) => (el) => list.some((s) => matches(s, el)))(inner()), weight: B };
   }
+  for (const a of READS[name] ?? []) uses.attributes.add(a);
   if (name in STATES) return { test: STATES[name], weight: B };
   // :hover, :focus, :visited...: aquí no hay ratón ni teclado. Las de un prefijo de otro navegador invalidan el selector.
   return /^-(moz|ms)-/.test(name) ? null : { test: NEVER, weight: B };
@@ -425,13 +440,18 @@ export class StyleSheets {
     if (el.id != null) look(this.buckets.get(`#${el.id}`));
     for (const c of el.classes) look(this.buckets.get(`.${c}`));
     const out = {};
-    for (const which of [null, "before", "after", "marker"]) {
+    const take = (to, which, name) => {
       const mine = [...found].filter((e) => e.sel.pseudo === which);
-      if (!mine.length) continue;
-      out[which ?? "own"] = {
+      if (!mine.length) return;
+      to[name] = {
         normal: mine.sort((a, b) => a.rank - b.rank).flatMap((e) => e.decls),
         urgent: mine.sort((a, b) => a.urgentRank - b.urgentRank).flatMap((e) => e.urgent),
       };
+    };
+    for (const which of [null, "before", "after", "marker"]) take(out, which, which ?? "own");
+    if (el.node && isForm(el.node)) {
+      const parts = new Set([...found].map((e) => e.sel.pseudo).filter((p) => p && (PART.test(p) || (p === "marker" && el.tag === "summary"))));
+      if (parts.size) for (const p of parts) take((out.parts ??= {}), p, p);
     }
     for (const e of found) if (/^first-(letter|line)$/.test(e.sel.pseudo)) this.warn(`::${e.sel.pseudo} is not supported yet`);
     return out;

@@ -378,10 +378,17 @@ Style properties the layout reads: {{CSS_PROPS}}.
   `transform`, `filter`, `background` and so on, and sits in a line of text like an icon. `<foreignObject>` is skipped with a warning. `<Img src="x.svg">` works too.
   An `<svg>` whose content changes is drawn again on every frame (on the CPU, in parallel); one that only moves, scales or
   fades is drawn once per size.
+- **Form elements**: `<button>`, `<input>` of every `type`, `<textarea>`, `<select>` (closed, or a list with `size` / `multiple`), `<label>`, `<fieldset>` and `<legend>`,
+  `<progress>`, `<meter>`, `<output>`, `<details>` and `<summary>`, `<dialog open>`. Without styles they look as in Chrome on Linux; any style of yours, inline or in a
+  stylesheet, wins, and `appearance: "none"` leaves a plain box. Like in a browser, they do not inherit the font and the color unless a style says so (`font: "inherit"`,
+  Tailwind). `accentColor`, `colorScheme`, `fieldSizing`, `::placeholder`, `::file-selector-button`, `::marker` and `:checked`, `:disabled`, `:placeholder-shown`... work.
+  - They show what their props say: drive `value`, `checked` and `open` from the frame, e.g. `value={text.slice(0, Math.floor(frame / 3))}`. Nothing has the focus, not even
+    with `autoFocus`, as in a Remotion render: draw the caret with a `<span>` next to the text in a box of your own.
+  - Give fields a `width`: the default one depends on the font, and in fonts that are not measured it is an estimate, with a warning.
 
 Not supported (reported as warnings by `check` and skipped): `@keyframes`, `transition`, `@container`, `::first-letter`, `subgrid`, `url()` filters,
-`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>`, `<table>` and form
-elements, `toneFrequency`, `audioStreamIndex`.
+`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>`, `<table>`,
+`toneFrequency`, `audioStreamIndex`.
 
 ## In a web page
 

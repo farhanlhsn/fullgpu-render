@@ -67,6 +67,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components, text: gradient text, outlines, ellipsis, line clamping, justified and balanced lines, font features, small caps, `sub` and `sup`, list markers.
 - `calc()`, `min()`, `max()`, `clamp()`, viewport units and logical sides wherever a length is read.
 - CSS grid.
+- Form elements in React components: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<fieldset>`, `<progress>`, `<meter>`, `<details>`, `<dialog open>`...
+  They look as in Chrome until a style says otherwise, and stylesheets can use `::placeholder`, `:checked`, `:disabled` and the like.
 - 2D and 3D transforms (`skew`, `rotateX`, `rotateY`, `perspective`, `preserve-3d`, `backfaceVisibility`, `matrix3d`), all the `filter` functions, `backdropFilter`, blend
   modes and `isolation`, in React components and on SDK groups and nodes.
 - Layout JSON: optional `times` on streams and audio clips, and the `transition` draw.
@@ -108,6 +110,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- React components: a page with more than 20 boxes inside lines of text could stop with "text layout did not settle". `margin: auto` centers positioned boxes, boxes inside a
+  `<span>` with padding or margins are in their place, `vertical-align: middle` uses the font of the line, and `groove` and `ridge` borders have their two tones.
 - A crash of the engine in the middle of a render (a lost GPU, a shader that does not compile) left the command waiting for ever. It ends with exit code 1 and the reason,
   and leaves no temporary files.
 - The code of a React project, bundled for each command, stayed in the system's temporary folder (up to 5 MB each time).
