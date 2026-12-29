@@ -55,8 +55,8 @@ function keeps3d(s) {
 }
 
 /**
- * Colocación del group de una caja que está en (L, T) y mide W x H: { x, y, scale, rotate } o { matrix, ... }, y `moved`, si
- * algo la transforma. `view`: la perspectiva que le pone su padre (ver viewOf).
+ * Colocación del group de una caja que está en (L, T) y mide W x H -> { place, moved }: `place` es { x, y, scale, rotate } o
+ * { matrix, ... }, y `moved`, si algo la transforma. `view`: la perspectiva que le pone su padre (ver viewOf).
  */
 export function placement(s, { L, T, W, H }, view, opts, warn) {
   let t = { tx: 0, ty: 0, scale: 1, rotate: 0 };
@@ -73,11 +73,11 @@ export function placement(s, { L, T, W, H }, view, opts, warn) {
     // El grupo gira en torno a su propio origen, la esquina de la caja: se desplaza para que lo fijo sea el transform-origin.
     const a = (t.rotate * Math.PI) / 180;
     const [fx, fy] = [Math.cos(a) * ox - Math.sin(a) * oy, Math.sin(a) * ox + Math.cos(a) * oy];
-    return { x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate, moved: Boolean(t.tx || t.ty || t.rotate || t.scale !== 1) };
+    return { place: { x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate }, moved: Boolean(t.tx || t.ty || t.rotate || t.scale !== 1) };
   }
   const own = t.matrix ?? mat.multiply(mat.translation(t.tx, t.ty), mat.rotation(t.rotate), mat.scaling(t.scale));
   const matrix = mat.multiply(view ? mat.around(mat.perspective(view.d), view.x, view.y) : mat.IDENTITY, mat.translation(L, T), mat.around(own, ox, oy, oz));
-  return { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }), moved: true };
+  return { place: { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }) }, moved: true };
 }
 
 /** La perspectiva que una caja pone a sus hijos: { d, x, y } (el punto de fuga, en sus coordenadas) o undefined. */

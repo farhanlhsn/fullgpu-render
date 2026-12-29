@@ -33,7 +33,7 @@ export class Cells {
     for (const c of this.items) {
       // area: lo que mide su sitio ([ancho, alto], null si no se sabe) y si lo llena a lo alto.
       Object.assign(c, { late: [], area: { size: [null, null], tall: false } });
-      texts.inline.push(tools.yogaTree(c, texts, warn, c.late));
+      tools.yogaTree(c, texts, warn, c.late);
     }
     // Lo que sale del flujo se coloca en una caja del tamaño del contenedor.
     const out = b.children.filter(isOut);
@@ -42,7 +42,6 @@ export class Cells {
       this.over.setPositionType(PositionType.Relative);
       this.over.setFlexDirection(FlexDirection.Column);
       this.over.setAlignItems(Align.FlexStart);
-      texts.inline.push(this.over);
     }
   }
 

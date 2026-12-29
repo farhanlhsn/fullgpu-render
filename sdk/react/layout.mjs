@@ -143,7 +143,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
     calculate(node, late, width, height);
     const stack = shuffled(root) ? [] : null;
     const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf, turn: 0 }, stack)));
-    for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
+    for (const n of texts.nodes.splice(0)) n.free();
     if (!(await texts.flush())) return out;
   }
   throw new Error(`text layout did not settle after ${ROUNDS} measuring rounds`);
@@ -151,11 +151,17 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
 
 class TextCache {
   constructor(measure, cache, warn, sizeOf) {
-    // inline: árboles de Yoga de las cajas en línea de esta ronda, para liberarlos.
-    Object.assign(this, { measure, cache, warn, sizeOf, pending: new Map(), round: 0, inline: [] });
+    // nodes: los nodos de Yoga de esta ronda, para liberarlos.
+    Object.assign(this, { measure, cache, warn, sizeOf, pending: new Map(), round: 0, nodes: [] });
   }
   static guess = (spec) => ({ width: spec.text.length * spec.fontSize * 0.55, lines: 1, normalLineHeight: spec.fontSize * 1.2 });
-  static key = (s) => JSON.stringify(s);
+  // Un texto se mide varias veces en cada fotograma, con la misma spec.
+  static keys = new WeakMap();
+  static key(s) {
+    let k = TextCache.keys.get(s);
+    if (k === undefined) TextCache.keys.set(s, (k = JSON.stringify(s)));
+    return k;
+  }
   get(spec) {
     const k = TextCache.key(spec);
     if (this.cache.has(k)) return this.cache.get(k);
@@ -185,11 +191,13 @@ const isNegative = (v) => (typeof v === "number" ? v < 0 : v[0] === "-" && parse
 function normalize(style = {}, ua, parent = {}, warn = () => {}) {
   const out = { ...ua };
   // Un atajo del autor (margin: 0) anula los longhands de la hoja del navegador (marginTop de h1).
-  for (const k of ["margin", "padding"]) {
-    if (style[k] != null) for (const side of ["Top", "Right", "Bottom", "Left"]) delete out[k + side];
+  if (ua) {
+    for (const k of ["margin", "padding"]) {
+      if (style[k] != null) for (const side of ["Top", "Right", "Bottom", "Left"]) delete out[k + side];
+    }
+    if (style.textDecoration != null) delete out.textDecorationLine;
+    if (style.border != null) delete out.borderColor;
   }
-  if (style.textDecoration != null) delete out.textDecorationLine;
-  if (style.border != null) delete out.borderColor;
   for (const k in style) {
     const v = style[k];
     // Como React: un booleano no es nada, y un número imposible se avisa.
@@ -457,13 +465,16 @@ function smallCaps(runs) {
 const lookOf = ({ ts, opacity, wraps }) =>
   JSON.stringify([ts.color, ts.fontFamily, ts.fontSize, ts.fontWeight, ts.fontStyle, ts.letterSpacing, ts.lineHeight, ts.textShadow, ts.lines ?? [], ts.rise ?? 0, strokeOf(ts), ts.WebkitTextFillColor, ts.wordSpacing, ts.visibility, featuresOf(ts), opacity, wraps?.map((w) => w.id) ?? []]);
 
+/** Si dos trozos se ven igual a primera vista, que es lo corriente: así no hay que comparar sus `lookOf`. */
+const alike = (a, b) => a.ts === b.ts && a.opacity === b.opacity && !a.wraps?.length && !b.wraps?.length;
+
 /** Junta los trozos seguidos con el mismo estilo y quita los vacíos. */
 function mergeRuns(runs, key) {
   const out = [];
   for (const r of runs) {
     if (!r.text) continue;
     const last = out.at(-1);
-    if (last && !last.box && !r.box && key(last) === key(r)) last.text += r.text;
+    if (last && !last.box && !r.box && (alike(last, r) || key(last) === key(r))) last.text += r.text;
     else out.push({ ...r });
   }
   return out;
@@ -503,7 +514,8 @@ function inlineText(nodes, ts, warn, parent) {
   if (/^(pre|pre-wrap|break-spaces)$/.test(ts.whiteSpace)) runs = runs.map((r) => ({ ...r, text: r.text.split(BR).join("\n") }));
   else runs = collapse(ts.whiteSpace === "pre-line" ? runs.map((r) => ({ ...r, text: r.text.replace(/\r?\n/g, BR) })) : runs);
   runs = mergeRuns(smallCaps(runs.map((r) => ({ ...r, text: caseOf(r.text, r.ts.textTransform) }))), lookOf);
-  const plain = runs.every((r) => !r.box && lookOf(r) === lookOf({ ts, opacity: 1 }));
+  const own = { ts, opacity: 1 };
+  const plain = runs.every((r) => !r.box && (alike(r, own) || lookOf(r) === lookOf(own)));
   // Cada elemento con caja empieza en su primer trozo y acaba en el último: ahí van sus huecos.
   runs.forEach((r, i) => {
     if (!r.wraps.length) return;
@@ -629,6 +641,14 @@ function flow(nodes, b, warn) {
 const config = Yoga.Config.create();
 config.setPointScaleFactor(0); // sin redondeo a píxel entero, como el layout fraccionario de Chrome
 
+// Cada llamada a Yoga cruza a su WASM, y son muchas por caja y fotograma: lo que ya vale por defecto no se pone, y los huecos
+// de una caja que no tiene no se preguntan.
+const AROUND = [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom];
+const NOTHING = Object.freeze([0, 0, 0, 0]);
+/** Padding y borde ya calculados de una caja: [izquierda, arriba, derecha, abajo]. */
+const paddingOf = (b) => (b.padded ? AROUND.map((e) => b.node.getComputedPadding(e)) : NOTHING);
+const edgesOf = (b) => (b.border ? AROUND.map((e) => b.node.getComputedBorder(e)) : NOTHING);
+
 /**
  * Aplica con `put` una longitud a un nodo. Yoga solo entiende px y %: las que mezclan los dos ("calc(100% - 20px)") se apuntan en
  * `late` y se ponen en px cuando se sabe cuánto mide la caja que lo contiene (ver calculate). `axis`: 0 a lo ancho, 1 a lo alto.
@@ -726,14 +746,14 @@ function applyStyle(node, b, warn, late) {
   };
   const flex = s.display === "flex" || s.display === "inline-flex";
   // Un bloque se comporta como una columna flex cuyos hijos no encogen; las propiedades flex solo valen con display: flex.
-  node.setFlexDirection(flex ? FLEX_DIR[s.flexDirection ?? "row"] : FlexDirection.Column);
-  node.setFlexShrink(b.parentFlex ? 1 : 0);
+  if (flex) node.setFlexDirection(FLEX_DIR[s.flexDirection ?? "row"]);
+  if (b.parentFlex) node.setFlexShrink(1);
   const pick = (what, values, fallback) => {
     const v = String(s[what] ?? "normal").replace(/^(un)?safe /, "");
     if (!(v in values) && v !== "normal") warn(`${what} ${v} is not supported yet`);
     return values[v] ?? fallback;
   };
-  node.setAlignItems(flex ? pick("alignItems", ALIGN, Align.Stretch) : Align.Stretch);
+  if (flex) node.setAlignItems(pick("alignItems", ALIGN, Align.Stretch));
   if (flex && s.justifyContent) node.setJustifyContent(pick("justifyContent", JUSTIFY, Justify.FlexStart));
   // Una rejilla alinea lo suyo (y avisa de lo que no sabe: ver parse en grid.mjs).
   if (s.alignSelf && !b.area) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
@@ -759,7 +779,9 @@ function applyStyle(node, b, warn, late) {
   for (const [side, v] of Object.entries(boxSides(s, "margin"))) {
     set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : putLength(b, v, 0, (l) => node.setMargin(EDGES[side], l), late, true)));
   }
-  for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => putLength(b, v, 0, (l) => node.setPadding(EDGES[side], l), late, true));
+  const padding = Object.entries(boxSides(s, "padding"));
+  b.padded = padding.length > 0;
+  for (const [side, v] of padding) set("padding", () => putLength(b, v, 0, (l) => node.setPadding(EDGES[side], l), late, true));
   if (borderOf(b, warn)) for (const [side, w] of Object.entries(borderWidths(b, warn))) node.setBorder(EDGES[side], w);
   if (s.flex != null) {
     set("flex", () => {
@@ -928,7 +950,7 @@ function raised(b, h, base, warn) {
 function layInline(b, avail, texts) {
   if (b.round !== texts.round) {
     b.round = texts.round;
-    texts.inline.push(yogaTree(b, texts, texts.warn, (b.late = [])));
+    yogaTree(b, texts, texts.warn, (b.late = []));
   }
   const n = b.node;
   const outer = () => n.getComputedWidth() + n.getComputedMargin(Edge.Left) + n.getComputedMargin(Edge.Right);
@@ -1006,6 +1028,7 @@ function markerNodes(b, [x, y, W], texts, opts) {
 
 function yogaTree(b, texts, warn, late) {
   const node = Yoga.Node.create(config);
+  texts.nodes.push(node);
   b.node = node;
   if (b.tag === "#root") {
     node.setWidth(b.style.width);
@@ -1015,7 +1038,7 @@ function yogaTree(b, texts, warn, late) {
     node.setDisplay(Display.None);
     return node;
   } else if (b.kind === "text") {
-    node.setFlexShrink(b.parentFlex ? 1 : 0);
+    if (b.parentFlex) node.setFlexShrink(1);
   } else {
     // El ancho de un "0" solo se mide si alguien lo usa.
     if ((b.usesCh ??= Object.values(b.style).some((v) => typeof v === "string" && /[\d.]ch\b/.test(v)))) b.ts.ch = texts.get(measureSpec(textProps({ ts: b.ts, text: "0" }))).width;
@@ -1188,14 +1211,15 @@ function emitBox(b, corners, texts, opts, stack) {
 
   const s = b.style;
   const radius = radiusOf(b, W, H, warn) || corners;
-  const { moved, ...place } = placement(s, { L, T, W, H }, b.view, b.ts, warn);
+  const { moved, place } = placement(s, { L, T, W, H }, b.view, b.ts, warn);
   const group = { type: "group", ...place, ...looks(s, W, H, radius, b.ts, warn, b.layer?.own), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
   b.here = moved ? [0, 0] : [at[0] + L, at[1] + T];
 
   const kids = masked(group, s, W, H, b.ts, warn);
 
-  const bw = [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom].map((e) => n.getComputedPadding(e) + n.getComputedBorder(e));
+  const edges = edgesOf(b);
+  const bw = paddingOf(b).map((v, i) => v + edges[i]);
   const content = [bw[0], bw[1], W - bw[0] - bw[2], H - bw[1] - bw[3]];
   // Una caja oculta no pinta lo suyo, pero guarda su sitio y se ven los hijos que digan `visible`.
   const hidden = b.ts.visibility !== "visible";
@@ -1211,7 +1235,7 @@ function emitBox(b, corners, texts, opts, stack) {
     return [group];
   }
   const hides = ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
-  const [bl, bt, br, bb] = [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom].map((e) => n.getComputedBorder(e));
+  const [bl, bt, br, bb] = edges;
   const pad = { x: bl, y: bt, width: W - bl - br, height: H - bt - bb, radius: look.insetRadius(radius, W, H, [bt, br, bb, bl]) };
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
   const inherits = hides ? filled(b, pad) : look.isRound(corners);
@@ -1255,7 +1279,8 @@ function paint(b, W, H, radius, { warn, sizeOf }) {
   const bg = look.backgroundOf(s);
   let fills = [];
   if (bg) {
-    const padding = bg.layers.length && b.node ? [Edge.Top, Edge.Right, Edge.Bottom, Edge.Left].map((e) => b.node.getComputedPadding(e)) : [0, 0, 0, 0];
+    const [left, top, right, bottom] = bg.layers.length && b.node ? paddingOf(b) : NOTHING;
+    const padding = [top, right, bottom, left];
     fills = look.backgroundNodes(bg, { w: W, h: H, at: b.here ?? [0, 0], radius, border: widths, padding, ts, sizeOf, warn });
   }
   const through = fills.filter((f) => f.clip === "text").map((f) => f.node);
