@@ -28,6 +28,7 @@ const SHIMS = {
   "@remotion/gif": "gif.mjs",
   "@remotion/layout-utils": "layout-utils.mjs",
   "@remotion/motion-blur": "motion-blur.mjs",
+  "@remotion/preload": "preload.mjs",
   "@remotion/transitions": "transitions.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
@@ -38,6 +39,12 @@ const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|
 // Módulos hechos de uno propio y de un paquete del proyecto (`needs`): `make` da el código, con lo que hay que importar para
 // llegar a cada uno; `real` es null si el paquete no está instalado.
 const HYBRIDS = {
+  // Lo que calcula es el suyo; lo que lee archivos con el navegador, no.
+  "@remotion/media-utils": {
+    own: "media-utils.mjs",
+    needs: "@remotion/media-utils",
+    make: (own, real) => `export * from ${real}; export { getAudioData, useAudioData, useWindowedAudioData, getAudioDurationInSeconds, getAudioDuration, getVideoMetadata, getImageDimensions } from ${own};`,
+  },
   // El dibujo lo calcula lottie-web, que tiene que estar instalado.
   "@remotion/lottie": { own: "lottie.mjs", needs: "lottie-web", make: (own, real) => `${real ? `import * as player from ${real};` : "const player = null;"} import { usePlayer } from ${own}; usePlayer(player); export { Lottie, getLottieMetadata } from ${own};` },
 };
@@ -54,7 +61,7 @@ const shims = {
       if (own) return { path: pathToFileURL(join(HERE, own)).href, external: true };
       if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
-      if (!name || BUNDLED.has(name)) return null;
+      if (!name || BUNDLED.has(name) || a.pluginData === "real") return null;
       if (SERVER.test(a.path)) return { errors: [{ text: `${name} is not supported by fullgpu-render: it runs on a server or in the terminal, not in a composition` }] };
       if (!a.importer.includes("node_modules")) note(`${name} is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else`);
       return null;
@@ -64,6 +71,7 @@ const shims = {
       const { own, needs, make } = HYBRIDS[path];
       const url = JSON.stringify(pathToFileURL(join(HERE, own)).href);
       const found = await b.resolve(needs, { importer, resolveDir, kind: "import-statement", pluginData: "real" });
+      if (needs === path && found.errors.length) return { errors: [{ text: `${path} is not installed: npm install ${path}` }] };
       return { contents: make(url, found.errors.length ? null : JSON.stringify(found.path)), resolveDir, loader: "js" };
     });
     // lottie-web busca el navegador al cargarse: aquí es el de dom.mjs.

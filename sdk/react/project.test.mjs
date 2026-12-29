@@ -207,3 +207,12 @@ test("@remotion/lottie usa el lottie-web del proyecto, y sin él dice cómo inst
   assert.deepEqual(svgs.map((s) => s.svg.replace(/^<svg [^>]*>|<\/svg>$/g, "")), ["f0", "f1", "f2"]);
   await assert.rejects(compiled(await project({ "index.jsx": index })), /needs the lottie-web package: npm install lottie-web \(in <Animation>/);
 });
+
+test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las lecturas propias", async () => {
+  const index = root(`return <p>{[visualizeAudio(), typeof getAudioData, getAudioData === fake].join(" ")}</p>;`, `import { visualizeAudio, getAudioData, fake } from "@remotion/media-utils"; import { preloadAudio } from "@remotion/preload"; preloadAudio("a.mp3")();`);
+  const p = await project({ "index.jsx": index, ...pkg("@remotion/media-utils", `export const visualizeAudio = () => "suyo"; export const getAudioData = () => {}; export const fake = getAudioData;`) });
+  const { scene, warnings } = await compiled(p);
+  assert.equal(scene.texts[0].text, "suyo function false");
+  assert.deepEqual(warnings, []);
+  await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
+});
