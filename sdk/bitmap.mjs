@@ -2,11 +2,12 @@
 // en una carpeta temporal en memoria, y por el layout solo pasan su ruta y su tamaño. El motor borra cada archivo al
 // leerlo, y así se sabe cuánto falta por leer: con `limit` bytes pendientes, quien escribe espera.
 import { crc32 } from "node:zlib";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statfsSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, rmSync, statfsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { give } from "./media-cache.mjs";
+import { temporaryFolder } from "./temp.mjs";
 
 const PREFIX = "fullgpu-bitmaps-";
 /** Bytes escritos y aún sin leer por el motor (unos 30 fotogramas de 1080p). */
@@ -26,52 +27,8 @@ function baseDir(limit) {
   return tmpdir();
 }
 
-/** Borra lo que dejaron procesos que ya no están (cortados con kill -9, por ejemplo). */
-function sweep(base) {
-  for (const name of readdirSync(base)) {
-    const pid = name.startsWith(PREFIX) ? Number(name.slice(PREFIX.length).split("-")[0]) : 0;
-    if (!pid) continue;
-    try {
-      process.kill(pid, 0);
-    } catch (e) {
-      if (e.code === "ESRCH") rmSync(join(base, name), { recursive: true, force: true });
-    }
-  }
-}
-
-const open = new Set();
-let hooked = false;
-/** Si el proceso acaba (también con Ctrl+C) no quedan carpetas. */
-function hook() {
-  if (hooked) return;
-  hooked = true;
-  const clean = () => open.forEach((f) => f.remove());
-  process.on("exit", clean);
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.once(signal, () => {
-      if (process.listenerCount(signal)) return; // quien lo escucha (la CLI) acaba a su manera, y al salir se limpia
-      clean();
-      process.kill(process.pid, signal); // ya sin este oyente: acaba como habría acabado
-    });
-  }
-}
-
 /** Carpeta nueva para `bytes` de píxeles: { path, remove() }. Se borra al acabar el proceso, si no antes. `base`: dónde hacerla. */
-export function bitmapFolder(bytes = LIMIT, base = null) {
-  const at = base ?? baseDir(bytes);
-  if (!base) sweep(at);
-  const path = mkdtempSync(join(at, `${PREFIX}${process.pid}-`));
-  const folder = {
-    path,
-    remove() {
-      rmSync(path, { recursive: true, force: true, maxRetries: 3 });
-      open.delete(folder);
-    },
-  };
-  open.add(folder);
-  hook();
-  return folder;
-}
+export const bitmapFolder = (bytes = LIMIT, base = null) => temporaryFolder(PREFIX, base ?? baseDir(bytes), { swept: !base });
 
 /** Píxeles en cualquiera de sus formas -> Uint8Array sin copiar. */
 function bytesOf(data) {
