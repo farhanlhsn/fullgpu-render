@@ -1,0 +1,506 @@
+// El reproductor sin interfaz: pinta una composición en un canvas con WebGPU, en la GPU de quien la ve. Cada fotograma se compila
+// al layout JSON del motor con el mismo sdk/compose.mjs, se preparan sus texturas y sus fotogramas de vídeo, y se pinta con el
+// mismo shader. Mientras suena va unos fotogramas por delante; si no llega a tiempo se salta los que ya no toca ver.
+import { compile, group } from "../../sdk/compose.mjs";
+import { asEntry } from "./compositions.mjs";
+import { openDevice, Renderer } from "./gpu.mjs";
+import { Media } from "./media.mjs";
+import { Mixer } from "./mixer.mjs";
+import { TextEngine } from "./text.mjs";
+import { Textures } from "./textures.mjs";
+import { Clock, fitSize, frameAfter } from "./timeline.mjs";
+
+/** Segundos que se va por delante, en fotogramas: pocos, que cada uno retiene un fotograma del decodificador. */
+const ahead = (fps) => Math.min(8, Math.max(4, Math.ceil(fps * 0.15)));
+/** Segundos sin nada que enseñar antes de parar el reloj a esperar. */
+const PATIENCE = 0.25;
+/** Segundos por delante a los que se mira qué vídeos y sonidos van a hacer falta. */
+const SCOUT = 1;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+/** Error que explica por qué no se puede reproducir nada; `code` es "no-webgpu". */
+export class UnsupportedError extends Error {
+  code = "no-webgpu";
+}
+
+/** URL de un medio: las rutas (también las de staticFile) son desde `base`; una URL entera se deja igual. */
+export const mediaUrl = (src, base) => (/^([a-z][\w+.-]*:|\/\/)/i.test(src) ? src : new URL(encodeURI(src).replace(/#/g, "%23"), base).href);
+
+export class Player extends EventTarget {
+  /**
+   * `canvas`: dónde se pinta. `base`: URL desde la que se buscan los medios. `resolution`: "auto" (los px que ocupa el canvas en la
+   * pantalla) o cuántas veces el tamaño de la composición.
+   */
+  constructor(canvas, { base = document.baseURI, resolution = "auto", volume = 1, muted = false, loop = false, playbackRate = 1, initialFrame = 0, inFrame = null, outFrame = null, moveToBeginningWhenEnded = true } = {}) {
+    super();
+    Object.assign(this, { canvas, base, resolution, loop, playbackRate, inFrame, outFrame, moveToBeginningWhenEnded });
+    Object.assign(this, { comp: null, playing: false, frame: initialFrame, run: null, wanted: null, busy: false, box: null, seen: new Set(), durations: new Map(), used: new Map(), destroyed: false });
+    this.warn = (message) => {
+      if (this.seen.has(message)) return;
+      this.seen.add(message);
+      console.warn(`fullgpu-player: ${message}`);
+      this.emit("warning", { message });
+    };
+    this.text = new TextEngine(document);
+    this.media = new Media((src) => mediaUrl(src, this.base));
+    this.mixer = new Mixer({ load: (src, context) => this.media.sound(src, context), onError: (e) => this.problem(e) });
+    this.mixer.set({ volume, muted });
+    this.clock = new Clock();
+    this.onFonts = () => this.comp && this.refresh();
+    this.onVisible = () => this.visibility();
+    this.onGesture = () => this.playing && this.sound();
+    document.fonts?.addEventListener?.("loadingdone", this.onFonts);
+    document.addEventListener("visibilitychange", this.onVisible);
+    for (const name of ["pointerdown", "keydown"]) document.addEventListener(name, this.onGesture, { capture: true, passive: true });
+  }
+
+  emit(type, detail = {}) {
+    this.dispatchEvent(new CustomEvent(type, { detail }));
+  }
+
+  /** Un medio que falla se cuenta una vez y el vídeo sigue sin él. */
+  problem(error) {
+    if (this.destroyed || this.seen.has(`error ${error.message}`)) return;
+    this.seen.add(`error ${error.message}`);
+    this.emit("error", { error, fatal: false });
+  }
+
+  fail(error) {
+    if (this.destroyed) return;
+    this.pause();
+    this.emit("error", { error, fatal: true });
+  }
+
+  async openGpu() {
+    this.gpu ??= (async () => {
+      const device = await openDevice();
+      const context = device && this.canvas.getContext("webgpu");
+      if (!context) throw new UnsupportedError("This browser cannot play the video: it needs WebGPU");
+      context.configure({ device, format: "rgba8unorm", alphaMode: "opaque" });
+      device.lost.then((info) => {
+        // Un driver que se reinicia o un portátil que cambia de GPU: se vuelve a empezar con la que haya.
+        if (this.destroyed || info.reason === "destroyed") return;
+        this.gpu = null;
+        this.warn(`the GPU was lost (${info.message || "no reason given"}): starting again`);
+        this.refresh();
+      });
+      const renderer = new Renderer(device, { warn: this.warn, onError: (e) => this.problem(e) });
+      const textures = new Textures({ renderer, text: this.text, document, resolve: (src) => mediaUrl(src, this.base), onError: (e) => this.problem(e) });
+      return { device, context, renderer, textures };
+    })();
+    return this.gpu;
+  }
+
+  /** Pone una composición (del SDK, o una entrada de compositions.mjs) y enseña su fotograma actual. */
+  async load(composition, { props = {}, base } = {}) {
+    const entry = asEntry(composition);
+    if (!entry) throw new Error("the player needs a composition: the result of composition(...) or one made by `fullgpu bundle`");
+    this.pause();
+    this.base = base ?? entry.base ?? this.base;
+    Object.assign(this, { entry, props });
+    await this.open();
+  }
+
+  async open() {
+    const { entry, props } = this;
+    const measure = (specs) => this.text.measure(specs);
+    const comp = await entry.open({ props, measure, warn: this.warn, sourceDuration: (src) => this.duration(src) });
+    if (entry !== this.entry || props !== this.props || this.destroyed) return;
+    Object.assign(this, { comp, measure });
+    this.frame = clamp(this.frame, this.first, this.last);
+    const { width, height, fps, durationInFrames } = comp;
+    this.emit("loadedmetadata", { width, height, fps, durationInFrames });
+    await this.show(this.frame);
+  }
+
+  /** Otras props para la misma composición, sin mover el fotograma. */
+  async setProps(props) {
+    this.props = props;
+    if (this.entry) await this.reopen();
+  }
+
+  /** Vuelve a medir y a pintar: han cambiado las fuentes, la GPU o las props. */
+  refresh() {
+    this.text.clear();
+    this.gpu?.then(({ textures }) => textures.clearTexts(), () => {});
+    this.reopen().catch((e) => this.fail(e));
+  }
+
+  async reopen() {
+    const { playing } = this;
+    if (playing) this.halt();
+    await this.open();
+    if (playing && this.playing) this.begin(this.frame);
+  }
+
+  /** Segundos de un archivo. Quien pregunta es un componente, que no puede esperar: se lanza la espera, como hace Suspense. */
+  duration(src) {
+    if (this.durations.has(src)) return this.durations.get(src);
+    throw this.media.info(src).then(({ duration }) => this.durations.set(src, duration), (e) => {
+      this.durations.set(src, null);
+      this.problem(e);
+    });
+  }
+
+  get first() {
+    return clamp(this.inFrame ?? 0, 0, this.comp.durationInFrames - 1);
+  }
+
+  get last() {
+    return clamp(this.outFrame ?? this.comp.durationInFrames - 1, this.first, this.comp.durationInFrames - 1);
+  }
+
+  // ---------- Un fotograma ----------
+
+  size(max) {
+    const { width, height } = this.comp;
+    if (this.resolution !== "auto") return fitSize(this.comp, { width: width * this.resolution, height: height * this.resolution }, { max });
+    return fitSize(this.comp, this.box ?? { width: this.canvas.clientWidth, height: this.canvas.clientHeight }, { ratio: globalThis.devicePixelRatio ?? 1, max });
+  }
+
+  /** Layout de un solo fotograma al tamaño pedido. Escalar la escena entera con un group vale para todo lo que el SDK sepa hacer. */
+  async compile(frame, { width, height, scale }) {
+    const { comp } = this;
+    const sized = scale === 1 ? comp : { ...comp, width, height, render: async (at) => group({ scale }, await comp.render({ ...at, width: comp.width, height: comp.height })) };
+    for (;;) {
+      try {
+        return await compile(sized, { range: [frame, frame + 1], probe: (src) => this.media.size(src), measure: this.measure });
+      } catch (e) {
+        if (typeof e?.then !== "function") throw e;
+        await e;
+      }
+    }
+  }
+
+  /** Todo lo que hace falta para pintar un fotograma. Hay que pasarlo por present() o por discard(). */
+  async prepare(frame, turn = 0) {
+    const { renderer, textures } = await this.openGpu();
+    const size = this.size(renderer.maxSide);
+    const layout = await this.compile(frame, size);
+    const { fps } = this.comp;
+    const videos = new Map();
+    const loads = layout.streams.map(async (s) => {
+      const key = [s.file, s.rate, Math.round((s.srcStartSec - (frame / fps) * s.rate) * 1000), turn].join("|");
+      this.used.set(key, performance.now());
+      try {
+        // El fotograma que toca es el último que empieza antes de la mitad de este, como redondea el filtro fps de ffmpeg.
+        const picture = await this.media.reader(key, s.file).at(s.srcStartSec + s.rate / (2 * fps) - 1e-4);
+        if (picture) videos.set(s.id, { frame: picture, width: picture.displayWidth, height: picture.displayHeight });
+      } catch (e) {
+        this.problem(e);
+      }
+    });
+    const [resolved] = await Promise.all([textures.prepare(layout, size.scale), ...loads]);
+    const clips = (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c }));
+    return { frame, turn, size, layout, textures: resolved, videos, clips };
+  }
+
+  async present(packet) {
+    const { context, renderer, textures } = await this.openGpu();
+    const { width, height } = packet.size;
+    if (this.canvas.width !== width || this.canvas.height !== height) Object.assign(this.canvas, { width, height });
+    renderer.render(packet.layout.frames[0].draws, {
+      width, height,
+      background: packet.layout.scene.background,
+      target: context.getCurrentTexture().createView(),
+      textures: { ...packet.textures, video: (id) => packet.videos.get(id) },
+    });
+    this.discard(packet);
+    textures.trim(16);
+    if (++this.painted % 60 === 0) renderer.trim();
+    this.frame = packet.frame;
+    this.emit("frameupdate", { frame: packet.frame });
+  }
+
+  painted = 0;
+
+  discard(packet) {
+    for (const { frame } of packet.videos.values()) frame.close();
+    packet.videos.clear();
+  }
+
+  /** Enseña un fotograma con el vídeo parado. Si se piden varios seguidos (al arrastrar la barra), solo el último. */
+  async show(frame) {
+    this.wanted = frame;
+    if (this.busy) return this.busy;
+    this.busy = (async () => {
+      while (this.wanted != null && !this.destroyed && !this.run) {
+        const next = this.wanted;
+        this.wanted = null;
+        const packet = await this.prepare(next);
+        if (this.run || this.destroyed) this.discard(packet);
+        else await this.present(packet);
+      }
+    })();
+    try {
+      await this.busy;
+    } catch (e) {
+      if (!this.destroyed) throw e;
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  /** El canvas ocupa otra caja: { width, height } en px de CSS. */
+  resize(box) {
+    this.box = box;
+    if (!this.comp || this.run || !this.gpu) return;
+    this.gpu.then(({ renderer }) => {
+      const { width, height } = this.size(renderer.maxSide);
+      if (width !== this.canvas.width || height !== this.canvas.height) return this.show(this.frame);
+    }).catch((e) => this.fail(e));
+  }
+
+  // ---------- Reproducción ----------
+
+  play() {
+    if (this.playing || !this.comp) return;
+    this.playing = true;
+    this.sound();
+    this.emit("play");
+    this.begin(this.frame >= this.last ? this.first : this.frame);
+  }
+
+  pause() {
+    if (!this.playing) return;
+    this.playing = false;
+    this.halt();
+    this.emit("pause");
+  }
+
+  toggle() {
+    if (this.playing) this.pause();
+    else this.play();
+  }
+
+  /** Abre el sonido si el navegador lo deja: sin un gesto de quien lo ve, el vídeo empieza en silencio y suena al primero. */
+  sound() {
+    if (globalThis.navigator?.userActivation?.hasBeenActive ?? true) this.mixer.open();
+  }
+
+  seekTo(frame) {
+    if (!this.comp) {
+      this.frame = Math.max(0, Math.round(frame));
+      return;
+    }
+    this.frame = clamp(Math.round(frame), this.first, this.last);
+    this.emit("seeked", { frame: this.frame });
+    if (this.playing) {
+      this.halt();
+      this.begin(this.frame);
+    } else this.show(this.frame).catch((e) => this.fail(e));
+  }
+
+  begin(start) {
+    if (document.hidden) return; // sigue al volver (ver visibility)
+    const run = { start, queue: [], next: 0, shown: -1, zero: null, audio: null, latency: 0, scheduled: -1, waiting: false, since: performance.now(), cost: 0 };
+    this.run = run;
+    this.fill(run);
+    const tick = () => {
+      if (this.run !== run) return;
+      this.step(run).catch((e) => this.fail(e));
+      if (this.run === run) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  /** Para el reloj y suelta lo preparado; `playing` no cambia. */
+  halt() {
+    const { run } = this;
+    this.run = null;
+    this.mixer.stop();
+    for (const packet of run?.queue ?? []) this.discard(packet);
+  }
+
+  /** Instante del reloj del reproductor. Con sonido, manda el del sonido. */
+  time(run) {
+    if (!this.mixer.running) return this.clock.time();
+    const { currentTime, outputLatency = 0 } = this.mixer.context;
+    if (run.audio == null) {
+      run.audio = currentTime - this.clock.time();
+      run.latency = Math.min(0.3, outputLatency);
+    }
+    return this.clock.time(currentTime - run.audio);
+  }
+
+  /** Fotogramas desde el principio de la vuelta que ya tocaría haber visto, o -1 si aún no ha arrancado. */
+  due(run) {
+    if (run.zero == null) return -1;
+    return Math.floor((this.time(run) - run.latency - run.zero) * this.comp.fps * this.playbackRate + 1e-3);
+  }
+
+  where(step, start) {
+    return frameAfter(step, { start, first: this.first, last: this.last, loop: this.loop });
+  }
+
+  /** Prepara los próximos fotogramas, uno detrás de otro. */
+  async fill(run) {
+    if (run.filling) return;
+    run.filling = true;
+    try {
+      while (this.run === run && run.queue.length < ahead(this.comp.fps * this.playbackRate)) {
+        const due = this.due(run);
+        // Si se ha quedado atrás, sigue por donde calcula que irá el reloj cuando acabe.
+        if (run.next <= due) run.next = due + Math.min(ahead(this.comp.fps), Math.ceil((run.cost / 1000) * this.comp.fps * this.playbackRate));
+        const step = run.next;
+        const at = this.where(step, run.start);
+        if (!at) break;
+        const t = performance.now();
+        const packet = await this.prepare(at.frame, at.turn);
+        if (this.mixer.context && packet.clips.length) {
+          const loaded = this.mixer.prepare(packet.clips, this.playbackRate);
+          // El primero espera a su sonido; los demás lo reciben cuando llegue.
+          if (step === 0) await loaded;
+        }
+        if (this.run !== run) return this.discard(packet);
+        run.cost = run.cost * 0.7 + (performance.now() - t) * 0.3;
+        run.queue.push({ ...packet, step });
+        run.next = Math.max(run.next, step + 1);
+        if (step % 8 === 0) this.scout(step, run);
+      }
+    } catch (e) {
+      if (this.run === run) this.fail(e);
+    } finally {
+      run.filling = false;
+    }
+  }
+
+  /** Va abriendo los vídeos y los sonidos que salen dentro de un segundo. */
+  async scout(step, run) {
+    const { fps } = this.comp;
+    const at = this.where(step + Math.round(SCOUT * fps * this.playbackRate), run.start);
+    if (!at) return;
+    try {
+      const { layout } = { layout: await this.compile(at.frame, { ...this.comp, scale: 1 }) };
+      if (this.run !== run) return;
+      for (const s of layout.streams) await this.media.info(s.file);
+      if (this.mixer.context) this.mixer.prepare((layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })), this.playbackRate);
+    } catch {
+      // cuando le toque a ese fotograma se verá qué pasa
+    }
+  }
+
+  async step(run) {
+    const { fps } = this.comp;
+    if (run.zero == null || run.waiting) {
+      if (!run.queue.length) return;
+      // Un poco de margen para que el primer sonido no llegue tarde.
+      run.zero = this.time(run) + 0.03 - run.queue[0].step / (fps * this.playbackRate);
+      if (run.waiting) {
+        run.waiting = false;
+        this.emit("resume");
+      }
+    }
+    const due = this.due(run);
+    if (this.mixer.running) {
+      for (const p of run.queue) {
+        if (p.step <= run.scheduled) continue;
+        run.scheduled = p.step;
+        this.mixer.frame(p.clips, { frame: p.frame, fps, turn: p.turn, speed: this.playbackRate, when: run.audio + run.zero + p.step / (fps * this.playbackRate) });
+      }
+    }
+    // El más nuevo de los que ya tocan; los de antes llegan tarde.
+    let packet = null;
+    while (run.queue.length && run.queue[0].step <= Math.max(0, due)) {
+      if (packet) this.discard(packet);
+      packet = run.queue.shift();
+    }
+    if (packet) {
+      run.shown = packet.step;
+      await this.present(packet);
+      if (this.run !== run) return;
+      if (run.shown % 30 === 0) this.tidy();
+    }
+    if (!this.where(Math.max(due, run.shown + 1), run.start) && !run.queue.length && due > run.shown) return this.finish();
+    if (!run.queue.length && due - run.shown > PATIENCE * fps * this.playbackRate + 1 && run.filling) {
+      // No hay nada que enseñar (un vídeo que carga): el tiempo no corre hasta que lo haya.
+      run.waiting = true;
+      run.next = Math.min(run.next, run.shown + 1);
+      this.mixer.stop();
+      run.scheduled = -1;
+      this.emit("waiting");
+    }
+    this.fill(run);
+  }
+
+  finish() {
+    this.playing = false;
+    this.halt();
+    this.emit("pause");
+    this.emit("ended");
+    if (this.moveToBeginningWhenEnded) this.seekTo(this.first);
+  }
+
+  /** Cierra los decodificadores de los planos que ya han pasado. */
+  tidy() {
+    const now = performance.now();
+    for (const [key, t] of this.used) if (now - t > 2000) this.used.delete(key);
+    this.media.keep(new Set(this.used.keys()));
+  }
+
+  /** Una pestaña escondida no pinta: se para sin dejar de estar en marcha, y sigue al volver. */
+  visibility() {
+    if (!this.playing) return;
+    if (document.hidden) this.halt();
+    else if (!this.run) this.begin(this.frame);
+  }
+
+  // ---------- Ajustes ----------
+
+  /** Cambia algo de lo que depende el reloj sin perder el sitio. */
+  change(values) {
+    Object.assign(this, values);
+    if (!this.run) return;
+    this.halt();
+    this.begin(clamp(this.frame, this.first, this.last));
+  }
+
+  setPlaybackRate(rate) {
+    if (!(rate > 0 && rate <= 16)) throw new RangeError(`the playback rate must be between 0 and 16 (got ${rate})`);
+    if (rate === this.playbackRate) return;
+    this.change({ playbackRate: rate });
+    this.emit("ratechange", { playbackRate: rate });
+  }
+
+  setLoop(loop) {
+    if (!!loop !== this.loop) this.change({ loop: !!loop });
+  }
+
+  setVolume(volume) {
+    if (!(volume >= 0 && volume <= 1)) throw new RangeError(`the volume must be between 0 and 1 (got ${volume})`);
+    this.mixer.set({ volume });
+    this.emit("volumechange", { volume });
+  }
+
+  setMuted(muted) {
+    if (!!muted === this.mixer.muted) return;
+    this.mixer.set({ muted: !!muted });
+    if (!muted && this.playing) this.sound();
+    this.emit("mutechange", { isMuted: !!muted });
+  }
+
+  get volume() {
+    return this.mixer.volume;
+  }
+
+  get muted() {
+    return this.mixer.muted;
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.playing = false;
+    this.halt();
+    document.fonts?.removeEventListener?.("loadingdone", this.onFonts);
+    document.removeEventListener("visibilitychange", this.onVisible);
+    for (const name of ["pointerdown", "keydown"]) document.removeEventListener(name, this.onGesture, { capture: true });
+    this.media.close();
+    this.text.destroy();
+    this.mixer.close();
+    this.gpu?.then(({ device, renderer, textures }) => {
+      textures.destroy();
+      renderer.destroy();
+      device.destroy();
+    }, () => {});
+  }
+}
