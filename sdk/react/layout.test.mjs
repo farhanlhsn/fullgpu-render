@@ -300,6 +300,13 @@ test("los textos con estilos y las cajas en línea caen en píxeles enteros aunq
   assert.deepEqual([b.x - 21 / 2, b.y - 31 / 2], [5.25, 7], "la caja cae en una fila entera, como en Chrome; en horizontal, no");
 });
 
+test("los textos seguidos de un flex o de una rejilla son una sola caja", async () => {
+  for (const display of ["flex", "grid"]) {
+    const texts = (await draw(h("div", { style: { display, flexDirection: "column" } }, "Escena ", 3, h("p", null, "aparte"), "fin"))).filter((n) => n.type === "text");
+    assert.deepEqual(texts.map((t) => t.text), ["Escena 3", "aparte", "fin"], display);
+  }
+});
+
 test("cajas dentro de cajas, inline-flex y <div> en línea", async () => {
   const el = h("div", { style: { fontSize: 20 } }, "a ", h("div", { style: { display: "inline-flex", gap: 6 } }, h("span", null, "b"), h("span", null, word({ marginRight: 4 }, "c"), "d")), " e");
   const out = resolve(await flow(el));
