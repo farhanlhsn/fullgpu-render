@@ -1,12 +1,24 @@
-// Ejecuta en WebGPU lo que decide draw.mjs. Equivale a la parte de native/src/gpu.rs que habla con wgpu, con el mismo shader
-// (shaders/compose.wgsl) y los mismos formatos: el lienzo y las capas en 8 bits por canal, y lo difuminado en 16.
+// Ejecuta en WebGPU lo que decide draw.mjs. Equivale a la parte de native/src/gpu.rs que habla con wgpu, con los mismos shaders (los de
+// shaders/, ver shaders.mjs) y los mismos formatos: el lienzo y las capas en 8 bits por canal, y lo filtrado en 16.
 import { drawStruct, record } from "./draw.mjs";
 import * as shaders from "./shaders.mjs";
 
 const FORMAT = "rgba8unorm";
 const WIDE = "rgba16float";
-/** Un vídeo que se ve a menos de esto de su tamaño se reduce antes por mitades: con una sola lectura lineal parpadearía. */
-const SHRINK = 0.6;
+/** Niveles de la copia de un fotograma de vídeo: el motor tampoco lee más allá (video_nv12.wgsl). */
+const VIDEO_LEVELS = 5;
+
+/** Los módulos: qué archivos lleva cada uno y cómo empiezan sus funciones. Solo se compila el que hace falta. */
+const MODULES = [
+  { test: /^fs_paint/, files: ["compose", "paint"] },
+  { test: /^tr_/, files: ["compose", "transitions"] },
+  { test: /^fs_(warped|grab|backdrop|color|shadow|blend)$/, files: ["compose", "effects"] },
+  { test: /./, files: ["compose", "video_external", "video_frame"] },
+];
+
+/** Cómo se mezcla al escribir (Mix en gpu.rs). */
+const both = (srcFactor, dstFactor, alpha = dstFactor) => ({ color: { srcFactor, dstFactor }, alpha: { srcFactor, dstFactor: alpha } });
+const MIXES = { over: both("one", "one-minus-src-alpha"), screen: both("one", "one-minus-src", "one-minus-src-alpha"), add: both("one", "one") };
 
 /** GPUDevice del equipo, o null si el navegador no puede dar uno. */
 export async function openDevice(gpu = globalThis.navigator?.gpu) {
@@ -15,103 +27,158 @@ export async function openDevice(gpu = globalThis.navigator?.gpu) {
   return adapter ? adapter.requestDevice({ requiredLimits: { maxTextureDimension2D: adapter.limits.maxTextureDimension2D } }).catch(() => adapter.requestDevice()) : null;
 }
 
-/** [r, g, b, a] en 0..1 de "#rrggbb" o "#rrggbbaa". */
-const hexColor = (hex) => [1, 3, 5, 7].map((i) => (i < hex.length ? parseInt(hex.slice(i, i + 2), 16) / 255 : 1));
+/** [r, g, b, a] premultiplicado, en 0..1, de "#rrggbb" o "#rrggbbaa". */
+const hexColor = (hex) => {
+  const [r, g, b, a] = [1, 3, 5, 7].map((i) => (i < hex.length ? parseInt(hex.slice(i, i + 2), 16) / 255 : 1));
+  return [r * a, g * a, b * a, a];
+};
+
+/** Las funciones que van de una textura entera a otra del mismo tamaño (o a su nivel siguiente). */
+const COPIES = new Set(["fs_mip", "fs_premultiply", "fs_p3"]);
+
+/** Lo que cabe partiendo un tamaño por la mitad hasta que un lado mide un píxel (picture.rs, levels). */
+const levelsOf = (w, h) => Math.floor(Math.log2(Math.min(w, h))) + 1;
 
 export class Renderer {
   /** `device`: un GPUDevice; los fallos de validación llegan a `onError`. */
   constructor(device, { onError = () => {}, warn = () => {} } = {}) {
-    Object.assign(this, { device, warn, layers: new Map(), reduced: new Map(), capacity: 0 });
-    this.struct = drawStruct(shaders.compose);
+    Object.assign(this, { device, warn, layers: new Map(), copies: new Map(), modules: new Map(), pipes: new Map() });
     this.maxSide = device.limits.maxTextureDimension2D;
-    // Cada dibujo tiene su hueco en el buffer, alineado como pide el equipo.
+    // Cada dibujo tiene su hueco en su buffer, alineado como pide el equipo.
     const align = device.limits.minUniformBufferOffsetAlignment;
-    this.slot = Math.ceil((this.struct.floats * 4) / align) * align;
+    const uniforms = (struct) => ({ struct, size: struct.floats * 4, slot: Math.ceil((struct.floats * 4) / align) * align, capacity: 0, buffer: null });
+    [this.draws, this.paints] = [uniforms(drawStruct(shaders.compose)), uniforms(drawStruct(shaders.paint, "Paint"))];
     device.addEventListener?.("uncapturederror", (e) => onError(new Error(`WebGPU: ${e.error.message}`)));
-
-    const module = device.createShaderModule({ code: [shaders.compose, shaders.video_external, shaders.video_frame].join("\n") });
-    const over = { srcFactor: "one", dstFactor: "one-minus-src-alpha" };
-    const pipe = (entryPoint, format, blend) =>
-      device.createRenderPipeline({
-        label: entryPoint,
-        layout: "auto",
-        vertex: { module, entryPoint: "vs" },
-        fragment: { module, entryPoint, targets: [{ format, ...(blend && { blend: { color: over, alpha: over } }) }] },
-      });
-    this.pipes = {
-      shape: pipe("fs_shape", FORMAT, true),
-      image: pipe("fs_image", FORMAT, true),
-      video: pipe("fs_video", FORMAT, true),
-      frame: pipe("fs_frame", FORMAT, true),
-      layer: pipe("fs_layer", FORMAT, true),
-      halve: pipe("fs_layer", WIDE, false),
-      shrink: pipe("fs_layer", FORMAT, false),
-      blur: pipe("fs_blur", WIDE, false),
-    };
     this.sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
   }
 
-  /** Textura nueva de [w, h] px en la que se puede pintar y de la que se puede leer. */
-  texture(w, h, format = FORMAT, usage = 0) {
-    return this.device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | usage });
+  /** El módulo que lleva la función `fs`, o null si este reproductor no lo trae. */
+  module(fs) {
+    const { files } = MODULES.find((m) => m.test.test(fs));
+    const key = files.join();
+    if (!this.modules.has(key)) this.modules.set(key, files.every((f) => shaders[f]) ? this.device.createShaderModule({ label: key, code: files.map((f) => shaders[f]).join("\n") }) : null);
+    return this.modules.get(key);
   }
 
-  /** Copia un canvas, un ImageBitmap o un ImageData a una textura con el alfa premultiplicado. */
-  upload(source, w = source.width, h = source.height) {
-    const texture = this.texture(w, h);
-    this.device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [w, h]);
-    return { texture, view: texture.createView(), w, h, bytes: w * h * 4 };
+  /** La tubería de una función de los shaders, hecha la primera vez que se usa. */
+  pipeline(fs, mix = "over", wide = false) {
+    const key = `${fs}/${mix}/${wide}`;
+    if (!this.pipes.has(key)) {
+      const module = this.module(fs);
+      if (!module) this.warn(`the player cannot draw "${fs}" yet: it is skipped`);
+      const target = { format: wide ? WIDE : FORMAT, ...(MIXES[mix] && { blend: MIXES[mix] }) };
+      const vertex = { module, entryPoint: COPIES.has(fs) ? "vs_copy" : "vs" };
+      this.pipes.set(key, module && this.device.createRenderPipeline({ label: key, layout: "auto", vertex, fragment: { module, entryPoint: fs, targets: [target] } }));
+    }
+    return this.pipes.get(key);
+  }
+
+  /** Textura nueva de [w, h] px en la que se puede pintar y de la que se puede leer. */
+  texture(w, h, format = FORMAT, levels = 1) {
+    return this.device.createTexture({ size: [w, h], format, mipLevelCount: levels, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
   }
 
   /**
-   * Pinta una lista de dibujo en `target` (una GPUTextureView de width x height px). `textures` son las de record(), y
-   * `video(source)` da { frame, width, height } con un VideoFrame, un <video> o cualquier fuente de imagen.
+   * Copia un canvas, un ImageBitmap o un ImageData a una textura con el alfa premultiplicado. `reduced`: con sus versiones reducidas,
+   * para cuando se vea a menos de la mitad de su tamaño.
+   */
+  upload(source, w = source.width, h = source.height, { reduced = false } = {}) {
+    const levels = reduced ? levelsOf(w, h) : 1;
+    const texture = this.texture(w, h, FORMAT, levels);
+    this.device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [w, h]);
+    if (levels > 1) {
+      const encoder = this.device.createCommandEncoder();
+      this.reduce(encoder, texture);
+      this.device.queue.submit([encoder.finish()]);
+    }
+    return { texture, view: texture.createView(), w, h, bytes: Math.ceil(w * h * 4 * (levels > 1 ? 4 / 3 : 1)) };
+  }
+
+  /** Rellena los niveles de una textura a partir del primero. */
+  reduce(encoder, texture) {
+    const level = (baseMipLevel) => texture.createView({ baseMipLevel, mipLevelCount: 1 });
+    for (let i = 1; i < texture.mipLevelCount; i++) this.copyPass(encoder, "fs_mip", level(i - 1), level(i));
+  }
+
+  /** Llena una textura leyendo otra con una de COPIES. */
+  copyPass(encoder, fs, from, to) {
+    const pipeline = this.pipeline(fs, "replace");
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: to, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 2, resource: from }] }));
+    pass.draw(3);
+    pass.end();
+  }
+
+  /**
+   * Pinta una lista de dibujo en `target` (una GPUTexture de width x height px que también se pueda leer). `textures` son las de
+   * record(), y `video(source)` da { frame, width, height, turn, mirror, alpha, opaque }: un VideoFrame, un <video> o cualquier fuente
+   * de imagen, los cuartos de vuelta con que se enseña, si se refleja, si tiene transparencia y si hay que pintarlo sin ella.
    */
   render(draws, { width, height, background = "#000000", target, textures }) {
     const encoder = this.device.createCommandEncoder();
-    const externals = new Map();
-    const video = (source, d) => {
+    const ready = new Map();
+    const video = (source, d, turn) => {
       const got = textures.video(source);
       if (!got) return null;
-      const shown = d.quad[2] / ((d.uv?.[2] ?? 1) - (d.uv?.[0] ?? 0)) / got.width;
-      const key = shown < SHRINK ? `${source}/${Math.round(d.quad[2])}` : source;
-      if (!externals.has(key)) externals.set(key, shown < SHRINK || !isVideo(got.frame) ? this.reduce(encoder, key, got, shown) : { external: true, frame: got.frame });
-      return externals.get(key);
+      const { frame, turn: quarter = 0, mirror = false, alpha = false, opaque = false } = got;
+      const key = needsCopy(d, turn, got) ? "copy" : "direct";
+      const name = `${source}/${key}`;
+      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha && !opaque, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame }) });
+      return ready.get(name);
     };
-    const { passes, uniforms, count } = record(draws, { width, height, struct: this.struct, slot: this.slot, layers: this.layers, maxSide: this.maxSide, warn: this.warn, textures: { ...textures, video } });
-    this.writeUniforms(uniforms, count);
+    const { passes, uniforms, count, paints, paintCount } = record(draws, {
+      width, height, struct: this.draws.struct, paintStruct: this.paints.struct, slot: this.draws.slot, paintSlot: this.paints.slot,
+      layers: this.layers, maxSide: this.maxSide, warn: this.warn, textures: { ...textures, video },
+    });
+    this.write(this.draws, uniforms, count);
+    this.write(this.paints, paints, paintCount);
 
+    const canvas = { view: target.createView() };
     for (const p of passes) {
       const pass = encoder.beginRenderPass({
         colorAttachments: [{
-          view: p.target === "canvas" ? target : this.layerView(p.target),
+          view: p.target === "canvas" ? canvas.view : this.layerView(p.target),
           loadOp: p.clear ? "clear" : "load",
           storeOp: "store",
           clearValue: p.target === "canvas" ? hexColor(background) : [0, 0, 0, 0],
         }],
       });
-      for (const d of p.draws) this.draw(pass, d.pipe, d.slot, d.texture);
+      for (const d of p.draws) this.draw(pass, d, canvas);
       pass.end();
     }
     this.device.queue.submit([encoder.finish()]);
-  }
-
-  writeUniforms(uniforms, count) {
-    if (count > this.capacity) {
-      this.uniforms?.destroy();
-      this.capacity = Math.max(64, 2 ** Math.ceil(Math.log2(count)));
-      this.uniforms = this.device.createBuffer({ size: this.capacity * this.slot, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    // Las capas que se han quedado pequeñas a mitad del fotograma.
+    for (const layer of this.layers.values()) {
+      for (let old = layer.was; old; old = old.was) old.texture?.destroy();
+      layer.was = null;
     }
-    if (count) this.device.queue.writeBuffer(this.uniforms, 0, uniforms);
   }
 
-  draw(pass, pipe, slot, texture, buffer = this.uniforms) {
-    const pipeline = this.pipes[pipe];
-    const entries = [{ binding: 0, resource: { buffer, offset: slot * this.slot, size: this.struct.floats * 4 } }];
-    if (texture) entries.push({ binding: 1, resource: this.sampler });
-    // Una textura externa solo vale hasta que acaba la tarea en curso: se importa en cada dibujo.
-    if (texture?.external) entries.push({ binding: 3, resource: this.device.importExternalTexture({ source: texture.frame }) });
-    else if (texture) entries.push({ binding: 2, resource: texture.layer ? this.layerView(texture) : texture.view });
+  /** Sube los uniformes de un fotograma. */
+  write(into, data, count) {
+    if (!count) return;
+    if (count > into.capacity) {
+      into.buffer?.destroy();
+      into.capacity = Math.max(64, 2 ** Math.ceil(Math.log2(count)));
+      into.buffer = this.device.createBuffer({ size: into.capacity * into.slot, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    }
+    this.device.queue.writeBuffer(into.buffer, 0, data);
+  }
+
+  draw(pass, { fs, mix, wide, slot, paint, bind }, canvas) {
+    const pipeline = this.pipeline(fs, mix, wide);
+    if (!pipeline) return;
+    const entries = [{ binding: 0, resource: { buffer: this.draws.buffer, offset: slot * this.draws.slot, size: this.draws.size } }];
+    const textures = Object.entries(bind);
+    // fs_grab copia píxel a píxel: no lleva muestreador.
+    if (textures.length && fs !== "fs_grab") entries.push({ binding: 1, resource: this.sampler });
+    for (const [binding, t] of textures) {
+      // Una textura externa solo vale hasta que acaba la tarea en curso: se importa en cada dibujo.
+      const resource = t.external ? this.device.importExternalTexture({ source: t.frame }) : t === "canvas" ? canvas.view : t.layer ? this.layerView(t) : t.view;
+      entries.push({ binding: Number(binding), resource });
+    }
+    if (paint != null) entries.push({ binding: 6, resource: { buffer: this.paints.buffer, offset: paint * this.paints.slot, size: this.paints.size } });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
     pass.draw(6);
@@ -125,59 +192,52 @@ export class Renderer {
     return layer.view;
   }
 
-  /**
-   * Copia un fotograma a una textura normal, a la mitad de tamaño cuantas veces haga falta para que al pintarlo no se pierdan
-   * píxeles. Los uniformes de estas pasadas van en su propio buffer: se graban antes que los del fotograma.
-   */
-  reduce(encoder, key, { frame, width, height }, shown) {
-    const levels = Math.max(0, Math.floor(Math.log2(1 / Math.max(shown, 1 / 64))));
-    let entry = this.reduced.get(key);
-    if (!entry || entry.width !== width || entry.height !== height || entry.steps.length !== levels + 1) {
-      this.dropReduced(key);
-      const steps = Array.from({ length: levels + 1 }, (_, i) => this.texture(Math.max(1, width >> i), Math.max(1, height >> i)));
-      const buffer = this.device.createBuffer({ size: this.slot * Math.max(1, levels), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      const data = new Float32Array((this.slot / 4) * Math.max(1, levels));
-      for (let i = 0; i < levels; i++) {
-        const [w, h] = [steps[i + 1].width, steps[i + 1].height];
-        const set = (name, v) => data.set(v, (i * this.slot) / 4 + this.struct.fields[name].at);
-        for (const [name, v] of [["quad", [0, 0, w, h]], ["rect", [0, 0, w, h]], ["color2", [0, 0, 1, 1]], ["params", [0, 0, 1, 0]], ["canvas", [w, h, 0, 0]], ["turn", [1, 0, 0, 0]]]) set(name, v);
-      }
-      this.device.queue.writeBuffer(buffer, 0, data);
-      entry = { width, height, steps, buffer, views: steps.map((t) => t.createView()) };
-      this.reduced.set(key, entry);
+  /** Copia un fotograma a una textura normal con sus versiones reducidas (la primera copia es de la GPU a la GPU). */
+  copy(encoder, key, { frame, width, height, alpha, opaque }) {
+    let entry = this.copies.get(key);
+    if (!entry || entry.texture.width !== width || entry.texture.height !== height) {
+      entry?.texture.destroy();
+      const texture = this.texture(width, height, FORMAT, Math.min(VIDEO_LEVELS, levelsOf(width, height)));
+      entry = { texture, view: texture.createView() };
+      this.copies.set(key, entry);
     }
     entry.used = true;
-    this.device.queue.copyExternalImageToTexture({ source: frame }, { texture: entry.steps[0], premultipliedAlpha: true }, [width, height]);
-    for (let i = 0; i < levels; i++) {
-      const pass = encoder.beginRenderPass({ colorAttachments: [{ view: entry.views[i + 1], loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] });
-      this.draw(pass, "shrink", i, { view: entry.views[i] }, entry.buffer);
-      pass.end();
-    }
-    return { view: entry.views[levels] };
+    this.device.queue.copyExternalImageToTexture({ source: frame }, { texture: entry.texture, premultipliedAlpha: !!alpha && !opaque }, [width, height]);
+    this.reduce(encoder, entry.texture);
+    return { view: entry.view };
   }
 
-  dropReduced(key) {
-    const old = this.reduced.get(key);
-    old?.steps.forEach((t) => t.destroy());
-    old?.buffer.destroy();
-    this.reduced.delete(key);
-  }
-
-  /** Suelta las copias reducidas de los vídeos que ya no se han pintado desde la última vez. */
+  /** Suelta las copias de vídeos y las capas que no se han usado desde la última vez. */
   trim() {
-    for (const [key, entry] of this.reduced) {
-      if (!entry.used) this.dropReduced(key);
-      entry.used = false;
+    for (const all of [this.copies, this.layers]) {
+      for (const [key, entry] of all) {
+        if (!entry.used) {
+          entry.texture?.destroy();
+          all.delete(key);
+        }
+        entry.used = false;
+      }
     }
   }
 
   destroy() {
-    for (const key of [...this.reduced.keys()]) this.dropReduced(key);
-    for (const layer of this.layers.values()) layer.texture?.destroy();
-    this.layers.clear();
-    this.uniforms?.destroy();
+    for (const all of [this.copies, this.layers]) {
+      for (const entry of all.values()) entry.texture?.destroy();
+      all.clear();
+    }
+    for (const { buffer } of [this.draws, this.paints]) buffer?.destroy();
   }
 }
 
 /** Lo que importExternalTexture admite: lo demás (canvas, ImageBitmap) se copia. */
 const isVideo = (frame) => ["VideoFrame", "HTMLVideoElement"].some((name) => globalThis[name] && frame instanceof globalThis[name]);
+
+/**
+ * Si un vídeo no se puede leer directamente del decodificador: tiene transparencia, un grupo lo deforma o se ve a menos de la mitad de
+ * su tamaño, que con una sola lectura lineal parpadearía (`level` en compose.wgsl).
+ */
+function needsCopy({ quad, uv = [0, 0, 1, 1] }, { m }, { frame, width, height, turn = 0, alpha }) {
+  if (alpha || m || !isVideo(frame)) return true;
+  const [w, h] = turn % 2 ? [height, width] : [width, height];
+  return Math.min((w * Math.abs(uv[2] - uv[0])) / quad[2], (h * Math.abs(uv[3] - uv[1])) / quad[3]) > 2.002;
+}

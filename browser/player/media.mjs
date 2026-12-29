@@ -68,11 +68,30 @@ class FrameReader {
     Object.assign(this, { src, info, tail: Promise.resolve(), closed: false, current: null, next: null, samples: null });
   }
 
-  /** El último fotograma que empieza en `t` o antes (el primero, si no lo hay) como VideoFrame, que cierra quien lo pide. */
+  /**
+   * El último fotograma que empieza en `t` o antes (el primero, si no lo hay): { frame, turn, mirror, alpha }, un VideoFrame que cierra
+   * quien lo pide, los cuartos de vuelta en sentido horario con que se enseña, si luego se refleja y si tiene transparencia.
+   */
   at(t) {
     const job = this.tail.then(() => this.seek(t));
     this.tail = job.catch(() => {});
     return job;
+  }
+
+  /** Lo mismo como una imagen ya derecha, para quien no la va a pintar en la GPU. */
+  async picture(t) {
+    const shot = await this.at(t);
+    if (!shot || !(shot.turn || shot.mirror)) return shot?.frame ?? null;
+    const { frame, turn, mirror } = shot;
+    const [w, h] = [frame.displayWidth, frame.displayHeight];
+    const canvas = new OffscreenCanvas(...(turn % 2 ? [h, w] : [w, h]));
+    const ctx = canvas.getContext("2d");
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    if (mirror) ctx.scale(-1, 1);
+    ctx.rotate((turn * Math.PI) / 2);
+    ctx.drawImage(frame, -w / 2, -h / 2);
+    frame.close();
+    return canvas.transferToImageBitmap();
   }
 
   async seek(t) {
@@ -84,7 +103,10 @@ class FrameReader {
       this.next = (await this.samples.next()).value ?? null;
     }
     this.from = this.current?.timestamp ?? t;
-    return this.closed ? null : (this.current?.toVideoFrame() ?? null);
+    if (this.closed || !this.current) return null;
+    const { rotation, flip } = this.current;
+    const frame = this.current.toVideoFrame();
+    return { frame, turn: rotation / 90, mirror: flip, alpha: /A/.test(frame.format ?? "") };
   }
 
   async open(t) {

@@ -130,6 +130,16 @@ export class PageFonts {
     return this.text.measureNow(specs.map((s) => this.own(s)), { wait });
   };
 
+  /**
+   * Los archivos del proyecto que usan unos textos, para los lienzos que pinta él (canvas-fonts.mjs): { family, file, name, weight,
+   * style, unicodeRange }, con su URL y el nombre que tiene en esta página.
+   */
+  fontsNow = (specs, book) => {
+    const fonts = book.needNow(specs).filter(Boolean);
+    this.loadNow(fonts.filter((f) => !this.faces.get(JSON.stringify(f))?.done));
+    return fonts.map(({ src, ...f }) => ({ ...f, file: fontSources(src).find((s) => !s.local), name: this.faces.get(JSON.stringify({ ...f, src }))?.name })).filter((f) => f.file);
+  };
+
   /** Si la primera familia de una lista está instalada o la tiene la página. */
   isHere(list) {
     const name = unquote(list.split(",")[0]);

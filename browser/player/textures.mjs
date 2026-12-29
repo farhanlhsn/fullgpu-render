@@ -22,7 +22,12 @@ export function needs(draws, out = { texts: [], images: [], svgs: [] }) {
     if (d.kind === "text") out.texts.push([d.id, d.scale ?? 1]);
     else if (d.kind === "image") out.images.push(d.id);
     else if (d.kind === "svg") out.svgs.push([d.id, d.scale ?? 1]);
-    else if (d.draws) needs(d.draws, out);
+    else if (d.kind === "paint") {
+      if (d.image != null) out.images.push(d.image);
+      if (d.svg) out.svgs.push([d.svg.id, d.svg.scale ?? 1]);
+      if (d.text) needs([d.text], out);
+    }
+    for (const inside of [d.draws, d.before, d.after]) if (inside) needs(inside, out);
   }
   return out;
 }
@@ -67,7 +72,7 @@ export class Textures {
       const k = unit * textStep(scale / unit);
       want(`text/${id}/${k}`, `text/${k}/${JSON.stringify(spec)}`, async () => this.rasterText(spec, k));
     }
-    for (const id of used.images) want(`image/${id}`, `image/${pictures.get(id).file}`, () => this.loadImage(pictures.get(id).file));
+    for (const id of used.images) if (!pictures.get(id).bitmap) want(`image/${id}`, `image/${pictures.get(id).file}`, () => this.loadImage(pictures.get(id).file));
     for (const [id, scale] of used.svgs) {
       const { id: _, ...spec } = drawings.get(id);
       const step = svgStep(scale);
@@ -77,7 +82,7 @@ export class Textures {
     await Promise.all([...jobs.values()].map((e) => e.job));
     return {
       text: (id, scale) => jobs.get(`text/${id}/${unit * textStep(scale / unit)}`)?.value,
-      image: (id) => jobs.get(`image/${id}`)?.value,
+      image: (id) => pictures.get(id).bitmap ?? jobs.get(`image/${id}`)?.value, // lo que pinta el proyecto ya está en la GPU (bitmaps.mjs)
       svg: (id, scale) => jobs.get(`svg/${id}/${svgStep(scale)}`)?.value,
     };
   }
@@ -134,7 +139,7 @@ export class Textures {
     picture?.close();
     const { maxSide } = this.renderer;
     if (Math.max(bitmap.width, bitmap.height) > maxSide) throw new Error(`the image ${src} is larger than ${maxSide} px`);
-    const out = this.renderer.upload(bitmap);
+    const out = this.renderer.upload(bitmap, bitmap.width, bitmap.height, { reduced: true });
     bitmap.close();
     return out;
   }

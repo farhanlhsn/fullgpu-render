@@ -1,8 +1,10 @@
 // El reproductor sin interfaz: pinta una composición en un canvas con WebGPU, en la GPU de quien la ve. Cada fotograma se compila
 // al layout JSON del motor con el mismo sdk/compose.mjs, se preparan sus texturas y sus fotogramas de vídeo, y se pinta con el
 // mismo shader. Mientras suena va unos fotogramas por delante; si no llega a tiempo se salta los que ya no toca ver.
-import { compile, group } from "../../sdk/compose.mjs";
+import { sizeReader } from "#platform";
+import { compile } from "../../sdk/compose.mjs";
 import { FontBook } from "../../sdk/fonts.mjs";
+import { Bitmaps } from "./bitmaps.mjs";
 import { asEntry } from "./compositions.mjs";
 import { PageFonts } from "./fonts.mjs";
 import { openDevice, Renderer } from "./gpu.mjs";
@@ -78,7 +80,8 @@ export class Player extends EventTarget {
       const device = await openDevice();
       const context = device && this.canvas.getContext("webgpu");
       if (!context) throw new UnsupportedError("This browser cannot play the video: it needs WebGPU");
-      context.configure({ device, format: "rgba8unorm", alphaMode: "opaque" });
+      // Se lee de él para mezclar con lo que ya hay pintado (mix-blend-mode, backdrop-filter).
+      context.configure({ device, format: "rgba8unorm", alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
       device.lost.then((info) => {
         // Un driver que se reinicia o un portátil que cambia de GPU: se vuelve a empezar con la que haya.
         if (this.destroyed || info.reason === "destroyed") return;
@@ -88,7 +91,7 @@ export class Player extends EventTarget {
       });
       const renderer = new Renderer(device, { warn: this.warn, onError: (e) => this.problem(e) });
       const textures = new Textures({ renderer, text: this.text, document, resolve: (src) => mediaUrl(src, this.base), onError: (e) => this.problem(e) });
-      return { device, context, renderer, textures };
+      return { device, context, renderer, textures, bitmaps: new Bitmaps(renderer) };
     })();
     return this.gpu;
   }
@@ -106,8 +109,9 @@ export class Player extends EventTarget {
 
   async open() {
     const { entry, props, fonts } = this;
-    const { measure, measureNow } = fonts;
-    let comp = await entry.open({ props, measure, measureNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src) });
+    const { measure, measureNow, fontsNow } = fonts;
+    const sourceSize = sizeReader(this.base, (src) => this.media.size(src).catch(() => null));
+    let comp = await entry.open({ props, measure, measureNow, fontsNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src), sourceSize });
     if (entry !== this.entry || props !== this.props || this.destroyed) return comp.close?.();
     if (comp.fonts && !comp.fonts.wrap) {
       // Una del SDK trae una lista; el mismo FontBook para todos sus fotogramas.
@@ -118,7 +122,7 @@ export class Player extends EventTarget {
     this.closeComposition();
     if (this.drawnFonts !== fonts) this.drawnFonts?.close();
     // Lo que se mira por adelantado va en una copia: en la misma, los componentes se montarían y desmontarían una y otra vez.
-    Object.assign(this, { comp, scouted: comp.again?.() ?? comp, drawnFonts: fonts, measure: comp.measure ?? measure });
+    Object.assign(this, { comp, scouted: comp.again?.() ?? comp, drawnFonts: fonts, measure: comp.measure ?? measure, sizeOf: sourceSize });
     this.frame = clamp(this.frame, this.first, this.last);
     const { width, height, fps, durationInFrames } = comp;
     this.emit("loadedmetadata", { width, height, fps, durationInFrames });
@@ -178,12 +182,11 @@ export class Player extends EventTarget {
     return fitSize(this.comp, this.box ?? { width: this.canvas.clientWidth, height: this.canvas.clientHeight }, { ratio: globalThis.devicePixelRatio ?? 1, max });
   }
 
-  /** Layout de un solo fotograma al tamaño pedido. Escalar la escena entera con un group vale para todo lo que el SDK sepa hacer. */
-  async compile(frame, { width, height, scale }, comp = this.comp) {
-    const sized = scale === 1 ? comp : { ...comp, width, height, render: async (at) => group({ scale }, await comp.render({ ...at, width: comp.width, height: comp.height })) };
+  /** Layout de un solo fotograma al tamaño pedido. `bitmaps`: dónde dejar lo que pintan sus lienzos; null si no hace falta pintarlos. */
+  async compile(frame, { width, height, scale }, bitmaps, comp = this.comp) {
     for (;;) {
       try {
-        return await compile(sized, { range: [frame, frame + 1], probe: (src) => this.probe(src), measure: this.measure, warn: this.warn });
+        return await compile(comp, { scale, size: { width, height }, range: [frame, frame + 1], probe: (src) => this.probe(src), sizeOf: this.sizeOf, measure: this.measure, warn: this.warn, bitmaps });
       } catch (e) {
         if (typeof e?.then !== "function") throw e;
         await e;
@@ -201,9 +204,10 @@ export class Player extends EventTarget {
 
   /** Todo lo que hace falta para pintar un fotograma. Hay que pasarlo por present() o por discard(). */
   async prepare(frame, turn = 0) {
-    const { renderer, textures } = await this.openGpu();
+    const { renderer, textures, bitmaps } = await this.openGpu();
     const size = this.size(renderer.maxSide);
-    const layout = await this.compile(frame, size);
+    const painted = bitmaps.frame();
+    const layout = await this.compile(frame, size, painted);
     const { fps } = this.comp;
     const videos = new Map();
     const loads = layout.streams.map(async (s) => {
@@ -211,30 +215,30 @@ export class Player extends EventTarget {
       this.used.set(key, performance.now());
       try {
         // El fotograma que toca es el último que empieza antes de la mitad de este, como redondea el filtro fps de ffmpeg.
-        const picture = await this.media.reader(key, s.file).at(s.srcStartSec + s.rate / (2 * fps) - 1e-4);
-        if (picture) videos.set(s.id, { frame: picture, width: picture.displayWidth, height: picture.displayHeight });
+        const shot = await this.media.reader(key, s.file).at(s.srcStartSec + s.rate / (2 * fps) - 1e-4);
+        if (shot) videos.set(s.id, { ...shot, opaque: s.opaque, width: shot.frame.displayWidth, height: shot.frame.displayHeight });
       } catch (e) {
         this.problem(e);
       }
     });
     const [resolved] = await Promise.all([textures.prepare(layout, size.scale, this.drawnFonts), ...loads]);
     const clips = (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c }));
-    return { frame, turn, size, layout, textures: resolved, videos, clips };
+    return { frame, turn, size, layout, textures: resolved, videos, clips, painted };
   }
 
   async present(packet) {
-    const { context, renderer, textures } = await this.openGpu();
+    const { context, renderer, textures, bitmaps } = await this.openGpu();
     const { width, height } = packet.size;
     if (this.canvas.width !== width || this.canvas.height !== height) Object.assign(this.canvas, { width, height });
     renderer.render(packet.layout.frames[0].draws, {
       width, height,
       background: packet.layout.scene.background,
-      target: context.getCurrentTexture().createView(),
+      target: context.getCurrentTexture(),
       textures: { ...packet.textures, video: (id) => packet.videos.get(id) },
     });
     this.discard(packet);
     textures.trim(16);
-    if (++this.painted % 60 === 0) renderer.trim();
+    if (++this.painted % 60 === 0) for (const part of [renderer, bitmaps]) part.trim();
     this.frame = packet.frame;
     this.emit("frameupdate", { frame: packet.frame });
     if (performance.now() - (this.told ?? 0) > 250 || !this.run) {
@@ -248,6 +252,7 @@ export class Player extends EventTarget {
   discard(packet) {
     for (const { frame } of packet.videos.values()) frame.close();
     packet.videos.clear();
+    packet.painted.release();
   }
 
   /** Enseña un fotograma con el vídeo parado. Si se piden varios seguidos (al arrastrar la barra), solo el último. */
@@ -403,7 +408,7 @@ export class Player extends EventTarget {
     try {
       const { renderer, textures } = await this.openGpu();
       const size = this.size(renderer.maxSide);
-      const layout = await this.compile(at.frame, size, this.scouted);
+      const layout = await this.compile(at.frame, size, null, this.scouted);
       if (!wanted()) return;
       const sounds = this.mixer.context ? (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })) : [];
       await Promise.all([textures.prepare(layout, size.scale, this.drawnFonts), this.mixer.prepare(sounds, this.playbackRate), ...layout.streams.map((s) => this.media.info(s.file))]);
@@ -532,8 +537,9 @@ export class Player extends EventTarget {
     this.drawnFonts?.close();
     this.text.destroy();
     this.mixer.close();
-    this.gpu?.then(({ device, renderer, textures }) => {
+    this.gpu?.then(({ device, renderer, textures, bitmaps }) => {
       textures.destroy();
+      bitmaps.destroy();
       renderer.destroy();
       device.destroy();
     }, () => {});

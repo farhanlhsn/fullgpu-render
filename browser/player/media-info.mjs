@@ -103,7 +103,7 @@ export async function videoStill(url, at) {
   return addPicture(`${at.toFixed(4)} ${url}`, async () => {
     const own = new Media((src) => src);
     try {
-      return await own.reader("still", url).at(at + 1e-3);
+      return await own.reader("still", url).picture(at + 1e-3);
     } finally {
       own.close();
     }

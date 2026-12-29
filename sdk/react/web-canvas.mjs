@@ -154,9 +154,9 @@ export function videoFrame(src, time, step) {
   const key = `${src}|${step}`;
   if (recent.get(key)?.time === time) return recent.get(key).frame;
   const frame = track((async () => {
-    const picture = await videos.reader(key, toFile(src)).at(Math.max(0, time) + 1e-4);
+    const picture = await videos.reader(key, toFile(src)).picture(Math.max(0, time) + 1e-4);
     if (!picture) throw new Error(`could not read a frame of ${src} at ${time.toFixed(2)} s`);
-    const canvas = createCanvas(picture.displayWidth, picture.displayHeight);
+    const canvas = createCanvas(picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height);
     canvas.getContext("2d").drawImage(picture, 0, 0);
     picture.close();
     return canvas;
