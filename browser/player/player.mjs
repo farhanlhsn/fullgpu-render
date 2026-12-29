@@ -191,7 +191,7 @@ export class Player extends EventTarget {
   async compile(frame, { width, height, scale }, bitmaps, comp = this.comp) {
     for (;;) {
       try {
-        return await compile(comp, { scale, size: { width, height }, range: [frame, frame + 1], probe: (src) => this.probe(src), sizeOf: this.sizeOf, measure: this.measure, warn: this.warn, bitmaps });
+        return await compile(comp, { scale, size: { width, height }, range: [frame, frame + 1], probe: (src) => this.probe(src), sizeOf: this.sizeOf, measure: this.measure, warn: this.warn, bitmaps, snapshot: this.snapshot });
       } catch (e) {
         if (typeof e?.then !== "function") throw e;
         await e;
@@ -213,6 +213,13 @@ export class Player extends EventTarget {
     const size = this.size(renderer.maxSide);
     const painted = bitmaps.frame();
     const layout = await this.compile(frame, size, painted);
+    const clips = (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c }));
+    return { frame, turn, size, layout, ...(await this.gather(layout, { frame, turn, scale: size.scale })), clips, painted };
+  }
+
+  /** Los textos, las imágenes y los vídeos de un layout de un fotograma: { textures, videos }. */
+  async gather(layout, { frame, turn, scale }) {
+    const { textures } = await this.openGpu();
     const { fps } = this.comp;
     const videos = new Map();
     // De los que cambian de velocidad (`times`) no se sabe de dónde vienen: ver assign().
@@ -225,10 +232,36 @@ export class Player extends EventTarget {
         this.problem(e);
       }
     });
-    const [resolved] = await Promise.all([textures.prepare(layout, size.scale, this.drawnFonts), ...loads]);
-    const clips = (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c }));
-    return { frame, turn, size, layout, textures: resolved, videos, clips, painted };
+    const [resolved] = await Promise.all([textures.prepare(layout, scale, this.drawnFonts), ...loads]);
+    return { textures: resolved, videos };
   }
+
+  /** El `snapshot` de compile(): HTML ya pintado para un shader del proyecto. Lo pinta el mismo Renderer, en un lienzo aparte. */
+  snapshot = {
+    store: async () => {
+      const own = (await this.openGpu()).bitmaps.frame();
+      return { ...own, dispose: own.release };
+    },
+    take: async (layout, { frame, width, height, bitmaps }) => {
+      const { width: w, height: h, background, scale = 1 } = layout.scene;
+      const { textures, videos } = await this.gather(layout, { frame, turn: "shot", scale });
+      try {
+        const { device, renderer } = await this.openGpu();
+        if (this.camera?.device !== device) this.camera = { device, context: new OffscreenCanvas(w, h).getContext("webgpu") };
+        const { context } = this.camera;
+        if (context.canvas.width !== w || context.canvas.height !== h) Object.assign(context.canvas, { width: w, height: h });
+        context.configure({ device, format: "rgba8unorm", alphaMode: "premultiplied", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+        renderer.render(layout.frames[0].draws, { width: w, height: h, background, target: context.getCurrentTexture(), textures: { ...textures, video: (id) => videos.get(id) } });
+        // Lo de un lienzo de WebGPU dura lo que esta tarea: se copia ya, a uno que cualquier shader puede leer.
+        const source = Object.assign(document.createElement("canvas"), { width, height });
+        source.getContext("2d").drawImage(context.canvas, 0, 0);
+        return { source, width, height };
+      } finally {
+        for (const { frame: shot } of videos.values()) shot.close();
+        bitmaps.dispose();
+      }
+    },
+  };
 
   async present(packet) {
     const { context, renderer, textures, bitmaps } = await this.openGpu();

@@ -2,10 +2,10 @@
 // Remotion 4.0.552. Las presentaciones que allí son un shader sobre una captura de las escenas las hace el motor (ver
 // ../transitions.mjs), con shaders propios.
 import { interpolate, measureSpring, spring } from "../animation.mjs";
-import { warn } from "./env.mjs";
+import { canPaintHtml, Painter, paintedTransition } from "./html-canvas.mjs";
 import { AbsoluteFill, Sequence, seriesChildren, timeline } from "./remotion.mjs";
 import { average, centered, checkShutter } from "./motion-blur.mjs";
-import { useContext, useId } from "./hooks.mjs";
+import { useContext, useId, useLayoutEffect, useRef } from "./hooks.mjs";
 import { createContext, createElement as h, Fragment, passThrough } from "./runtime.mjs";
 
 // ---------- Tiempos ----------
@@ -83,20 +83,35 @@ function plan(children, fps) {
 
 /**
  * Los hijos dentro de una presentación, y el avance de la escena a su alcance. `pair`: lo mismo para las dos escenas de la
- * transición, y null fuera de ella (la presentación envuelve a la escena siempre, para que no pierda su estado).
+ * transición, y null fuera de ella (la presentación envuelve a la escena siempre, para que no pierda su estado). `alone`: a qué lado
+ * está la escena si no hay ninguna en marcha y le toca a esta. `painter()`: quien pinta las que pasan por un lienzo.
  */
-function present(content, { presentation, length }, direction, progress, both, pair) {
-  const { component, props } = presentation;
-  if (presentation.effect) {
-    // Sin transformar ni fundir: es el motor quien compone las dos escenas.
-    const transition = pair && { ...props, effect: presentation.effect, progress, pair, side: direction === "entering" ? "after" : "before" };
-    return h("div", { style: { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column", zIndex: 0 }, transition }, content);
+function present(content, { presentation, length }, direction, progress, both, { pair, alone, painter }) {
+  const { component, props, effect, shader, whip } = presentation;
+  if (effect || shader || whip) {
+    // Sin transformar ni fundir: es el motor quien compone las dos escenas, o el proyecto a partir de lo que pinta el motor.
+    const side = direction === "entering" ? "after" : "before";
+    const media = (pair || alone) && paintedTransition(presentation, { painter, progress, length, pair, side: alone ?? side });
+    const transition = pair && !media && { ...props, effect, progress, pair, side };
+    return h("div", { style: { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column", zIndex: 0 }, ...(transition && { transition }), ...(media && { __media: media }) }, content);
   }
   return h(
     component,
     { passedProps: props, presentationDirection: direction, presentationProgress: progress, presentationDurationInFrames: length, bothEnteringAndExiting: both, onElementImage: () => {}, onUnmount: () => {} },
     content,
   );
+}
+
+/** Los de las transiciones que pasan por un lienzo: cada una guarda el suyo mientras dura. */
+class Painters extends Map {
+  of(pair, frame) {
+    if (!this.has(pair)) this.set(pair, Object.assign(new Painter(), { frame }));
+    return Object.assign(this.get(pair), { frame });
+  }
+  /** Suelta los que no se han usado en el fotograma `frame`. */
+  tidy(frame) {
+    for (const [pair, painter] of this) if (painter.frame !== frame && this.delete(pair)) painter.dispose();
+  }
 }
 
 function Scenes({ children }) {
@@ -107,7 +122,11 @@ function Scenes({ children }) {
   const blur = scenes.map(({ from, entering }) => (entering && frame >= from && frame < from + entering.length ? entering.blur : null)).find(Boolean) ??
     scenes.map(({ from, length, exiting }) => (exiting && frame >= from + length - exiting.length && frame < from + length ? exiting.blur : null)).find(Boolean);
   const id = useId();
-  const layer = (shift) => scenes.map((s) => h(Shown, { key: `s${s.key}`, scene: s, frame, shift, fps, id }));
+  const painters = useRef(null);
+  painters.current ??= new Painters();
+  useLayoutEffect(() => painters.current.tidy(frame));
+  useLayoutEffect(() => () => painters.current.tidy(NaN), []);
+  const layer = (shift) => scenes.map((s) => h(Shown, { key: `s${s.key}`, scene: s, frame, shift, fps, id, painterOf: (pair) => painters.current.of(pair, frame) }));
   return [
     blur ? h(Fragment, { key: "blur" }, average(blur.samples, (i) => layer(centered(i, blur.samples, blur.shutterAngle)))) : h(Fragment, { key: "scenes" }, layer(0)),
     // Encima de las escenas entre las que están.
@@ -116,15 +135,20 @@ function Scenes({ children }) {
 }
 
 /** Una escena con sus presentaciones, `shift` fotogramas antes o después. */
-function Shown({ scene: { from, durationInFrames, length, rest, content, entering, exiting, pairs }, frame, shift, fps, id }) {
+function Shown({ scene: { from, durationInFrames, length, rest, content, entering, exiting, pairs }, frame, shift, fps, id, painterOf }) {
   const at = frame - from;
   if (at < 0 || at >= length) return h(Sequence, { ...rest, from, durationInFrames });
   const progress = (t, f) => (f <= 0 ? 0 : t.timing.getProgress({ frame: f, fps }));
   const both = !!(entering && exiting);
   const [enter, exit] = [entering ? progress(entering, at + shift) : 1, exiting ? progress(exiting, at + shift - (length - exiting.length)) : 0];
+  // Como en Remotion, un shader del proyecto y los `effects` siguen puestos cuando la escena se queda sola: los de la transición por la que
+  // ha entrado o, si no, los de aquella por la que va a salir.
+  const [first, second] = pairs.map((n) => `${id}-${n}`);
+  const [comes, goes] = [entering && at < entering.length, exiting && at >= length - exiting.length];
+  const alone = comes || goes ? null : exiting ? "before" : "after";
   let el = content;
-  if (entering) el = present(el, entering, "entering", enter, both, at < entering.length ? `${id}-${pairs[0]}` : null);
-  if (exiting) el = present(el, exiting, "exiting", exit, both, at >= length - exiting.length ? `${id}-${pairs[1]}` : null);
+  if (entering) el = present(el, entering, "entering", enter, both, { pair: comes ? first : null, alone, painter: () => painterOf(first) });
+  if (exiting) el = present(el, exiting, "exiting", exit, both, { pair: goes ? second : null, alone: entering ? null : alone, painter: () => painterOf(second) });
   if (entering || exiting) el = h(Progress.Provider, { value: { entering: enter, exiting: exit, isInTransitionSeries: true } }, el);
   return h(Sequence, { ...rest, from, durationInFrames }, el);
 }
@@ -252,23 +276,22 @@ export const pushCut = presentation(({ children, presentationDirection: dir, pre
 
 /** Una de las transiciones del motor (ver ../transitions.mjs). `component` funde las escenas, por si alguien la usa por su cuenta. */
 const shader = (effect) => ({ effects, effectsOutputSize, ...props } = {}) => {
-  if (effects?.length) warn(`${effect}({ effects }) is not supported yet: the transition is rendered without them`);
-  return { component: fade().component, props, effect };
+  const ready = effects?.length && canPaintHtml(`${effect}({ effects })`, "the transition is drawn without them");
+  return { component: fade().component, props, effect, ...(ready && { effects, effectsOutputSize }) };
 };
 export const [bookFlip, crosswarp, crossZoom, dissolve, dreamyZoom, filmBurn, linearBlur, ripple, swap, zoomBlur] = ["bookFlip", "crosswarp", "crossZoom", "dissolve", "dreamyZoom", "filmBurn", "linearBlur", "ripple", "swap", "zoomBlur"].map(shader);
-export const makeHtmlInCanvasPresentation = () => (props) => {
-  warn("a custom HTML-in-canvas transition is not supported yet: the scenes cross-fade instead");
-  return fade({ ...props });
+/** Una transición del proyecto: `shader(canvas)` da { clear, draw, cleanup }, que pintan las dos escenas en ese lienzo. */
+export const makeHtmlInCanvasPresentation = (shader) => ({ effects, effectsOutputSize, ...props } = {}) => {
+  const ready = canPaintHtml("a custom HTML-in-canvas transition", "the scenes cross-fade");
+  return { component: fade().component, props, ...(ready && { shader, effects, effectsOutputSize }) };
 };
 
 const smooth = (v) => v * v * (3 - 2 * v);
-const smoother = (v) => v * v * v * (v * (6 * v - 15) + 10);
 
-const Whip = slide().component;
-export const blurSlide = ({ direction = "from-left", ...props } = {}) => {
-  warn("blurSlide() slides without its motion blur, which is not supported yet");
-  // Lo que se ve en Remotion es que las escenas van hacia el lado que se nombra, al revés que en slide().
-  return { component: ({ presentationProgress: t, ...rest }) => Whip({ ...rest, presentationProgress: smoother(clamp(t)) }), props: { ...props, direction: opposite(direction) } };
+/** Ver blur-slide.mjs: aquí no hace falta un shader. */
+export const blurSlide = ({ effects, effectsOutputSize, ...props } = {}) => {
+  const ready = effects?.length && canPaintHtml("blurSlide({ effects })", "the transition is drawn without them");
+  return { component: fade().component, props, whip: true, ...(ready && { effects, effectsOutputSize }) };
 };
 
 const MOST = 20; // más ampliación no se distingue: se pasa en un fotograma o dos

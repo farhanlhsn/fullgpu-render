@@ -15,6 +15,9 @@ export { patchLoaders } from "./three-stage.mjs";
 
 // Con `statics.dry` no se pinta: ver dry-canvas.mjs.
 export const openCanvas = async (user) => (statics.dry ? dry : image).openCanvas(user);
+export const elementImage = (pixels) => image.elementImage(pixels);
+export const glReady = () => !statics.dry && image.glReady();
+export const canvasReady = () => (statics.dry ? null : image.canvasReady());
 export const createCanvas = (...size) => (statics.dry ? dry : image).createCanvas(...size);
 export const canvasFrom = (pixels) => (statics.dry ? dry.createCanvas(pixels.width, pixels.height) : image.canvasFrom(pixels));
 export const videoFrame = (...at) => (statics.dry ? dry : frames).videoFrame(...at);
@@ -34,7 +37,7 @@ export const createElement = (...args) => document.createElement(...args);
 export const createElementNS = (...args) => document.createElementNS(...args);
 
 /** Lo que hay pintado en un <canvas>, como lo quiere bitmap(). */
-export const readCanvas = (el) => (el.gpu ? el.gpu.read() : image.pixelsOfImage(el));
+export const readCanvas = (el) => (el.gpu ? (el.gpu.show?.() ?? el.gpu.read()) : image.pixelsOfImage(el));
 
 /** La `image` de una textura de Three.js con lo que da videoFrame(). */
 export const videoImage = (pixels) => ({ width: pixels.width, height: pixels.height, pixels });

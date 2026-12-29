@@ -114,9 +114,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   work), or `svg({ svg: "<svg viewBox=...>", x, y, width, height })` in the SDK. To make a line draw itself, animate
   `strokeDashoffset`. To move or scale a finished drawing, put the `transform` on the `<svg>` or a parent, not on its insides: it is
   then drawn once instead of on every frame.
-- `<canvas>`, `@remotion/three`, `skia`, `rive` and `effects` work, and need packages in the project: `@napi-rs/canvas` for 2D canvases, `webgpu` for
-  Three.js, both for effects. The error or warning gives the `npm install` command. There is no WebGL: Three.js runs on WebGPU, so use node
-  materials (TSL) and not GLSL. A canvas is slower than CSS or `<svg>`: use it only for what they cannot draw.
+- `<canvas>`, `@remotion/three`, `skia`, `rive` and `effects` work, and need packages in the project: `@napi-rs/canvas` for canvases, `@kmamal/gl@next` for
+  WebGL, GLSL and Three.js, `webgpu` for effects. The error or warning gives the `npm install` command. Without `@kmamal/gl`, Three.js runs on `webgpu`
+  and GLSL is skipped. A canvas is slower than CSS or `<svg>`: use it only for what they cannot draw.
 - `<iframe>` needs an installed Chrome, Chromium, Edge or Brave (or `FULLGPU_CHROME`) and is a still picture of the page: to animate it, put the frame in its
   `srcDoc` or `src`. Each different page takes 50 to 100 ms, so prefer components for what they can draw.
 - Style single words inside a paragraph with inline children (`<span style={{ color, fontWeight, fontStyle }}>`), or in

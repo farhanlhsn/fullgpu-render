@@ -255,9 +255,26 @@ async function compositions(args) {
   return { result: { compositions: list }, text: list.map((c) => `${c.id}  ${c.width}x${c.height}  ${c.fps} fps  ${c.durationInFrames} frames`).join("\n") };
 }
 
+/** Para revisar: lo que el motor pintaría aparte (HTML que pasa por un shader del proyecto) sale vacío, y sus archivos van a `files`. */
+function blankShots() {
+  const files = { streams: new Map(), images: new Map(), svgs: new Map(), fonts: new Map() };
+  return {
+    files: () => Object.fromEntries(Object.entries(files).map(([k, all]) => [k, [...all.values()]])),
+    snapshot: {
+      store: () => bitmapStore({ discard: true }),
+      async take(layout, { width, height }) {
+        for (const k in files) for (const x of layout[k] ?? []) if (x.file && !x.raw) files[k].set(String(x.file), x);
+        return { data: new Uint8Array(width * height * 4), width, height };
+      },
+    },
+  };
+}
+
 async function check(args) {
   const p = await prepare({ ...args, pages: { dry: true } }, { download: false });
-  const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }) });
+  const { snapshot, files } = blankShots();
+  const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }), snapshot });
+  for (const [k, more] of Object.entries(files())) if (more.length) layout[k] = [...(layout[k] ?? []), ...more];
   const r = checkLayout(layout, { exists: existsSync, mediaRoot: p.mediaRoot });
   const { checkMedia } = await import("./probe.mjs");
   const media = await checkMedia(layout, { mediaRoot: p.mediaRoot });
@@ -297,6 +314,11 @@ async function doctor() {
   if (ff) add(!without.length, without.length ? `ffmpeg cannot write: ${without.join(", ")}` : "ffmpeg has the encoders of every output format", "Only needed for those formats: use a full ffmpeg build", true);
   const bin = await findBinary({ download: false });
   add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
+  const { glMissing, glName, hasGl } = await import("./react/gl.mjs");
+  if (hasGl()) {
+    const why = glMissing();
+    add(!why, why ? `WebGL does not work: @kmamal/gl ${why}` : `WebGL: ${glName()}`, "Only needed by projects that use it: update the GPU driver", true);
+  }
   const { findChrome, NO_CHROME } = await import("./chrome.mjs");
   let browser = null;
   let absent = NO_CHROME;

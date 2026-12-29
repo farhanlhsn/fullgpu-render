@@ -15,6 +15,15 @@ export { sizeReader } from "./media-size.mjs";
 export { probeFile, probeLater } from "./probe.mjs";
 export { videoStill } from "./react/frames.mjs";
 
+/** Pinta un layout de un fotograma y da sus píxeles (react/snapshot.mjs); se carga si algo lo usa. `store()`: el `bitmaps` de ese layout. */
+export const snapshot = {
+  store: async () => (await import("./react/snapshot.mjs")).store(),
+  take: async (...args) => (await import("./react/snapshot.mjs")).take(...args),
+};
+
+/** Un fotograma de blurSlide(), en otro hilo. */
+export const blurSlideApart = async (...args) => (await import("./react/blur-slide-threads.mjs")).blurSlideApart(...args);
+
 /** Los bytes de un archivo, sin promesas. */
 export const readNow = (file) => readFileSync(file);
 

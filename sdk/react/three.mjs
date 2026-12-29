@@ -53,10 +53,13 @@ export function setup(kit) {
   return { ThreeCanvas: canvas(false), ThreeWebGPUCanvas: canvas(true), ...videoTextures(kit) };
 }
 
-/** Texturas con el fotograma de un vídeo que toca en cada momento. Son null hasta que llega el primero, y el render lo espera. */
-function videoTextures({ fiber, THREE: { Texture, SRGBColorSpace } }) {
-  const useFrames = (get, deps) => {
-    const [texture] = useState(() => Object.assign(new Texture(), { colorSpace: SRGBColorSpace, generateMipmaps: false, minFilter: LINEAR }));
+/**
+ * Texturas con el fotograma de un vídeo que toca en cada momento. Son null hasta que llega el primero, y el render lo espera. Como en
+ * Remotion, no dicen su espacio de color: R3F les pone el sRGB si van en `map`, y un shader propio lee los valores del vídeo tal cual.
+ */
+function videoTextures({ fiber, THREE: { Texture } }) {
+  const useFrames = (get, deps, look) => {
+    const [texture] = useState(() => Object.assign(new Texture(), look));
     const [ready, setReady] = useState(false);
     useLayoutEffect(() => {
       const frame = get();
@@ -79,10 +82,10 @@ function videoTextures({ fiber, THREE: { Texture, SRGBColorSpace } }) {
       if (!src) throw new Error("useOffthreadVideoTexture() needs a src");
       const { fps } = useVideoConfig();
       const time = (useCurrentFrame() * playbackRate + (trimBefore ?? startFrom ?? 0)) / fps;
-      return useFrames(() => videoFrame(localMedia(src), time, { rate: playbackRate, fps, transparent, toneMapped }), [src, time]);
+      return useFrames(() => videoFrame(localMedia(src), time, { rate: playbackRate, fps, transparent, toneMapped }), [src, time]); // con los filtros de una imagen: más pequeña, con mipmaps
     },
     // El <video> de la ref es de elements.mjs; en cada fotograma está en otro segundo.
-    useVideoTexture: (ref) => useFrames(() => ref.current?.frame?.(), [useCurrentFrame(), ref]),
+    useVideoTexture: (ref) => useFrames(() => ref.current?.frame?.(), [useCurrentFrame(), ref], { generateMipmaps: false, minFilter: LINEAR }),
   };
 }
 const LINEAR = 1006; // THREE.LinearFilter
@@ -135,6 +138,13 @@ class Scene {
     await committed;
     await tick(); // efectos que cambian el estado
     fiber.flushSync(() => {});
+    if (!this.stage.outgrown?.(this.state.scene)) return;
+    // Se monta otra vez, con el otro renderer.
+    const { stage } = this;
+    root.unmount();
+    stage.dispose();
+    this.root = this.open(options, true);
+    return this.update(children, contexts, options);
   }
 
   async configure(root, options) {
@@ -150,8 +160,8 @@ class Scene {
     if (isOptions(gl)) this.kit.fiber.applyProps(this.stage.gl, gl); // toneMapping, toneMappingExposure...
   }
 
-  async open(options) {
-    const root = this.kit.fiber.createRoot(await this.stage.open(options));
+  async open(options, nodes) {
+    const root = this.kit.fiber.createRoot(await this.stage.open(options, nodes));
     await this.configure(root, options);
     return root;
   }

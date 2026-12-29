@@ -664,11 +664,20 @@ function box(n, parent, warn) {
     line(b, inside, warn);
     return [b];
   }
-  b.children = flex ? inside.flatMap((c) => box(c, b, warn)) : flow(inside, b, warn);
+  b.children = flex ? joined(inside).flatMap((c) => box(c, b, warn)) : flow(inside, b, warn);
   if (LISTS.has(n.type)) number(b, warn);
   if (flex) b.children = ordered(b.children, warn);
   return [b];
 }
+
+/** Los hijos de un flex o de una rejilla: los textos seguidos («Hola {n}» son dos) van en la misma caja. */
+const joined = (nodes) =>
+  nodes.reduce((all, n) => {
+    const last = all.at(-1);
+    if (n.type === "#text" && last?.type === "#text") all[all.length - 1] = { ...last, text: last.text + n.text };
+    else all.push(n);
+    return all;
+  }, []);
 
 /** Tamaño de un <canvas> en píxeles: es también el que tiene en la página si el CSS no dice otro. */
 function canvasSize({ props: { width, height }, media }) {
@@ -1304,7 +1313,7 @@ function keepContent(b, texts, late) {
   const content = (c, loose) => (i ? contentHeight(c, texts, false) : contentWidth(c, texts, false, loose, false));
   const natural = (c) => {
     if (c.tag === "iframe") return naturalFrame(i);
-    const n = texts.sizeOf(c.host.props.src);
+    const n = c.tag === "canvas" ? canvasSize(c.host) : texts.sizeOf(c.host.props.src);
     if (!n?.ratio) return 0;
     const cross = i ? "width" : "height";
     const stretched = auto(c.style[cross]) && (i || hasHeight(b)) && /^(stretch|normal|auto)$/.test(c.style.alignSelf ?? b.style.alignItems ?? "stretch");
@@ -2178,6 +2187,12 @@ function emitBox(b, corners, texts, opts, stack) {
   if (clips && inner.length) kids.push({ type: "group", clip: pad, children: inner });
   else kids.push(...inner);
   kids.push(...front);
+  const { around } = b.host?.media ?? {};
+  if (around) {
+    // Lo de dentro pasa por un lienzo (html-canvas.mjs): lo pinta `media.paint` a partir de sus píxeles.
+    const { paint } = b.host.media;
+    group.children = [{ type: "painted", ...around, x: 0, y: 0, width: w, height: h, paint: (pictures) => authored(b.host.owner, () => paint(pictures)), children: group.children }];
+  }
   if (b.host?.props.transition) {
     // Una de las dos escenas de una transición: compile las junta por su `pair`.
     const { side, ...rest } = b.host.props.transition;

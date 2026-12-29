@@ -1027,3 +1027,60 @@ test("softEdges: una caja entre dos píxeles pinta todos los que toca, y las dem
   assert.deepEqual(soft.map((d) => d.quad), [[10, 20, 61, 41], [10, 20, 60, 40]]);
   assert.deepEqual(soft.map((d) => d.rect), plain.map((d) => d.rect), "la forma no cambia");
 });
+
+/** Hace de motor para los nodos "painted": cada captura es { layout, width, height }, sin píxeles. */
+const camera = () => {
+  const taken = [];
+  const store = () => ({ begin() {}, add: () => 0, dispose() {} });
+  return { taken, snapshot: { store, take: async (layout, { width, height, frame }) => (taken.push({ layout, frame }), { data: new Uint8Array(width * height * 4).fill(taken.length), width, height }) } };
+};
+const box9 = (over) => rect({ x: 1, y: 2, width: 3, height: 4, ...over });
+
+test("painted: lo de dentro se pinta aparte, a su tamaño, y en su sitio va lo que da paint()", async () => {
+  const { taken, snapshot } = camera();
+  const got = [];
+  const paint = async ([picture]) => (got.push(await picture), { data: new Uint8Array(20 * 14 * 4).fill(9), width: 20, height: 14 });
+  const node = { type: "painted", x: 10, y: 5, width: 21, height: 15, density: 2, paint, children: [box9(), audio({ src: "a.mp3" })] };
+  const { frames, images, audio: sound } = await compile(comp(() => [group({ opacity: 0.5 }, node), box9()]), { probe, snapshot, range: [3, 4], scale: 3 });
+  assert.deepEqual(frames[0].draws.map((d) => [d.kind, d.quad ?? d.rect, d.opacity]), [["image", [30, 15, 63, 45], 0.5], ["shape", [3, 6, 9, 12], 1]]);
+  const [{ layout, frame }] = taken;
+  assert.deepEqual([frame, layout.scene.width, layout.scene.height, layout.frames[0].draws[0].rect], [3, 42, 30, [2, 4, 6, 8]], "a su densidad, no a la escala del vídeo");
+  assert.deepEqual([got.length, got[0].width, got[0].height], [1, 42, 30]);
+  assert.deepEqual([images[0].raw.width, images[0].raw.height], [20, 14]);
+  assert.equal(sound.clips?.length ?? 1, 1, "y se oye una vez");
+});
+
+test("painted: dos escenas con la misma `pair` se pintan juntas, donde está la segunda; sin una, falta", async () => {
+  const { snapshot } = camera();
+  const got = [];
+  const shots = ({ before, after }) => [before, after];
+  const side = (side, extra) => ({ type: "painted", pair: "p", side, shots, width: 20, height: 10, paint: async (p) => (got.push((await Promise.all(p)).map((x) => x?.data[0] ?? null)), { data: new Uint8Array(4), width: 1, height: 1 }), children: box9(), ...extra });
+  const film = (nodes) => compile(comp(() => nodes), { probe, snapshot, range: [0, 1] });
+  const { frames } = await film([group({ opacity: 0.5 }, side("before")), box9(), side("after")]);
+  assert.deepEqual(frames[0].draws.map((d) => d.kind), ["group", "shape", "image"]);
+  assert.deepEqual(got, [[1, 2]]);
+  await film([side("before"), side("after"), side("before"), side("after")]); // dos copias, como con desenfoque de movimiento
+  assert.deepEqual(got.slice(1), [[3, 4], [5, 6]]);
+  await film([side("before", { pair: undefined })]);
+  assert.deepEqual(got.at(-1), [7, null]);
+});
+
+test("painted: `now` no deja empezar el fotograma siguiente hasta que se ha pintado, y un fallo al pintar es del render", async () => {
+  const { snapshot } = camera();
+  const film = (now, paint) => {
+    const order = [];
+    const node = (frame) => ({ type: "painted", now, width: 4, height: 4, children: box9(), paint: async ([p]) => (await p, await new Promise((ok) => setTimeout(ok, 5)), order.push(`paint ${frame}`), paint?.(), p) });
+    return compile(comp(({ frame }) => (order.push(`frame ${frame}`), node(frame))), { probe, snapshot, range: [0, 2] }).then(() => order);
+  };
+  assert.deepEqual(await film(true), ["frame 0", "paint 0", "frame 1", "paint 1"]);
+  assert.deepEqual((await film(false)).slice(0, 2), ["frame 0", "frame 1"]);
+  await assert.rejects(film(false, () => { throw new Error("shader"); }), /shader/);
+});
+
+test("painted: sin con qué pintarlo aparte, o si solo se quiere el sonido, es como si no estuviera", async () => {
+  const node = { type: "painted", x: 10, y: 5, width: 20, height: 10, paint: assert.fail, children: image({ src: "a.png", width: 4, height: 4 }) };
+  for (const how of [{ snapshot: null }, { snapshot: camera().snapshot, bitmaps: null }]) {
+    const { frames, images } = await compile(comp(() => node), { probe, range: [0, 1], ...how });
+    assert.deepEqual([frames[0].draws[0].kind, images.map((i) => i.file)], ["image", ["a.png"]]);
+  }
+});

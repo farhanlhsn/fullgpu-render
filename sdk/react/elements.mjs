@@ -11,17 +11,29 @@ export async function mountElements(found) {
   const drawn = found.some(({ host }) => host.type === "canvas" && !host.media?.paint); // puede que pinten en él los vídeos
   for (const { fiber, host, contexts, setRef } of found) {
     const own = (fiber.hooks[0] ??= {});
-    const el = host.type === "canvas" ? await canvasOf(host, own) : videoOf(host, own, contexts);
+    const el = host.type === "canvas" ? await canvasOf(host, own, contexts.get(Timeline).config) : videoOf(host, own, contexts);
     if (!el) continue;
     if (drawn && host.type === "video") await picture(el, own);
     const { ref } = host.props;
     if (own.ref === ref && own.el === el) continue;
     own.cleanup?.();
-    Object.assign(own, { ref, el, cleanup: setRef(ref, el) });
+    const unset = setRef(ref, el);
+    // Su contexto de WebGL se suelta al quitarlo, después de la limpieza de los efectos del proyecto, que aún lo usan.
+    const cleanup = () => (unset?.(), fiber.gone && Promise.resolve().then(() => el.gpu?.dispose?.()));
+    Object.assign(own, { ref, el, cleanup });
   }
 }
 
-async function canvasOf(host, own) {
+/** Lo que mide un <canvas> en la página, que no es lo que miden sus píxeles: hay quien se los pone según eso. Se mira antes de colocar nada, así que un % es del vídeo. */
+function boxOf({ style, ...attributes }, config) {
+  const [width, height] = [["width", 300], ["height", 150]].map(([k, initial]) => {
+    const [, n, unit] = /^([\d.]+)(px|%)?$/.exec(style?.[k] ?? "") ?? [];
+    return n ? (unit === "%" ? (config[k] * n) / 100 : Number(n)) : Number(attributes[k] ?? initial);
+  });
+  return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height };
+}
+
+async function canvasOf(host, own, config) {
   if (host.media?.paint) return null; // lo pinta <ThreeCanvas>, <SkiaCanvas>...
   try {
     await openCanvas("<canvas>");
@@ -29,12 +41,15 @@ async function canvasOf(host, own) {
     if (e.missing) return void warn(`a <canvas> is not drawn: ${e.message}`, host.owner);
     throw e;
   }
-  const el = own.el ?? Object.assign(createCanvas(), { author: host.owner });
+  const el = own.el ?? Object.assign(createCanvas(), { author: host.owner, owned: true });
   for (const [k, initial] of [["width", 300], ["height", 150]]) {
     const v = host.props[k] == null ? initial : Number(host.props[k]);
     // Como en el DOM, asignar el tamaño borra lo pintado: solo cuando cambia el atributo.
     if (own[k] !== v) el[k] = own[k] = v;
   }
+  const box = boxOf(host.props, config);
+  for (const k of ["width", "height"]) for (const of of ["client", "offset"]) Object.defineProperty(el, of + k[0].toUpperCase() + k.slice(1), { value: Math.round(box[k]), configurable: true });
+  el.getBoundingClientRect = () => box;
   host.media = { paint: () => readCanvas(el), size: () => [el.width, el.height] };
   return el;
 }

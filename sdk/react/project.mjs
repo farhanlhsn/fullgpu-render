@@ -191,6 +191,17 @@ const forget = () => {
   used.clear();
 };
 
+/**
+ * Si el código del proyecto (sin contar el de los paquetes) hace lienzos o imágenes por su cuenta, sus globales tienen que estar ya en el
+ * primer render. Sin @napi-rs/canvas no están, como si no se usaran.
+ */
+async function ownCanvases(code) {
+  const makes = /\bdocument\.createElement(NS)?\(|\bnew (OffscreenCanvas|Image)\(|\bcreateImageBitmap\(|\bWebGL2?RenderingContext\b/;
+  if (!makes.test(code) || !code.split(/^(?=\/\/ \S.*\.[cm]?[jt]sx?$)/m).some((part) => makes.test(part) && !/^\/\/ .*node_modules/.test(part))) return;
+  const { openCanvas } = await import("./canvas.mjs");
+  await openCanvas("document.createElement()").catch(() => {});
+}
+
 /** Lo que se espera a registerRoot(), en ms. */
 const REGISTER = 20_000;
 
@@ -241,10 +252,12 @@ export async function loadProject(entry, { mediaRoot, inputProps, onCode = () =>
   const css = bundledCss(outfile, mediaRoot, (file) => existsSync(file) && assets.push(file, realpathSync(file)));
   onCode({ code: outfile, css, assets });
   try {
+    const code = readFileSync(outfile, "utf8");
     await prepareCanvases();
+    await ownCanvases(code);
     await import(pathToFileURL(outfile).href);
     // El punto de entrada puede cargar algo antes de registrar la raíz (LoadSkia()): solo se espera si la registra en algún sitio.
-    if (/\bregisterRoot\(/.test(readFileSync(outfile, "utf8"))) await rootRegistered(REGISTER, rejection);
+    if (/\bregisterRoot\(/.test(code)) await rootRegistered(REGISTER, rejection);
     return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
   } catch (e) {
     throw explained(e);

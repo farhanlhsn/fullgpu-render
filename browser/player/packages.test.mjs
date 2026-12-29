@@ -42,8 +42,9 @@ const FILES = {
   eval("0");`,
   "index.jsx": `
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AbsoluteFill, AnimatedImage, Composition, Img, Solid, continueRender, createEffect, delayRender, getStaticFiles, registerRoot, staticFile, useCurrentFrame } from "remotion";
-import { TransitionSeries, linearTiming } from "@remotion/transitions";
+import { AbsoluteFill, AnimatedImage, Composition, HtmlInCanvas, Img, Solid, continueRender, createEffect, delayRender, getStaticFiles, registerRoot, staticFile, useCurrentFrame } from "remotion";
+import { TransitionSeries, linearTiming, makeHtmlInCanvasPresentation } from "@remotion/transitions";
+import { blurSlide } from "@remotion/transitions/blur-slide";
 import { slide } from "@remotion/transitions/slide";
 import { ripple } from "@remotion/transitions/ripple";
 import { Trail } from "@remotion/motion-blur";
@@ -101,7 +102,40 @@ const invert = createEffect({ type: "invert", label: "invert()", backend: "2d", 
 const Effect = () => <Solid width={80} height={40} color="#ffff00" effects={[invert()]} />;
 const Css = () => <AbsoluteFill style={{ backgroundImage: "url(imported.png), linear-gradient(90deg, #ff0000 50%, #0000ff 50%)".replace("url(imported.png)", "url(" + staticFile("dot.png") + ")"), backgroundSize: "20px 40px, auto", backgroundRepeat: "no-repeat, repeat" }} />;
 
-const all = { Data, Transitions, Shader, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
+/** Uno de WebGL, que solo pinta un lado: el otro en el primer fotograma. */
+const Gl = () => {
+  const [ref, frame] = [useRef(null), useCurrentFrame()];
+  useLayoutEffect(() => { const gl = ref.current.getContext("webgl"); gl.enable(gl.SCISSOR_TEST); gl.scissor(frame ? 40 : 0, 0, 40, 40); gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); }, [frame]);
+  return <canvas ref={ref} width={80} height={40} />;
+};
+
+// HTML que pasa por un lienzo.
+const Half = () => <><Box color="#ff0000" /><Box width={useCurrentFrame() * 10} color="#0000ff" /></>;
+const HtmlFx = () => <HtmlInCanvas width={80} height={40} effects={[invert()]}><Half /></HtmlInCanvas>;
+const Paint = () => <HtmlInCanvas width={80} height={40} onPaint={({ canvas, elementImage }) => { const c = canvas.getContext("2d"); c.clearRect(0, 0, 80, 40); c.drawElementImage(elementImage, 40, 0); }}><Half /></HtmlInCanvas>;
+const lanes = makeHtmlInCanvasPresentation((canvas) => {
+  const gl = canvas.getContext("webgl2", { antialias: false }); // blitFramebuffer() no pinta en uno con varias muestras
+  const [p, on] = [gl.createProgram(), gl.createFramebuffer()];
+  return { cleanup() {}, clear: () => gl.clear(gl.COLOR_BUFFER_BIT), draw({ prevImage, nextImage, width, height, time }) {
+    [nextImage, prevImage].forEach((image, i) => {
+      if (!image) return;
+      gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, on);
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+      const x = i ? 0 : Math.round(width * time);
+      gl.blitFramebuffer(x, 0, i && nextImage ? Math.round(width * time) : width, height, x, 0, i && nextImage ? Math.round(width * time) : width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    });
+  } };
+});
+const both = (presentation) => () => <TransitionSeries>
+  <TransitionSeries.Sequence durationInFrames={10}><Box color="#ff0000" /></TransitionSeries.Sequence>
+  <TransitionSeries.Transition presentation={presentation} timing={linearTiming({ durationInFrames: 4 })} />
+  <TransitionSeries.Sequence durationInFrames={10}><Box color="#0000ff" /></TransitionSeries.Sequence>
+</TransitionSeries>;
+const [Custom, Whip, RippleFx] = [lanes({}), blurSlide(), ripple({ effects: [invert()] })].map(both);
+
+const all = { Gl, HtmlFx, Paint, Custom, Whip, RippleFx, Data, Transitions, Shader, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
 registerRoot(() => <>{Object.entries(all).map(([id, component]) => <Composition key={id} id={id} component={component} width={80} height={40} fps={30} durationInFrames={16} />)}</>);`,
 };
 
@@ -160,6 +194,14 @@ test("cada paquete de Remotion pinta en una página lo mismo que al renderizar, 
       ["Canvas", 4, [36, 44], [RED, BLACK]],
       ["Effect", 0, [40], [BLUE]],
       ["Css", 0, [10, 30, 60], [[128, 128, 0], RED, BLUE]],
+      ["Gl", 4, [20, 60], [BLACK, GREEN]],
+      ["HtmlFx", 4, [36, 44], [[255, 255, 0], [0, 255, 255]]],
+      ["Paint", 2, [36, 44, 66], [BLACK, BLUE, RED]],
+      ["Custom", 2, [10, 70], [RED, RED]],
+      ["Custom", 8, [36, 44], [BLUE, RED]],
+      ["Custom", 12, [10, 70], [BLUE, BLUE]],
+      ["Whip", 8, [10, 70], [[128, 0, 128], [128, 0, 128]]],
+      ["RippleFx", 8, [10, 70], [[81, 255, 174], [81, 255, 174]]],
     ]) {
       const { colors, said } = await look(id, frame, points);
       assert.ok(near(colors, want), `${id} ${frame}: ${JSON.stringify(colors)}`);

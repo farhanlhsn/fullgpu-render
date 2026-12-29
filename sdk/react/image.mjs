@@ -2,9 +2,11 @@
 // OffscreenCanvas, createImageBitmap()... Solo se carga si algo lo usa.
 import { execFile } from "node:child_process";
 import { withFonts } from "./canvas-fonts.mjs";
+import { drawElement } from "./element-image.mjs";
 import { currentAuthor, fetch, outputScale, track, warn } from "./env.mjs";
-import { GpuCanvas, webgpuOnDemand } from "./gpu.mjs";
-import { loadPackage } from "./optional.mjs";
+import { GL_KIND, GlCanvas, glMissing, hasGl, openGl, provideClasses } from "./gl.mjs";
+import { GpuCanvas, isOpaque, webgpuOnDemand } from "./gpu.mjs";
+import { findPackage, loadPackage } from "./optional.mjs";
 
 /** Los píxeles de un lienzo en el que no se ha pintado nada. */
 export const BLANK = { data: new Uint8Array(4), width: 1, height: 1 };
@@ -26,6 +28,7 @@ export function openCanvas(user) {
     provide({ Image: imageClass(), OffscreenCanvas, createImageBitmap, document: documentStub(), window: globalThis });
     if (!("devicePixelRatio" in globalThis)) Object.defineProperty(globalThis, "devicePixelRatio", { get: outputScale, configurable: true });
     webgpuOnDemand();
+    provideClasses();
     provide(Object.fromEntries(["ImageData", "Path2D", "DOMMatrix", "DOMPoint", "DOMRect"].map((k) => [k, napi[k]])));
     return napi;
   });
@@ -99,20 +102,37 @@ function imageClass() {
 /** Un contexto 2D con las fuentes del proyecto. Su drawImage() no puede leer un lienzo de WebGPU: se para antes de llegar a la clase nativa, que lo convertiría en uno de los suyos. */
 function guarded(ctx, el) {
   if (!ctx || Object.hasOwn(ctx, "drawImage")) return ctx;
-  const native = ctx.drawImage;
-  ctx.drawImage = function drawImage(image, ...rest) {
+  const { drawImage, createPattern } = ctx;
+  ctx.drawImage = function (image, ...rest) {
     if ((image?.gpu ?? image) instanceof GpuCanvas) throw Object.assign(new TypeError("drawImage() cannot draw a canvas painted with WebGPU here"), { gpuImage: true });
-    return native.call(this, image?.picture ?? image, ...rest); // picture: la de un <video> (elements.mjs)
+    return drawImage.call(this, paintedOf(image?.picture ?? image), ...rest); // picture: la de un <video> (elements.mjs)
   };
+  ctx.createPattern = function (image, repeat) {
+    return createPattern.call(this, paintedOf(image?.picture ?? image), repeat);
+  };
+  ctx.drawElementImage = (image, ...args) => drawElement(ctx, image, args);
   return withFonts(ctx, napi, el);
 }
 
+/** Lo pintado con WebGL, en un lienzo 2D; lo demás, como viene. */
+function paintedOf(image) {
+  if (!(image?.gpu instanceof GlCanvas)) return image;
+  const { data, width, height, premultiplied, release } = image.gpu.read();
+  const copy = napi.createCanvas(width, height);
+  copy.getContext("2d").putImageData(new napi.ImageData(new Uint8ClampedArray((premultiplied ? straight(data) : data).buffer), width, height), 0, 0);
+  release?.();
+  return copy;
+}
+/** Lo que saca de un lienzo su contenido: con WebGL, no está en el nativo. */
+const EXPORTS = ["toDataURL", "toDataURLAsync", "toBlob", "convertToBlob", "toBuffer", "encode", "encodeSync", "data"];
+
 const elements = new WeakSet();
-/** Un <canvas>: el lienzo 2D nativo con lo que le falta para pasar por un elemento. */
-export function createCanvas(width = 300, height = 150) {
-  if (!napi) throw new Error("the 2D canvas is not loaded");
-  const el = napi.createCanvas(width, height);
+/** Un <canvas>: el lienzo 2D nativo con lo que le falta para pasar por un elemento. `any`: sin el paquete, uno que solo vale para WebGL. */
+export function createCanvas(width = 300, height = 150, any = false) {
+  if (!napi && !any) throw new Error("the 2D canvas is not loaded");
+  const el = napi ? napi.createCanvas(width, height) : { width, height, getContext: () => void warn(`getContext("2d") needs the npm package "@napi-rs/canvas": npm install @napi-rs/canvas`) ?? null };
   const native = el.getContext;
+  let flat = false; // ya tiene un contexto 2D
   elements.add(el);
   return Object.assign(el, {
     author: currentAuthor(), // a quién se le apuntan sus avisos, que pueden salir cuando ya no corre su componente
@@ -124,10 +144,17 @@ export function createCanvas(width = 300, height = 150) {
     getContext(kind, options) {
       if (el.gpu) return el.gpu.getContext(kind);
       if (kind === "webgpu") return (el.gpu = new GpuCanvas(el.width, el.height, el)).getContext(kind);
+      if (GL_KIND.test(kind)) {
+        const gpu = flat ? null : openGl(el, kind, options);
+        if (!gpu) return null;
+        for (const name of EXPORTS) el[name] = (...args) => paintedOf(el)[name](...args);
+        return (el.gpu = gpu).getContext(kind);
+      }
       if (kind !== "2d") {
-        warn(`getContext("${kind}") is not supported: only "2d" and, with the npm package webgpu, "webgpu"`, el.author);
+        warn(`getContext("${kind}") is not supported: only "2d", "webgl", "webgl2" and "webgpu"`, el.author);
         return null;
       }
+      flat = true;
       return guarded(native.call(el, kind, options), el);
     },
     getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: el.width, bottom: el.height, width: el.width, height: el.height }),
@@ -135,7 +162,11 @@ export function createCanvas(width = 300, height = 150) {
     getAttribute: (k) => (k === "width" || k === "height" ? String(el[k]) : null),
     addEventListener() {},
     removeEventListener() {},
-    transferToImageBitmap: () => bitmapOf(el),
+    transferToImageBitmap() {
+      const copy = bitmapOf(el);
+      if (el.gpu instanceof GlCanvas) el.gpu.empty();
+      return copy;
+    },
   });
 }
 class OffscreenCanvas {
@@ -146,6 +177,20 @@ class OffscreenCanvas {
     return elements.has(v);
   }
 }
+
+/** Unos píxeles que hacen de OffscreenCanvas ajeno: una textura los toma como están, y para pintarlos en un lienzo 2D se copian una vez. */
+export function elementImage(pixels) {
+  const { width, height } = pixels;
+  let picture = null;
+  const el = { width, height, pixels, close() {}, getContext: () => null };
+  Object.defineProperty(el, "picture", { get: () => (picture ??= canvasFrom(pixels)) });
+  elements.add(el);
+  return el;
+}
+/** Si hay WebGL. */
+export const glReady = () => hasGl() && !glMissing();
+/** Por qué no se puede pintar en un lienzo, o null si se puede: con 2D o, al menos, con WebGL. */
+export const canvasReady = () => (napi || findPackage("@napi-rs/canvas") || glReady() ? null : `needs the npm package "@napi-rs/canvas": npm install @napi-rs/canvas`);
 
 /** Copia de una imagen o de un lienzo que se puede pintar y que no cambia si cambia el original. */
 export function bitmapOf(source, x = 0, y = 0, width = source.width, height = source.height, options = {}) {
@@ -160,14 +205,21 @@ export function bitmapOf(source, x = 0, y = 0, width = source.width, height = so
   }
   ctx.drawImage(source, x, y, width, height, 0, 0, w, h);
   copy.close = () => {};
+  copy.bitmap = () => (options.premultiplyAlpha === "none" ? straight(copy.data()) : copy.data()); // para una textura de WebGL
   return copy;
 }
 /** Unos píxeles (los de una imagen o un vídeo, o lo leído de la GPU) en un lienzo 2D. */
 export function canvasFrom({ data, width, height, stride = width * 4, premultiplied, release }) {
-  const flat = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) flat.set(data.subarray(y * stride, y * stride + width * 4), y * width * 4);
+  let flat = new Uint8ClampedArray(data.buffer, data.byteOffset, Math.min(data.byteLength, width * height * 4));
+  if (stride !== width * 4 || (premultiplied && !isOpaque(flat))) {
+    flat = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y++) flat.set(data.subarray(y * stride, y * stride + width * 4), y * width * 4);
+    if (premultiplied) straight(flat);
+  }
+  const canvas = Object.assign(createCanvas(width, height), { close() {} });
+  canvas.getContext("2d").putImageData(new napi.ImageData(flat, width, height), 0, 0);
   release?.();
-  return bitmapOf({ data: premultiplied ? straight(flat) : flat, width, height });
+  return canvas;
 }
 /** Deshace, en el sitio, la multiplicación del color de cada píxel por su alfa. */
 export function straight(px) {
@@ -204,6 +256,7 @@ export function pixelsOfImage(source) {
   if (!source) return null;
   if (source.pixels) return source.pixels;
   if (source.picture) return pixelsOfImage(source.picture);
+  if (source.gpu instanceof GlCanvas) return source.gpu.read();
   const { width, height } = source;
   if (napi && source instanceof napi.Image) {
     const canvas = napi.createCanvas(source.naturalWidth || width, source.naturalHeight || height);

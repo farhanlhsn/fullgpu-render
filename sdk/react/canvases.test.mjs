@@ -10,6 +10,7 @@ import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
 import { createCurveSampler } from "./effect-chain.mjs";
 import { resetEnv, setWarn, warn } from "./env.mjs";
+import { hasGl } from "./gl.mjs";
 import { useLayoutEffect, useProjectReact, useState } from "./hooks.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { findPackage, setProjectDir } from "./optional.mjs";
@@ -22,6 +23,7 @@ const needs = (...names) => {
   const missing = names.filter((n) => !findPackage(n) && !existsSync(join(HOME, "node_modules", n))); // los que solo son de ESM no se resuelven
   return { skip: missing.length ? `falta ${missing.join(", ")}` : false };
 };
+setProjectDir(HOME);
 const measure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
 const video = { width: 400, height: 300, fps: 30, durationInFrames: 3 };
 
@@ -69,6 +71,20 @@ test("un <canvas> mide lo que sus píxeles, o guarda su proporción, y se pinta 
   walk(nodes);
   assert.equal(painted, 0);
   assert.deepEqual(found.map((n) => [n.x, n.y, n.width, n.height, n.pixelWidth, n.pixelHeight]), [[0, 0, 200, 100, 200, 100], [1, 1, 60, 30, 200, 100]]);
+});
+
+test("un <canvas> en un flex no encoge por debajo de sus píxeles, ni se pregunta por su archivo, que no tiene", async () => {
+  const __media = { paint: () => ({ data: new Uint8Array(4), width: 1, height: 1 }) };
+  const size = async (box, style, height) => {
+    const el = h("div", { style: { display: "flex", width: 200, height: 100, ...box } }, h("canvas", { width: 80, height, style, __media }), h("div", { style: { width: 50, height: 10 } }));
+    const found = [];
+    const walk = (list) => list.forEach((n) => (n.type === "bitmap" && found.push([n.width, n.height]), walk(n.children ?? [])));
+    walk(await layoutFrame(renderFrame(el, video), { ...video, measure, sizeOf: (src) => assert.fail(`sizeOf(${src})`) }));
+    return found[0];
+  };
+  assert.deepEqual(await size({ flexDirection: "column" }, { alignSelf: "center" }, 160), [80, 160]);
+  assert.deepEqual(await size({ flexDirection: "column" }, {}, 160), [200, 400]);
+  assert.deepEqual(await size({}, {}, 20), [400, 100]);
 });
 
 test("object-fit coloca los píxeles dentro del <canvas>", async () => {
@@ -199,7 +215,7 @@ test("un efecto pinta en el <canvas> de su ref, que dura de un fotograma al sigu
 test("los avisos de un <canvas> dicen su componente aunque salgan más tarde, o desde el efecto de otro", needs("@napi-rs/canvas"), async () => {
   const { told } = await project(
     entry(
-      `return <Chart paint={(c) => c.getContext("webgl")} />;`,
+      `return <Chart paint={(c) => c.getContext("bitmaprenderer")} />;`,
       `const Chart = ({ paint }) => {
          const ref = useRef(null); const [handle] = useState(() => delayRender());
          useEffect(() => { setTimeout(() => { paint(ref.current); paint(document.createElement("canvas")); continueRender(handle); }, 5); }, []);
@@ -207,7 +223,7 @@ test("los avisos de un <canvas> dicen su componente aunque salgan más tarde, o 
        };`,
     ),
   );
-  assert.deepEqual(told, [`getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": Chart`, `getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": undefined`]);
+  assert.deepEqual(told, [`getContext("bitmaprenderer") is not supported: only "2d", "webgl", "webgl2" and "webgpu": Chart`, `getContext("bitmaprenderer") is not supported: only "2d", "webgl", "webgl2" and "webgpu": undefined`]);
 });
 
 test("onVideoFrame recibe cada fotograma de un vídeo para pintarlo en un <canvas>, también congelado o con efectos", needs("@napi-rs/canvas"), async () => {
@@ -326,7 +342,7 @@ test("un error dentro de <ThreeCanvas> anula el render", needs(...THREE), async 
   await assert.rejects(project(code), /algo falla/);
 });
 
-test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
+test("sin WebGL, lo que está en GLSL avisa y no se pinta", hasGl() ? { skip: "con @kmamal/gl sí se pinta: gl.test.mjs" } : needs(...THREE), async () => {
   const { warnings } = await project(
     entry(
       `return <ThreeCanvas width={64} height={32}><mesh><boxGeometry /><shaderMaterial /></mesh><EffectComposer><Bloom /></EffectComposer></ThreeCanvas>;`,
@@ -334,8 +350,8 @@ test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
     ),
   );
   assert.equal(new Set(warnings).size, 2);
-  assert.match(warnings.join("\n"), /ShaderMaterial \(GLSL shaders\) cannot be drawn/);
-  assert.match(warnings.join("\n"), /@react-three\/postprocessing is not supported/);
+  assert.match(warnings.join("\n"), /ShaderMaterial \(GLSL shaders\) needs WebGL, from the npm package "@kmamal\/gl"/);
+  assert.match(warnings.join("\n"), /the effects of @react-three\/postprocessing are not drawn: .* npm install @kmamal\/gl@next/);
 });
 
 const skia = (body, imports = "") => entry(body, `import { SkiaCanvas } from "@remotion/skia"; import { Canvas, Circle, Fill, Group, Image, Rect, Skia, useImage } from "@shopify/react-native-skia"; ${imports}`);
@@ -469,9 +485,9 @@ test("createEffect(): un efecto 2D pinta sobre <Solid>, se prepara una vez, y ap
   await assert.rejects(project(entry(`return <Solid width={4} height={4} effects={[swap({ amount: -1 })]} />;`, SWAP)), /amount must not be negative/);
 });
 
-test("un efecto que solo tiene versión de WebGL avisa, y la imagen sale sin él", needs("@napi-rs/canvas"), async () => {
+test("un efecto que solo tiene versión de WebGL avisa de lo que falta, y la imagen sale sin él", hasGl() ? { skip: "con @kmamal/gl sí se pinta: gl.test.mjs" } : needs("@napi-rs/canvas"), async () => {
   const { frames, warnings } = await project(entry(`return <Solid width={40} height={20} color="red" effects={[gl()]} />;`, `import { createEffect, Solid } from "remotion"; const gl = createEffect({ type: "test/gl", label: "gl()", backend: "webgl2", calculateKey: () => "", validateParams() {}, setup() {}, apply() {}, cleanup() {}, schema: {} });`));
-  assert.deepEqual(warnings, ["the effect gl() is not drawn: it only has a WebGL version"]);
+  assert.deepEqual(warnings, ['the effect gl() is not drawn: it needs WebGL, from the npm package "@kmamal/gl": npm install @kmamal/gl@next']);
   near(frames[0][0].at(20, 10), [255, 0, 0, 255]);
 });
 

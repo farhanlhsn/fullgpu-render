@@ -20,7 +20,7 @@ import * as env from "../react/env.mjs";
 import { syncMeasurer } from "../react/measure.mjs";
 import { describeError } from "./errors.mjs";
 import { describeFields } from "./fields.mjs";
-import { alongTimes, packFrame, ramps, soundWindow, streamId } from "./frame.mjs";
+import { alongTimes, growing, packFrame, ramps, soundWindow, streamId } from "./frame.mjs";
 import { sdkTracks, tracks } from "./timeline.mjs";
 
 process.setSourceMapsEnabled(true);
@@ -194,7 +194,7 @@ async function select({ comp: id, props }) {
     fonts: null, // con qué fuentes están calculados los de `frames`
     full: make(list.root),
     frames: new Map(),
-    sizes: new Map(),
+    sizes: growing(),
     ramps: new Set(),
     errors: new Map(),
     pass: null, // promesa del repaso
@@ -288,7 +288,7 @@ async function frame(p, f) {
   if (own.length) packed.bitmaps = own;
   const [lost] = missing(packed.files);
   if (lost) throw new Error(lost);
-  for (const s of packed.streams) grow(p, s.id, s);
+  for (const s of packed.streams) p.sizes.grow(s);
   fontsOf(p);
   p.frames.set(f, packed);
   for (const near of [p.frames.get(f - 1), p.frames.get(f + 1)]) if (near) for (const file of ramps(near, packed)) p.ramps.add(file);
@@ -296,19 +296,13 @@ async function frame(p, f) {
   return packed;
 }
 
-// Por debajo de la mitad (`shrink`) se decodifica a más tamaño del que se ve: manda cuánto encoge.
-const rank = ({ w, shrink }) => (shrink ? -shrink : w);
-const grow = (p, id, { w, h, halve, shrink }) => {
-  const now = p.sizes.get(id);
-  if (!now || rank({ w, shrink }) > rank(now)) p.sizes.set(id, { w, h, halve, shrink });
-};
 // Suelto, un vídeo se decodifica al tamaño de ese fotograma, como en `still`; seguido, al mayor que va a tener, como en `render`.
-const sized = (p, s, live) => (live ? { ...s, ...p.sizes.get(s.id) } : s);
+const sized = (p, s, live) => (live ? p.sizes.largest(s) : s);
 
 /** En reproducción, un vídeo que cambia de velocidad es uno solo. */
 function moving(p, packed) {
   const now = alongTimes(packed, { files: p.ramps, stamp });
-  if (now !== packed) for (const s of now.streams) grow(p, s.id, s);
+  if (now !== packed) for (const s of now.streams) p.sizes.grow(s);
   return now;
 }
 
@@ -366,7 +360,7 @@ async function review(p) {
     let worst = [0, 0];
     const sink = (part) => {
       for (const [k, v] of Object.entries(part)) if (Array.isArray(v) && k !== "frames") for (const x of v) if (x.file) files.add(x.file);
-      for (const s of part.streams ?? []) (grow(p, streamId(s, { frame: s.from, fps, stamp }), s), streams.push(s));
+      for (const s of part.streams ?? []) (p.sizes.grow({ ...s, id: streamId(s, { frame: s.from, fps, stamp }) }), streams.push(s));
       for (const { draws } of part.frames ?? []) {
         const n = drawCount(draws);
         if (n > worst[0]) worst = [n, p.counted ?? 0];

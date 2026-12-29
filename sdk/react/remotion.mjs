@@ -5,8 +5,9 @@ import { useContext } from "./hooks.mjs";
 import { color as parseCss } from "./css.mjs";
 import { activeEffects, createCurveSampler, EffectImage, EffectSolid, FrameTap, sourceTime } from "./effect-chain.mjs";
 import { childName } from "../studio/timeline.mjs";
-import { loadImage, videoFrame } from "#canvas";
+import { canvasReady, loadImage, videoFrame } from "#canvas";
 import { listFiles, videoStill } from "#platform";
+import { canPaintHtml, Sheet } from "./html-canvas.mjs";
 import * as env from "./env.mjs";
 import { localMedia, once } from "./assets.mjs";
 import { warn } from "./env.mjs";
@@ -449,20 +450,20 @@ export const Internals = {
   Log: { trace() {}, verbose() {}, info() {}, warn: (_options, ...args) => warn(args.join(" ")), error: (_options, ...args) => warn(args.join(" ")) },
 };
 
-// Pinta HTML en un <canvas> para pasarle efectos o lo que haga su onPaint, con una API que Chrome solo tiene detrás de una opción.
-// Aquí el HTML va directo al motor y no hay píxeles que darles: sale como fuera de él.
-const NOT_IN_CANVAS = "paints HTML into a <canvas> so that shaders can read it, which is not supported: its content is drawn as normal HTML";
+// Pinta HTML en un <canvas> para pasarle efectos o lo que haga su onPaint (html-canvas.mjs). Si nada lee sus píxeles, va directo al motor.
 export const HtmlInCanvas = (props) =>
-  timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
-    const names = (effects ?? []).filter((e) => e && !e.params?.disabled).map((e) => e.definition?.label ?? `${e.effect ?? "?"}()`);
-    if (names.length) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, without its effects (${[...new Set(names)].join(", ")}). Images, videos and solids do support effects: <CanvasImage>, <Img>, <Video> and <Solid>`);
-    if (onPaint) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, and its onPaint is not called`);
-    return h("div", { ...rest, style: { position: "relative", width, height, overflow: "hidden", ...style, ...crop?.(style) } }, children);
+  timed(props, ({ style, effects, ref, ...rest }, crop) => {
+    const on = activeEffects(effects);
+    const painted = (on.length || rest.onPaint || rest.onInit) && canPaintHtml("<HtmlInCanvas>", "its content is drawn as normal HTML");
+    return h(Sheet, { ...rest, painted, effects: on, style: { ...style, ...crop?.(style) } });
   });
 passThrough(HtmlInCanvas);
-export const isHtmlInCanvasSupported = () => false;
-export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = "HTML in canvas is not supported by fullgpu-render.";
+export const isHtmlInCanvasSupported = () => !canvasReady();
+export const isHtmlInCanvasNestingSupported = isHtmlInCanvasSupported;
+Object.assign(HtmlInCanvas, { isSupported: isHtmlInCanvasSupported, isNestingSupported: isHtmlInCanvasNestingSupported });
+export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = 'HTML in canvas needs the npm package "@napi-rs/canvas" in fullgpu-render: npm install @napi-rs/canvas';
 export const getHtmlInCanvasUnsupportedMessage = () => HTML_IN_CANVAS_UNSUPPORTED_MESSAGE;
+export const useHtmlInCanvasUnsupportedMessage = () => (isHtmlInCanvasSupported() ? null : HTML_IN_CANVAS_UNSUPPORTED_MESSAGE);
 /** Fábrica de un efecto para `effects`; sus parámetros se comprueban al crearlo. */
 export const createEffect = (definition) => {
   const make = (params = {}) => {
