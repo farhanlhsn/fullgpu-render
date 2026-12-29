@@ -43,6 +43,7 @@ export function line(v, ts) {
 
 const LOGICAL = { Block: ["Top", "Bottom"], Inline: ["Left", "Right"], BlockStart: ["Top"], BlockEnd: ["Bottom"], InlineStart: ["Left"], InlineEnd: ["Right"] };
 
+const RELIEF = new Set(["inset", "outset"]);
 /** Color de un lado de un borde inset u outset, que Chrome aclara u oscurece para darle relieve. */
 function shaded(css, dark) {
   const [r, g, b, a] = color(css);
@@ -91,6 +92,7 @@ export function bordersOf(style, ts, warn = () => {}) {
     } catch (e) {
       warn(`border: ${e.message}`);
     }
+    if (RELIEF.has(look) && /^currentcolor$/i.test(c)) out.color = "#eeeeee"; // el de la letra no vale para estos
     if (look === "inset" || look === "outset") Object.assign(out, { style: "solid", color: shaded(out.color, (look === "inset") === (i === 0 || i === 3)) });
     else if (look === "groove" || look === "ridge") {
       warn(`border ${look} is drawn as a solid line`);

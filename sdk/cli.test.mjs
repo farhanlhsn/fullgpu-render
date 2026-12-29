@@ -156,6 +156,30 @@ export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 5
   assert.match(bad.errors.join("\n"), /^missing media: no-esta\.mp4 .*\ncould not read roto\.mp4: Invalid data found/);
 });
 
+test("check y doctor: un <iframe> necesita un navegador; no lo lanzan, pero dicen si falta", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async () => {
+  const { mkdtempSync, writeFileSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { fileURLToPath } = await import("node:url");
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-iframe-"));
+  const [browser, launched] = [join(dir, "chrome"), join(dir, "launched")];
+  writeFileSync(browser, `#!/bin/sh\ntouch '${launched}'\nexit 1\n`, { mode: 0o755 });
+  writeFileSync(join(dir, "page.html"), "<p>hola");
+  const run = (FULLGPU_CHROME, ...args) => JSON.parse(spawnSync(process.execPath, [fileURLToPath(new URL("./cli.mjs", import.meta.url)), ...args, "--json"], { encoding: "utf8", env: { ...process.env, FULLGPU_CHROME } }).stdout);
+  const check = (src, chrome) => {
+    writeFileSync(join(dir, "v.jsx"), `import { Composition, registerRoot, IFrame, staticFile } from "remotion";
+registerRoot(() => <Composition id="C" component={() => <IFrame src={staticFile("${src}")} />} width={100} height={50} fps={30} durationInFrames={2} />);`);
+    return run(chrome, "check", join(dir, "v.jsx"), "--public-dir", dir).warnings;
+  };
+  assert.deepEqual(check("page.html", browser), []);
+  assert.match(check("nada.html", browser).join("\n"), /^<iframe>: nada\.html is not found in the media folder [^\n]*$/);
+  assert.match(check("page.html", join(dir, "no-hay")).join("\n"), /^<iframe>: it needs a browser to draw the page, and FULLGPU_CHROME is [^\n]*$/);
+  const line = (chrome) => run(chrome, "doctor").checks.find((c) => /browser/i.test(c.label));
+  assert.deepEqual([line(browser).ok, line(browser).optional], [true, true]);
+  assert.match(line(browser).label, /Browser for <iframe>: .*chrome$/);
+  assert.deepEqual([line(join(dir, "no-hay")).ok, line(join(dir, "no-hay")).optional], [false, true]);
+  assert.equal(existsSync(launched), false);
+});
+
 test("la CLI arranca también a través de un enlace simbólico (npm link, instalación local, pnpm)", async () => {
   const { mkdtempSync, symlinkSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

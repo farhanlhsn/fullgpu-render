@@ -750,8 +750,8 @@ test("objectFit y objectPosition de <Img>, en píxeles enteros; <Video> con none
 
 test("una etiqueta que no se dibuja avisa", async () => {
   const warnings = [];
-  await looks(h("div", null, h("iframe", { width: 10, height: 10 }), h("button", null, "a"), h("table", null)), warnings);
-  assert.match(warnings.join("\n"), /<iframe> is not drawn yet/);
+  await looks(h("div", null, h("object", { width: 10, height: 10 }), h("button", null, "a"), h("table", null)), warnings);
+  assert.match(warnings.join("\n"), /<object> is not drawn yet/);
   assert.match(warnings.join("\n"), /<button> is laid out like a plain <div>/);
 });
 

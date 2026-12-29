@@ -202,8 +202,30 @@ function override(info, args) {
 }
 
 /**
+ * Quien hace las fotos de los <iframe> (pageCamera en pages.mjs, con esas opciones). No se carga hasta la primera. Con `refuse`, un mensaje, no
+ * hace ninguna, y lo dice.
+ */
+function openPages({ refuse, ...options }) {
+  let camera = null;
+  let closed = false;
+  return {
+    async capture(spec) {
+      if (refuse) return { notes: [refuse] };
+      if (closed) throw new Error("the render is over");
+      camera ??= import("./pages.mjs").then((m) => m.pageCamera(options));
+      return (await camera).capture(spec);
+    },
+    async close() {
+      closed = true;
+      await (await camera)?.close();
+    },
+  };
+}
+
+/**
  * Prepara la composición a compilar. Si falta el motor se descarga; si no se puede, `download: false` (check) sigue
  * con los textos estimados en lugar de fallar. `loadFonts: false`: sin las fuentes del proyecto, para sacar solo el sonido.
+ * `args.pages`: opciones de openPages().
  */
 export async function prepare(args, { download, loadFonts = true }) {
   const { probeDuration, probeSize } = await import("./compose.mjs");
@@ -214,13 +236,16 @@ export async function prepare(args, { download, loadFonts = true }) {
   const mediaRoot = mediaRootFor(args, kind);
   const warnings = new Set();
   const at = (src) => mediaPath(mediaRoot, src);
-  const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(at(src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(at(src))), sourceAhead: (list) => probeAhead(list.map(at)) };
+  const pages = openPages({ mediaRoot, ...args.pages });
+  // Cancelar no espera a que cargue una página.
+  args.signal?.addEventListener("abort", () => void pages.close(), { once: true });
+  const react = { mediaRoot, pages, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(at(src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(at(src))), sourceAhead: (list) => probeAhead(list.map(at)) };
   /** Cierra el medidor al acabar, o ya si falla `fn(medidor)`, que da la composición. */
   const measured = async (fn) => {
     const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
     try {
       const comp = await fn({ measure, measureNow, fontsNow });
-      return { comp, measure, done: async () => (comp.close?.(), await close()) };
+      return { comp, measure, done: async () => (comp.close?.(), await Promise.all([close(), pages.close()])) };
     } catch (e) {
       await close();
       throw e;

@@ -68,7 +68,9 @@ Options of render:
   --metadata <key=value>      repeatable
 
 Environment:
-  FULLGPU_BIN           path to an engine binary to use instead of the downloaded one`;
+  FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
+  FULLGPU_CHROME        path to the browser that draws the web pages of <iframe> (default: an installed Chrome,
+                        Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)`;
 
 const COMMANDS = {
   render: { positional: [2, 3], out: true },
@@ -254,7 +256,7 @@ async function compositions(args) {
 }
 
 async function check(args) {
-  const p = await prepare(args, { download: false });
+  const p = await prepare({ ...args, pages: { dry: true } }, { download: false });
   const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }) });
   const r = checkLayout(layout, { exists: existsSync, mediaRoot: p.mediaRoot });
   const { checkMedia } = await import("./probe.mjs");
@@ -295,6 +297,15 @@ async function doctor() {
   if (ff) add(!without.length, without.length ? `ffmpeg cannot write: ${without.join(", ")}` : "ffmpeg has the encoders of every output format", "Only needed for those formats: use a full ffmpeg build", true);
   const bin = await findBinary({ download: false });
   add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
+  const { findChrome, NO_CHROME } = await import("./chrome.mjs");
+  let browser = null;
+  let absent = NO_CHROME;
+  try {
+    browser = findChrome();
+  } catch (e) {
+    absent = e.message;
+  }
+  add(!!browser, browser ? `Browser for <iframe>: ${browser}` : "No browser for <iframe>", `Only needed to draw web pages: ${absent}`, true);
   const ok = checks.every((c) => c.ok || c.optional);
   const text = checks.map((c) => `${c.ok ? "ok  " : c.optional ? "note" : "fail"}  ${c.label}${c.ok ? "" : `\n      ${c.fix}`}`).join("\n");
   return { ok, result: { checks }, text };

@@ -5,6 +5,7 @@ import { deflateSync, crc32 } from "node:zlib";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { launchChrome } from "./chrome.mjs";
 import { decodePng, pageCamera } from "./pages.mjs";
 
 const { FULLGPU_CHROME: CHROME } = process.env;
@@ -91,6 +92,10 @@ test("`dry` (fullgpu check): no lanza el navegador, solo dice si falta", async (
   const launch = () => assert.fail("no tenía que lanzarlo");
   assert.deepEqual(await shoot({ srcDoc: "a" }, pageCamera({ mediaRoot: root, dry: true, find: () => "/x", launch })), { notes: [] });
   assert.match((await shoot({ srcDoc: "a" }, pageCamera({ mediaRoot: root, dry: true, find: () => null, launch }))).notes[0], /no browser was found/);
+  // Y si falta el archivo.
+  const dry = pageCamera({ mediaRoot: root, dry: true, find: () => "/x", launch });
+  for (const src of ["sub/page.html?a=1#b", "/sub/page.html", "con espacios #1.html", "https://example.com/", "data:text/html,a"]) assert.deepEqual((await shoot({ src }, dry)).notes, [], src);
+  assert.match((await shoot({ src: "sub/100%.html?a" }, dry)).notes[0], /^sub\/100%\.html is not found in the media folder/);
 });
 
 // ---------- Páginas ----------
@@ -128,6 +133,13 @@ test("no se sale de la carpeta de medios", withChrome, async () => {
     assert.equal(got.data, undefined, src);
     assert.match(got.notes[0], /not found in the media folder|could not be loaded/);
   }
+});
+
+test("el navegador arranca a la escala de la salida: si no, redondea las líneas de texto a otros píxeles", async () => {
+  let flags;
+  const cam = pageCamera({ mediaRoot: root, find: () => "/x", launch: async (exe, o) => ((flags = o.flags), Promise.reject(new Error("no arranca"))) });
+  assert.match((await shoot({ srcDoc: "a", scale: 2 }, cam)).notes[0], /no arranca/);
+  assert.ok(flags.includes("--force-device-scale-factor=2"));
 });
 
 test("scale y zoom: los píxeles que se ven, con la página colocada igual", withChrome, async () => {
@@ -251,6 +263,27 @@ test("después de un rato sin fotos se cierra el navegador, y otra lo vuelve a a
   await started[0].closed;
   assert.equal((await shoot({ srcDoc: body("background:rgb(1,0,0)") }, cam)).data[0], 1);
   assert.equal(started.length, 2);
+});
+
+test("si el navegador recarga la página de fuera a medias, se vuelve a hacer (Helium lo hace al poco de arrancar)", withChrome, async () => {
+  let reloads = 0;
+  const launch = async (exe, options) => {
+    const chrome = await launchChrome(exe, options);
+    const send = async (method, params, session) => {
+      if (method === "Page.captureScreenshot" && !reloads++) {
+        const loaded = new Promise((r) => chrome.listen((m) => m.method === "Page.loadEventFired" && r()));
+        await chrome.send("Page.reload", {}, session);
+        await loaded;
+      }
+      return chrome.send(method, params, session);
+    };
+    return { ...chrome, send };
+  };
+  assert.deepEqual(at(await shoot({ srcDoc: body("background:rgb(7,7,7)") }, camera({ launch })), 5, 5), [7, 7, 7, 255]);
+  // La que se pone en lugar de la de fuera no se pinta, y se dice.
+  const { data, notes } = await shoot({ srcDoc: "<script>top.location = 'about:blank'</script>" }, camera());
+  assert.equal(data, undefined);
+  assert.match(notes[0], /^the page in srcDoc could not be drawn: it replaces the page that shows it/);
 });
 
 test("si el navegador se muere a medias, se abre otro y sigue", withChrome, async () => {

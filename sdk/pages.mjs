@@ -32,6 +32,8 @@ const WEBGL = ["--enable-unsafe-swiftshader"]; // por CPU
 /** Con `request`: lo que no pasa por Fetch (WebSocket, WebRTC, preconexiones) no llega a ningún sitio. */
 const CLOSED = ["--proxy-server=http://fullgpu.invalid:1", "--proxy-bypass-list=<-loopback>", "--host-resolver-rules=MAP * ~NOTFOUND", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic"];
 
+const REPLACED = "it replaces the page that shows it";
+
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const unzip = promisify(inflate);
 
@@ -163,6 +165,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
   let missing = null;
   let browser = null; // promesa de { chrome, tabs, ... }
   let shut = false;
+  let closing = null;
   let working = 0;
   let resting = null;
 
@@ -197,19 +200,24 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
     return HOME + (existsSync(resolve(root, path)) ? path.split("/").map(encodeURIComponent).join("/") : path);
   }
 
+  /** Ruta de una dirección de HOME en la carpeta de medios. */
+  const pathOf = (url) => {
+    const path = url.slice(HOME.length).replace(/[?#].*$/, "");
+    try {
+      return decodeURIComponent(path);
+    } catch {
+      return path; // un % que no es de una URL
+    }
+  };
+  const notFound = (url) => `${pathOf(url)} is not found in the media folder (${mediaRoot})`;
+
   /** Lo que contesta HOME a una petición; `null` si no lo hay. */
   async function local(url, headers) {
     if (url === HOST) return new Response(HOST_PAGE, { headers: { "content-type": "text/html" } });
     if (url === `${HOME}favicon.ico`) return new Response(null, { status: 204 });
-    const path = url.slice(HOME.length).replace(/[?#].*$/, "");
-    const own = given.get(path);
+    const own = given.get(url.slice(HOME.length));
     if (own?.body) return new Response(own.body, { headers: { "content-type": own.type } });
-    let name = path;
-    try {
-      name = decodeURIComponent(path);
-    } catch {
-      // un % que no es de una URL
-    }
+    const name = pathOf(url);
     const file = own ?? resolve(root, name);
     if (!own && !file.startsWith(root + sep)) return null;
     const res = await fetchFile(checkFile(file), name, { headers: headers.Range ? { range: headers.Range } : {} });
@@ -218,9 +226,10 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
 
   // ---------- Navegador ----------
 
-  function start() {
+  /** `scale`: sin decírselo al arrancar, las líneas de texto no se redondean a esos píxeles. */
+  function start(scale) {
     const opening = (async () => {
-      const chrome = await launch(exe, { flags: [...FLAGS, ...(request ? CLOSED : WEBGL)] });
+      const chrome = await launch(exe, { flags: [...FLAGS, `--force-device-scale-factor=${scale}`, ...(request ? CLOSED : WEBGL)] });
       const own = { chrome, tabs: [], waiting: [], landed: new Map() };
       chrome.closed.then(() => {
         if (browser === opening) browser = null;
@@ -252,7 +261,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
     try {
       if (url.startsWith(HOME)) {
         res = await local(url, asked.headers);
-        if (!res) return await fail(`${decodeURI(url.slice(HOME.length).replace(/[?#].*$/, ""))} is not found in the media folder (${mediaRoot})`);
+        if (!res) return await fail(notFound(url));
       } else {
         res = landed.get(url);
         landed.delete(url);
@@ -294,6 +303,9 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       else if (method === "Page.frameAttached") {
         tab.frames.add(p.frameId);
         if (p.parentFrameId === tab.id) tab.frame = p.frameId;
+      } else if (method === "Page.frameNavigated") {
+        // La de fuera es otra: la que se pone en su lugar, o el navegador, que la recarga al cambiar algo suyo.
+        if (p.frame.id === tab.id && tab.shown) tab.fail(new Error(REPLACED));
       } else if (method === "Page.javascriptDialogOpening") chrome.send("Page.handleJavaScriptDialog", { accept: false }, sessionId).catch(() => {});
       else if (method === "Inspector.targetCrashed") tab.fail(new Error("the page crashed"));
       else if (method === "Network.requestWillBeSent") {
@@ -328,11 +340,17 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       await join(sessionId, "page");
       await tab.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
       await tab.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
-      const loaded = new Promise((r) => {
-        const off = chrome.listen((m) => m.sessionId === sessionId && m.method === "Page.loadEventFired" && (off(), r()));
-      });
-      await tab.send("Page.navigate", { url: HOST });
-      await tab.guard(loaded);
+      for (let tries = 1; ; tries++) {
+        const loaded = new Promise((r) => {
+          const off = chrome.listen((m) => m.sessionId === sessionId && m.method === "Page.loadEventFired" && (off(), r()));
+        });
+        await tab.send("Page.navigate", { url: HOST });
+        await tab.guard(loaded);
+        // Si el navegador recarga entre medias la que había, la que ha cargado es esa.
+        if ((await evaluate(tab, "location.href")) === HOST) break;
+        if (tries > 2) throw new Error("the browser does not open the page that shows it");
+      }
+      tab.shown = true;
     })();
     tab.ready.catch(() => {});
     return tab;
@@ -494,8 +512,11 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       }
     }
     if (!exe) return { notes: [`it needs a browser to draw the page, and ${missing}`] };
-    if (dry) return { notes: [] };
     if (spec.srcDoc == null && !/\S/.test(spec.src ?? "")) return { notes: [] };
+    if (dry) {
+      const url = spec.srcDoc != null || /^(blob|file):/i.test(spec.src) ? "" : await addressOf(spec.src);
+      return { notes: url.startsWith(HOME) && !existsSync(resolve(root, pathOf(url))) ? [notFound(url)] : [] };
+    }
     if (!(spec.width > 0 && spec.height > 0)) return { notes: [] };
     working++;
     clearTimeout(resting);
@@ -503,7 +524,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       for (let tries = 1; ; tries++) {
         let own;
         try {
-          own = await (browser ??= start());
+          own = await (browser ??= start(spec.scale ?? 1));
         } catch (e) {
           if (shut) throw e;
           // No va a ir mejor con la siguiente.
@@ -517,7 +538,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
           return shot;
         } catch (e) {
           if (shut) throw e;
-          if (tries > 1 || /addresses are not loaded/.test(e.message)) return { notes: [`${nameOf(spec)} could not be drawn: ${e.message}`] };
+          if (tries > 2 || /addresses are not loaded/.test(e.message)) return { notes: [`${nameOf(spec)} could not be drawn: ${/navigated or closed/.test(e.message) ? REPLACED : e.message}`] };
         }
       }
     } catch (e) {
@@ -557,11 +578,11 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       return entry.shot;
     },
     /** Cierra el navegador; las fotos que faltaban fallan. */
-    async close() {
+    close() {
       shut = true;
       clearTimeout(resting);
       shots.clear();
-      await rest();
+      return (closing ??= rest());
     },
   };
 }
