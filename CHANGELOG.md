@@ -72,6 +72,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `sup` and `hr` have their browser look; a word longer than its box sticks out of it; `opacity` fades a box and its children as one layer.
 - The layout of React components is closer to Chrome: margins between blocks collapse, flex items do not shrink below their content, images sit on the baseline of
   their line, and every line of text lands on Chrome's pixel. Simple texts may move by up to 1.5 px.
+- React components: letters missing from a font use the fallback Chrome picks on Linux, with its line height, and `lang` is honored.
+- Emoji that could come out in black and white are now in color.
 - Photos are turned as their EXIF data says, and images shown at less than half their size are smoother.
 - An unknown color gives a warning in React components instead of stopping the render.
 - A font family that is neither installed nor declared gives a warning.

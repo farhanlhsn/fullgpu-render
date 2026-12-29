@@ -214,6 +214,8 @@ Fonts installed on the machine work by name. To bring your own, which also makes
   with `document.fonts.add()`.
 - Only the weights and character ranges that the texts use are downloaded. They are kept in the user's cache folder, so the next renders need no network.
 - A family that is neither declared nor installed gives a warning that names the font used instead.
+- Letters that the font does not have are drawn with another installed font; on Linux it is the one Chrome picks. `lang` (`ja`, `ko`, `zh-Hans`, `zh-Hant`...) on
+  a React element, or on an SDK `text` or one of its pieces with `lineHeight: "normal"`, chooses the regional shapes. Emoji are in color.
 
 ## Remotion projects
 
