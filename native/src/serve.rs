@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -28,6 +27,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::audio;
+use crate::crash;
 use crate::feed::{Part, Planner, Step};
 use crate::ffmpeg::{self, padded_row};
 use crate::gpu::Compositor;
@@ -114,8 +114,8 @@ pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write +
             Reply::Bytes(json!({ "id": id, "cancelled": true }), vec![])
         } else {
             // Un layout imposible no puede dejar sin vista previa a los demás.
-            catch_unwind(AssertUnwindSafe(|| painter.paint(&mut comp, &rasters, shot)))
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("the engine failed on this frame: {}", panic_text(&*e))))
+            crash::caught(|| painter.paint(&mut comp, &rasters, shot))
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("the engine failed on this frame: {e}")))
                 .unwrap_or_else(|e| failure(id, format!("{e:#}")))
         };
         rasters.painted(n + 1);
@@ -127,10 +127,6 @@ pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write +
     drop((painter, replies));
     let _ = writer.join();
     Ok(())
-}
-
-fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
-    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "unknown error".into())
 }
 
 /// Carpeta que se borra al soltarla, si es de las que hace sdk/bitmap.mjs.

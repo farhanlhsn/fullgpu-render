@@ -263,6 +263,7 @@ impl Temps {
             let _ = std::fs::remove_dir_all(&temps.frames); // de un render que se cortó
             std::fs::create_dir_all(&temps.frames)?;
         }
+        crate::crash::leaves([&temps.video, &temps.voice, &temps.palette, &temps.part].into_iter().map(PathBuf::from).chain([temps.frames.clone()]).collect());
         Ok(temps)
     }
 
@@ -282,6 +283,7 @@ impl Drop for Temps {
             let _ = std::fs::remove_file(file); // lo normal es que ya no esté
         }
         let _ = std::fs::remove_dir_all(&self.frames);
+        crate::crash::leaves(vec![]);
     }
 }
 

@@ -8,6 +8,7 @@
 //! Imprime en stdout un JSON con las métricas.
 
 mod audio;
+mod crash;
 mod develop;
 mod emoji;
 mod export;
@@ -42,6 +43,7 @@ use feed::{Cancel, Feed};
 use layout::Stream;
 
 fn main() -> anyhow::Result<()> {
+    crash::install();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--measure") => Ok(text::serve_measure(&mut text::TextRasterizer::new(), std::io::stdin().lock(), std::io::stdout().lock())?),

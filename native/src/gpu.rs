@@ -571,6 +571,12 @@ impl Compositor {
             required_features: adapter.features() & wanted,
             ..Default::default()
         }))?;
+        // Sin la GPU no hay nada que hacer, y lo que se le ha pedido no va a llegar.
+        device.set_device_lost_callback(|reason, why| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                crate::crash::die(&format!("the GPU was lost: {why}"));
+            }
+        });
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let compose = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compose"),
@@ -901,7 +907,7 @@ impl Compositor {
                     self.push(rec, &self.shape, u, turn, to, &[]);
                 }
                 Draw::Video { source, quad, rect, radius, softness, opacity, uv } => {
-                    let (y_plane, uv_plane) = rec.videos[source.as_str()].clone();
+                    let (y_plane, uv_plane) = rec.videos.get(source.as_str()).cloned().unwrap_or_else(|| panic!("no video {source} in the layout"));
                     let mut u = DrawUniform::new(*quad, *rect, [0.0; 4], [*radius, *softness, *opacity, self.sources[source].kind]);
                     u.color2 = *uv;
                     let extra = [(1, samp.clone()), (4, wgpu::BindingResource::TextureView(&y_plane)), (5, wgpu::BindingResource::TextureView(&uv_plane))];

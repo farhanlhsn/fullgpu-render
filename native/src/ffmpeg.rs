@@ -479,7 +479,7 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn spawn(args: &[String]) -> anyhow::Result<Self> {
-        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        let mut child = crate::crash::writer(Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()))?;
         let stdin = child.stdin.take();
         Ok(Self { child, stdin })
     }
@@ -500,6 +500,7 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         let _ = self.child.kill(); // no hace nada si ya ha terminado
         let _ = self.child.wait();
+        crate::crash::wrote(&self.child);
     }
 }
 
