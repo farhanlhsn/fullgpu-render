@@ -2,7 +2,8 @@
 // el código del proyecto haga mal (un bucle sin fin, process.exit) no se lleva por delante al servidor.
 //
 // Recibe { id, do, ... } y contesta { id, ok } o { id, error }. Por su cuenta manda { event, ... }: "inputs" (archivos de los que
-// sale el proyecto), "ready", "failed", "tracks", "pass" (repaso de toda la composición: avisos, sonido) y "measure" (textos por medir).
+// sale el proyecto), "media" (los que usan sus fotogramas), "ready", "failed", "tracks", "pass" (repaso de toda la composición: avisos,
+// sonido) y "measure" (textos por medir).
 import { existsSync, rmSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,16 +11,18 @@ import { parentPort, workerData } from "node:worker_threads";
 import { parseColor } from "../animation.mjs";
 import { pickComposition, sdkEntry, withMetadata } from "../api.mjs";
 import { compile, drawCount, probeDuration, probeSize } from "../compose.mjs";
+import { FontBook } from "../fonts.mjs";
 import { describeError } from "./errors.mjs";
 import { describeFields } from "./fields.mjs";
 import { packFrame, soundWindow, streamId } from "./frame.mjs";
 import { sdkTracks, tracks } from "./timeline.mjs";
 
 process.setSourceMapsEnabled(true);
-const { entry } = workerData;
+const { entry, mediaRoot: roots } = workerData;
 const MAX_DRAWS = 512; // gpu.rs
 const KEEP = 600; // fotogramas calculados que se guardan por composición
 const AHEAD = 45; // los que se calculan por delante mientras se reproduce
+const DOWNLOAD = 10_000; // ms para cada fuente de la web: varias seguidas no pueden parecer un bucle sin fin (compiler.mjs)
 
 const post = (m) => parentPort.postMessage(m);
 const tick = () => new Promise((r) => setImmediate(r));
@@ -28,15 +31,27 @@ const tick = () => new Promise((r) => setImmediate(r));
 
 let asked = 0;
 const measuring = new Map();
-const measure = (specs) =>
+const ask = (specs, fonts) =>
   new Promise((ok, bad) => {
     measuring.set(++asked, { ok, bad });
-    post({ event: "measure", ask: asked, specs });
+    post({ event: "measure", ask: asked, specs, fonts });
   });
+
+/** `measure` para los textos de un FontBook. Con cada petición van todas las fuentes que hay que conocer: quien mide puede ser nuevo. */
+function ruler(book) {
+  const known = new Map();
+  return async (specs) => {
+    for (const s of specs) if (s.fonts) known.set(JSON.stringify(s), s);
+    const rest = specs.filter((s) => !s.fonts);
+    const results = rest.length ? await ask(rest, { key: book.key(stamp), fonts: [...known.values()] }) : [];
+    let i = 0;
+    return specs.map((s) => (s.fonts ? {} : results[i++]));
+  };
+}
 
 // ---------- Archivos ----------
 
-let mediaRoot = ".";
+let mediaRoot = roots.react; // se sabe cuál es al cargar
 const once = (fn) => {
   const known = new Map();
   return (k) => (known.has(k) ? known.get(k) : known.set(k, fn(k)).get(k));
@@ -70,29 +85,30 @@ let kind = "react";
 async function load() {
   const file = resolve(entry);
   if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
-  const files = (meta) => [...new Set([file, ...Object.keys(meta.inputs).map((f) => resolve(f)).filter((f) => existsSync(f))])];
+  const inputs = (list) => post({ event: "inputs", files: [...new Set([file, ...list.map((f) => resolve(f)).filter((f) => existsSync(f))])] });
   if (/\.m?js$/.test(file)) {
     // Una composición del SDK se carga tal cual. esbuild solo dice de qué archivos sale y señala mejor los errores de sintaxis.
     const { build } = await import("esbuild");
     const { metafile } = await build({ entryPoints: [file], bundle: true, write: false, metafile: true, platform: "node", format: "esm", packages: "external", logLevel: "silent" });
-    post({ event: "inputs", files: files(metafile) });
+    inputs(Object.keys(metafile.inputs));
     const uses = Object.values(metafile.inputs).flatMap((i) => i.imports.map((x) => x.path));
     if (!uses.some((p) => /^(react|remotion)$/.test(p))) {
       const mod = await import(pathToFileURL(file).href);
       const c = mod.default;
       if (!c?.render) throw new Error(`${basename(file)} has no composition: it must \`export default composition(...)\`, or be a Remotion entry that calls registerRoot()`);
       ({ kind, comps } = sdkEntry(c, basename(file, extname(file))));
+      mediaRoot = roots.sdk;
       return;
     }
   }
   const { loadProject } = await import("../react/project.mjs");
   let bundle = [];
-  const onBuild = (meta) => {
-    bundle = Object.keys(meta.outputs).map((f) => resolve(f));
-    post({ event: "inputs", files: files(meta) });
+  const onBuild = (list, outputs) => {
+    bundle = outputs;
+    inputs(list);
   };
   try {
-    comps = await loadProject(file, { mediaRoot: workerData.mediaRoot, inputProps: workerData.props, sourcemap: true, onBuild });
+    comps = await loadProject(file, { mediaRoot, sourcemap: true, onBuild });
   } finally {
     for (const f of bundle) rmSync(f, { force: true });
   }
@@ -120,11 +136,15 @@ async function select({ comp: id, props }) {
   }
   const warnings = new Set();
   const list = tracks(info.durationInFrames);
+  const book = new FontBook({ mediaRoot, timeout: DOWNLOAD, warn: (m) => warnings.add(m) });
+  const measure = ruler(book);
   // Dos copias: los componentes pueden guardar estado de un fotograma al siguiente, y el repaso va por su cuenta.
   const { reactComposition } = kind === "react" ? await import("../react/project.mjs") : {};
+  if (kind === "react") book.follow((await import("../react/fonts.mjs")).declaredFonts);
+  else for (const f of info.comp.fonts ?? []) book.add(f);
   const make = (track) => {
-    if (kind === "react") return inTurn(reactComposition(info, { props: own, measure, warn: (m) => warnings.add(m), sourceDuration, track }));
-    const c = info.comp;
+    if (kind === "react") return inTurn(reactComposition(info, { props: own, measure, warn: (m) => warnings.add(m), sourceDuration, track, fonts: book }));
+    const c = { ...info.comp, fonts: book, measure: book.wrap(measure) };
     if (!track) return inTurn(c);
     const render = async (ctx) => {
       const tree = await c.render(ctx);
@@ -135,7 +155,8 @@ async function select({ comp: id, props }) {
   };
   const comp = make();
   const p = {
-    key, warnings, list, comp,
+    key, warnings, list, comp, book,
+    fonts: null, // con qué fuentes están calculados los de `frames`
     full: make(list.root),
     frames: new Map(),
     sizes: new Map(),
@@ -186,20 +207,29 @@ const of = (sel) => {
 
 // ---------- Fotogramas ----------
 
+/** Las fuentes declaradas hasta ahora. Pueden salir más en cualquier fotograma, y entonces los demás pueden cambiar. */
+function fontsOf(p) {
+  const now = p.book.key(stamp);
+  if (p.fonts !== now) p.frames.clear();
+  return (p.fonts = now);
+}
+
 async function frame(p, f) {
+  fontsOf(p);
   const known = p.frames.get(f);
   if (known) {
     p.frames.delete(f); // al final: es el usado más recientemente
     p.frames.set(f, known);
     return known;
   }
-  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, measure, probe });
+  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, probe });
   const draws = drawCount(layout.frames[0].draws);
   if (draws > MAX_DRAWS) throw new Error(`${draws} draws in frame ${f}: the engine draws at most ${MAX_DRAWS} per frame`);
   const packed = packFrame(layout, { frame: f, stamp });
   const [lost] = missing(packed.files);
   if (lost) throw new Error(lost);
   for (const s of packed.streams) grow(p, s.id, s);
+  fontsOf(p);
   p.frames.set(f, packed);
   if (p.frames.size > KEEP) p.frames.delete(p.frames.keys().next().value);
   return packed;
@@ -229,7 +259,7 @@ async function frameJob({ sel, frame: f, live, pace = 1 }) {
   const p = of(sel);
   const { json, streams } = await frame(p, f);
   if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace };
-  return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [] };
+  return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [], fonts: fontsOf(p) };
 }
 
 // ---------- Repaso de toda la composición, sin prisa: avisos y errores (como `check`), sonido y línea de tiempo ----------
@@ -244,6 +274,10 @@ async function review(p) {
     if (p.list.news() || f % 10 === 0) tell(p);
     return p.full.render({ frame: f, fps, width: p.info.width, height: p.info.height, durationInFrames: total });
   };
+  const files = new Set();
+  let posted = 0;
+  /** Los archivos que se van viendo, para vigilarlos sin esperar al final. */
+  const used = () => files.size > posted && ((posted = files.size), post({ event: "media", files: [...files].map(pathOf) }));
   try {
     // Primero, un vistazo donde empieza cada secuencia: la línea de tiempo sale casi entera enseguida.
     const seen = new Set();
@@ -252,7 +286,6 @@ async function review(p) {
       await look(f);
     }
     tell(p, true);
-    const files = new Set();
     let worst = [0, 0];
     const sink = (part) => {
       for (const [k, v] of Object.entries(part)) if (Array.isArray(v) && k !== "frames") for (const x of v) if (x.file) files.add(x.file);
@@ -263,13 +296,14 @@ async function review(p) {
         p.counted = (p.counted ?? 0) + 1;
       }
       if (part.end) p.audio = part.audio;
+      used();
     };
     const comp = { ...p.full, render: async (ctx) => ((p.done = ctx.frame + 1), look(ctx.frame)) };
-    await compile(comp, { mediaRoot, measure, probe, sink });
+    await compile(comp, { mediaRoot, probe, sink });
     for (const c of p.audio?.clips ?? []) files.add(c.file ?? p.audio.file);
     for (const m of missing([...files])) p.errors.set(m, null);
     if (worst[0] > MAX_DRAWS) p.errors.set(`${worst[0]} draws in frame ${worst[1]}: the engine draws at most ${MAX_DRAWS} per frame`, worst[1]);
-    post({ event: "media", files: [...files].map(pathOf) });
+    used();
   } catch (e) {
     if (p.gone) return;
     p.errors.set(`frame ${Math.max(0, (p.done ?? 1) - 1)}: ${e.message}`, Math.max(0, (p.done ?? 1) - 1));
@@ -300,7 +334,7 @@ async function sound({ sel, from, seconds }) {
   const { fps, durationInFrames } = p.info;
   const first = Math.floor(from * fps);
   const comp = { ...p.comp, render: async (ctx) => (await breathe(), p.comp.render(ctx)) };
-  const { audio } = await compile(comp, { mediaRoot, measure, probe, range: [first, Math.min(durationInFrames, Math.ceil((from + seconds) * fps))] });
+  const { audio } = await compile(comp, { mediaRoot, probe, range: [first, Math.min(durationInFrames, Math.ceil((from + seconds) * fps))] });
   if (!audio) return null;
   return soundWindow({ ...audio, clips: audio.clips.map((c) => ({ ...c, fromSec: c.fromSec + first / fps })) }, from, from + seconds);
 }
@@ -354,10 +388,6 @@ parentPort.on("message", (m) => {
     const w = measuring.get(m.measured);
     measuring.delete(m.measured);
     return m.error ? w.bad(new Error(m.error)) : w.ok(m.results);
-  }
-  if (m.do === "root") {
-    mediaRoot = m.mediaRoot;
-    return post({ id: m.id, ok: true });
   }
   // Elegir composición y el sonido no hacen cola detrás de los fotogramas.
   const direct = { select, sound }[m.do];

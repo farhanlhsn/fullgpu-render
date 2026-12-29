@@ -22,6 +22,9 @@ appendFileSync(${JSON.stringify(join(dir, "engines"))}, process.pid + " " + proc
 const lines = require("readline").createInterface({ input: process.stdin });
 lines.on("line", (l) => {
   const m = JSON.parse(l);
+  if (m.fonts || m.layout?.fonts) appendFileSync(${JSON.stringify(join(dir, "engines"))}, process.pid + " knows " + (m.fonts ?? m.layout.fonts).map((f) => f.family) + "\\n");
+  if (m.fonts) return console.log("{}");
+  if (m.families) return console.log(JSON.stringify({ families: m.families.map(() => "Suplente") }));
   if (process.argv[2] === "--measure") return console.log(JSON.stringify({ width: m.text.length * 10, lines: 1, normalLineHeight: 20, height: 20, baseline: 15 }));
   if (m.cancel) return;
   if (m.audio) { const data = Buffer.alloc(m.samples * 8, 1); process.stdout.write(JSON.stringify({ id: m.id, bytes: data.length }) + "\\n"); return process.stdout.write(data); }
@@ -239,4 +242,57 @@ test("al cerrar no queda ningún motor", posix, async (t) => {
   assert.ok(pids.length >= 2, "el de medir y el de pintar");
   for (const pid of pids) assert.throws(() => process.kill(pid, 0), /ESRCH/);
   assert.ok(!existsSync(`/proc/${pids[0]}`));
+});
+
+test("si cambia una fuente se estrenan los motores, y si no, siguen los mismos", posix, async (t) => {
+  const WOFF2 = Buffer.concat([Buffer.from("wOF2"), Buffer.alloc(40)]);
+  mkdirSync(join(dir, "css"), { recursive: true });
+  writeFileSync(join(dir, "css", "uno.woff2"), WOFF2);
+  write("css/a.css", '@font-face { font-family: Uno; src: url("./uno.woff2") } h1 { font-family: Uno }');
+  writeFileSync(join(dir, "engines"), "");
+  const entry = write("letras.tsx", TITLE("a", 'import "./css/a.css";'));
+  const s = await studio(t, entry);
+  /** Un fotograma tras cada recarga, y los motores que hay desde el principio: cuántos de cada, y si todos conocen la fuente. */
+  const engines = async () => {
+    const { info } = await s.ask({ t: "select", comp: "A" });
+    assert.equal((await s.ask({ t: "frame", sel: info.sel, frame: 0 })).t, "frame");
+    const lines = readFileSync(join(dir, "engines"), "utf8").trim().split("\n").map((l) => l.split(" "));
+    const of = (mode) => lines.filter((l) => l[1] === mode).map((l) => l[0]);
+    const knows = new Set(lines.filter((l) => l[1] === "knows" && l[2] === "Uno").map((l) => l[0]));
+    return { measure: of("--measure").length, serve: of("--serve").length, know: [...of("--measure"), ...of("--serve")].filter((p) => knows.has(p)).length };
+  };
+  const reload = async (change) => {
+    const next = s.next((m) => m.t === "project");
+    change();
+    await next;
+  };
+  assert.deepEqual(await engines(), { measure: 1, serve: 1, know: 2 });
+  await reload(() => write("letras.tsx", TITLE("b", 'import "./css/a.css";')));
+  assert.deepEqual(await engines(), { measure: 1, serve: 1, know: 2 }, "con las mismas fuentes no hace falta");
+  await reload(() => writeFileSync(join(dir, "css", "uno.woff2"), Buffer.concat([WOFF2, WOFF2])));
+  assert.deepEqual(await engines(), { measure: 2, serve: 2, know: 4 }, "el motor no relee un archivo que ya conoce");
+  await reload(() => write("css/a.css", "h1 { font-family: Uno }"));
+  assert.deepEqual(await engines(), { measure: 3, serve: 3, know: 4 }, "ni olvida una fuente que ya no está");
+  const pass = await s.next((m) => m.t === "pass" && m.finished && m.warnings.length, 0);
+  assert.match(pass.warnings.join(), /font "Uno" is not installed/);
+});
+
+test("vuelve a medir con sus fuentes si quien mide se cierra", posix, async (t) => {
+  writeFileSync(join(dir, "engines"), "");
+  mkdirSync(join(dir, "css"), { recursive: true });
+  writeFileSync(join(dir, "css", "uno.woff2"), Buffer.concat([Buffer.from("wOF2"), Buffer.alloc(40)]));
+  write("css/a.css", '@font-face { font-family: Uno; src: url("./uno.woff2") } h1 { font-family: Uno }');
+  const s = await studio(t, write("letras.tsx", TITLE("a", 'import "./css/a.css";')));
+  const title = async (title) => s.ask({ t: "frame", sel: (await s.ask({ t: "select", comp: "A", props: { title } })).info.sel, frame: 0 });
+  await title("x");
+  const rows = () => readFileSync(join(dir, "engines"), "utf8").trim().split("\n").map((l) => l.split(" "));
+  const [pid] = rows().filter((l) => l[1] === "--measure").at(-1);
+  process.kill(Number(pid), "SIGKILL");
+  await new Promise((r) => setTimeout(r, 100));
+  // El primero puede encontrárselo cerrado; el siguiente ya no.
+  await title("yy");
+  assert.equal((await title("zzz")).t, "frame");
+  const [last] = rows().filter((l) => l[1] === "--measure").at(-1);
+  assert.notEqual(last, pid);
+  assert.ok(rows().some((l) => l[0] === last && l[1] === "knows"));
 });

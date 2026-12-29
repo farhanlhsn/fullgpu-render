@@ -11,6 +11,7 @@ mod audio;
 mod export;
 mod feed;
 mod ffmpeg;
+mod fonts;
 mod gpu;
 mod layout;
 mod pixels;

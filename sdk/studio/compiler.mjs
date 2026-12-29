@@ -15,7 +15,8 @@ export class ProjectError extends Error {
 }
 
 /**
- * Empieza a cargar `entry`. `measure(specs)` mide textos; `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con
+ * Empieza a cargar `entry`. `mediaRoot`: la carpeta de los medios, { sdk, react } según de qué tipo sea.
+ * `measure(specs, { key, fonts })` mide textos con las fuentes del proyecto: `key` las identifica y `fonts` son las que hacen falta; `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con
  * { kind, comps } o falla con un ProjectError.
  */
 export function startCompiler({ entry, mediaRoot, props, measure, on, patience = PATIENCE }) {
@@ -52,7 +53,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, on, patience =
   worker.on("message", (m) => {
     heard = performance.now();
     if (m.event === "measure") {
-      measure(m.specs).then(
+      measure(m.specs, m.fonts).then(
         (results) => worker.postMessage({ measured: m.ask, results }),
         (e) => worker.postMessage({ measured: m.ask, error: e.message }),
       );
@@ -74,7 +75,7 @@ export function startCompiler({ entry, mediaRoot, props, measure, on, patience =
 
   return {
     ready: loaded,
-    /** Pide algo al hilo: "select", "frame", "sound" o "root" (ver el final de worker.mjs). */
+    /** Pide algo al hilo: "select", "frame" o "sound" (ver el final de worker.mjs). */
     call: (what, args = {}) =>
       new Promise((ok, bad) => {
         if (gone) return bad(gone);

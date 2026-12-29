@@ -705,6 +705,33 @@ mod tests {
 
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
+    fn una_fuente_del_proyecto_vale_desde_el_fotograma_que_la_trae() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_system_fonts();
+        let dir = std::env::temp_dir().join("fullgpu-serve-fonts");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Una que no sea la que sustituye a las que faltan: la de ancho fijo.
+        let mono = db.faces().find(|f| f.monospaced && f.weight.0 == 400).expect("una fuente monoespaciada").id;
+        db.with_face_data(mono, |d, _| std::fs::write(dir.join("mono.ttf"), d).unwrap());
+        std::fs::write(dir.join("mal.ttf"), "hola").unwrap();
+        let with = |id: &str, fonts: Value| {
+            let mut l = layout(json!([{ "kind": "text", "id": id, "cx": 32, "cy": 16, "opacity": 1 }]), json!([]));
+            l["scene"]["texts"] = json!([{ "id": id, "text": "mil", "font": "De Este Proyecto", "fontSize": 20, "color": "#ffffff" }]);
+            l["fonts"] = fonts;
+            l
+        };
+        let font = |file: &str| json!([{ "family": "De Este Proyecto", "file": file, "weight": 400 }]);
+        let root = dir.to_str().unwrap();
+        // Aparte: los textos se pintan en otro hilo, y si no este podría encontrarse ya la fuente.
+        let mut r = ask(root, &[json!({ "id": 1, "layout": with("a", json!([])) })]);
+        r.extend(ask(root, &[json!({ "id": 2, "layout": with("b", font("mal.ttf")) }), json!({ "id": 3, "layout": with("c", font("mono.ttf")) })]));
+        assert!(r[&2].0["error"].as_str().unwrap().contains("not a font"), "{}", r[&2].0);
+        assert_eq!((r[&1].1.len(), r[&3].1.len()), (64 * 32 * 4, 64 * 32 * 4), "{} {}", r[&1].0, r[&3].0);
+        assert!(r[&1].1 != r[&3].1, "con la fuente que falta y con la del proyecto sale lo mismo");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
     fn lo_cancelado_no_se_pinta() {
         let one = |id: u64| json!({ "id": id, "layout": layout(json!([]), json!([])) });
         let r = ask("/tmp", &[json!({ "cancel": 3 }), one(1), one(2), one(3)]);

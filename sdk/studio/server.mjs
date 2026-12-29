@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { fontCache } from "../fonts.mjs";
 import { startMeasurer } from "../react/measure.mjs";
 import { ProjectError, startCompiler } from "./compiler.mjs";
 import { startFrames } from "./frames.mjs";
@@ -63,30 +64,51 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
 
   // ---------- Textos: lo medido vale mientras viva el Studio, también después de recargar ----------
 
-  const measured = new Map();
-  let measurer = null;
-  async function measure(specs) {
+  // Quien mide no olvida las fuentes que ya conoce ni relee las que cambian: hay uno por cada juego de fuentes del proyecto.
+  const rulers = new Map(); // key -> { measurer, told: fuentes que ya conoce, measured }
+  async function measure(specs, { key, fonts }) {
+    const r = rulers.get(key) ?? { measurer: null, told: new Set(), measured: new Map() };
+    rulers.delete(key);
+    rulers.set(key, r); // al final: el usado más recientemente
+    for (const [old, { measurer }] of [...rulers].slice(0, -3)) (rulers.delete(old), measurer?.close());
+    const { told, measured } = r;
+    const fresh = fonts.filter((f) => !told.has(JSON.stringify(f)));
+    for (const line of fresh) {
+      told.add(JSON.stringify(line));
+      // Lo que se midió con otra a falta de esta (no se pudo descargar).
+      const families = line.fonts.map((f) => f.family.toLowerCase());
+      for (const k of measured.keys()) if (families.some((f) => k.toLowerCase().includes(f))) measured.delete(k);
+    }
     const keys = specs.map((s) => JSON.stringify(s));
     const news = [...new Set(keys.filter((k) => !measured.has(k)))];
-    if (news.length) {
-      measurer ??= startMeasurer(exe);
-      const own = measurer;
-      const results = await own.measure(news.map((k) => JSON.parse(k))).catch((e) => {
-        if (measurer === own) measurer = null; // se ha cerrado: otro la próxima vez
-        throw e;
-      });
-      if (measured.size > 50_000) measured.clear();
-      news.forEach((k, i) => measured.set(k, results[i]));
-      return keys.map((k) => measured.get(k) ?? results[news.indexOf(k)]);
-    }
-    return keys.map((k) => measured.get(k));
+    if (!news.length && !fresh.length) return keys.map((k) => measured.get(k));
+    const own = (r.measurer ??= startMeasurer(exe));
+    const results = await own.measure([...fresh, ...news.map((k) => JSON.parse(k))]).catch((e) => {
+      // Se ha cerrado, o ha contestado con un error: la próxima vez, otro.
+      if (r.measurer === own) (told.clear(), (r.measurer = null), own.close());
+      throw e;
+    });
+    if (measured.size > 50_000) measured.clear();
+    news.forEach((k, i) => measured.set(k, results[fresh.length + i]));
+    return keys.map((k) => measured.get(k) ?? results[fresh.length + news.indexOf(k)]);
   }
 
   // ---------- Proyecto ----------
 
   let root = mediaRoot(/\.mjs$/.test(file) ? "sdk" : "react");
   let frames = startFrames(exe, root);
+  let faces = ""; // el juego de fuentes que conoce ese motor
   frames.warm();
+  const renew = () => {
+    frames.close(); // acaba antes lo que tenía a medias
+    frames = startFrames(exe, root);
+  };
+  /** El motor que pinta con estas fuentes. Tampoco las olvida ni las relee: si ya tiene otras, se estrena uno. */
+  const painter = (fonts) => {
+    if (faces && fonts !== faces) renew();
+    faces = fonts;
+    return frames;
+  };
   let project = null; // { rev, compiler, comps }
   let broken = null; // error de la última carga
   let loading = null;
@@ -111,15 +133,16 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     say({ t: "building" });
     const t0 = performance.now();
     const own = [];
+    const roots = { sdk: mediaRoot("sdk"), react: mediaRoot("react") };
     const compiler = (mine.compiler = startCompiler({
-      entry: file, mediaRoot: root, props, measure, ...(patience && { patience }),
+      entry: file, mediaRoot: roots, props, measure, ...(patience && { patience }),
       on(e) {
         if (e.event === "inputs") {
           own.push(...e.files);
-          if (loading === mine) (inputs = e.files), watchAll();
+          if (loading === mine) (inputs = [...new Set([...inputs, ...e.files])]), watchAll(); // si falla, los de antes también cuentan
         } else if (e.event === "media") {
           const before = media.size;
-          for (const f of e.files) media.add(f);
+          for (const f of e.files) if (!f.startsWith(fontCache())) media.add(f);
           if (project?.compiler === compiler && media.size > before) watchAll();
         } else if (project?.compiler !== compiler) return;
         else if (e.event === "gone") {
@@ -134,14 +157,11 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     try {
       const { kind, comps } = await compiler.ready;
       if (loading !== mine) return;
-      const want = mediaRoot(kind);
-      if (want !== root) {
-        root = want;
-        frames.close();
-        frames = startFrames(exe, root);
+      if (roots[kind] !== root) {
+        root = roots[kind];
+        renew();
+        faces = "";
       }
-      await compiler.call("root", { mediaRoot: root });
-      if (loading !== mine) return;
       project?.compiler.close();
       media.clear();
       [project, broken, loading] = [{ rev: ++rev, compiler, comps }, null, null];
@@ -247,11 +267,11 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       },
       /** { id, sel, frame, divide, live, scrub, pace } → binario { t: "frame", id, frame, width, height } + RGBA */
       async frame(m) {
-        const { json, ahead } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace });
+        const { json, ahead, fonts } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace });
         if (m.id < self.stale || !ws.open) return;
         const options = `"divide":${Math.max(1, Math.round(m.divide) || 1)},"live":${!!m.live},"scrub":${!!m.scrub},"ahead":${JSON.stringify(ahead)}`;
         let out = null;
-        frames.render(`"layout":${json},${options}`, {
+        painter(fonts).render(`"layout":${json},${options}`, {
           head({ width, height, bytes, ms }) {
             const head = blobHead({ t: "frame", id: m.id, frame: m.frame, width, height, ms });
             out = ws.binary(head.length + bytes);
@@ -319,8 +339,8 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       if (asset) return res.writeHead(200, { ...secure, "Content-Type": TYPES[extname(asset)] ?? "application/octet-stream" }).end(readFileSync(asset));
       if (url.pathname === "/frame.png") {
         const frame = Number(url.searchParams.get("frame"));
-        const { json } = await live().call("frame", { sel: url.searchParams.get("sel"), frame });
-        const { data } = await frames.bytes(`"layout":${json},"png":true`);
+        const { json, fonts } = await live().call("frame", { sel: url.searchParams.get("sel"), frame });
+        const { data } = await painter(fonts).bytes(`"layout":${json},"png":true`);
         return res.writeHead(200, { ...secure, "Content-Type": "image/png", "Content-Disposition": `attachment; filename="frame-${frame}.png"` }).end(data);
       }
       const [, id] = /^\/renders\/(\d+)\//.exec(url.pathname) ?? [];
@@ -363,7 +383,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
         const jobs = renders.filter((r) => r.child);
         for (const r of jobs) r.child.kill("SIGINT");
         const quick = (p) => Promise.race([p, new Promise((r) => setTimeout(r, 2000))]);
-        await Promise.all([loading?.compiler?.close(), project?.compiler.close(), frames.close(), measurer && quick(measurer.close()), ...jobs.map((r) => quick(new Promise((ok) => r.child?.once("close", ok) ?? ok())))]);
+        await Promise.all([loading?.compiler?.close(), project?.compiler.close(), frames.close(), ...[...rulers.values()].map((r) => r.measurer && quick(r.measurer.close())), ...jobs.map((r) => quick(new Promise((ok) => r.child?.once("close", ok) ?? ok())))]);
       })()),
   };
 }
