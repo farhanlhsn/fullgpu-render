@@ -42,6 +42,11 @@ test("un archivo que cambia en el disco tiene otro id", async () => {
   assert.deepEqual(a.files.sort(), ["a.mp4", "logo.png"]);
 });
 
+test("streamId distingue el mismo vídeo sin su transparencia o con sus colores tal cual", () => {
+  const id = (more) => streamId({ file: "v.webm", rate: 1, srcStartSec: 0, ...more }, { frame: 0, fps: 30, stamp: () => "1" });
+  assert.equal(new Set([id({}), id({ opaque: true }), id({ raw: true }), id({ opaque: true, raw: true })]).size, 4);
+});
+
 test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", async () => {
   const whole = await compile(comp, { probe });
   const [s] = whole.streams;

@@ -271,6 +271,9 @@ const MEASURED = {
   },
 };
 
+/** Un elemento con `lang` lo pone en su texto y en el de dentro. */
+const langOf = (n, ts) => (typeof n.props?.lang === "string" ? { ...ts, lang: n.props.lang } : ts);
+
 function inherit(parentTs, style, warn) {
   const ts = { ...parentTs };
   for (const k of INHERITED) {
@@ -401,7 +404,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
         warn(`style.${k} on <${n.type}> inside a line of text is not supported yet${hint}`);
       }
     }
-    const [own, o] = [{ ...inherit(ts, style, warn), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
+    const [own, o] = [{ ...langOf(n, inherit(ts, style, warn)), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
     if (style.verticalAlign != null) own.rise = (ts.rise ?? 0) + risen(style.verticalAlign, ts, own, warn);
     if (o > 0 && o < 1 && Object.keys(style).some((k) => PAINTS.test(k))) warn(`opacity on <${n.type}> with a background or a border inside a line of text: they show through its letters; add display: "inline-block"`);
     const wrap = Object.keys(style).some(isBoxProp) ? [...wraps, inlineBox(style, own, o, warn)] : wraps;
@@ -484,7 +487,7 @@ function smallCaps(runs) {
 }
 
 const lookOf = ({ ts, opacity, wraps }) =>
-  JSON.stringify([ts.color, ts.fontFamily, ts.fontSize, ts.fontWeight, ts.fontStyle, ts.letterSpacing, ts.lineHeight, ts.textShadow, ts.lines ?? [], ts.rise ?? 0, strokeOf(ts), ts.WebkitTextFillColor, ts.wordSpacing, ts.visibility, featuresOf(ts), opacity, wraps?.map((w) => w.id) ?? []]);
+  JSON.stringify([ts.color, ts.fontFamily, ts.fontSize, ts.fontWeight, ts.fontStyle, ts.letterSpacing, ts.lineHeight, ts.textShadow, ts.lines ?? [], ts.rise ?? 0, strokeOf(ts), ts.WebkitTextFillColor, ts.wordSpacing, ts.visibility, featuresOf(ts), ts.lang, opacity, wraps?.map((w) => w.id) ?? []]);
 
 /** Si dos trozos se ven igual a primera vista, que es lo corriente: así no hay que comparar sus `lookOf`. */
 const alike = (a, b) => a.ts === b.ts && a.opacity === b.opacity && !a.wraps?.length && !b.wraps?.length;
@@ -569,7 +572,7 @@ function box(n, parent, warn) {
     const { width, height, ...rest } = style;
     style = { ...svgSize(n.props, style), ...rest };
   }
-  const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), children: [] };
+  const b = { kind: "element", tag: n.type, host: n, style, ts: langOf(n, inherit(parent.ts, style, warn)), children: [] };
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   b.layer = layerOf(style, parent, warn);
   if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
@@ -1432,6 +1435,7 @@ function textProps(b) {
   // exact: con las medidas de Chrome (ascendente y descendente redondeados uno a uno), también si la altura de línea es fija.
   const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, exact: true };
   if (ts.fontStyle === "italic") node.italic = true;
+  if (ts.lang) node.lang = ts.lang;
   if (ts.letterSpacing) node.letterSpacing = ts.letterSpacing;
   const features = featuresOf(ts);
   const stroke = strokeOf(ts);
@@ -1449,6 +1453,7 @@ function textProps(b) {
       if (r.ts.fontWeight !== ts.fontWeight) p.weight = r.ts.fontWeight;
       if (r.ts.fontFamily !== ts.fontFamily) p.font = r.ts.fontFamily;
       if (r.ts.fontStyle !== ts.fontStyle) p.italic = r.ts.fontStyle === "italic";
+      if (r.ts.lang !== ts.lang) p.lang = r.ts.lang;
       if (r.ts.letterSpacing !== ts.letterSpacing) p.letterSpacing = r.ts.letterSpacing;
       if (lineHeightOf(r.ts) !== lineHeight) p.lineHeight = lineHeightOf(r.ts);
       if (r.ts.wordSpacing !== ts.wordSpacing) p.wordSpacing = r.ts.wordSpacing;
@@ -2166,7 +2171,8 @@ function fitOf(b, fallback, warn) {
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+  const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }) };
+  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {

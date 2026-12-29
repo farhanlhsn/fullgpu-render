@@ -9,7 +9,7 @@ struct Draw {
   rect: vec4f,   // rectángulo redondeado en px: x, y, w, h
   color: vec4f,  // rgba sin premultiplicar
   color2: vec4f, // forma: color final del degradado o rectángulo recortado; vídeo: parte de la fuente mostrada (u0, v0, u1, v1)
-  params: vec4f, // radio, suavizado en px, opacidad, rango completo (1) o limitado (0) del vídeo
+  params: vec4f, // radio, suavizado en px, opacidad, rango completo (1) o limitado (0) del vídeo, o ya en RGB (2)
   extra: vec4f,  // forma: dirección del degradado (x, y), 1 si hay degradado o 2 si color2 es un recorte, y ancho del trazo
   canvas: vec4f, // ancho y alto del destino, y punto del lienzo que cae en su esquina
   turn: vec4f,   // giro del grupo (coseno, seno) y desplazamiento: p' = R p + t

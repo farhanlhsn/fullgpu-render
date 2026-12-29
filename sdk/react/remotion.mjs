@@ -128,8 +128,9 @@ export function media(tag, props) {
 }
 
 export const Video = (props) => media("video", props);
-export const OffthreadVideo = Video;
 export const Html5Video = Video;
+/** Como en Remotion, sin `transparent` un vídeo con transparencia sale opaco. */
+export const OffthreadVideo = ({ transparent = false, ...props }) => media("video", { ...props, transparent });
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
 passThrough(AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video, Audio);
