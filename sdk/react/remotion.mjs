@@ -72,12 +72,12 @@ function played(rate, n) {
 function lasting(rate, length) {
   if (typeof rate !== "function") return length / rate;
   if (!Number.isFinite(length)) return Infinity;
-  let [sum, n] = [0, 0];
-  for (; sum < length - 1e-9; n++) {
-    if (n > 1e6) throw new Error("playbackRate must make the content advance");
-    sum += rate(n);
+  for (let [left, n] = [length, 0]; n < 1e6; n++) {
+    const step = rate(n);
+    if (step >= left - 1e-9) return n + left / step;
+    left -= step;
   }
-  return n;
+  throw new Error("playbackRate must make the content advance");
 }
 
 function checkRate(rate) {

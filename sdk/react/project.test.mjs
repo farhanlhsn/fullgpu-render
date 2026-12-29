@@ -193,3 +193,17 @@ test("loadProject empaqueta @remotion/paths y @remotion/shapes del proyecto, con
   assert.deepEqual(svgs.map((s) => [s.svg.match(/<circle.*?>/)[0], s.overflow]), [['<circle r="5" stroke-dasharray="3">', true], ['<circle r="9">', true]]);
   assert.deepEqual([9, 10, 14, 15].map((f) => frames[f].draws.length), [1, 2, 2, 1]);
 });
+
+test("@remotion/lottie usa el lottie-web del proyecto, y sin él dice cómo instalarlo", async () => {
+  const index = root(`return <Lottie animationData={{ fr: 30, ip: 0, op: 3, w: 10, h: 10 }} style={{ width: 20, height: 20 }} />;`, `import { Lottie } from "@remotion/lottie";`);
+  const player = `
+    (typeof document !== "undefined") && (typeof navigator !== "undefined") && (module.exports = { loadAnimation: ({ container }) => {
+      const svg = document.createElementNS("", "svg");
+      return { addEventListener: (name, fn) => name === "DOMLoaded" && setTimeout(fn), setupAnimation: () => container.appendChild(svg), goToAndStop: (f) => (svg.textContent = "f" + f) };
+    } });`;
+  const web = { "node_modules/lottie-web/package.json": JSON.stringify({ name: "lottie-web", main: "build/player/lottie.js" }), "node_modules/lottie-web/build/player/lottie.js": player };
+  const { warnings, svgs } = await compiled(await project({ "index.jsx": index, ...web }));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(svgs.map((s) => s.svg.replace(/^<svg [^>]*>|<\/svg>$/g, "")), ["f0", "f1", "f2"]);
+  await assert.rejects(compiled(await project({ "index.jsx": index })), /needs the lottie-web package: npm install lottie-web \(in <Animation>/);
+});

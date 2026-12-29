@@ -66,7 +66,7 @@ const ROUNDS = 20;
 export async function layoutFrame(host, { width, height, fps, measure, warn = () => {} }) {
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn);
-  const root = { kind: "element", tag: "#root", style: { width, height }, ts: { ...ROOT_TEXT }, children: [] };
+  const root = { kind: "element", tag: "#root", style: { width, height }, tall: true, ts: { ...ROOT_TEXT }, children: [] };
   root.children = host.flatMap((n) => box(n, root, warn));
   // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
   for (let round = 0; round < ROUNDS; round++) {
@@ -359,13 +359,31 @@ function box(n, parent, warn) {
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
   if (n.type === "img" || n.type === "video" || isSvg) return [b];
+  b.tall = isTall(style, parent);
+  const children = n.children.map((c) => fitSvg(c, b));
   const flex = style.display === "flex" || style.display === "inline-flex";
-  if (!flex && n.children.length && n.children.every(isInlineText)) {
-    Object.assign(b, inlineText(n.children, b.ts, warn));
+  if (!flex && children.length && children.every(isInlineText)) {
+    Object.assign(b, inlineText(children, b.ts, warn));
     return [b];
   }
-  b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
+  b.children = flex ? children.flatMap((c) => box(c, b, warn)) : flow(children, b, warn);
   return [b];
+}
+
+/** ¿Se sabe el alto de una caja sin mirar lo que lleva? De eso depende que un alto en % de sus hijos valga. */
+function isTall(style, parent) {
+  if (style.height != null && style.height !== "auto") return !/%$/.test(style.height) || parent.tall;
+  if (isOut(style)) return style.top != null && style.bottom != null;
+  if (!parent.tall || !/flex$/.test(parent.style.display ?? "")) return false;
+  if (/^column/.test(parent.style.flexDirection ?? "")) return parseFloat(style.flexGrow ?? style.flex) > 0;
+  return /^(stretch|normal|auto)$/.test(style.alignSelf ?? "auto") && /^(stretch|normal)$/.test(parent.style.alignItems ?? "stretch");
+}
+
+/** Un <svg> con el alto en %: el de su caja, que ocupa como un bloque, o el de su proporción si la caja no tiene alto. */
+function fitSvg(n, b) {
+  const style = n.props?.style;
+  if (n.type !== "svg" || !/%$/.test(style?.height)) return n;
+  return { ...n, props: { ...n.props, style: b.tall ? { display: "block", ...style } : { ...style, height: "auto" } } };
 }
 
 const hasSvg = (n) => n.type === "svg" || n.children.some(hasSvg);
@@ -565,6 +583,11 @@ function layInline(b, avail, texts) {
   const outer = () => n.getComputedWidth() + n.getComputedMargin(Edge.Left) + n.getComputedMargin(Edge.Right);
   n.calculateLayout(undefined, undefined, Direction.LTR);
   if (avail != null && (outer() > avail + 0.01 || /%$/.test(b.style.width))) n.calculateLayout(avail, undefined, Direction.LTR);
+  // Yoga no aplica la proporción a una raíz, y aquí la caja lo es.
+  if (b.tag === "svg" && b.style.aspectRatio && b.style.height == null) {
+    n.setHeight(n.getComputedWidth() / b.style.aspectRatio);
+    n.calculateLayout(avail ?? undefined, undefined, Direction.LTR);
+  }
   const top = n.getComputedMargin(Edge.Top);
   const h = top + n.getComputedHeight() + n.getComputedMargin(Edge.Bottom);
   const base = baselineOf(b, texts);
@@ -604,7 +627,11 @@ function yogaTree(b, texts, warn) {
   } else applyStyle(node, b, warn);
 
   if (b.kind === "text" || b.text != null) {
+    const only = b.runs?.length === 1 ? b.runs[0].box : null;
+    const natural = only?.tag === "svg" && /%$/.test(only.style.width) ? parseFloat(only.host.props.width ?? 300) : null;
     node.setMeasureFunc((w, wMode) => {
+      // Una caja que se ajusta a un <svg> con el ancho en %: el ancho de su atributo.
+      if (natural > 0 && wMode === MeasureMode.AtMost) w = Math.min(w, natural);
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);
       const width = wMode === MeasureMode.Exactly ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
       return { width, height: m.height };
