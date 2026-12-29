@@ -45,6 +45,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AbsoluteFill, AnimatedImage, Composition, Img, Solid, continueRender, createEffect, delayRender, getStaticFiles, registerRoot, staticFile, useCurrentFrame } from "remotion";
 import { TransitionSeries, linearTiming } from "@remotion/transitions";
 import { slide } from "@remotion/transitions/slide";
+import { ripple } from "@remotion/transitions/ripple";
 import { Trail } from "@remotion/motion-blur";
 import { fitText, measureText } from "@remotion/layout-utils";
 import { Gif } from "@remotion/gif";
@@ -71,6 +72,11 @@ const Transitions = () => <TransitionSeries>
   <TransitionSeries.Transition presentation={slide({ direction: "from-left" })} timing={linearTiming({ durationInFrames: 4 })} />
   <TransitionSeries.Sequence durationInFrames={10}><Box color="#0000ff" /></TransitionSeries.Sequence>
 </TransitionSeries>;
+const Shader = () => <TransitionSeries>
+  <TransitionSeries.Sequence durationInFrames={10}><Box color="#ff0000" /></TransitionSeries.Sequence>
+  <TransitionSeries.Transition presentation={ripple()} timing={linearTiming({ durationInFrames: 4 })} />
+  <TransitionSeries.Sequence durationInFrames={10}><Box color="#0000ff" /></TransitionSeries.Sequence>
+</TransitionSeries>;
 const Moving = () => <Box left={useCurrentFrame() * 40} width={40} color="#ffffff" />;
 const Blur = () => <Trail layers={2} lagInFrames={1} trailOpacity={1}><Moving /></Trail>;
 const Layout = () => { const text = { text: "Hola", fontFamily: "monospace" }; return <Box width={measureText({ ...text, ...fitText({ ...text, withinWidth: 40 }) }).width} color="#ff0000" />; };
@@ -95,7 +101,7 @@ const invert = createEffect({ type: "invert", label: "invert()", backend: "2d", 
 const Effect = () => <Solid width={80} height={40} color="#ffff00" effects={[invert()]} />;
 const Css = () => <AbsoluteFill style={{ backgroundImage: "url(imported.png), linear-gradient(90deg, #ff0000 50%, #0000ff 50%)".replace("url(imported.png)", "url(" + staticFile("dot.png") + ")"), backgroundSize: "20px 40px, auto", backgroundRepeat: "no-repeat, repeat" }} />;
 
-const all = { Data, Transitions, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
+const all = { Data, Transitions, Shader, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
 registerRoot(() => <>{Object.entries(all).map(([id, component]) => <Composition key={id} id={id} component={component} width={80} height={40} fps={30} durationInFrames={16} />)}</>);`,
 };
 
@@ -143,6 +149,7 @@ test("cada paquete de Remotion pinta en una página lo mismo que al renderizar, 
       ["Transitions", 2, [10, 70], [RED, RED]],
       ["Transitions", 8, [10, 70], [BLUE, RED]],
       ["Transitions", 12, [10, 70], [BLUE, BLUE]],
+      ["Shader", 8, [10, 70], [[174, 0, 81], [174, 0, 81]]],
       ["Layout", 0, [36, 44], [RED, BLACK]],
       ["Gifs", 1, [20, 60], [RED, RED]],
       ["Gifs", 4, [20, 60], [BLUE, BLUE]],
@@ -161,7 +168,7 @@ test("cada paquete de Remotion pinta en una página lo mismo que al renderizar, 
     const missing = await look("Missing", 0, [40]);
     assert.ok(near(missing.colors, [GREEN]), JSON.stringify(missing));
     assert.match(missing.said.join("\n"), /getStaticFiles\(\) is empty in a browser/);
-    assert.match(missing.said.join("\n"), /<LightLeak> is not supported/);
+    assert.match(missing.said.join("\n"), /<LightLeak> is drawn with fullgpu-render's own pattern/);
   } finally {
     await chrome.close();
     await server.close();

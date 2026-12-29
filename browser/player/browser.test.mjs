@@ -1,10 +1,12 @@
 // El reproductor en un navegador de verdad. Necesita FULLGPU_CHROME (ver tools/chrome.mjs); sin él, estos tests se saltan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundle } from "../../sdk/bundle.mjs";
+import { frameAt } from "../../sdk/react/source.mjs";
 import { CHROME, launchChrome, serveFolders } from "../../tools/chrome.mjs";
 
 const VIDEO = `
@@ -30,10 +32,20 @@ export default { width: 160, height: 40, fps: 30, durationInFrames: 60, backgrou
   { type: "group", x: 150, rotateY: 60, children: [box(-10, "#ffffff")] },
 ] };`;
 
+// Tres vídeos de 25 fps, cada uno en su fila de 12 px, que en 8 columnas dicen en binario qué fotograma son: a 1,3 veces su velocidad, cada
+// vez más deprisa y hacia atrás.
+const SPEEDS = { fixed: (f) => 0.28 + (f / 30) * 1.3, faster: (f) => (f / 30) ** 2, back: (f) => 3 - f / 30 };
+const MOVING = `
+const row = (y, more) => ({ type: "video", src: "count.mp4", x: 0, y, width: 64, height: 12, fit: "fill", ...more });
+export default { width: 64, height: 40, fps: 30, durationInFrames: 60, background: "#000000", render: ({ frame }) => [
+  row(0, { startFrom: 0.28, playbackRate: 1.3 }), row(12, { at: (${SPEEDS.faster})(frame) }), row(24, { at: (${SPEEDS.back})(frame) }),
+] };`;
+
 /** Página con un paquete de `video` y `body` dentro; `run` recibe la página abierta. `points`: los que mira pixels(). */
-async function inBrowser({ body, args, video = VIDEO, width = 80, points = [[10, 20], [30, 20], [50, 20], [70, 10], [70, 30]] }, run) {
+async function inBrowser({ body, args, make = () => {}, video = VIDEO, width = 80, points = [[10, 20], [30, 20], [50, 20], [70, 10], [70, 30]] }, run) {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-player-"));
   writeFileSync(join(dir, "video.mjs"), video);
+  make(dir);
   await bundle({ entry: join(dir, "video.mjs"), ids: [], out: join(dir, "web"), mediaRoot: dir, minify: false });
   writeFileSync(join(dir, "web/test.html"), `<!doctype html><meta charset="utf-8"><body style="margin:0">${body}<script type="module" src="player.js"></script>
 <script type="module">
@@ -100,6 +112,48 @@ test("pinta con los shaders del motor: degradados, filtros, mezclas, giros y map
     }
     assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
   }));
+
+test("de cada vídeo se ve el fotograma que ya ha empezado, vaya a la velocidad que vaya", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
+  inBrowser({
+    video: MOVING, width: 64, points: [6, 18, 30].flatMap((y) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => [i * 8 + 4, y])), body: `<fullgpu-player src="player.js" style="width: 64px"></fullgpu-player>`,
+    make: (dir) => {
+      const { stderr } = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=128x32:r=25:d=6,format=gray,geq=lum='255*mod(floor(N/pow(2,floor(X/16))),2)'", "-pix_fmt", "yuv420p", "-g", "25", join(dir, "count.mp4")], { encoding: "utf8" });
+      assert.equal(stderr, "");
+    },
+  }, async (page) => {
+    await page.evaluate(`until(() => window.e && seen.length)`);
+    // Hacia delante, seguidos hacia atrás (que en el que va al revés es hacia delante) y a saltos.
+    for (const f of [0, 1, 2, 3, 20, 21, 22, 40, 41, 59, 58, 57, 56, 55, 30, 5]) {
+      const got = await page.evaluate(`pixels(${f})`);
+      const shown = [0, 1, 2].map((row) => got.slice(row * 8, row * 8 + 8).reduce((n, [v], i) => n + (v > 128) * 2 ** i, 0));
+      assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
+      assert.deepEqual(shown, Object.values(SPEEDS).map((at) => frameAt(at(f), 25)), `en el ${f}`);
+    }
+    assert.ok((await page.evaluate("e.player.media.readers.size")) <= 6, "no abre uno por fotograma");
+  }));
+
+test("los shaders valen también en un navegador, que es más estricto que el motor", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, async () => {
+  const server = await serveFolders({ "/": import.meta.dirname });
+  const chrome = await launchChrome();
+  try {
+    const page = await chrome.open(`${server.url}/shaders.mjs`, { width: 100, height: 100 });
+    const said = await page.evaluate(`(async () => {
+      const [{ Renderer }, shaders] = [await import("/gpu.mjs"), await import("/shaders.mjs")];
+      const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+      const said = [];
+      const renderer = new Renderer(device, { onError: (e) => said.push(e.message), warn: (w) => said.push(w) });
+      const names = Object.values(shaders).flatMap((code) => [...code.matchAll(/@fragment\\s+fn (\\w+)/g)].map((m) => m[1]));
+      for (const fs of names) renderer.pipeline(fs);
+      await device.queue.onSubmittedWorkDone();
+      return [names.length, ...said];
+    })()`);
+    assert.ok(said[0] >= 30, `${said[0]}`);
+    assert.deepEqual(said.slice(1), []);
+  } finally {
+    await chrome.close();
+    await server.close();
+  }
+});
 
 test("sin WebGPU enseña lo que haya dentro del elemento", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
   inBrowser({ args: ["--disable-features=WebGPU"], body: `<fullgpu-player src="player.js" controls><b>Descárgalo</b></fullgpu-player><script>delete Navigator.prototype.gpu</script>` }, async (page) => {
