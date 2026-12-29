@@ -102,7 +102,7 @@ function guarded(ctx, el) {
   const native = ctx.drawImage;
   ctx.drawImage = function drawImage(image, ...rest) {
     if ((image?.gpu ?? image) instanceof GpuCanvas) throw Object.assign(new TypeError("drawImage() cannot draw a canvas painted with WebGPU here"), { gpuImage: true });
-    return native.call(this, image, ...rest);
+    return native.call(this, image?.picture ?? image, ...rest); // picture: la de un <video> (elements.mjs)
   };
   return withFonts(ctx, napi, el);
 }
@@ -162,6 +162,21 @@ export function bitmapOf(source, x = 0, y = 0, width = source.width, height = so
   copy.close = () => {};
   return copy;
 }
+/** Unos píxeles (los de una imagen o un vídeo, o lo leído de la GPU) en un lienzo 2D. */
+export function canvasFrom({ data, width, height, stride = width * 4, premultiplied, release }) {
+  const flat = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) flat.set(data.subarray(y * stride, y * stride + width * 4), y * width * 4);
+  release?.();
+  return bitmapOf({ data: premultiplied ? straight(flat) : flat, width, height });
+}
+/** Deshace, en el sitio, la multiplicación del color de cada píxel por su alfa. */
+export function straight(px) {
+  for (let i = 0; i < px.length; i += 4) {
+    const a = px[i + 3];
+    if (a && a !== 255) for (let c = i; c < i + 3; c++) px[c] = Math.min(255, Math.round((px[c] * 255) / a));
+  }
+  return px;
+}
 async function createImageBitmap(source, ...rest) {
   await openCanvas("createImageBitmap()");
   if (source instanceof Blob) {
@@ -188,6 +203,7 @@ function documentStub() {
 export function pixelsOfImage(source) {
   if (!source) return null;
   if (source.pixels) return source.pixels;
+  if (source.picture) return pixelsOfImage(source.picture);
   const { width, height } = source;
   if (napi && source instanceof napi.Image) {
     const canvas = napi.createCanvas(source.naturalWidth || width, source.naturalHeight || height);
@@ -195,11 +211,12 @@ export function pixelsOfImage(source) {
     return { data: canvas.data(), width: canvas.width, height: canvas.height, premultiplied: true };
   }
   if (typeof source.getContext === "function" && typeof source.data === "function") return { data: source.data(), width, height, premultiplied: true };
-  if (ArrayBuffer.isView(source.data)) return { data: new Uint8Array(source.data.buffer, source.data.byteOffset, source.data.byteLength), width, height };
+  if (ArrayBuffer.isView(source.data)) return { data: new Uint8Array(source.data.buffer, source.data.byteOffset, source.data.byteLength), width, height, premultiplied: source.premultiplied };
   return null;
 }
 
-const run = (args, input) =>
+/** Un ffmpeg que lee `input` por stdin; lo que saca por stdout. */
+export const ffmpeg = (args, input) =>
   new Promise((resolve, reject) => {
     const child = execFile("ffmpeg", args, { encoding: "buffer", maxBuffer: 1 << 30 }, (e, out, err) => (e ? reject(new Error(String(err).trim() || e.message)) : resolve(out)));
     child.stdin.on("error", () => {}); // ffmpeg puede cerrar antes de leerlo todo
@@ -217,7 +234,7 @@ export async function loadImage(src) {
     return image;
   }
   // Un PNG lleva dentro su tamaño: se pide a ffmpeg como TGA sin comprimir, que lo tiene en la cabecera.
-  const tga = await run(["-v", "error", "-i", "-", "-frames:v", "1", "-pix_fmt", "bgra", "-rle", "0", "-c:v", "targa", "-f", "image2pipe", "-"], bytes);
+  const tga = await ffmpeg(["-v", "error", "-i", "-", "-frames:v", "1", "-pix_fmt", "bgra", "-rle", "0", "-c:v", "targa", "-f", "image2pipe", "-"], bytes);
   const [width, height, topDown] = [tga.readUInt16LE(12), tga.readUInt16LE(14), (tga[17] & 0x20) !== 0];
   const start = 18 + tga[0];
   const data = new Uint8Array(width * height * 4);

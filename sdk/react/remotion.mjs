@@ -3,11 +3,12 @@
 import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy, passThrough } from "./runtime.mjs";
 import { useContext } from "./hooks.mjs";
 import { color as parseCss } from "./css.mjs";
-import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effect-chain.mjs";
+import { activeEffects, createCurveSampler, EffectImage, EffectSolid, FrameTap, sourceTime } from "./effect-chain.mjs";
+import { videoFrame, videoStill } from "./frames.mjs";
+import { loadImage } from "./image.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as env from "./env.mjs";
-import { videoStill } from "../media-cache.mjs";
 import { localMedia, once } from "./assets.mjs";
 import { warn } from "./env.mjs";
 import { childName } from "../studio/timeline.mjs";
@@ -335,15 +336,25 @@ export function media(tag, props) {
 }
 
 /** Un vídeo dentro de un <Freeze> es una imagen fija, y no se oye. */
-function frozen(file, at, { style, ...rest }) {
-  const still = once(`still ${file} ${at.toFixed(4)}`, () => videoStill(env.toFile(file), at));
+function frozen(file, at, { style, transparent, toneMapped, ...rest }) {
+  const still = once(`still ${file} ${at.toFixed(4)} ${transparent} ${toneMapped}`, () => videoStill(env.toFile(file), at, { transparent, toneMapped }));
   return h("img", { ...rest, src: env.fromRoot(still), style: { objectFit: "contain", ...style } });
 }
 
-export const Video = (props) => media("video", props);
+/** Un nodo de vídeo, dando sus fotogramas a su `onVideoFrame` si lo tiene. */
+export function tapped(el) {
+  if (typeof el?.props.onVideoFrame !== "function") return el;
+  const { onVideoFrame, src, media: fx, __media: at = fx, transparent, toneMapped } = el.props; // media: el de un <EffectVideo>
+  const { now, config } = timeline();
+  const time = at && sourceTime(at, now, config.fps);
+  const load = () => (at ? videoFrame(src, time, { rate: at.rate, fps: config.fps, transparent, toneMapped }) : loadImage(src)); // sin tramo es una imagen: está congelado
+  return h(Fragment, null, el, h(FrameTap, { id: `${src}|${time}`, load, onVideoFrame }));
+}
+
+export const Video = (props) => tapped(media("video", props));
 export const Html5Video = Video;
 /** Como en Remotion, sin `transparent` un vídeo con transparencia sale opaco. */
-export const OffthreadVideo = ({ transparent = false, ...props }) => media("video", { ...props, transparent });
+export const OffthreadVideo = ({ transparent = false, ...props }) => Video({ ...props, transparent });
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
 passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, OffthreadVideo, Audio);
