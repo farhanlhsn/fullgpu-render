@@ -261,6 +261,23 @@ fn inside(sd: f32) -> f32 {
   return clamp(0.5 - sd, 0.0, 1.0);
 }
 
+// Distancia a una caja con un radio por esquina (d.points), circular o elíptico.
+fn sd_corners(p: vec2f, r: vec4f) -> f32 {
+  let half = r.zw * 0.5;
+  let c = p - (r.xy + half);
+  let a = abs(c) - half;
+  var sd = -1e9;
+  for (var i = 0; i < 4; i++) {
+    let k = point(i);
+    let e = c * vec2f(select(1.0, -1.0, i == 0 || i == 3), select(1.0, -1.0, i < 2)) - half + k;
+    if (e.x > 0.0 && e.y > 0.0 && k.x > 0.0 && k.y > 0.0) {
+      let f = length(e / k);
+      sd = max(sd, (f - 1.0) * f / max(length(e / (k * k)), 1e-6));
+    }
+  }
+  return select(max(a.x, a.y), sd, sd > -1e8);
+}
+
 // Distancia a un polígono, negativa dentro (con la regla nonzero de CSS).
 fn sd_polygon(p: vec2f, n: i32) -> f32 {
   var dist = 1e9;
@@ -282,7 +299,7 @@ fn sd_polygon(p: vec2f, n: i32) -> f32 {
 }
 
 // Máscara de una capa: d.extra.x es la clase (0, ninguna) y d.extra.y, cuántos puntos lleva; d.color es el giro del grupo y
-// d.rect, los dos extremos del degradado lineal o el centro y los radios.
+// d.rect, los dos extremos del degradado lineal, el centro y los radios, o una caja.
 fn mask_opacity(pos: vec4f, px: vec2f) -> f32 {
   let kind = i32(d.extra.x);
   if (kind == 0) {
@@ -306,6 +323,9 @@ fn mask_opacity(pos: vec4f, px: vec2f) -> f32 {
       let r = max(d.rect.zw, vec2f(1e-3));
       let f = length(q / r);
       return inside((f - 1.0) * f / max(length(q / (r * r)), 1e-6));
+    }
+    case 5: {
+      return inside(sd_corners(p, d.rect));
     }
     default: { return inside(sd_polygon(p, n)); }
   }

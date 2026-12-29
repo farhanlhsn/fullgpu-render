@@ -228,9 +228,10 @@ async function prepare(args, { download }) {
     if (meta?.props) props = meta.props;
   }
   const { reactComposition } = await import("./react/project.mjs");
-  const { probeDuration } = await import("./compose.mjs");
+  const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)) });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(join(mediaRoot, src))) });
   return { info, comp, mediaRoot, warnings, done };
 }
 

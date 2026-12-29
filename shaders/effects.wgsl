@@ -31,11 +31,18 @@ fn fs_grab(v: VOut) -> @location(0) vec4f {
   return textureLoad(img, vec2i(floor(p - d.color.zw)), 0);
 }
 
-// Lo de detrás ya filtrado, dentro del rectángulo redondeado: d.color es la parte del lienzo que cubre la textura.
+// Lo de detrás ya filtrado, dentro del rectángulo redondeado (con un radio por esquina, si d.extra.x es 1): d.color es la
+// parte del lienzo que cubre la textura.
 @fragment
 fn fs_backdrop(v: VOut) -> @location(0) vec4f {
   let uv = (v.pos.xy + d.canvas.zw - d.color.xy) / d.color.zw * d.color2.zw;
-  return textureSampleLevel(img, samp, uv, 0.0) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  var shape = 0.0;
+  if (d.extra.x > 0.5) {
+    shape = inside(sd_corners(v.px, d.rect));
+  } else {
+    shape = coverage(v.px);
+  }
+  return textureSampleLevel(img, samp, uv, 0.0) * d.params.z * shape * clip_coverage(v.pos);
 }
 
 // Matrices de color seguidas (d.params.x; las filas de cada una, en d.points), sobre el color sin premultiplicar.

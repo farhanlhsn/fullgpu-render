@@ -4,6 +4,7 @@
 use crate::ffmpeg::{padded_row, strip_rows};
 use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Filter, Mask};
 use crate::matrix::Matrix;
+use crate::paint::{self, Paint, PaintUniform};
 use crate::rasters::{Gpu, Key, Raster};
 use crate::sharp;
 use crate::svg;
@@ -13,13 +14,39 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
+pub const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
 const EFFECTS: &str = include_str!("../../shaders/effects.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
 const SLOT: u64 = (std::mem::size_of::<DrawUniform>() as u64).next_multiple_of(256);
 /// Dibujos que caben en cada buffer de uniformes; si un fotograma lleva más, se añaden buffers.
 const CHUNK: u64 = 512;
+
+/// Hueco `i`, de `slot` bytes, en unos buffers a los que se añaden los que falten: el recurso con sus primeros `size` bytes.
+fn slot_in<'a>(device: &wgpu::Device, chunks: &'a mut Vec<wgpu::Buffer>, i: usize, slot: u64, size: usize) -> wgpu::BindingResource<'a> {
+    let (chunk, at) = (i / CHUNK as usize, i as u64 % CHUNK);
+    if chunk == chunks.len() {
+        chunks.push(device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: slot * CHUNK,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &chunks[chunk], offset: at * slot, size: wgpu::BufferSize::new(size as u64) })
+}
+
+/// Sube los uniformes de un fotograma a los huecos de `slot_in`.
+fn write_chunks<T: bytemuck::Pod>(queue: &wgpu::Queue, chunks: &[wgpu::Buffer], slot: u64, uniforms: &[T]) {
+    for (uniforms, buffer) in uniforms.chunks(CHUNK as usize).zip(chunks) {
+        let mut padded = vec![0u8; uniforms.len() * slot as usize];
+        for (u, slot) in uniforms.iter().zip(padded.chunks_mut(slot as usize)) {
+            let b = bytemuck::bytes_of(u);
+            slot[..b.len()].copy_from_slice(b);
+        }
+        queue.write_buffer(buffer, 0, &padded);
+    }
+}
 pub const RING: usize = 3;
 
 #[repr(C)]
@@ -55,6 +82,7 @@ impl DrawUniform {
             Mask::Radial { center, radius, stops } => (2.0, two(*center, *radius), stops),
             Mask::Ellipse { center, radius } => (3.0, two(*center, *radius), &[]),
             Mask::Polygon { points } => (4.0, [0.0; 4], points),
+            Mask::Box { rect, radii } => (5.0, *rect, radii),
         };
         let n = points.len().min(Mask::MAX_POINTS);
         self.points[..n].copy_from_slice(&points[..n]);
@@ -256,7 +284,7 @@ impl Default for Layer<'_> {
 
 /// Mezclas que hace la GPU al escribir. Las demás de CSS leen antes lo que hay detrás (fs_blend).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Mix {
+pub enum Mix {
     Replace,
     Over,
     Screen,
@@ -324,10 +352,12 @@ struct Pass {
 struct Recording<'a> {
     videos: HashMap<&'a str, (wgpu::TextureView, wgpu::TextureView)>,
     uniforms: Vec<DrawUniform>,
+    paints: Vec<PaintUniform>,
     passes: Vec<Pass>,
     layers: LayerPool,
-    /// Buffers para `uniforms`, de CHUNK en CHUNK.
+    /// Buffers para `uniforms` y para `paints`, de CHUNK en CHUNK.
     chunks: Vec<wgpu::Buffer>,
+    paint_chunks: Vec<wgpu::Buffer>,
 }
 
 /// Con más sigma que esto se difumina a la mitad de resolución (o a un cuarto...): cuesta mucho menos y no se nota.
@@ -364,7 +394,10 @@ pub struct Compositor {
     blur: wgpu::RenderPipeline,
     to_y: wgpu::RenderPipeline,
     to_uv: wgpu::RenderPipeline,
-    chunks: Vec<wgpu::Buffer>,
+    /// Buffers de los uniformes de los dibujos y de los que llevan además los `Draw::Paint`.
+    chunks: [Vec<wgpu::Buffer>; 2],
+    /// Lo que hace falta para los `Draw::Paint`, desde el primero que aparece.
+    paint: OnceCell<paint::Pipelines>,
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
@@ -438,7 +471,7 @@ impl Gpu for Compositor {
     }
 }
 
-fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, mix: Mix) -> wgpu::RenderPipeline {
+pub fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, mix: Mix) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs),
         layout: None,
@@ -515,7 +548,8 @@ impl Compositor {
             blur: pipeline(&device, &compose, "vs", "fs_blur", F::Rgba16Float, Mix::Replace),
             to_y: pipeline(&device, &convert, "vs_full", "fs_y", F::R8Unorm, Mix::Replace),
             to_uv: pipeline(&device, &convert, "vs_full", "fs_uv", F::Rg8Unorm, Mix::Replace),
-            chunks: Vec::new(),
+            chunks: Default::default(),
+            paint: OnceCell::new(),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
@@ -632,23 +666,8 @@ impl Compositor {
 
     /// Recursos del dibujo que va a ocupar el siguiente hueco de `rec.uniforms`.
     fn bind(&self, rec: &mut Recording, pipe: &wgpu::RenderPipeline, extra: &[(u32, wgpu::BindingResource)]) -> wgpu::BindGroup {
-        let slot = rec.uniforms.len() as u64;
-        if slot / CHUNK == rec.chunks.len() as u64 {
-            rec.chunks.push(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: SLOT * CHUNK,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
-        let mut entries = vec![wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &rec.chunks[(slot / CHUNK) as usize],
-                offset: slot % CHUNK * SLOT,
-                size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniform>() as u64),
-            }),
-        }];
+        let resource = slot_in(&self.device, &mut rec.chunks, rec.uniforms.len(), SLOT, std::mem::size_of::<DrawUniform>());
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource }];
         entries.extend(extra.iter().map(|(binding, r)| wgpu::BindGroupEntry { binding: *binding, resource: r.clone() }));
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &entries })
     }
@@ -695,6 +714,7 @@ impl Compositor {
             .filter_map(|d| match d {
                 Draw::Shape { quad, .. } | Draw::Video { quad, .. } | Draw::Image { quad, .. } => Some(turned(*quad)),
                 Draw::Svg { .. } => Some(turned(self.svg(d).1)),
+                Draw::Paint(p) => Some(turned(self.paint_quad(p))),
                 Draw::Text { .. } => {
                     let (quad, pill) = self.text_quads(d);
                     Some(pill.map_or(turned(quad), |p| union(turned(quad), turned(p))))
@@ -793,6 +813,7 @@ impl Compositor {
                     let u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, *opacity, 0.0]);
                     self.push(rec, &self.image, u, turn, to, &[(1, samp.clone()), (2, wgpu::BindingResource::TextureView(view))]);
                 }
+                Draw::Paint(p) => self.record_paint(rec, p, turn, to),
                 Draw::Group { blend, .. } => {
                     // Lo que se suma con `plus-lighter` en varias capas seguidas se acumula en coma flotante: sumar muchas
                     // muy tenues (un desenfoque de movimiento) en 8 bits arrastra el redondeo de cada una.
@@ -807,6 +828,54 @@ impl Compositor {
                 }
             }
         }
+    }
+
+    /// Área de un `Draw::Paint`: la de su texto, si solo se ve a través de él, o la suya.
+    fn paint_quad(&self, p: &Paint) -> [f32; 4] {
+        p.text.as_ref().map_or_else(|| p.quad(), |t| self.text_quads(t).0)
+    }
+
+    fn record_paint(&self, rec: &mut Recording, p: &Paint, turn: Turn, to: &Target) {
+        let pipes = self.paint.get_or_init(|| paint::Pipelines::new(&self.device));
+        // Sin caja propia, el fondo ocupa la del texto.
+        let around = p.text.as_ref().and_then(|t| if let Draw::Text { id, scale, .. } = &**t { Some((self.text_quads(t).0, self.text(id, *scale), *scale)) } else { None });
+        let rect = match (p.rect, &around) {
+            (Some(r), _) => r,
+            (None, Some(([x, y, w, h], text, scale))) => {
+                let [bx, by] = text.bleed.map(|v| v as f32 * scale);
+                [x + bx, y + by, w - 2.0 * bx, h - 2.0 * by]
+            }
+            (None, None) => return,
+        };
+        let mut quad = around.as_ref().map_or_else(|| p.quad(), |(q, ..)| *q);
+        if let Some((_, text, scale)) = around.as_ref().filter(|(_, t, _)| t.k != 1.0) {
+            [quad[2], quad[3]] = text.raster.map(|v| v as f32 / text.k * scale);
+        }
+        let tile = p.tile.unwrap_or(rect);
+        let art = match (&p.image, &p.svg) {
+            (Some(id), _) => Some((&self.images[id].2, [0.0, 0.0, tile[2], tile[3]])),
+            (_, Some(s)) => {
+                let Svg { view, rect } = self.svgs.get(&(s.id.clone(), svg::step(s.scale))).expect("SVG sin raster");
+                Some((view, rect.map(|v| v * s.scale)))
+            }
+            _ => None,
+        };
+        let u = DrawUniform::new(quad, rect, p.color, [0.0, 1.0, p.opacity, 0.0]);
+        let mut chunks = std::mem::take(&mut rec.paint_chunks);
+        let mut extra = vec![(6, slot_in(&self.device, &mut chunks, rec.paints.len(), paint::SLOT, std::mem::size_of::<PaintUniform>()))];
+        rec.paints.push(PaintUniform::new(p, rect, tile, art.as_ref().map_or([0.0; 4], |a| a.1)));
+        if art.is_some() || around.is_some() {
+            extra.push((1, wgpu::BindingResource::Sampler(&self.sampler)));
+        }
+        if let Some((view, _)) = &art {
+            extra.push((2, wgpu::BindingResource::TextureView(view)));
+        }
+        if let Some((_, text, _)) = &around {
+            extra.push((7, wgpu::BindingResource::TextureView(&text.view)));
+        }
+        self.push(rec, pipes.pick(art.is_some(), around.is_some()), u, turn, to, &extra);
+        drop(extra);
+        rec.paint_chunks = chunks;
     }
 
     /// Un grupo; `alone`: sin mezclarlo, que ya lo hará quien pinta la capa en que va.
@@ -878,6 +947,10 @@ impl Compositor {
         let radius = b.radius.min(w / 2.0).min(h / 2.0).max(0.0);
         let mut u = DrawUniform::new([x - 1.0, y - 1.0, w + 2.0, h + 2.0], b.rect, [x0, y0, x1 - x0, y1 - y0], [radius, 1.0, gain, 0.0]);
         u.color2 = [0.0, 0.0, used[0] as f32 / tex.w as f32, used[1] as f32 / tex.h as f32];
+        if let Some(radii) = b.radii {
+            u.extra[0] = 1.0;
+            u.points[..4].copy_from_slice(&radii);
+        }
         rec.passes.push(Pass { view: onto.view.clone(), clear: None, draws: Vec::new() });
         self.push(rec, &self.composite("fs_backdrop", onto.format, Mix::Over), u, turn, onto, &self.sampled(&tex));
     }
@@ -1127,7 +1200,7 @@ impl Compositor {
     /// Compone un fotograma y deja su NV12 en `dst`, con filas de `padded_row(w)` bytes. `uploads` son fotogramas NV12
     /// que ya están en la GPU (mismo formato) y se copian antes a la textura de su fuente.
     pub fn submit(&mut self, draws: &[Draw], uploads: &[(&str, &wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
-        let (layers, chunks) = (std::mem::take(&mut self.layers), std::mem::take(&mut self.chunks));
+        let (layers, [chunks, paint_chunks]) = (std::mem::take(&mut self.layers), std::mem::take(&mut self.chunks));
         let canvas_view = self.frame.canvas.create_view(&Default::default());
         let [r, g, b, a] = self.background.map(|v| v as f64);
         let videos = self
@@ -1136,19 +1209,13 @@ impl Compositor {
             .map(|(k, s)| (k.as_str(), (s.y.create_view(&Default::default()), s.uv.create_view(&Default::default()))))
             .collect();
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
-        let mut rec = Recording { videos, uniforms: Vec::new(), passes: vec![background], layers, chunks };
+        let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers, chunks, paint_chunks };
         let (w, h) = (self.w as f32, self.h as f32);
         let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None, format: wgpu::TextureFormat::Rgba8Unorm, behind: vec![] };
         self.record(&mut rec, draws, Turn::NONE, &to, 0);
-        let Recording { uniforms, passes, layers, chunks, .. } = rec;
-        for (uniforms, buffer) in uniforms.chunks(CHUNK as usize).zip(&chunks) {
-            let mut padded = vec![0u8; uniforms.len() * SLOT as usize];
-            for (i, u) in uniforms.iter().enumerate() {
-                let b = bytemuck::bytes_of(u);
-                padded[i * SLOT as usize..i * SLOT as usize + b.len()].copy_from_slice(b);
-            }
-            self.queue.write_buffer(buffer, 0, &padded);
-        }
+        let Recording { uniforms, paints, passes, layers, chunks, paint_chunks, .. } = rec;
+        write_chunks(&self.queue, &chunks, SLOT, &uniforms);
+        write_chunks(&self.queue, &paint_chunks, paint::SLOT, &paints);
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {
@@ -1217,7 +1284,7 @@ impl Compositor {
             );
         }
         let submission = self.queue.submit([enc.finish()]);
-        (self.layers, self.chunks) = (layers, chunks);
+        (self.layers, self.chunks) = (layers, [chunks, paint_chunks]);
         submission
     }
 

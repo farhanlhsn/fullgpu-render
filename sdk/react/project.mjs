@@ -61,9 +61,10 @@ export async function loadProject(entry) {
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`.
+ * da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)` da el tamaño natural de una imagen o un
+ * vídeo ({ w, h, ratio }), o null (ver media-size.mjs).
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -73,6 +74,6 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   };
   return composition({ width, height, fps, durationInFrames, background: "#000000" }, async ({ frame }) => {
     const host = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
-    return layoutFrame(host, { width, height, fps, measure, warn });
+    return layoutFrame(host, { width, height, fps, measure, warn, sizeOf: sourceSize });
   });
 }

@@ -105,7 +105,7 @@ test("justify-content y align-content", () => {
 });
 
 test("lo que no se entiende se avisa y no cuenta", () => {
-  const bad = cells({ gridTemplateColumns: "calc(1px + 2px) 1fr", gridAutoRows: "10px" }, [at({ gridRow: "1.5" })], { width: 50 });
+  const bad = cells({ gridTemplateColumns: "calc(1px + ) 1fr", gridAutoRows: "10px" }, [at({ gridRow: "1.5" })], { width: 50 });
   assert.deepEqual(bad.cells, ["0 0 50 10"]);
   assert.deepEqual(bad.warnings.map((w) => w.split(":")[0]), ["gridTemplateColumns", "gridRow"]);
 });
@@ -165,7 +165,16 @@ test("rejillas dentro de otras, de un flex y de una línea; padding, borde y lo 
   assert.deepEqual(await rects(flex), ["0 0 200 20", "0 20 100 80", "100 20 100 80"]);
   assert.deepEqual(await rects(h("div", { style: { display: "inline-grid", position: "absolute", gridTemplateColumns: "auto auto", gap: 5, background: "#00ff00" } }, cell({}, "ab"), cell({}, "abcd"))), ["0 0 65 20", "0 0 20 20", "25 0 40 20"], "tan ancha como su contenido");
   const over = grid({ height: 100, padding: 10, border: "5px solid #000000" }, cell({ position: "absolute", right: 0, bottom: 0, width: 30, height: 20 }), cell({}));
-  assert.deepEqual((await rects(over)).slice(1), ["265 125 30 20", "115 65 170 70"], "lo absoluto no ocupa celda");
+  assert.deepEqual((await rects(over)).slice(1), ["115 65 170 70", "265 125 30 20"], "lo absoluto no ocupa celda, y va encima");
+});
+
+test("calc(), min() y vw en las pistas, los huecos y los elementos", async () => {
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "calc(50% - 10px) minmax(calc(10px + 5%), 1fr)", gridAutoRows: "min(30px, 5vw)", columnGap: "calc(5% + 10px)", rowGap: "1vw" }, cell({}), cell({}), cell({}))), ["100 50 90 30", "210 50 90 30", "100 90 90 30"]);
+  const two = { gridTemplateColumns: "1fr 1fr", gridAutoRows: "40px" };
+  assert.deepEqual(await rects(grid(two, cell({ width: "calc(100% - 20px)", height: "calc(50% + 5px)" }), cell({ marginLeft: "calc(10% + 1px)" }))), ["100 50 80 25", "211 50 89 40"], "los % son de la celda");
+  const inner = h("div", { style: { padding: 5 } }, cell({ width: "calc(100% - 10px)", height: "calc(100% - 10px)" }));
+  assert.deepEqual(await rects(grid({ ...two, justifyItems: "stretch" }, inner)), ["105 55 80 20"], "y también dentro de un elemento que llena la suya");
+  assert.deepEqual(await rects(grid(two, cell({ width: "fit-content" }, "ab"), cell({ width: "max-content", justifySelf: "end" }, "ab cd"))), ["100 50 20 40", "250 50 50 40"]);
 });
 
 test("display: grid centra un texto suelto", async () => {

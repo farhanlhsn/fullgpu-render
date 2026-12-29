@@ -12,7 +12,7 @@ export const isGrid = (style) => /^(inline-)?grid$/.test(style?.display);
 
 /** Los atajos place-* y los nombres antiguos de gap, como las propiedades a las que equivalen. */
 export function expand(k, v) {
-  const [a, b = a] = String(v).trim().split(/\s+/);
+  const [a, b = a] = css.splitTop(String(v), " ");
   switch (k) {
     case "placeItems":
       return { alignItems: a, justifyItems: b };
@@ -20,9 +20,8 @@ export function expand(k, v) {
       return { alignContent: a, justifyContent: b };
     case "placeSelf":
       return { alignSelf: a, justifySelf: b };
-    case "gap":
     case "gridGap":
-      return { rowGap: a, columnGap: b };
+      return { gap: v };
     case "gridRowGap":
       return { rowGap: v };
     case "gridColumnGap":
@@ -57,7 +56,7 @@ function tokens(v) {
   return out;
 }
 
-/** Un tamaño: { kind: "px" | "percent" | "fr" | "auto" | "min" | "max", v }. */
+/** Un tamaño: { kind: "px" | "percent" | "fr" | "auto" | "min" | "max", v }; `v` de un "percent": una longitud de css.mjs con % (ver css.resolve). */
 function size(t, opts) {
   if (t === "auto") return AUTO;
   if (t === "min-content") return { kind: "min" };
@@ -65,7 +64,7 @@ function size(t, opts) {
   const fr = /^([\d.]+)fr$/i.exec(t);
   if (fr) return { kind: "fr", v: Number(fr[1]) };
   const l = css.length(t, opts);
-  return typeof l === "object" ? { kind: "percent", v: l.percent / 100 } : { kind: "px", v: l };
+  return typeof l === "object" ? { kind: "percent", v: l } : { kind: "px", v: Math.max(0, l) };
 }
 
 /** Una pista: { min, max, fit? }. */
@@ -179,7 +178,7 @@ export function parse(s, items, opts, warn) {
   const known = /^(auto|normal|stretch|legacy|((safe|unsafe)\s+)?(start|end|center|self-start|self-end|flex-start|flex-end|left|right)|(first\s+)?baseline|space-(between|around|evenly))$/;
   const aligned = [[s, ["justifyItems", "alignItems", "justifyContent", "alignContent"]], ...items.map((item) => [item, ["justifySelf", "alignSelf"]])];
   for (const [style, props] of aligned) for (const k of props) if (style[k] != null && !known.test(String(style[k]).trim())) warn(`${k}: ${style[k]} is not supported yet`);
-  const gap = String(s.gap ?? 0).trim().split(/\s+/);
+  const gap = css.splitTop(String(s.gap ?? 0), " ");
   const length = (k, v) => read(k, () => (v === "normal" ? 0 : css.length(v, opts)), 0);
   const flow = String(s.gridAutoFlow ?? "row");
   return {
@@ -199,7 +198,7 @@ export function parse(s, items, opts, warn) {
 // ---------- 2. Colocar los elementos ----------
 
 const sum = (list) => list.reduce((a, b) => a + b, 0);
-const fixed = (s, avail) => (s.kind === "px" ? s.v : s.kind === "percent" && avail != null ? s.v * avail : null);
+const fixed = (s, avail) => (s.kind === "px" ? s.v : s.kind === "percent" && avail != null ? Math.max(0, css.resolve(s.v, avail)) : null);
 
 /** Pistas y líneas con nombre de una plantilla, con sus repeat() desplegados para un ancho o alto `avail` (null si no se sabe). */
 function unroll(list, avail, gap) {
@@ -447,8 +446,7 @@ function offsets(sizes, avail, gap, how = "normal") {
  * -> { width, height, cells: [{ x, y, width, height }] }, los de cada elemento, por orden.
  */
 export function solve(spec, { width, height, tight = false }, ask, keep = {}) {
-  const lengthOf = (v, avail) => (typeof v === "object" ? ((avail ?? 0) * v.percent) / 100 : v);
-  const [rowGap, columnGap] = [lengthOf(spec.rowGap, height), lengthOf(spec.columnGap, width)];
+  const [rowGap, columnGap] = [css.resolve(spec.rowGap, height ?? 0), css.resolve(spec.columnGap, width ?? 0)];
   const [rows, columns] = [unroll(spec.rows, height, rowGap), unroll(spec.columns, width, columnGap)];
   for (const [name, [y0, x0, y1, x1]] of spec.areas.names) {
     for (const [axis, from, to] of [[rows, y0, y1], [columns, x0, x1]]) {

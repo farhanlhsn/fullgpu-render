@@ -1,6 +1,6 @@
 // Funciones de `filter` de CSS -> pasos del motor (ver Filter en native/src/layout.rs). Los colores se calculan en sRGB, como
 // dice la especificación para las funciones abreviadas y hace Chrome.
-import { parseColor } from "./animation.mjs";
+import { parseColor } from "./color.mjs";
 
 /** Modos de mix-blend-mode. */
 export const BLEND_MODES = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"];
@@ -69,7 +69,7 @@ function hueRotate(deg) {
 /** Trocea por espacios, sin partir lo que va entre paréntesis. */
 const words = (v) => v.match(/(?:[^\s(]+(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?)/g) ?? [];
 
-function step(name, arg, length, current) {
+function step(name, arg, { length, ratio, angle, color: current }) {
   const amount = (max = Infinity) => {
     const n = arg === "" ? 1 : ratio(arg);
     if (n < 0) throw new Error("it cannot be negative");
@@ -101,7 +101,7 @@ function step(name, arg, length, current) {
       return hueRotate(arg === "" ? 0 : angle(arg));
     case "drop-shadow": {
       const parts = words(arg);
-      const sizes = parts.filter((p) => /^[-+.\d]/.test(p));
+      const sizes = parts.filter((p) => /^([-+.\d]|(calc|min|max|clamp)\()/.test(p));
       const rest = parts.filter((p) => !sizes.includes(p));
       if (sizes.length < 2 || sizes.length > 3 || rest.length > 1) throw new Error("it takes two or three lengths and a color");
       const [x, y, sigma = 0] = sizes.map((p) => length(p));
@@ -116,14 +116,14 @@ function step(name, arg, length, current) {
 
 /**
  * Valor de `filter` -> { steps, errors }: los pasos, en orden, y un mensaje por cada función que no se entiende (y se salta).
- * `length`: de una longitud CSS a px; `color`: el de `drop-shadow` sin color.
+ * `read`: cómo se leen una longitud (en px), un número y un ángulo (en grados), y el color de `drop-shadow` sin color.
  */
-export function parseFilter(v, { length = px, color: current = "#000000" } = {}) {
+export function parseFilter(v, read = {}) {
   const [steps, errors] = [[], []];
   if (v == null || /^\s*(none)?\s*$/.test(String(v))) return { steps, errors };
   for (const [name, arg] of functions(v)) {
     try {
-      steps.push(step(name, arg, length, current));
+      steps.push(step(name, arg, { length: px, ratio, angle, color: "#000000", ...read }));
     } catch (e) {
       errors.push(`filter ${name}(${arg}): ${e.message}`);
     }

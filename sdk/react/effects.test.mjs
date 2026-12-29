@@ -56,7 +56,9 @@ test("transform: lo que no es desplazar, escalar por igual o girar sale como mat
   assert.deepEqual(m("perspective(100px)")[11], -0.01);
   assert.equal(transform("translateY(7.1e-15px)", 0, 0).ty, 7.1e-15, "lo que deja una animación al acabar");
   assert.throws(() => transform("spin(2)", 0, 0), /transform spin\(2\): it is not supported/);
-  assert.throws(() => transform("translateX(calc(1px + 2px))", 0, 0), /translateX/);
+  assert.throws(() => transform("translateX(calc(1px + ))", 0, 0), /translateX/);
+  const { tx, ty, rotate, scale } = transform("translate(calc(50% - 10px), min(10%, 5px)) rotate(calc(1turn / 8)) scale(calc(1 / 2))", 200, 100);
+  assert.deepEqual([tx, ty, rotate, scale], [90, 5, 45, 0.5], "con calc()");
   assert.throws(() => transform("matrix(1, 2)", 0, 0), /6 numbers/);
 });
 
@@ -172,4 +174,53 @@ test("un contexto de apilamiento solo es una capa aparte si dentro algo se mezcl
   // Lo que se filtra detrás de una caja de cristal no ve el cristal de fuera.
   const [glass] = await draws(at({ backdropFilter: "blur(1px)" }, child({ backdropFilter: "blur(1px)" })));
   assert.equal(glass.draws[0].isolate, true);
+});
+
+test("zIndex ordena lo transformado, y lo que se mezcla no sale del contexto de su padre", async () => {
+  const kid = (color, style, ...kids) => at({ left: 0, top: 0, background: color, ...style }, ...kids);
+  const order = async (...kids) => shapes(await draws(h("div", { style: { position: "absolute", width: 200, height: 100 } }, ...kids))).map((s) => s.color);
+  assert.deepEqual(await order(kid("#00ff00", { transform: "rotate(9deg)", zIndex: 2 }), kid("#ff0000", { transform: "rotateY(20deg)" }), h("div", { style: { height: 10, background: "#0000ff" } })), [BLUE, RED, GREEN]);
+  // El hijo con zIndex sale de una caja sin contexto propio y se queda en una que sí lo tiene.
+  const inner = kid("#ff0000", { zIndex: 5 });
+  assert.deepEqual(await order(h("div", { style: { height: 10, background: "#00ff00" } }, inner), kid("#0000ff", { zIndex: 1 })), [GREEN, BLUE, RED]);
+  assert.deepEqual(await order(h("div", { style: { height: 10, background: "#00ff00", scale: "1 2" } }, inner), kid("#0000ff", { zIndex: 1 })), [GREEN, RED, BLUE]);
+  const blended = kid("#ff0000", { mixBlendMode: "multiply" });
+  const isolates = async (style) => (await draws(kid("#00ff00", style, blended))).some((d) => d.isolate);
+  assert.equal(await isolates({ zIndex: 1 }), true, "con zIndex");
+  assert.equal(await isolates({}), false, "colocada sin más");
+  assert.equal((await draws(h("div", { style: { display: "grid" } }, h("div", { style: { zIndex: 0 } }, blended)))).some((d) => d.isolate), true, "en un elemento de una rejilla no hace falta position");
+});
+
+test("una tarjeta que gira con todo: esquinas distintas, varios colores, sombra y recorte", async () => {
+  const face = (style, ...kids) => h("div", { style: { position: "absolute", inset: 0, borderRadius: "20px 0 20px 0", backfaceVisibility: "hidden", ...style } }, ...kids);
+  const warnings = [];
+  const list = await draws(
+    h("div", { style: { width: 300, height: 200, perspective: 800 } },
+      h("div", { style: { width: "100%", height: "100%", position: "relative", transformStyle: "preserve-3d", transform: "rotateY(calc(0.1turn))" } },
+        face({ background: "linear-gradient(90deg, red, lime 30%, blue)", boxShadow: "0 0 10px 5px black", overflow: "hidden" }, at({ left: 250, borderRadius: 0 })),
+        face({ background: "#00ff00", transform: "rotateY(180deg)" }))),
+    warnings);
+  assert.deepEqual(warnings, []);
+  const [card] = list;
+  assert.equal(list.length, 1, "solo se ve una cara");
+  assert.equal(card.matrix.length, 9);
+  assert.deepEqual(card.draws.map((d) => d.kind), ["paint", "paint", "group"]);
+  assert.equal(card.draws[2].mask.kind, "box");
+});
+
+test("backdrop-filter con una esquina de cada radio", async () => {
+  const [g] = await draws(at({ background: "none", backdropFilter: "blur(4px)", borderRadius: "10px 0 5px 0" }));
+  assert.deepEqual(g.backdrop.radii, [[10, 10], [0, 0], [5, 5], [0, 0]]);
+  const [plain] = await draws(at({ background: "none", backdropFilter: "blur(4px)", borderRadius: 10 }));
+  assert.deepEqual([plain.backdrop.radius, plain.backdrop.radii], [10, undefined]);
+  assert.deepEqual(await draws(at({ background: "none", backdropFilter: "blur(4px)", visibility: "hidden" })), [], "lo oculto no filtra lo de detrás");
+});
+
+test("calc() en los filtros y en el origen", async () => {
+  const [g] = await draws(at({ filter: "blur(calc(1px + 2px))" }));
+  assert.equal(g.blur, 3);
+  const [f] = await draws(at({ filter: "brightness(calc(1 / 2)) hue-rotate(calc(1turn / 4)) drop-shadow(calc(1px * 3) 2px 1em red)", fontSize: 10 }));
+  assert.deepEqual(f.filters.map((v) => v.kind), ["color", "color", "shadow"]);
+  assert.deepEqual(f.filters[2].offset, [3, 2]);
+  assert.deepEqual(origin("calc(100% - 10px) 0", 80, 40, {}), [70, 0, 0]);
 });

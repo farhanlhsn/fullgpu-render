@@ -16,7 +16,7 @@ const isLayer = (s) => Number(s.opacity ?? 1) < 1 || ["filter", "clipPath", "mas
 /** transform-origin o perspective-origin en una caja de w x h -> [x, y, z]. */
 export function origin(v, w, h, opts) {
   const words = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
-  const parts = (v == null ? "50% 50%" : String(v)).trim().split(/\s+/);
+  const parts = css.splitTop(v == null ? "50% 50%" : String(v), " ");
   const first = parts[0];
   if (parts.length === 1) parts.push("50%");
   if (["top", "bottom"].includes(first) || ["left", "right"].includes(parts[1])) [parts[0], parts[1]] = [parts[1], parts[0]];
@@ -33,7 +33,7 @@ function wholeTransform(s) {
   }
   if (isSet(s.rotate)) {
     const parts = css.splitTop(String(s.rotate), " ");
-    const at = parts.findIndex((p) => /(deg|rad|turn)$/.test(p));
+    const at = parts.findIndex((p) => /(deg|rad|turn)$|(deg|rad|turn)\b.*\)$/.test(p));
     const [angle] = parts.splice(Math.max(0, at), 1);
     const axis = { x: "1, 0, 0", y: "0, 1, 0", z: "0, 0, 1" }[parts[0]] ?? parts.join(", ");
     out.push(parts.length ? `rotate3d(${axis}, ${angle})` : `rotate(${angle})`);
@@ -93,16 +93,16 @@ export function viewOf(s, W, H, opts, warn) {
   }
 }
 
-/** Si una caja es un contexto de apilamiento: lo que se mezcla dentro no ve lo que hay detrás de ella. */
-const stacks = (s) =>
+/** Si sus efectos hacen de una caja un contexto de apilado: se pinta entera de una vez y lo que se mezcla dentro no ve lo de detrás. */
+export const stacks = (s) =>
   isLayer(s) || s.isolation === "isolate" || ["transform", "rotate", "scale", "translate", "perspective"].some((k) => isSet(s[k])) || s.transformStyle === "preserve-3d" ||
-  (isSet(s.zIndex, "auto") && s.position != null && s.position !== "static") || ["fixed", "sticky"].includes(s.position) || /\b(transform|opacity|filter|perspective|mix-blend-mode|isolation)\b/.test(s.willChange ?? "");
+  /\b(transform|rotate|scale|translate|opacity|filter|perspective|clip-path|mask|mix-blend-mode|isolation)\b/.test(s.willChange ?? "");
 
 /**
  * Filtros y mezcla de una caja de W x H con esquinas `radius`, como opciones de su group: { blur, filter, backdrop, blend,
- * isolate }, solo lo que lleve.
+ * isolate }, solo lo que lleve. `own`: si es un contexto de apilado (ver layerOf en layout.mjs).
  */
-export function looks(s, W, H, radius, opts, warn) {
+export function looks(s, W, H, radius, opts, warn, own) {
   const out = { blur: 0 };
   const read = (name, v) => {
     try {
@@ -114,9 +114,9 @@ export function looks(s, W, H, radius, opts, warn) {
       return { blur: 0, steps: [] };
     }
   };
-  const own = read("filter", s.filter);
-  out.blur = own.blur;
-  if (own.steps.length) out.filter = own.steps;
+  const front = read("filter", s.filter);
+  out.blur = front.blur;
+  if (front.steps.length) out.filter = front.steps;
   const behind = read("backdropFilter", s.backdropFilter ?? s.WebkitBackdropFilter);
   const steps = behind.blur > 0 ? [{ kind: "blur", sigma: behind.blur }] : behind.steps;
   if (steps.length) out.backdrop = { filter: steps, x: 0, y: 0, width: W, height: H, radius };
@@ -125,6 +125,6 @@ export function looks(s, W, H, radius, opts, warn) {
     else warn(`mixBlendMode "${s.mixBlendMode}" is not supported`);
   }
   // Con isolation: isolate, una caja translúcida es siempre una capa: lo que se solapa dentro no se transparenta entre sí.
-  if (stacks(s)) out.isolate = s.isolation === "isolate" && Number(s.opacity ?? 1) < 1 ? true : "auto";
+  if (own) out.isolate = s.isolation === "isolate" && Number(s.opacity ?? 1) < 1 ? true : "auto";
   return out;
 }

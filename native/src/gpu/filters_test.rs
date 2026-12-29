@@ -268,3 +268,15 @@ fn backdrop_filtra_lo_de_detras_dentro_de_su_caja_y_refleja_los_bordes() {
     let px = draw(&mut c, &list(&[ink, nested]));
     assert!((dark(&px, 48, 64) - mirrored(49.0)).abs() < 0.03, "{} y no {}", dark(&px, 48, 64), mirrored(49.0));
 }
+
+#[test]
+#[ignore = "necesita una GPU NVIDIA"]
+fn backdrop_con_un_radio_por_esquina() {
+    let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+    let glass = format!(r#"[{{"kind":"group","backdrop":{{"filters":[{INVERT}],"rect":[0,0,128,128],"radii":[[64,64],[0,0],[0,0],[32,16]]}},"draws":[]}}]"#);
+    let px = draw(&mut c, &glass);
+    let (black, white) = ([0.0, 0.0, 0.0, 1.0], [1.0; 4]);
+    for (x, y, want) in [(4, 4, white), (124, 4, black), (124, 124, black), (2, 124, white), (30, 110, black), (64, 64, black)] {
+        near(&format!("{x},{y}"), at(&px, x, y), want, 3.0);
+    }
+}

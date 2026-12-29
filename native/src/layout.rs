@@ -2,7 +2,9 @@
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
 use crate::matrix::Matrix;
+use crate::paint::Paint;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 pub struct Layout {
@@ -97,6 +99,51 @@ pub struct TextSpec {
     /// Pinta la silueta de los emojis con el color del texto (la sombra de un texto).
     #[serde(default)]
     pub flat: bool,
+    /// Trazo por el contorno de las letras (`-webkit-text-stroke`).
+    pub stroke: Option<Stroke>,
+    /// Funciones de la fuente (OpenType): etiqueta de cuatro letras -> valor (0 la quita). Por ejemplo, tnum: cifras igual de anchas.
+    #[serde(default)]
+    pub features: BTreeMap<String, u32>,
+    /// Espacio extra en cada espacio, en px (`word-spacing`).
+    #[serde(default)]
+    pub word_spacing: f32,
+    /// Sangría de la primera línea, en px (`text-indent`).
+    #[serde(default)]
+    pub indent: f32,
+    /// Dónde se puede partir una línea que no cabe.
+    #[serde(default)]
+    pub wrap: Breaks,
+    /// Líneas que se ven como mucho; si hay más, la última acaba en puntos suspensivos (`line-clamp`).
+    pub max_lines: Option<usize>,
+    /// Con `max_width`: las líneas no se parten, y la que no cabe acaba en puntos suspensivos (`text-overflow: ellipsis`).
+    #[serde(default)]
+    pub ellipsis: bool,
+    /// Reparte el texto en líneas de ancho parecido (`text-wrap: balance`).
+    #[serde(default)]
+    pub balance: bool,
+}
+
+/// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
+/// se salga (lo normal en CSS); o en cualquier letra (`word-break: break-all`).
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Breaks {
+    #[default]
+    WordOrGlyph,
+    Word,
+    Glyph,
+}
+
+/// Trazo centrado en el contorno de cada letra.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Stroke {
+    /// Grosor en px.
+    pub width: f32,
+    pub color: String,
+    /// Va debajo del relleno (`paint-order: stroke`) y no encima.
+    #[serde(default)]
+    pub under: bool,
 }
 
 /// Tramo de un texto: lo que no diga lo toma del TextSpec.
@@ -122,6 +169,13 @@ pub struct TextSpan {
     /// Hueco antes de su primera letra y después de la última (`padding` de un elemento en línea), pegado a ellas. Con
     /// él, aunque sea [0, 0], `--measure` dice qué ocupa el tramo en cada línea.
     pub pad: Option<[f32; 2]>,
+    /// Un trazo de grosor 0 quita el del texto.
+    pub stroke: Option<Stroke>,
+    pub features: Option<BTreeMap<String, u32>>,
+    pub word_spacing: Option<f32>,
+    /// Cuánto sube su línea base sobre la del texto, en px (`vertical-align`).
+    #[serde(default)]
+    pub rise: f32,
 }
 
 /// Una línea de `text-decoration`. Lo que no diga lo pone como Chrome.
@@ -170,6 +224,14 @@ impl Default for TextSpec {
             spans: vec![],
             decorations: vec![],
             flat: false,
+            stroke: None,
+            features: BTreeMap::new(),
+            word_spacing: 0.0,
+            indent: 0.0,
+            wrap: Breaks::default(),
+            max_lines: None,
+            ellipsis: false,
+            balance: false,
         }
     }
 }
@@ -352,6 +414,8 @@ pub enum Draw {
         #[serde(default)]
         isolate: bool,
     },
+    /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
+    Paint(Box<Paint>),
 }
 
 /// Un paso de `filter`. Las medidas, en las coordenadas de los dibujos del grupo.
@@ -373,6 +437,9 @@ pub struct Backdrop {
     pub rect: [f32; 4],
     #[serde(default)]
     pub radius: f32,
+    /// En vez de `radius`, uno [x, y] por esquina, como en `Mask::Box`.
+    #[serde(default)]
+    pub radii: Option<[[f32; 2]; 4]>,
 }
 
 /// Modos de `mix-blend-mode`. El orden es el de `blended` en effects.wgsl.
@@ -416,6 +483,8 @@ pub enum Mask {
     /// Formas: se ve lo de dentro.
     Ellipse { center: [f32; 2], radius: [f32; 2] },
     Polygon { points: Vec<[f32; 2]> },
+    /// Caja con un radio [x, y] por esquina, desde la de arriba a la izquierda y en sentido horario.
+    Box { rect: [f32; 4], radii: [[f32; 2]; 4] },
 }
 
 impl Mask {

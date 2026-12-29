@@ -1,7 +1,7 @@
 // Une la rejilla de grid.mjs con Yoga. Para Yoga, un contenedor `display: grid` es una hoja que se mide sola; cada elemento
 // tiene su propio árbol, que se calcula con el tamaño de su celda, y su sitio (`cell`) se sabe al final, cuando el contenedor
 // ya tiene el suyo.
-import { Align, Direction, Edge, FlexDirection, MeasureMode, PositionType } from "yoga-layout";
+import { Align, Edge, FlexDirection, MeasureMode, PositionType } from "yoga-layout";
 import * as css from "./css.mjs";
 import { isGrid, parse, solve } from "./grid.mjs";
 
@@ -15,26 +15,30 @@ const outer = (n) => [n.getComputedWidth() + margins(n, Edge.Left, Edge.Right), 
 /** Una medida del estilo en px, o null si no lo es (auto, %, sin poner). */
 function pxOf(c, prop) {
   try {
-    const v = c.style[prop] == null || c.style[prop] === "auto" ? null : css.length(c.style[prop], { fontSize: c.ts?.fontSize });
+    const v = c.style[prop] == null || c.style[prop] === "auto" ? null : css.length(c.style[prop], c.ts);
     return typeof v === "number" ? v : null;
   } catch {
     return null; // applyStyle avisa
   }
 }
-const isPercent = (v) => typeof v === "string" && v.trim().endsWith("%");
+const isPercent = (v) => typeof v === "string" && v.includes("%");
+const isHug = (v) => /^(-webkit-)?(fit|max|min)-content$/.test(v);
 
 export class Cells {
-  /** `tools`: lo que hace falta de layout.mjs ({ yogaTree, measureText, boxSides, nowrap }). */
+  /** `tools`: lo que hace falta de layout.mjs ({ yogaTree, calculate, measureText, boxSides, nowrap }). */
   constructor(b, texts, warn, tools) {
     Object.assign(this, { b, texts, tools, last: null });
     this.items = b.children.filter((c) => !isOut(c));
-    const opts = { fontSize: b.ts.fontSize };
-    this.spec = parse(b.style, this.items.map((c) => c.style), opts, warn);
-    for (const c of this.items) texts.inline.push(tools.yogaTree(c, texts, warn));
+    this.spec = parse(b.style, this.items.map((c) => c.style), b.ts, warn);
+    for (const c of this.items) {
+      // area: lo que mide su sitio ([ancho, alto], null si no se sabe) y si lo llena a lo alto.
+      Object.assign(c, { late: [], area: { size: [null, null], tall: false } });
+      texts.inline.push(tools.yogaTree(c, texts, warn, c.late));
+    }
     // Lo que sale del flujo se coloca en una caja del tamaño del contenedor.
     const out = b.children.filter(isOut);
     if (out.length) {
-      this.over = tools.yogaTree({ kind: "element", tag: "#over", style: {}, ts: b.ts, children: out }, texts, warn);
+      this.over = tools.yogaTree({ kind: "element", tag: "#over", style: {}, ts: b.ts, children: out }, texts, warn, (this.late = []));
       this.over.setPositionType(PositionType.Relative);
       this.over.setFlexDirection(FlexDirection.Column);
       this.over.setAlignItems(Align.FlexStart);
@@ -54,14 +58,15 @@ export class Cells {
     const s = c.style;
     const m = this.tools.boxSides(s, "margin");
     const fills = (prop, how, a, b) => (s[prop] == null || s[prop] === "auto") && /^(normal|stretch)$/.test(how) && !isReplaced(c) && m[a] !== "auto" && m[b] !== "auto";
-    const auto = (prop) => s[prop] == null || s[prop] === "auto";
+    const auto = (prop) => s[prop] == null || s[prop] === "auto" || isHug(s[prop]);
     if (auto("width")) n.setWidthAuto();
     if (auto("height")) n.setHeightAuto();
     // Los porcentajes son del sitio; sin ellos, uno sin definir deja que mande el contenido.
     const owner = (v, ...props) => (v != null && props.some((p) => isPercent(s[p])) ? v : undefined);
     const tall = h != null && s.aspectRatio == null && fills("height", this.align(c, "alignSelf", "alignItems"), "Top", "Bottom");
     const ownerH = owner(h, "height", "minHeight", "maxHeight");
-    const calc = (ow) => n.calculateLayout(ow, ownerH, Direction.LTR);
+    c.area = { size: [w, h], tall };
+    const calc = (ow) => this.tools.calculate(n, c.late, ow, ownerH);
     const side = (v, a, b) => Math.max(0, v - margins(n, a, b));
     if (w == null) {
       calc(undefined);
@@ -73,8 +78,8 @@ export class Cells {
     const fill = fills("width", this.align(c, "justifySelf", "justifyItems"), "Left", "Right");
     if (auto("width")) {
       const [own, room] = [n.getComputedWidth(), side(w, Edge.Left, Edge.Right)];
-      const least = fill || isReplaced(c) || own <= room ? 0 : this.narrow(c) - margins(n, Edge.Left, Edge.Right);
-      n.setWidth(fill ? room : isReplaced(c) ? own : Math.min(own, Math.max(room, least)));
+      const least = fill || isReplaced(c) || (own <= room && !isHug(s.width)) ? 0 : this.narrow(c) - margins(n, Edge.Left, Edge.Right);
+      n.setWidth(fill ? room : isReplaced(c) || /max-content$/.test(s.width) ? own : Math.min(own, Math.max(/min-content$/.test(s.width) ? 0 : room, least)));
     }
     calc(w);
     return outer(n);
@@ -106,22 +111,24 @@ export class Cells {
   word(c) {
     const { measureText, nowrap } = this.tools;
     if (nowrap(c.ts)) return measureText(c, this.texts, null).width;
-    let [best, now] = [0, 0];
+    let [best, now] = [0, c.ts.textIndent ?? 0];
     for (const r of c.runs ?? [{ text: c.text, ts: c.ts }]) {
+      now += r.pad?.[0] ?? 0;
       if (r.box) {
         best = Math.max(best, now, this.narrow(r.box));
         now = 0;
         continue;
       }
-      // Se parte en los espacios, tras un guion y entre caracteres de lenguas que no separan palabras.
-      for (const part of r.text.match(/\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|(?:(?![\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[^-])+-*|-+/gu) ?? []) {
+      // Se parte en los espacios, tras un guion y entre caracteres de lenguas que no separan palabras; o por cualquier sitio.
+      const loose = /^(break-all|break-word)$/.test(r.ts.wordBreak) || r.ts.overflowWrap === "anywhere";
+      for (const part of r.text.match(loose ? /\s+|\P{M}\p{M}*/gu : /\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|(?:(?![\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[^-])+-*|-+/gu) ?? []) {
         if (/^\s/.test(part)) {
           best = Math.max(best, now);
           now = 0;
           continue;
         }
-        now += measureText({ text: part, ts: r.ts, exact: c.exact }, this.texts, null).width;
-        if (/-$|^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(part)) {
+        now += measureText({ text: part, ts: { ...r.ts, textIndent: 0 }, exact: c.exact }, this.texts, null).width;
+        if (loose || /-$|^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(part)) {
           best = Math.max(best, now);
           now = 0;
         }
@@ -225,7 +232,7 @@ export class Cells {
         this.over.setBorder(e, n.getComputedBorder(e));
         this.over.setPadding(e, n.getComputedPadding(e));
       }
-      this.over.calculateLayout(W, H, Direction.LTR);
+      this.tools.calculate(this.over, this.late, W, H);
     }
     this.last = key;
   }
