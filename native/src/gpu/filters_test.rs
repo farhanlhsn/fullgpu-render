@@ -280,3 +280,92 @@ fn backdrop_con_un_radio_por_esquina() {
         near(&format!("{x},{y}"), at(&px, x, y), want, 3.0);
     }
 }
+
+/// Una de cada clase de capa: opacidad, desenfoque, color, sombra, cada camino de las mezclas, lo de detrás, máscara, recortes
+/// que no se juntan, matriz con y sin perspectiva, y degradados.
+fn every_layer() -> String {
+    let c = |x: f32, y: f32| rect([x, y, 20.0, 20.0], [0.9, 0.4, 0.2, 0.7]);
+    let shadow = r#"{"kind":"shadow","offset":[3,3],"sigma":2,"color":[0,0,1,0.8]}"#;
+    let turned = |inner: &str| format!(r#""clip":{{"rect":[70,70,30,24],"radius":8}},"draws":[{{"kind":"group","rotate":[0.4,84,82],"clip":{{"rect":[72,70,24,24],"radius":6}},"draws":[{inner}]}}]"#);
+    list(&[
+        r#"{"kind":"paint","rect":[0,0,128,64],"gradient":{"kind":"linear","angle":1.2,"stops":[[0,1,0,0,0.5],[1,0,0.4,1,1]]}}"#.into(),
+        group(r#""opacity":0.5"#, &[c(4.0, 4.0), c(12.0, 12.0)]),
+        group(r#""blur":3"#, &[c(40.0, 4.0)]),
+        group(&format!(r#""filters":[{BRIGHT},{shadow},{INVERT}]"#), &[c(70.0, 4.0)]),
+        group(r#""blend":"multiply""#, &[c(100.0, 4.0)]),
+        group(r#""blend":"screen""#, &[c(4.0, 40.0)]),
+        group(r#""blend":"plus-lighter""#, &[c(30.0, 40.0)]),
+        group(r#""blend":"plus-lighter","opacity":0.4"#, &[c(34.0, 44.0)]),
+        group(r#""opacity":0.9"#, &[c(60.0, 40.0), group(r#""blend":"luminosity""#, &[c(66.0, 46.0)])]),
+        group(&format!(r#""backdrop":{{"filters":[{{"kind":"blur","sigma":4}},{DIM}],"rect":[90,36,30,24],"radius":6}}"#), &[c(96.0, 40.0)]),
+        group(r#""mask":{"kind":"linear","from":[4,0],"to":[24,0],"stops":[[0,1],[1,0]]}"#, &[c(4.0, 70.0)]),
+        format!(r#"{{"kind":"group",{}}}"#, turned(&group(r#""blend":"difference""#, &[c(74.0, 72.0)]))),
+        group(r#""matrix":[1,0.2,0,1,30,70],"blur":2"#, &[c(4.0, 0.0)]),
+        group(r#""matrix":[1,0,4,0,1,100,0.004,0,1],"opacity":0.7"#, &[c(4.0, 0.0)]),
+    ])
+}
+
+#[test]
+#[ignore = "necesita una GPU NVIDIA"]
+fn todas_las_capas_salen_igual_en_un_lienzo_de_mas_de_8_bits() {
+    let draws: Vec<Draw> = serde_json::from_str(&every_layer()).unwrap();
+    let mut c = Compositor::open().unwrap();
+    let mut luma = |pixels: Pixels, background: &str| {
+        c.output(pixels, Color::Bt709);
+        c.resize(N as u32, N as u32, background);
+        c.render(&draws, 0);
+        let px = c.read(0).unwrap();
+        let shift = pixels.bits() - 8 + pixels.lift();
+        let y = |i: usize| if pixels.bits() > 8 { u16::from_le_bytes([px[2 * i], px[2 * i + 1]]) as f32 / (1u32 << shift) as f32 } else { px[i] as f32 };
+        (0..N * N).map(y).collect::<Vec<_>>()
+    };
+    let eight = luma(Pixels::Nv12, "#304860");
+    for p in [Pixels::P010le, Pixels::Yuv420p10le, Pixels::Yuv422p10le, Pixels::Yuv444p16le, Pixels::Yuva444p10le, Pixels::Nv12] {
+        let got = luma(p, "#304860");
+        let (at, worst) = got.iter().zip(&eight).map(|(a, b)| (a - b).abs()).enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        // Cada capa de 8 bits redondea por su cuenta: se pueden juntar un par de niveles.
+        assert!(worst <= 3.0, "{p:?}: {worst} niveles en ({}, {})", at % N, at / N);
+    }
+}
+
+#[test]
+#[ignore = "necesita una GPU NVIDIA"]
+fn sin_fondo_cada_mezcla_guarda_el_color_y_el_alfa_de_su_formula() {
+    let mut c = Compositor::open().unwrap();
+    c.output(Pixels::Rgba, Color::Bt709);
+    c.resize(N as u32, N as u32, "#00000000");
+    let mut paint = |draws: &str| {
+        c.render(&serde_json::from_str::<Vec<Draw>>(draws).unwrap(), 0);
+        let px = c.read(0).unwrap();
+        move |x: usize, y: usize| -> Rgba { std::array::from_fn(|i| px[(y * N + x) * 4 + i] as f32 / 255.0) }
+    };
+    let same = |name: &str, got: Rgba, want: Rgba| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.012), "{name}: {got:?}, no {want:?}");
+    let (b, s) = ([0.8, 0.3, 0.1, 0.5], [0.4, 0.7, 0.9, 0.6]);
+    let left = [0.0, 0.0, 64.0, 128.0];
+    for mode in ["multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity"] {
+        let got = paint(&list(&[rect(left, b), group(&format!(r#""blend":"{mode}""#), &[rect(ALL, s)])]));
+        same(mode, got(20, 64), composed(mode, b, s));
+        same(&format!("{mode} sobre nada"), got(100, 64), s);
+    }
+    // Dos opacos que suman más de 1, y encima negro a medias: si el lienzo guardara el 1.3, saldría 0.65.
+    let light = |c: Rgba| group(r#""blend":"plus-lighter""#, &[rect(ALL, c)]);
+    let (r1, r2, dim) = ([0.6, 0.0, 0.0, 1.0], [0.7, 0.2, 0.0, 1.0], rect(ALL, [0.0, 0.0, 0.0, 0.5]));
+    let sum = |list: &[String]| list.join(",");
+    for (name, draws) in [
+        ("sumados sobre algo", sum(&[rect(ALL, r1), light(r2), dim.clone()])),
+        ("sumados en racha", sum(&[light(r1), light(r2), dim.clone()])),
+        ("sumados en una capa", group(r#""isolate":true"#, &[rect(ALL, r1), light(r2), dim.clone()])),
+    ] {
+        same(name, paint(&format!("[{draws}]"))(64, 64), [0.5, 0.1, 0.0, 1.0]);
+    }
+    // El grupo de en medio va en una capa propia que deja ver lo de detrás, y no es donde se acumula una suma.
+    for mode in ["screen", "plus-lighter", "multiply"] {
+        let back = [0.5, 0.2, 0.1, 1.0];
+        let mid = group(r#""clip":{"rect":[0,0,128,128]},"rotate":[0.3,64,64]"#, &[group(&format!(r#""blend":"{mode}""#), &[rect(ALL, s)])]);
+        let got = paint(&list(&[rect(ALL, back), group(r#""clip":{"rect":[8,8,112,112],"radius":30}"#, &[mid])]));
+        same(&format!("{mode} con recortes"), got(64, 64), composed(mode, back, s));
+    }
+    let got = paint(&list(&[rect(left, [1.0, 0.0, 0.0, 0.5]), light([0.0, 0.0, 1.0, 0.3])]));
+    same("sumar también suma el alfa", got(20, 64), [0.5 / 0.8, 0.0, 0.3 / 0.8, 0.8]);
+    same("sumar sobre nada", got(100, 64), [0.0, 0.0, 1.0, 0.3]);
+}
