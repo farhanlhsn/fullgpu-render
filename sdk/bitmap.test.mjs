@@ -40,11 +40,11 @@ test("con key repetida ni se piden los píxeles; data puede ser asíncrona y dec
   const [asked, released] = [[], []];
   const data = (k) => async () => {
     asked.push(k);
-    return { data: px(k, 6).buffer, width: 1, height: 2, stride: 12, premultiplied: true, release: () => released.push(k) };
+    return { data: px(k, 6).buffer, width: 1, height: 2, stride: 12, premultiplied: true, p3: true, release: () => released.push(k) };
   };
   const out = await compile(comp(({ frame }) => bitmap({ ...box, key: `k${frame >> 1}`, data: data(frame >> 1) })), { bitmaps });
   assert.deepEqual([asked, released], [[0, 1], [0, 1]]);
-  assert.deepEqual(out.images.map((i) => i.raw), Array(2).fill({ width: 1, height: 2, stride: 12, premultiplied: true }));
+  assert.deepEqual(out.images.map((i) => i.raw), Array(2).fill({ width: 1, height: 2, stride: 12, premultiplied: true, p3: true }));
   assert.deepEqual(out.frames.map((f) => f.draws[0].id), ["bmp0", "bmp0", "bmp1", "bmp1"]);
   bitmaps.dispose();
 });

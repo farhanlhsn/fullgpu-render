@@ -38,8 +38,8 @@ export const svg = (props) => ({ type: "svg", ...props });
 /**
  * Mapa de bits calculado en JS para este fotograma: { data, x, y, width, height, radius, opacity }. `data` son sus píxeles RGBA de 8
  * bits por filas, o una función que los da (puede ser asíncrona; solo se llama si se ve). Mide pixelWidth x pixelHeight (por
- * defecto, width x height) y puede llevar `stride` (bytes por fila) y `premultiplied: true`; la función también puede devolver
- * { data, width, height, stride, premultiplied, release }, y `release()` se llama cuando ya no hace falta `data`.
+ * defecto, width x height) y puede llevar `stride` (bytes por fila), `premultiplied: true` y `p3: true` (sus colores son de Display P3
+ * y no de sRGB); la función también puede devolver { data, width, height, stride, premultiplied, p3, release }, y `release()` se llama cuando ya no hace falta `data`.
  * El mismo contenido en fotogramas seguidos se manda una sola vez; con `key` igual a la del anterior, ni se pide.
  */
 export const bitmap = (props) => ({ type: "bitmap", ...props });
@@ -361,7 +361,7 @@ const IN_FLIGHT = 3;
 async function pixelsOf(node) {
   const got = await (typeof node.data === "function" ? node.data() : node.data);
   const own = got != null && !ArrayBuffer.isView(got) && !(got instanceof ArrayBuffer) ? got : { data: got };
-  return { width: node.pixelWidth ?? Math.round(node.width), height: node.pixelHeight ?? Math.round(node.height), stride: node.stride, premultiplied: node.premultiplied, ...own };
+  return { width: node.pixelWidth ?? Math.round(node.width), height: node.pixelHeight ?? Math.round(node.height), stride: node.stride, premultiplied: node.premultiplied, p3: node.p3, ...own };
 }
 
 /**

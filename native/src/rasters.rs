@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::ffmpeg;
 use crate::layout::{Draw, RawSpec, SvgSpec, TextSpec};
+use crate::p3;
 use crate::sharp;
 use crate::svg;
 use crate::text::{TextImage, TextRasterizer};
@@ -92,6 +93,9 @@ fn read_raw(path: &str, raw: RawSpec, temp: bool) -> anyhow::Result<TextImage> {
     rgba.truncate(row * rows);
     if !raw.premultiplied {
         ffmpeg::premultiply(&mut rgba);
+    }
+    if raw.p3 {
+        p3::to_srgb(&mut rgba);
     }
     Ok(TextImage { w: raw.width, h: raw.height, rgba, bleed: [0, 0] })
 }
@@ -388,7 +392,7 @@ mod tests {
     }
 
     fn raw(width: u32, height: u32) -> RawSpec {
-        RawSpec { width, height, stride: None, premultiplied: false }
+        RawSpec { width, height, stride: None, premultiplied: false, p3: false }
     }
 
     fn scratch(name: &str, bytes: &[u8]) -> String {
@@ -407,6 +411,12 @@ mod tests {
         assert!(read_raw(&path, raw(1, 1), true).err().unwrap().to_string().contains("could not read the bitmap"));
         let short = scratch("b", &[0; 8]);
         assert!(read_raw(&short, raw(2, 2), true).err().unwrap().to_string().contains("too few for 2x2"));
+    }
+
+    #[test]
+    fn los_pixeles_en_display_p3_pasan_a_srgb() {
+        let path = scratch("p3", &[0x22, 0xc5, 0x5e, 255]);
+        assert_eq!(read_raw(&path, RawSpec { p3: true, ..raw(1, 1) }, true).unwrap().rgba, [0, 201, 79, 255]);
     }
 
     #[test]

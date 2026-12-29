@@ -872,12 +872,13 @@ function imageNode(b, [x, y, w, h], radius, warn) {
 
 /** Un <canvas>: lo que han pintado los efectos del proyecto, o la biblioteca que lo lleva (`media.paint`), como un mapa de bits. */
 function canvasNode(b, [x, y, w, h], radius, warn) {
-  const { paint } = b.host.media ?? {};
+  const { paint, fluid } = b.host.media ?? {};
   if (!paint || !(w > 0 && h > 0)) return [];
-  const [pixelWidth, pixelHeight] = canvasPixels(b.host);
+  // `fluid`: tiene los píxeles que ocupa en la página.
+  const [pixelWidth, pixelHeight] = fluid ? [Math.max(1, Math.round(w)), Math.max(1, Math.round(h))] : canvasPixels(b.host);
   const fit = b.style.objectFit ?? "fill";
   // Se pinta al compilar el fotograma, no aquí: el layout puede dar varias vueltas.
-  const node = { type: "bitmap", data: paint, pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
+  const node = { type: "bitmap", data: () => paint(pixelWidth, pixelHeight), pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
   if (fit === "contain" || fit === "scale-down" || fit === "none" || fit === "cover") {
     const [width, height] = [pixelWidth, pixelHeight];
     const k = fit === "none" ? 1 : fit === "cover" ? Math.max(w / width, h / height) : Math.min(w / width, h / height, fit === "scale-down" ? 1 : Infinity);

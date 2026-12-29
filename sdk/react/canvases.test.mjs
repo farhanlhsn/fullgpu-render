@@ -181,3 +181,42 @@ test("lo que está en GLSL avisa y no se pinta", needs(...THREE), async () => {
   assert.match(warnings.join("\n"), /ShaderMaterial \(GLSL shaders\) cannot be drawn/);
   assert.match(warnings.join("\n"), /@react-three\/postprocessing is not supported/);
 });
+
+const SKIA = ["react", "@shopify/react-native-skia", "canvaskit-wasm"];
+const skia = (body, imports = "") => entry(body, `import { SkiaCanvas } from "@remotion/skia"; import { Canvas, Circle, Fill, Group, Image, Rect, Skia, useImage } from "@shopify/react-native-skia"; ${imports}`);
+
+test("<SkiaCanvas>: la línea de tiempo, los contextos y las imágenes llegan a los nodos de Skia", needs(...SKIA), async () => {
+  const { frames, warnings } = await project(
+    skia(
+      `const image = useImage(staticFile("a.png"));
+       return <Name.Provider value="#ff0000"><SkiaCanvas width={40} height={20} colorSpace="srgb"><Sequence from={1} layout="none"><Dot /></Sequence>{image && <Image image={image} x={30} y={0} width={10} height={10} fit="fill" />}</SkiaCanvas></Name.Provider>;`,
+      `const Name = React.createContext("blue"); const Dot = () => { const frame = useCurrentFrame(); return <Rect x={frame * 10} y={0} width={10} height={20} color={React.useContext(Name)} opacity={0.5} />; };`,
+    ),
+    { "public/a.png": Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64") },
+  );
+  assert.deepEqual(warnings, []);
+  const [a, b, c] = frames.map(([f]) => f);
+  assert.deepEqual([a.width, a.height, a.premultiplied, a.p3], [40, 20, true, undefined]);
+  near(a.at(5, 5), [0, 0, 0, 0]); // la secuencia aún no ha empezado
+  near(b.at(5, 5), [128, 0, 0, 128]);
+  near(c.at(15, 5), [128, 0, 0, 128]);
+  near(c.at(5, 5), [0, 0, 0, 0]);
+  assert.ok(a.at(35, 5)[3] > 0, "la imagen está desde el primer fotograma");
+});
+
+test("<Canvas> de Skia ocupa lo que le da el layout, y sus colores son de Display P3 si es lo normal en su versión", needs(...SKIA), async () => {
+  const { frames } = await project(skia(`return <AbsoluteFill style={{ padding: 50 }}><Canvas style={{ flex: 1 }}><Fill color="lime" /></Canvas></AbsoluteFill>;`));
+  const [{ width, height, size, at }] = frames[0];
+  assert.deepEqual([width, height, size], [300, 200, [300, 200]]);
+  assert.deepEqual(at(299, 199), [0, 255, 0, 255]);
+});
+
+test("un error dentro de <SkiaCanvas> anula el render", needs(...SKIA), async () => {
+  await assert.rejects(project(skia(`return <SkiaCanvas width={4} height={4}><Bad /></SkiaCanvas>;`, `const Bad = () => { throw new Error("algo falla"); };`)), /algo falla/);
+});
+
+test("registerRoot() puede llegar tarde, como con LoadSkia()", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
+  writeFileSync(join(dir, "index.tsx"), `import { Composition, registerRoot } from "remotion"; (async () => { await new Promise((r) => setTimeout(r, 30)); registerRoot(() => <Composition id="A" component={() => null} width={4} height={4} fps={30} durationInFrames={1} />); })();`);
+  assert.deepEqual((await loadProject(join(dir, "index.tsx"))).map((c) => c.id), ["A"]);
+});

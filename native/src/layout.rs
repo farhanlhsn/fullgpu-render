@@ -39,6 +39,9 @@ pub struct RawSpec {
     /// Si el color ya va multiplicado por su alfa.
     #[serde(default)]
     pub premultiplied: bool,
+    /// Si sus colores son de Display P3 y no de sRGB.
+    #[serde(default)]
+    pub p3: bool,
 }
 
 /// SVG como marcado (`svg`) o como archivo, en una caja de `width` x `height` px.
@@ -503,12 +506,13 @@ mod tests {
     fn una_imagen_puede_ser_de_pixeles_sin_cabecera() {
         let all: Vec<ImageSpec> = serde_json::from_str(
             r#"[ { "id": "a", "file": "a.png" }, { "id": "b", "file": "/t/b", "temp": true, "raw": { "width": 3, "height": 2 } },
-                 { "id": "c", "file": "/t/c", "raw": { "width": 3, "height": 2, "stride": 256, "premultiplied": true } } ]"#,
+                 { "id": "c", "file": "/t/c", "raw": { "width": 3, "height": 2, "stride": 256, "premultiplied": true, "p3": true } } ]"#,
         )
         .unwrap();
         assert!(all[0].raw.is_none() && !all[0].temp && all[1].temp && !all[2].temp);
         let [b, c] = [1, 2].map(|i| all[i].raw.unwrap());
-        assert_eq!((b.width, b.height, b.stride, b.premultiplied, c.stride, c.premultiplied), (3, 2, None, false, Some(256), true));
+        assert_eq!((b.width, b.height, b.stride, b.premultiplied, b.p3), (3, 2, None, false, false));
+        assert_eq!((c.stride, c.premultiplied, c.p3), (Some(256), true, true));
     }
 
     #[test]

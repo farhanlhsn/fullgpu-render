@@ -479,6 +479,11 @@ export const setRoot = (component) => {
 };
 
 /** Composiciones declaradas con registerRoot(() => <Composition ... />). */
+/** Espera a registerRoot(), que puede llegar después de cargar algo (LoadSkia()), como mucho `ms` o hasta que `stop()` dé un error. */
+export async function rootRegistered(ms, stop) {
+  for (const end = Date.now() + ms; !registered && Date.now() < end && !stop(); ) await new Promise((r) => setTimeout(r, 5));
+  if (!registered && stop()) throw new Error(`The entry file failed before it called registerRoot(): ${stop()}`);
+}
 export function getCompositions() {
   if (!registered) throw new Error("No root registered: the entry file must call registerRoot()");
   const found = [];

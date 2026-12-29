@@ -74,6 +74,8 @@ const tick = () => new Promise((r) => setImmediate(r));
 
 /** Un efecto ha fallado (casi siempre porque aquí no hay DOM). */
 export const effectFailed = () => (broken = true);
+/** El último error de una promesa del proyecto que nadie ha capturado. */
+export const rejection = () => lastRejection;
 const GRACE = 1000;
 
 /** Espera a que no quede nada pendiente o a que `woken()` diga que ya hay algo que hacer (`subscribe` avisa cuando puede haberlo). */

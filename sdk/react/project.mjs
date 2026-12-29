@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { composition } from "../compose.mjs";
-import { canvases } from "./canvases.mjs";
+import { canvases, prepareCanvases } from "./canvases.mjs";
 import { isForeign, resolveMedia } from "./assets.mjs";
-import { resetEnv, setWarn, warn as note, watchRejections } from "./env.mjs";
-import { createElement, getCompositions, Root, setRoot } from "./runtime.mjs";
+import { rejection, resetEnv, setWarn, warn as note, watchRejections } from "./env.mjs";
+import { createElement, getCompositions, Root, rootRegistered, setRoot } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { setProjectDir } from "./optional.mjs";
 
@@ -57,6 +57,9 @@ const shims = {
   },
 };
 
+/** Lo que se espera a registerRoot(), en ms. */
+const REGISTER = 20_000;
+
 /** De qué archivo o paquete viene un error del bundle, según su pila y los comentarios que pone esbuild delante de cada módulo. */
 function origin(error) {
   const [, file, line] = String(error?.stack ?? "").match(/(file:\/\/\S*fullgpu-render\/bundle-[\w-]+\.mjs):(\d+)/) ?? [];
@@ -101,7 +104,10 @@ export async function loadProject(entry, { mediaRoot, inputProps } = {}) {
   });
   setRoot(null);
   try {
+    await prepareCanvases();
     await import(pathToFileURL(outfile).href);
+    // El punto de entrada puede cargar algo antes de registrar la raíz (LoadSkia()): solo se espera si la registra en algún sitio.
+    if (/\bregisterRoot\(/.test(readFileSync(outfile, "utf8"))) await rootRegistered(REGISTER, rejection);
     return getCompositions();
   } catch (e) {
     throw explain(e);

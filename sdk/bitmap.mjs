@@ -100,8 +100,8 @@ export function bitmapStore({ limit = LIMIT, discard = false, dir: base } = {}) 
       now = new Map();
       frame = f;
     },
-    /** `spec`: { data, width, height, stride, premultiplied, key }. `idle()` se llama mientras se espera al motor. */
-    async put({ data, width, height, stride, premultiplied = false, key }, idle) {
+    /** `spec`: { data, width, height, stride, premultiplied, p3, key }. `idle()` se llama mientras se espera al motor. */
+    async put({ data, width, height, stride, premultiplied = false, p3 = false, key }, idle) {
       const keep = (entry, ...names) => (names.forEach((n) => now.set(n, entry)), entry);
       const byKey = key == null ? [] : [`key:${key}`];
       const found = store.find(key);
@@ -112,11 +112,11 @@ export function bitmapStore({ limit = LIMIT, discard = false, dir: base } = {}) 
       if (bytes.length < need) throw new RangeError(`a bitmap of ${width}x${height} needs ${need} bytes of RGBA (got ${bytes.length})`);
       // Dos sumas de 32 bits, una por mitad: solo se comparan con lo del fotograma anterior.
       const half = bytes.length >> 1;
-      const content = [width, height, stride ?? 0, premultiplied, crc32(bytes.subarray(0, half)), crc32(bytes.subarray(half))].join("|");
+      const content = [width, height, stride ?? 0, premultiplied, p3, crc32(bytes.subarray(0, half)), crc32(bytes.subarray(half))].join("|");
       const same = now.get(content) ?? last.get(content);
       if (same) return keep(same, ...byKey, content);
 
-      const raw = { width, height, ...(stride && stride !== width * 4 && { stride }), ...(premultiplied && { premultiplied: true }) };
+      const raw = { width, height, ...(stride && stride !== width * 4 && { stride }), ...(premultiplied && { premultiplied: true }), ...(p3 && { p3: true }) };
       const entry = { content, id: `bmp${count++}`, raw };
       if (!discard) {
         entry.file = join(folder(), entry.id);
