@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { launchChrome } from "./chrome.mjs";
 import { decodePng, pageCamera } from "./pages.mjs";
+import { fetchFile } from "./platform.mjs";
 
 const { FULLGPU_CHROME: CHROME } = process.env;
 const withChrome = { skip: CHROME ? false : "falta FULLGPU_CHROME", timeout: 60_000 };
@@ -380,4 +381,12 @@ test("con `request`, todo lo que pide una página pasa por ahí y nada llega a l
     server.closeAllConnections();
     server.close();
   }
+});
+
+test("un archivo de texto se sirve como UTF-8, como en Remotion: una página sin <meta charset> conserva sus letras", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paginas-"));
+  const types = { "a.html": "text/html; charset=utf-8", "a.css": "text/css; charset=utf-8", "a.mjs": "text/javascript; charset=utf-8", "a.json": "application/json; charset=utf-8", "a.svg": "image/svg+xml", "a.png": "image/png" };
+  for (const name of Object.keys(types)) writeFileSync(join(dir, name), "23°");
+  const got = await Promise.all(Object.keys(types).map(async (name) => [name, (await fetchFile(join(dir, name), name)).headers.get("content-type")]));
+  assert.deepEqual(Object.fromEntries(got), types);
 });

@@ -65,7 +65,8 @@ export async function fetchFile(file, name, init) {
     return new Response(`not found: ${name}`, { status: 404, statusText: "Not Found" });
   }
   const type = TYPES[file.split(".").pop().toLowerCase()] ?? "application/octet-stream";
-  const common = { "content-type": type, "accept-ranges": "bytes" };
+  // Con el juego de caracteres, como el servidor de Remotion: sin él, una página que no lo dice se lee como windows-1252.
+  const common = { "content-type": /^text\/|json$/.test(type) ? `${type}; charset=utf-8` : type, "accept-ranges": "bytes" };
   const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(new Headers(init?.headers).get("range") ?? "") ?? [];
   if (from == null) return new Response(data, { headers: { ...common, "content-length": String(data.length) } });
   const [a, b] = [Number(from), Math.min(to ? Number(to) : Infinity, data.length - 1)];
