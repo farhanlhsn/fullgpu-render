@@ -662,6 +662,13 @@ test("caja con varias sombras, borde por lados y esquinas distintas: sombras de 
   assert.deepEqual([one.color, one.border, one.shadow.length, one.shadow[0].spread], ["red", { width: 2, color: "blue" }, 2, 3], "lo de siempre cabe en un solo nodo");
 });
 
+test("varios fondos bajo un borde: los que llegan a su canto saben cuál es, si la caja es redonda", async () => {
+  const of = async (style) => (await draw(h("div", { style: { width: 100, height: 50, border: "2px solid white", background: "linear-gradient(red, blue), green", ...style } }))).map((n) => [n.border != null, n.under?.color]);
+  assert.deepEqual(await of({ borderRadius: 10 }), [[false, "white"], [false, "white"], [true, undefined]]);
+  assert.deepEqual(await of({}), [[false, undefined], [false, undefined], [true, undefined]]);
+  assert.deepEqual(await of({ borderRadius: 10, backgroundClip: "padding-box" }), [[false, undefined], [false, undefined], [true, undefined]]);
+});
+
 test("un borde solo por un lado ocupa solo ese lado", async () => {
   const [, inner] = await looks(h("div", { style: { ...BOX, boxSizing: "border-box", border: "0 solid red", borderLeftWidth: 8, background: "white" } }, h("div", { style: { height: 10, background: "red" } })));
   assert.deepEqual([inner.x, inner.width], [18, 92]);

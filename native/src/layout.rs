@@ -383,6 +383,10 @@ pub enum Draw {
         /// Rectángulo (x, y, w, h, con el mismo radio) que se recorta de la forma: una sombra no se ve debajo de su caja.
         #[serde(default)]
         cutout: Option<[f32; 4]>,
+        /// Ancho y opacidad del borde que irá encima, por todo el canto: los dos se recortan a la vez y este relleno no asoma por
+        /// fuera.
+        #[serde(default)]
+        under: Option<[f32; 2]>,
     },
     /// `uv`: parte de la fuente que se muestra (u0, v0, u1, v1), para recortar como `object-fit: cover`.
     Video {
