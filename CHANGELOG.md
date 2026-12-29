@@ -35,6 +35,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `<canvas>` (2D and WebGPU), `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects` and the `effects` prop, with optional packages that the project
   installs. SDK: `bitmap()` draws pixels made in JavaScript.
 - React components: effects run, state lasts between frames, and `delayRender` waits, so data can be loaded with `useEffect`.
+- Input videos of any kind that ffmpeg reads: rotated by the phone, with pixels that are not square, a variable frame rate, BT.601, BT.2020 or full-range colors, and
+  HDR, which is converted to SDR (`toneMapped: false` leaves it). Transparent videos (VP8, VP9, ProRes 4444, GIF, animated WebP), with `transparent` as in Remotion.
+  What the GPU cannot decode is decoded on the CPU, with a warning.
+- Warnings for video files that are damaged, cut short, slow to decode, without a picture or with colors that are not supported. `check` finds most of them without
+  rendering, and the Studio lists them with their component until the file is fixed.
 - Images, videos and sounds from `https://` and `data:` URLs, and `<Gif>` / `<AnimatedImage>`.
 - Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
 - Inline children (`<span>`) with `background`, `padding`, `margin`, `border`, `borderRadius` or `boxShadow`. `verticalAlign`
@@ -65,6 +70,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `mask` on groups, and `decorations` on texts.
 
 ### Changed
+- Compositions with many videos start sooner: with 50 in the first frame, 2.5 s instead of more than 10 s on an RTX 5060.
 - A `.mov` output is now ProRes, as in Remotion. Pass `--codec h264` for the old kind of file.
 - `still` writes the pixels without loss (they used to go through H.264), and a React composition without a background gives a transparent PNG.
 - There is no limit of 512 draws per frame.
