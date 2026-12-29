@@ -17,8 +17,8 @@ const UA = {
   h2: { fontSize: "1.5em", fontWeight: 700, marginTop: "0.83em", marginBottom: "0.83em" },
   h3: { fontSize: "1.17em", fontWeight: 700, marginTop: "1em", marginBottom: "1em" },
   p: { marginTop: "1em", marginBottom: "1em" },
-  strong: { fontWeight: 700 },
-  b: { fontWeight: 700 },
+  strong: { fontWeight: "bolder" },
+  b: { fontWeight: "bolder" },
   em: { fontStyle: "italic" },
   i: { fontStyle: "italic" },
   small: { fontSize: `${1 / 1.2}em` },
@@ -32,10 +32,21 @@ const UA = {
 const INLINE = new Set(["span", "strong", "b", "em", "i", "a", "small", "code", "u", "ins", "s", "del", "mark", "sup", "sub", "label", "br"]);
 // Etiquetas en línea cuyo aspecto por defecto (más pequeñas, más altas o más bajas) no se sabe pintar.
 const INLINE_LOOK = new Set(["sup", "sub"]);
+// Propiedades relativas al sentido de escritura (siempre de izquierda a derecha) -> los lados que fijan.
+const LOGICAL = {
+  inset: ["top", "right", "bottom", "left"], insetInline: ["left", "right"], insetBlock: ["top", "bottom"],
+  insetInlineStart: ["left"], insetInlineEnd: ["right"], insetBlockStart: ["top"], insetBlockEnd: ["bottom"],
+  ...Object.fromEntries(["margin", "padding"].flatMap((p) => [
+    [`${p}Inline`, [`${p}Left`, `${p}Right`]], [`${p}Block`, [`${p}Top`, `${p}Bottom`]],
+    [`${p}InlineStart`, [`${p}Left`]], [`${p}InlineEnd`, [`${p}Right`]], [`${p}BlockStart`, [`${p}Top`]], [`${p}BlockEnd`, [`${p}Bottom`]],
+  ])),
+  inlineSize: ["width"], blockSize: ["height"], minInlineSize: ["minWidth"], minBlockSize: ["minHeight"], maxInlineSize: ["maxWidth"], maxBlockSize: ["maxHeight"],
+};
+
 const LAYOUT_PROPS = new Set([
-  "display", "position", "top", "left", "right", "bottom", "inset", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
-  "margin", "marginTop", "marginRight", "marginBottom", "marginLeft", "marginInline", "marginBlock",
-  "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "paddingInline", "paddingBlock",
+  "display", "position", "top", "left", "right", "bottom", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
+  "margin", "marginTop", "marginRight", "marginBottom", "marginLeft",
+  "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", ...Object.keys(LOGICAL),
   "flex", "flexGrow", "flexShrink", "flexBasis", "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignSelf", "alignContent",
   "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign",
 ]);
@@ -83,8 +94,9 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
   // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
   for (let round = 0; round < ROUNDS; round++) {
     texts.round++;
-    const node = yogaTree(root, texts, warn);
-    node.calculateLayout(width, height, Direction.LTR);
+    const late = [];
+    const node = yogaTree(root, texts, warn, late);
+    calculate(node, late, width, height);
     const out = root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf }));
     for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
     if (!(await texts.flush())) return out;
@@ -138,11 +150,19 @@ function normalize(style = {}, tag, parent = {}) {
       continue;
     }
     if (k === "font") Object.assign(out, css.font(v));
-    else if (k === "inset") Object.assign(out, { top: v, right: v, bottom: v, left: v });
+    else if (LOGICAL[k]) {
+      const names = LOGICAL[k];
+      const parts = names.length > 1 ? css.four(v) : [v];
+      // Con dos lados, el segundo valor es el del final.
+      names.forEach((name, i) => (out[name] = parts[i]));
+    }
     else out[k] = v;
   }
   return out;
 }
+
+// Tamaños de letra con nombre, los de Chrome.
+const FONT_SIZES = { ...Object.fromEntries(Object.entries({ "xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32, "xxx-large": 48 }).map(([k, v]) => [k, () => v])), smaller: (v) => v / 1.2, larger: (v) => v * 1.2 };
 
 function inherit(parentTs, style, warn) {
   const ts = { ...parentTs };
@@ -157,18 +177,29 @@ function inherit(parentTs, style, warn) {
         warn(`color: ${e.message}`);
       }
     } else if (k === "fontSize") {
-      const v = css.length(style.fontSize, { fontSize: parentTs.fontSize });
-      ts.fontSize = typeof v === "object" ? (parentTs.fontSize * v.percent) / 100 : v;
-    } else if (k === "fontWeight") ts.fontWeight = css.fontWeight(style.fontWeight);
+      try {
+        ts.fontSize = FONT_SIZES[style.fontSize]?.(parentTs.fontSize) ?? css.along(style.fontSize, parentTs.fontSize, { fontSize: parentTs.fontSize });
+      } catch (e) {
+        warn(`fontSize: ${e.message}`);
+      }
+    } else if (k === "fontWeight") ts.fontWeight = css.fontWeight(style.fontWeight, parentTs.fontWeight);
     else if (k === "fontStyle") ts.fontStyle = /^(italic|oblique)\b/.test(style.fontStyle) ? "italic" : "normal";
     else if (k === "letterSpacing") {
       try {
-        const v = style.letterSpacing === "normal" ? 0 : css.length(style.letterSpacing, { fontSize: ts.fontSize });
-        ts.letterSpacing = typeof v === "object" ? (ts.fontSize * v.percent) / 100 : v;
+        ts.letterSpacing = style.letterSpacing === "normal" ? 0 : css.along(style.letterSpacing, ts.fontSize, { fontSize: ts.fontSize });
       } catch (e) {
         warn(`letterSpacing: ${e.message}`);
       }
-    } else if (k === "lineHeight" && /(em|%)$/.test(style.lineHeight)) ts.lineHeight = `${lineHeightPx({ ...ts, lineHeight: style.lineHeight })}px`; // se hereda ya calculada
+    } else if (k === "lineHeight") {
+      const v = style.lineHeight;
+      try {
+        // Un número va con la letra de cada uno; un largo se hereda ya calculado.
+        if (typeof v === "number" || v === "normal" || /^\d+(\.\d+)?px$/.test(v)) ts.lineHeight = v;
+        else ts.lineHeight = /^[\d.]+$/.test(v) ? Number(v) : `${css.along(v, ts.fontSize, { fontSize: ts.fontSize })}px`;
+      } catch (e) {
+        warn(`lineHeight: ${e.message}`);
+      }
+    }
     else if (k === "textShadow") {
       try {
         ts.textShadow = css.textShadow(style.textShadow, { fontSize: ts.fontSize });
@@ -395,27 +426,61 @@ function flow(nodes, b, warn) {
 const config = Yoga.Config.create();
 config.setPointScaleFactor(0); // sin redondeo a píxel entero, como el layout fraccionario de Chrome
 
-const yLen = (v, ts) => {
-  const l = css.length(v, { fontSize: ts.fontSize });
-  return typeof l === "object" ? `${l.percent}%` : l;
-};
+/**
+ * Aplica con `put` una longitud a un nodo. Yoga solo entiende px y %: las que mezclan los dos ("calc(100% - 20px)") se apuntan en
+ * `late` y se ponen en px cuando se sabe cuánto mide la caja que lo contiene (ver calculate). `axis`: 0 a lo ancho, 1 a lo alto.
+ */
+function putLength(b, v, axis, put, late) {
+  const l = css.length(v, b.ts);
+  if (l instanceof css.Mixed) late.push({ b, l, axis, put });
+  else put(typeof l === "object" ? `${l.percent}%` : l);
+}
+
+/** Si el alto de una caja se sabe sin mirar lo que lleva dentro; si no, los % de sus hijos no valen (como `auto`). */
+function hasHeight(b) {
+  const { style: s, parent, parentFlex } = b;
+  if (!parent) return true;
+  if (s.height != null && s.height !== "auto") return !/%/.test(s.height) || hasHeight(parent);
+  if (isOut(s)) return s.top != null && s.bottom != null;
+  if (!parentFlex || !hasHeight(parent)) return false;
+  return /^column/.test(parent.style.flexDirection) ? s.flex != null || s.flexGrow > 0 : /^(stretch|normal)$/.test(s.alignSelf ?? parent.style.alignItems ?? "stretch");
+}
+
+/** calculateLayout, y otra vez hasta que lo que depende de otras cajas (`late`) deje de moverse. */
+function calculate(node, late, width, height) {
+  node.calculateLayout(width, height, Direction.LTR);
+  for (let turn = 0; late.length && turn < 10; turn++) {
+    let moved = false;
+    for (const e of late) {
+      const p = e.b.parent?.node;
+      if (e.axis && !(e.b.parent && hasHeight(e.b.parent))) continue;
+      const side = e.axis ? [Edge.Top, Edge.Bottom] : [Edge.Left, Edge.Right];
+      // Fuera del flujo cuenta también el padding.
+      const inner = (n) => side.reduce((v, k) => v - n.getComputedBorder(k) - (isOut(e.b.style) ? 0 : n.getComputedPadding(k)), e.axis ? n.getComputedHeight() : n.getComputedWidth());
+      const size = p ? inner(p) : width ?? 0;
+      if (e.size != null && Math.abs(size - e.size) < 0.01) continue;
+      e.size = size;
+      e.put(e.l.at(size));
+      moved = true;
+    }
+    if (!moved) return;
+    node.calculateLayout(width, height, Direction.LTR);
+  }
+}
 
 const FLEX_DIR = { row: FlexDirection.Row, column: FlexDirection.Column, "row-reverse": FlexDirection.RowReverse, "column-reverse": FlexDirection.ColumnReverse };
-const JUSTIFY = { "flex-start": Justify.FlexStart, start: Justify.FlexStart, center: Justify.Center, "flex-end": Justify.FlexEnd, end: Justify.FlexEnd, "space-between": Justify.SpaceBetween, "space-around": Justify.SpaceAround, "space-evenly": Justify.SpaceEvenly };
+const JUSTIFY = { "flex-start": Justify.FlexStart, start: Justify.FlexStart, center: Justify.Center, "flex-end": Justify.FlexEnd, end: Justify.FlexEnd, left: Justify.FlexStart, right: Justify.FlexEnd, "space-between": Justify.SpaceBetween, "space-around": Justify.SpaceAround, "space-evenly": Justify.SpaceEvenly };
 const ALIGN = { auto: Align.Auto, "flex-start": Align.FlexStart, start: Align.FlexStart, center: Align.Center, "flex-end": Align.FlexEnd, end: Align.FlexEnd, stretch: Align.Stretch, baseline: Align.Baseline, "space-between": Align.SpaceBetween, "space-around": Align.SpaceAround };
 const WRAP = { nowrap: Wrap.NoWrap, wrap: Wrap.Wrap, "wrap-reverse": Wrap.WrapReverse };
 const EDGES = { Top: Edge.Top, Right: Edge.Right, Bottom: Edge.Bottom, Left: Edge.Left };
 
-/** margin/padding: atajo de 1-4 valores y longhands (también Inline/Block). */
+/** margin/padding: atajo de 1-4 valores y longhands (los lógicos ya son de un lado: ver normalize). */
 function boxSides(style, prop) {
   const sides = {};
   if (style[prop] != null) {
-    const v = typeof style[prop] === "number" ? [style[prop]] : css.splitTop(String(style[prop]), " ");
-    const [t, r = t, b = t, l = r] = v;
-    Object.assign(sides, { Top: t, Right: r, Bottom: b, Left: l });
+    const [Top, Right, Bottom, Left] = css.four(style[prop]);
+    Object.assign(sides, { Top, Right, Bottom, Left });
   }
-  if (style[`${prop}Inline`] != null) sides.Left = sides.Right = style[`${prop}Inline`];
-  if (style[`${prop}Block`] != null) sides.Top = sides.Bottom = style[`${prop}Block`];
   for (const s of Object.keys(EDGES)) if (style[prop + s] != null) sides[s] = style[prop + s];
   return sides;
 }
@@ -427,7 +492,10 @@ function borderOf(b, warn) {
 }
 const borderWidths = (b, warn) => Object.fromEntries(Object.keys(EDGES).map((side, i) => [side, borderOf(b, warn)?.[i].width ?? 0]));
 
-function applyStyle(node, b, warn) {
+/** Eje principal de la caja flex que contiene a otra. */
+const along = (b) => (/^column/.test(b.parent?.style.flexDirection) ? 1 : 0);
+
+function applyStyle(node, b, warn, late) {
   const s = b.style;
   const set = (what, fn) => {
     try {
@@ -440,42 +508,65 @@ function applyStyle(node, b, warn) {
   // Un bloque se comporta como una columna flex cuyos hijos no encogen; las propiedades flex solo valen con display: flex.
   node.setFlexDirection(flex ? FLEX_DIR[s.flexDirection ?? "row"] : FlexDirection.Column);
   node.setFlexShrink(b.parentFlex ? 1 : 0);
-  node.setAlignItems(flex ? ALIGN[s.alignItems ?? "stretch"] : Align.Stretch);
-  if (flex && s.justifyContent) node.setJustifyContent(JUSTIFY[s.justifyContent]);
-  if (s.alignSelf) node.setAlignSelf(ALIGN[s.alignSelf]);
-  if (s.alignContent) node.setAlignContent(ALIGN[s.alignContent]);
-  if (s.flexWrap) node.setFlexWrap(WRAP[s.flexWrap]);
+  const pick = (what, values, fallback) => {
+    const v = String(s[what] ?? "normal").replace(/^(un)?safe /, "");
+    if (!(v in values) && v !== "normal") warn(`${what} ${v} is not supported yet`);
+    return values[v] ?? fallback;
+  };
+  node.setAlignItems(flex ? pick("alignItems", ALIGN, Align.Stretch) : Align.Stretch);
+  if (flex && s.justifyContent) node.setJustifyContent(pick("justifyContent", JUSTIFY, Justify.FlexStart));
+  if (s.alignSelf) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
+  if (s.alignContent) node.setAlignContent(pick("alignContent", ALIGN, Align.Stretch));
+  if (s.flexWrap) node.setFlexWrap(pick("flexWrap", WRAP, Wrap.NoWrap));
   if (s.position === "absolute" || s.position === "fixed") node.setPositionType(PositionType.Absolute);
   for (const side of ["top", "right", "bottom", "left"]) {
-    if (s[side] != null) set(side, () => node.setPosition(EDGES[side[0].toUpperCase() + side.slice(1)], yLen(s[side], b.ts)));
+    if (s[side] != null) set(side, () => putLength(b, s[side], side === "top" || side === "bottom" ? 1 : 0, (v) => node.setPosition(EDGES[side[0].toUpperCase() + side.slice(1)], v), late));
   }
   for (const [prop, fn] of [["width", "setWidth"], ["height", "setHeight"], ["minWidth", "setMinWidth"], ["minHeight", "setMinHeight"], ["maxWidth", "setMaxWidth"], ["maxHeight", "setMaxHeight"]]) {
-    if (s[prop] != null && !(s[prop] === "auto" && prop.startsWith("m"))) set(prop, () => node[fn](yLen(s[prop], b.ts)));
+    const v = s[prop];
+    if (v == null || (v === "none" || v === "auto") && prop.startsWith("m")) continue;
+    if (prop === "width" && /^(-webkit-)?(fit|max|min)-content$/.test(v)) {
+      // Tan ancha como lo que lleva dentro: en una columna, sin estirarse.
+      if (v === "min-content") warn("width min-content is laid out like fit-content");
+      if (s.alignSelf == null && !(b.parentFlex && !/^column/.test(b.parent?.style.flexDirection))) node.setAlignSelf(Align.FlexStart);
+      continue;
+    }
+    if (/^(-webkit-)?(fit|max|min)-content$/.test(v)) continue;
+    set(prop, () => putLength(b, v, /Height|height/.test(prop) ? 1 : 0, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late));
   }
   for (const [side, v] of Object.entries(boxSides(s, "margin"))) {
-    set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : node.setMargin(EDGES[side], yLen(v, b.ts))));
+    set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : putLength(b, v, 0, (l) => node.setMargin(EDGES[side], l), late)));
   }
-  for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => node.setPadding(EDGES[side], yLen(v, b.ts)));
+  for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => putLength(b, v, 0, (l) => node.setPadding(EDGES[side], l), late));
   if (borderOf(b, warn)) for (const [side, w] of Object.entries(borderWidths(b, warn))) node.setBorder(EDGES[side], w);
   if (s.flex != null) {
     set("flex", () => {
-      const parts = typeof s.flex === "number" ? [s.flex] : String(s.flex).trim().split(/\s+/);
+      const parts = typeof s.flex === "number" ? [s.flex] : css.splitTop(String(s.flex), " ");
       if (parts[0] === "none") return (node.setFlexGrow(0), node.setFlexShrink(0));
       if (parts[0] === "auto") return (node.setFlexGrow(1), node.setFlexShrink(1), node.setFlexBasis("auto"));
       node.setFlexGrow(Number(parts[0]));
       node.setFlexShrink(parts[1] != null ? Number(parts[1]) : 1);
-      node.setFlexBasis(parts[2] != null ? yLen(parts[2], b.ts) : 0);
+      if (parts[2] != null) putLength(b, parts[2], along(b), (l) => node.setFlexBasis(l), late);
+      else node.setFlexBasis(0);
     });
   }
   if (s.flexGrow != null) node.setFlexGrow(Number(s.flexGrow));
   if (s.flexShrink != null) node.setFlexShrink(Number(s.flexShrink));
-  if (s.flexBasis != null) set("flexBasis", () => node.setFlexBasis(yLen(s.flexBasis, b.ts)));
-  if (s.gap != null) set("gap", () => node.setGap(Gutter.All, css.length(s.gap)));
-  if (s.rowGap != null) set("rowGap", () => node.setGap(Gutter.Row, css.length(s.rowGap)));
-  if (s.columnGap != null) set("columnGap", () => node.setGap(Gutter.Column, css.length(s.columnGap)));
-  if (s.aspectRatio != null) {
-    const [w, h = 1] = String(s.aspectRatio).split("/").map(Number);
-    node.setAspectRatio(w / h);
+  if (s.flexBasis != null) set("flexBasis", () => putLength(b, s.flexBasis, along(b), (l) => node.setFlexBasis(l), late));
+  const gap = (v) => (v === "normal" ? 0 : css.along(v, 0, b.ts));
+  if (s.gap != null) {
+    set("gap", () => {
+      const [row, column = row] = typeof s.gap === "number" ? [s.gap] : css.splitTop(String(s.gap), " ");
+      node.setGap(Gutter.Row, gap(row));
+      node.setGap(Gutter.Column, gap(column));
+    });
+  }
+  if (s.rowGap != null) set("rowGap", () => node.setGap(Gutter.Row, gap(s.rowGap)));
+  if (s.columnGap != null) set("columnGap", () => node.setGap(Gutter.Column, gap(s.columnGap)));
+  if (s.aspectRatio != null && s.aspectRatio !== "auto") {
+    const [w, h = 1] = String(s.aspectRatio).replace(/\bauto\b/, "").split("/").map(Number);
+    if (w > 0 && h > 0) node.setAspectRatio(w / h);
+    else warn(`aspectRatio "${s.aspectRatio}" is not supported`);
   }
 }
 
@@ -578,12 +669,12 @@ function raised(b, h, base, warn) {
 function layInline(b, avail, texts) {
   if (b.round !== texts.round) {
     b.round = texts.round;
-    texts.inline.push(yogaTree(b, texts, texts.warn));
+    texts.inline.push(yogaTree(b, texts, texts.warn, (b.late = [])));
   }
   const n = b.node;
   const outer = () => n.getComputedWidth() + n.getComputedMargin(Edge.Left) + n.getComputedMargin(Edge.Right);
-  n.calculateLayout(undefined, undefined, Direction.LTR);
-  if (avail != null && (outer() > avail + 0.01 || /%$/.test(b.style.width))) n.calculateLayout(avail, undefined, Direction.LTR);
+  calculate(n, b.late, undefined, undefined);
+  if (avail != null && (outer() > avail + 0.01 || /%/.test(b.style.width))) calculate(n, b.late, avail, undefined);
   const top = n.getComputedMargin(Edge.Top);
   const h = top + n.getComputedHeight() + n.getComputedMargin(Edge.Bottom);
   const base = baselineOf(b, texts);
@@ -608,7 +699,7 @@ function baselineOf(b, texts) {
   return null;
 }
 
-function yogaTree(b, texts, warn) {
+function yogaTree(b, texts, warn, late) {
   const node = Yoga.Node.create(config);
   b.node = node;
   if (b.tag === "#root") {
@@ -621,7 +712,9 @@ function yogaTree(b, texts, warn) {
   } else if (b.kind === "text") {
     node.setFlexShrink(b.parentFlex ? 1 : 0);
   } else {
-    applyStyle(node, b, warn);
+    // El ancho de un "0" solo se mide si alguien lo usa.
+    if ((b.usesCh ??= Object.values(b.style).some((v) => typeof v === "string" && /[\d.]ch\b/.test(v)))) b.ts.ch = texts.get(measureSpec(textProps({ ts: b.ts, text: "0" }))).width;
+    applyStyle(node, b, warn, late);
     if (b.tag === "img" || b.tag === "video") naturalSize(node, b, texts.sizeOf);
   }
 
@@ -636,7 +729,8 @@ function yogaTree(b, texts, warn) {
   const flex = b.style.display === "flex" || b.style.display === "inline-flex";
   b.children.forEach((c, i) => {
     c.parentFlex = flex;
-    node.insertChild(yogaTree(c, texts, warn), i);
+    c.parent = b;
+    node.insertChild(yogaTree(c, texts, warn, late), i);
   });
   return node;
 }
@@ -645,13 +739,12 @@ function yogaTree(b, texts, warn) {
 
 const hex = (c) => "#" + c.slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
 
-function origin(v, w, h) {
+function origin(v, w, h, ts) {
   const words = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
-  const parts = (v == null ? "50% 50%" : String(v)).trim().split(/\s+/).map((p) => words[p] ?? p);
+  const parts = css.splitTop(v == null ? "50% 50%" : String(v), " ").map((p) => words[p] ?? p);
   if (parts.length === 1) parts.push("50%");
   if (["top", "bottom"].includes(String(v).split(/\s+/)[0])) parts.reverse();
-  const at = (p, size) => (p.endsWith("%") ? (parseFloat(p) / 100) * size : parseFloat(p));
-  return [at(parts[0], w), at(parts[1], h)];
+  return [css.along(parts[0], w, ts), css.along(parts[1], h, ts)];
 }
 
 function radiusOf({ style, ts }, w, h, warn) {
@@ -716,7 +809,7 @@ function emit(b, corners, texts, opts) {
   let blur = 0;
   try {
     // La propiedad rotate se aplica por fuera de transform.
-    t = css.transform(s.rotate == null || s.rotate === "none" ? s.transform : `rotate(${s.rotate}) ${s.transform ?? ""}`, W, H);
+    t = css.transform(s.rotate == null || s.rotate === "none" ? s.transform : `rotate(${s.rotate}) ${s.transform ?? ""}`, W, H, b.ts);
   } catch (e) {
     warn(e.message);
   }
@@ -728,7 +821,12 @@ function emit(b, corners, texts, opts) {
     warn(`filter: ${e.message}`);
   }
   // El grupo gira en torno a su propio origen, la esquina de la caja: se desplaza para que lo fijo sea el transform-origin.
-  const [ox, oy] = origin(s.transformOrigin, W, H);
+  let [ox, oy] = [W / 2, H / 2];
+  try {
+    [ox, oy] = origin(s.transformOrigin, W, H, b.ts);
+  } catch (e) {
+    warn(`transformOrigin: ${e.message}`);
+  }
   const a = (t.rotate * Math.PI) / 180;
   const [fx, fy] = [Math.cos(a) * ox - Math.sin(a) * oy, Math.sin(a) * ox + Math.cos(a) * oy];
   const group = { type: "group", x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate, blur, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };

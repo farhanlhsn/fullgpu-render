@@ -722,3 +722,51 @@ test("backgroundClip: text -> el fondo se ve a través de las letras, también e
   assert.deepEqual([clip.type, clip.through.gradient.angle, clip.through.width, clip.shadow, clip.opacity], ["text", 90, 100, undefined, 1]);
   assert.equal(plain.through, undefined);
 });
+
+// ---------- Longitudes ----------
+
+const place = async (el, warnings) => (await looks(el, warnings)).map((n) => [n.x, n.y, n.width, n.height].map((v) => Math.round(v * 100) / 100));
+const R = (style, ...kids) => h("div", { style: { background: "red", ...style } }, ...kids);
+
+test("calc() con % se calcula sobre la caja que lo contiene, sin su padding", async () => {
+  const warnings = [];
+  const el = R({ position: "absolute", left: "calc(50% - 100px)", top: "calc(100% - 10vh)", width: "min(50vw, 400px)", height: "calc(10vmin + 1em)", padding: 10, boxSizing: "border-box" }, R({ width: "calc(100% - 20px)", height: "calc(50% + 1px)", marginLeft: "calc(10% + 2px)" }));
+  assert.deepEqual(await place(el, warnings), [[860, 972, 400, 124], [910, 982, 360, 53]]);
+  assert.deepEqual(warnings, []);
+  // Uno dentro de otro, y un alto en % de una caja que no lo dice no vale.
+  const deep = await place(R({ position: "absolute", left: 0, top: 0, width: 300 }, R({ width: "calc(100% - 100px)", height: 30 }, R({ width: "calc(50% + 10px)", height: "calc(100% - 5px)" })), R({ height: "calc(100% - 5px)" }, R({ height: 7 }))));
+  assert.deepEqual(deep.map((r) => [r[2], r[3]]), [[300, 37], [200, 30], [110, 25], [300, 7], [300, 7]]);
+});
+
+test("inset con varios valores y propiedades lógicas", async () => {
+  assert.deepEqual(await place(R({ position: "absolute", inset: "10px 20px 30px 40px" })), [[40, 10, 1860, 1040]]);
+  assert.deepEqual(await place(R({ position: "absolute", inset: 0, insetInline: "5px 15px" })), [[5, 0, 1900, 1080]]);
+  assert.deepEqual(await place(R({ position: "absolute", top: 0, insetInlineStart: 7, inlineSize: 50, blockSize: 20 })), [[7, 0, 50, 20]]);
+  const [, inner] = await place(R({ position: "absolute", left: 0, top: 0, width: 100, paddingInline: "4px 6px", paddingBlockStart: 3 }, R({ height: 5, marginInlineStart: 10 })));
+  assert.deepEqual(inner, [14, 3, 80, 5]);
+});
+
+test("aspectRatio, fit-content, gap con dos valores y ch", async () => {
+  assert.deepEqual(await place(R({ position: "absolute", left: 0, top: 0, width: 160, aspectRatio: "16 / 9" })), [[0, 0, 160, 90]]);
+  assert.deepEqual(await place(R({ position: "absolute", left: 0, top: 0, width: 160, aspectRatio: "auto 2" })), [[0, 0, 160, 80]]);
+  const [, fit] = await place(R({ position: "absolute", left: 0, top: 0, width: 300 }, R({ width: "fit-content", margin: "0 auto", padding: "0 5px" }, R({ width: 40, height: 5 }))));
+  assert.deepEqual(fit, [125, 0, 50, 5]);
+  const [, a, b, c] = await place(R({ position: "absolute", left: 0, top: 0, width: 50, display: "flex", flexWrap: "wrap", gap: "10px 5px" }, ...[1, 2, 3].map(() => R({ width: 20, height: 5 }))));
+  assert.deepEqual([a, b, c].map((r) => r.slice(0, 2)), [[0, 0], [25, 0], [0, 15]]);
+  assert.deepEqual(await place(R({ position: "absolute", left: 0, top: 0, fontSize: 40, width: "10ch", height: 5 })), [[0, 0, 200, 5]], 'un "0" mide medio em en este medidor');
+});
+
+test("transform con calc, em y vw; una propiedad de flex desconocida avisa", async () => {
+  const [r] = await place(R({ position: "absolute", left: 0, top: 0, width: 100, height: 50, fontSize: 10, transform: "translate(calc(-50% + 2em), 10vh)" }));
+  assert.deepEqual(r.slice(0, 2), [-30, 108]);
+  const warnings = [];
+  await place(h("div", { style: { display: "flex", alignItems: "normal", justifyContent: "nope" } }), warnings);
+  assert.deepEqual(warnings, ["justifyContent nope is not supported yet"]);
+});
+
+test("tamaños de letra con nombre, line-height en texto y bolder", async () => {
+  const [t] = await draw(h("div", { style: { fontSize: "clamp(10px, 5vw, 40px)", lineHeight: "1.5", fontWeight: 800 } }, h("b", null, "a")));
+  assert.deepEqual([t.size, t.lineHeight, t.text[0].weight], [40, 60, 900]);
+  const [u] = await draw(h("div", { style: { fontSize: "x-large", lineHeight: "150%" } }, "a"));
+  assert.deepEqual([u.size, u.lineHeight], [24, 36]);
+});

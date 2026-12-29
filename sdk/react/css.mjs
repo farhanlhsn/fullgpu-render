@@ -34,7 +34,7 @@ export const setViewport = (w, h) => {
 };
 
 /** px que mide una unidad de longitud, o undefined si no se conoce. */
-function unitPx(unit, fontSize) {
+function unitPx(unit, fontSize, ch = fontSize / 2) {
   switch (unit) {
     case "px":
       return 1;
@@ -62,10 +62,10 @@ function unitPx(unit, fontSize) {
       return 9.6 / 2.54;
     case "q":
       return 2.4 / 2.54;
-    // Lo que miden en casi todas las letras; Chrome lo lee de la fuente.
-    case "ex":
     case "ch":
-      return fontSize / 2;
+      return ch;
+    case "ex":
+      return fontSize / 2; // lo que mide en casi todas las letras; Chrome lo lee de la fuente
   }
   return /^[sld]v(w|h|min|max)$/.test(unit) ? unitPx(unit.slice(1), fontSize) : undefined;
 }
@@ -83,7 +83,7 @@ const FUNCS = {
 };
 
 /** Valor de una expresión de CSS (calc, min, clamp...) en px o en grados. `size`: lo que mide el 100 %. */
-function calculate(s, { fontSize = 16 } = {}, size = 0) {
+function calculate(s, { fontSize = 16, ch } = {}, size = 0) {
   const tokens = s.toLowerCase().match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:%|[a-z]+)?|[a-z][\w-]*\(?|[-+*/(),]|\S/g) ?? [];
   let at = 0;
   let angles = false;
@@ -122,7 +122,7 @@ function calculate(s, { fontSize = 16 } = {}, size = 0) {
     const [, n, unit] = t.match(/^([-+]?[\d.]+(?:e[-+]?\d+(?![a-z]))?)(%|[a-z]*)$/) ?? fail();
     if (unit === "%") return (Number(n) * size) / 100;
     if (TURN[unit]) angles = true;
-    return Number(n) * (unit ? TURN[unit] ?? unitPx(unit, fontSize) ?? fail() : 1);
+    return Number(n) * (unit ? TURN[unit] ?? unitPx(unit, fontSize, ch) ?? fail() : 1);
   };
   const product = () => {
     let v = value();
@@ -149,17 +149,17 @@ export class Mixed {
   }
 }
 
-/** Longitud CSS -> px (número), { percent }, un Mixed, "auto" o undefined. `fontSize` para em. */
+/** Longitud CSS -> px (número), { percent }, un Mixed, "auto" o undefined. `fontSize` para em y `ch`, lo que mide un "0". */
 export function length(v, opts = {}) {
   if (v == null || v === "") return undefined;
   if (typeof v === "number") return v;
-  const { fontSize = 16 } = opts;
+  const { fontSize = 16, ch } = opts;
   const s = String(v).trim();
   if (s === "auto") return "auto";
   const m = s.match(/^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/i);
   if (m) {
     if (m[2] === "%") return { percent: Number(m[1]) };
-    const px = m[2] ? unitPx(m[2].toLowerCase(), fontSize) : 1;
+    const px = m[2] ? unitPx(m[2].toLowerCase(), fontSize, ch) : 1;
     if (px != null) return Number(m[1]) * px;
   }
   if (!isMath(s)) throw new Error(`length "${s}" is not supported`);
@@ -349,11 +349,7 @@ export function textDecoration(style, opts) {
   return out;
 }
 
-const num = (s, size) => {
-  const t = s.trim();
-  if (t.endsWith("%")) return (parseFloat(t) / 100) * size;
-  return parseFloat(t);
-};
+const num = (s, size, opts) => along(s.trim(), size, opts);
 
 /** Ángulo CSS -> grados. */
 export function angle(v) {
@@ -380,12 +376,12 @@ export function filter(v) {
  * layout), con rotate en grados. Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los
  * porcentajes.
  */
-export function transform(v, w, h) {
+export function transform(v, w, h, opts) {
   const out = { tx: 0, ty: 0, scale: 1, rotate: 0 };
   if (v == null || String(v).trim() === "none") return out;
-  for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(([^)]*)\)/g)) {
+  for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g)) {
     const [, name, raw] = fn;
-    const args = raw.split(",").map((a) => a.trim());
+    const args = splitTop(raw).map((a) => a.trim());
     const translate = (x, y) => {
       const a = (out.rotate * Math.PI) / 180;
       out.tx += out.scale * (Math.cos(a) * x - Math.sin(a) * y);
@@ -394,13 +390,13 @@ export function transform(v, w, h) {
     switch (name) {
       case "translate":
       case "translate3d":
-        translate(num(args[0], w), args[1] ? num(args[1], h) : 0);
+        translate(num(args[0], w, opts), args[1] ? num(args[1], h, opts) : 0);
         break;
       case "translateX":
-        translate(num(args[0], w), 0);
+        translate(num(args[0], w, opts), 0);
         break;
       case "translateY":
-        translate(0, num(args[0], h));
+        translate(0, num(args[0], h, opts));
         break;
       case "scale":
       case "scale3d": {
@@ -422,7 +418,13 @@ export function transform(v, w, h) {
 }
 
 const WEIGHTS = { normal: 400, bold: 700, lighter: 300, bolder: 700 };
-export const fontWeight = (v) => (typeof v === "number" ? v : WEIGHTS[v] ?? Number(v));
+/** font-weight -> número. `from`: el de la caja de fuera, para bolder y lighter. */
+export function fontWeight(v, from = 400) {
+  if (typeof v === "number") return v;
+  if (v === "bolder") return from < 350 ? 400 : from < 550 ? 700 : 900;
+  if (v === "lighter") return from < 550 ? 100 : from < 750 ? 400 : 700;
+  return WEIGHTS[v] ?? Number(v);
+}
 
 /** Atajo `font: [style] [weight] size[/line-height] family`. */
 export function font(v) {
@@ -437,7 +439,7 @@ export function font(v) {
     else break;
   }
   const [size, lh] = tokens[i].split("/");
-  out.fontSize = length(size);
+  out.fontSize = /^[\d.]+(px)?$/.test(size) ? length(size) : size; // los demás dependen de la letra de fuera
   if (lh) out.lineHeight = /^[\d.]+$/.test(lh) ? Number(lh) : lh;
   out.fontFamily = tokens.slice(i + 1).join(" ");
   return out;
