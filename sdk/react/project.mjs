@@ -2,7 +2,7 @@
 // paquetes de Remotion que hacen falta apuntando a los módulos propios, y convierte cada composición en una composición del
 // SDK cuyo render calcula el layout de cada fotograma.
 import { build } from "esbuild";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -107,7 +107,7 @@ const REGISTER = 20_000;
 /** De qué archivo o paquete viene un error del bundle, según su pila y los comentarios que pone esbuild delante de cada módulo. */
 function origin(error) {
   const [, file, line] = String(error?.stack ?? "").match(/(file:\/\/\S*fullgpu-render\/bundle-[\w-]+\.mjs):(\d+)/) ?? [];
-  if (!file) return null;
+  if (!file || !existsSync(fileURLToPath(file))) return null; // el Studio lo borra al cargarlo, y ya dice el archivo original
   const lines = readFileSync(fileURLToPath(file), "utf8").split("\n").slice(0, Number(line));
   const module = lines.findLast((l) => /^\/\/ \S.*\.[cm]?[jt]sx?$/.test(l))?.slice(3);
   return module?.match(/node_modules\/((?:@[^/]+\/)?[^/]+)\/(?!.*node_modules\/)/)?.[1] ?? module ?? null;
@@ -125,29 +125,39 @@ function explain(error) {
 
 /**
  * Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra, cada una con las hojas de estilos del
- * proyecto en `css`. `mediaRoot`: la carpeta de staticFile(), que también llevan.
+ * proyecto en `css`. `mediaRoot`: la carpeta de staticFile(), que también llevan. `onBuild(archivos, salidas)` recibe, antes de
+ * ejecutarlo, de qué archivos sale el bundle (si falla, los que se sepan) y cuáles ha dejado escritos; `sourcemap` hace que los errores señalen el código
+ * original (los dos, para el Studio).
  */
-export async function loadProject(entry, { mediaRoot, inputProps } = {}) {
+export async function loadProject(entry, { mediaRoot, inputProps, onBuild, sourcemap = false } = {}) {
   resetEnv({ mediaRoot, inputProps });
   watchRejections();
   setProjectDir(dirname(resolve(entry)));
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
-  await build({
+  const more = new Set(); // lo que leen Sass y Tailwind, que esbuild no ve
+  const built = await build({
     entryPoints: [resolve(entry)],
     outfile,
     bundle: true,
     platform: "node",
     format: "esm",
     jsx: "automatic",
-    plugins: [fontBundle, canvases, shims, cssBundle],
+    plugins: [fontBundle, canvases, shims, cssBundle((file) => more.add(file))],
     inject: [join(HERE, "globals.mjs")],
     define: { "process.env.NODE_ENV": '"production"' },
     // Los paquetes que se empaquetan pueden pedir módulos de Node con require().
     banner: { js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);' },
     logLevel: "silent",
+    metafile: !!onBuild,
+    sourcemap: sourcemap && "inline",
+  }).catch((e) => {
+    // Para saber qué mirar hasta que se arregle.
+    onBuild?.([...(e.errors ?? []).flatMap((x) => x.location?.file ? [resolve(x.location.file)] : []), ...more], []);
+    throw e;
   });
+  onBuild?.([...Object.keys(built.metafile.inputs).map((f) => resolve(f)), ...more], Object.keys(built.metafile.outputs).map((f) => resolve(f)));
   setRoot(null);
   resetFonts();
   const css = bundledCss(outfile, mediaRoot);
@@ -184,10 +194,10 @@ export async function projectFonts(info, options) {
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`. `fonts`: las de projectFonts(). Los componentes siguen montados de un
- * fotograma al siguiente.
+ * da los segundos de un archivo, o null; hace falta para `loop`. `track`: ver frameContexts() en runtime.mjs. `fonts`: las de
+ * projectFonts(). Los componentes siguen montados de un fotograma al siguiente.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, fonts = bookOf(info, { warn }) }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, track, fonts = bookOf(info, { warn }) }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -203,7 +213,7 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
   const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame, scale }) => {
     setOutputScale(scale);
-    const tree = await root.render(element, { ...info, frame, props: all, sourceDuration: duration }).catch((e) => Promise.reject(explain(e)));
+    const tree = await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }).catch((e) => Promise.reject(explain(e)));
     const { host, text } = await styled(tree);
     await localize(host);
     return layoutFrame(host, { width, height, fps, measure, warn, text, scale });

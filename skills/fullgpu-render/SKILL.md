@@ -36,14 +36,20 @@ Never render the whole video blind. Work in this order and read every JSON resul
 
 1. `npx fullgpu compositions <entry> --json`: ids, size, fps, duration.
 2. `npx fullgpu check <entry> [id] --json`: compiles every frame without rendering.
-   - `errors` (missing media, too many draws in a frame) must be fixed: `ok` is false and it would not render.
-   - `warnings` name features that will be skipped (3D transforms, `<canvas>`, `mixBlendMode`...). If the effect
-     matters, rebuild it with supported features instead of leaving it out silently.
+   - `errors` (missing media or fonts) must be fixed: `ok` is false and it would not render.
+   - `warnings` name what will be skipped or replaced (`@keyframes`, a font that is not installed...). If it matters, rebuild it with
+     supported features instead of leaving it out silently.
 3. `npx fullgpu still <entry> [id] shots/frame.png --frame 0,30,75,140 --json`, then **open the PNGs and look at them**.
    Pick frames where something happens: the first frame, mid-entrance, the busiest moment, the last frame. Check
    overlap, cut-off text, contrast, alignment and that every element is where you meant it.
 4. Fix and repeat 2-3. A still takes about a second.
 5. `npx fullgpu render <entry> [id] out.mp4 --json` and report `out`, `durationSeconds` and `renderFps` to the user.
+
+If the user wants to look and adjust things themselves, start `npx fullgpu studio <entry>`: a live preview with a timeline and a form for the props.
+
+The extension of the output chooses the format: `.mp4` (H.264; `--codec h265` or `av1` for smaller files), `.mov` (ProRes, for editors), `.webm`, `.gif`, `.mp3`. Add
+`--crf 18` for more quality, `--frames 60-119` for a part, `--scale 0.5` for a quick draft. Transparent video: `--prores-profile 4444` with `.mov`, or `--pixel-format
+yuva420p` with `.webm`.
 
 Media paths and `staticFile()` resolve from `--public-dir` (default `./public` for Remotion entries, else the current
 directory). Pass `--props '<json>'` for Remotion input props.
@@ -94,19 +100,19 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 
 - Animate only from the frame (`useCurrentFrame()`, `frame` in the SDK). Every frame is rendered on its own: state,
   refs and effects do not carry over between frames.
-- Set `fontFamily` (React) or `font` (SDK) to fonts installed on the machine, with a fallback list. React text without
-  a family renders in Times New Roman, as in a browser.
+- Set `fontFamily` (React) or `font` (SDK). For fonts that are not installed use `@remotion/google-fonts/Inter` or `@font-face` in React, and
+  `composition({ fonts: [{ family, src }] })` in the SDK. React text without a family renders in Times New Roman, as in a browser.
+- `className`, stylesheets and Tailwind work in React components (install `tailwindcss` in the project). `@keyframes` and `transition` do not run.
 - Give `<Video>` and `<Img>` a size. `<Video>` defaults to `objectFit: "contain"`; use `cover` for screens.
 - Audio: any number of `<Audio>` files play together, with `volume` (a number, or a function of the frame for fades),
   `playbackRate` and `loop`. A `<Video>` plays its own sound: pass `muted` if you do not want it, and do not add an `<Audio>`
   with the same file on top. In the SDK, `video()` is silent unless you pass `volume`.
-- No 3D transforms, `<canvas>`, blend modes or filters other than `blur()` yet. Use `scale`, `translate`, `rotate`,
-  `filter: blur()`, opacity, gradients, `clipPath`, `maskImage`, borders and shadows instead.
+- 3D transforms, filters, `backdropFilter`, blend modes and CSS grid work as in a browser. A blur or a backdrop as large as the frame is the most
+  expensive thing you can draw; dozens of them slow the render down.
 - Icons, lines and charts: use `<svg>` (icon packages such as lucide-react, `@remotion/shapes`, `@remotion/paths` and d3 scales
   work), or `svg({ svg: "<svg viewBox=...>", x, y, width, height })` in the SDK. To make a line draw itself, animate
   `strokeDashoffset`. To move or scale a finished drawing, put the `transform` on the `<svg>` or a parent, not on its insides: it is
   then drawn once instead of on every frame.
-- At most 512 draws per frame; `check` reports `maxDraws`.
 - Style single words inside a paragraph with inline children (`<span style={{ color, fontWeight, fontStyle }}>`), or in
   the SDK with `text: ["one ", { text: "word", color: "#F472B6" }]`. To move, scale, rotate or blur words one by one, add
   `display: "inline-block"` to the span (a plain inline span ignores `transform`, as in a browser) and keep the spaces
@@ -125,4 +131,5 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 | Centered lines are not centered | Use `<br>` or `whiteSpace: "pre"` for line breaks; a plain `
 ` is a space, as in CSS. |
 | `doctor` fails on NVENC or CUDA | Install an ffmpeg build with NVENC and CUDA (on Windows: gyan.dev "full"). |
-| Text looks different from the browser | Check the font is installed; compare with a still. |
+| `font "X" is not installed and the project does not load it` warning | Declare the font (see section 5), or choose one that is installed. |
+| `X.css uses Tailwind, and the project does not have it` | `npm install tailwindcss` in the project. |

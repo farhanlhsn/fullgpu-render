@@ -60,8 +60,8 @@ export const audio = (props) => ({ type: "audio", ...props });
  * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
-/** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
-export const sequence = ({ from = 0, durationInFrames = Infinity }, render) => ({ type: "sequence", from, durationInFrames, render });
+/** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. `name`: cómo sale en el Studio. */
+export const sequence = ({ from = 0, durationInFrames = Infinity, name }, render) => ({ type: "sequence", from, durationInFrames, render, ...(name && { name }) });
 
 const rgba = (css) => {
   const [r, g, b, a] = parseColor(css);

@@ -10,6 +10,7 @@ import * as env from "./env.mjs";
 import { videoStill } from "../media-cache.mjs";
 import { localMedia, once } from "./assets.mjs";
 import { warn } from "./env.mjs";
+import { childName } from "../studio/timeline.mjs";
 
 export { interpolate, spring, measureSpring, Easing, interpolateColors, assertValidInterpolateEasingOption, assertValidInterpolatePosterizeOption } from "../animation.mjs";
 export { delayRender, continueRender, cancelRender } from "./env.mjs";
@@ -141,6 +142,15 @@ function span(t, { from = 0, durationInFrames = Infinity, trimBefore = 0, playba
   };
 }
 
+/** Lo que ocupa un tramo entero en la composición, para la línea de tiempo del Studio (ver studio/timeline.mjs). */
+function extent(t, { from = 0, durationInFrames = Infinity, playbackRate = 1, loop, loopBehavior, times = Infinity, name, hidden }) {
+  const outer = t.rate ?? 1;
+  const start = t.start + from / outer;
+  const all = loop && loopBehavior === "extend" ? lasting(playbackRate, durationInFrames * times) : lasting(playbackRate, durationInFrames) * (loop ? times : 1);
+  const label = loop ? `${name ?? "Loop"}${Number.isFinite(times) ? ` ×${times}` : ""}` : (name ?? "Sequence");
+  return { kind: loop ? "loop" : "sequence", name: label, from: Math.max(t.start, start), to: Math.min(t.end, start + all / outer), hidden };
+}
+
 const TIMING = ["from", "durationInFrames", "trimBefore", "playbackRate", "loop", "loopBehavior", "freeze", "hidden"];
 const CROP = ["cropTop", "cropRight", "cropBottom", "cropLeft"];
 // Cosas del Studio y del Player: al renderizar no hacen nada.
@@ -170,7 +180,8 @@ export function timed(props, render, keep = []) {
   for (const k of CROP) if (k in rest) (crop[k] = rest[k]), delete rest[k];
   for (const k of STUDIO) delete rest[k];
   const el = render(rest, cropStyle(crop));
-  return any ? h(Sequence, { ...time, layout: "none" }, el) : el;
+  // En la línea de tiempo del Studio, los vídeos y audios (los que se quedan con parte del tiempo) se apuntan ellos.
+  return any ? h(Sequence, { ...time, layout: "none", name: props.name, showInTimeline: keep.length ? false : props.showInTimeline }, el) : el;
 }
 
 const withTimeline = (value, layout, style, children, rest = {}) =>
@@ -178,9 +189,12 @@ const withTimeline = (value, layout, style, children, rest = {}) =>
 
 export function Sequence({ from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, freeze, hidden, times, layout = "absolute-fill", width, height, style, children, ...props }) {
   const t = timeline();
+  const track = t.track?.(extent(t, { from, durationInFrames, playbackRate, loop, loopBehavior, times, name: props.name ?? (loop ? null : childName(children)), hidden: hidden || props.showInTimeline === false }));
   if (hidden) return null;
   const value = span(t, { from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, times });
   if (!value) return null;
+  // Todas las vueltas llevan lo mismo dentro: a la línea de tiempo va la primera. Con una velocidad que cambia, lo de dentro no tiene un sitio fijo.
+  value.track = value.loop?.iteration || value.ramp ? undefined : track;
   if (freeze != null) Object.assign(value, { frame: freeze, frozen: true });
   if (width != null || height != null) value.config = { ...t.config, ...(width != null && { width }), ...(height != null && { height }) };
   const { ref, ...rest } = props;
@@ -249,6 +263,7 @@ export const Img = (props) =>
     return h(LocalImg, { ...rest, src, style: crop ? { ...style, ...crop(style) } : style });
   });
 const LocalImg = ({ src, style, ...rest }) => h("img", { ...rest, ...(style && { style }), src: localMedia(src) });
+LocalImg.displayName = "Img";
 
 /** Una imagen en un <canvas>, para ponerle efectos: aquí, una imagen con su `fit`. */
 export const CanvasImage = ({ fit = "fill", width, height, style, ...rest }) =>
@@ -303,6 +318,7 @@ export function media(tag, props) {
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor((t.now - began) / length + 1e-9) : 0;
   let start = began + (turn ? turn * length : 0);
   const end = Math.min(t.end, start + length);
+  t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: began, to: loop ? t.end : Math.min(t.end, began + length), hidden: rest.showInTimeline === false });
   if (t.now >= end || t.now < start) return null;
   // El volumen cuenta desde el primer fotograma que se oye del tramo, no desde un `from` negativo.
   const heard = t.now - t.first;
@@ -331,14 +347,21 @@ export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
-export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema }) {
+export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {
   const found = useContext(CompositionCollector);
-  if (found) found.push({ id, component: component ?? lazy(lazyComponent), durationInFrames, fps, width, height, defaultProps, calculateMetadata });
+  const folder = useContext(FolderPath);
+  if (found) found.push({ id, component: component ?? lazy(lazyComponent), durationInFrames, fps, width, height, defaultProps, calculateMetadata, ...(schema && { schema }), ...(still && { still }), ...(folder.length && { folder }) });
   return null;
 }
-export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, ...props });
+export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, still: true, ...props });
 export const FolderContext = createContext({ folderName: null, parentName: null });
-export const Folder = ({ children }) => h(Fragment, null, children);
+/** Carpetas del Studio: nombres de fuera adentro. */
+const FolderPath = createContext([]);
+export function Folder({ name, children }) {
+  const path = useContext(FolderPath);
+  if (!name) return h(Fragment, null, children);
+  return h(FolderContext.Provider, { value: { folderName: name, parentName: path.join("/") || null } }, h(FolderPath.Provider, { value: [...path, name] }, children));
+}
 export const registerRoot = setRoot;
 
 // random() determinista de Remotion: mismo valor para la misma semilla.

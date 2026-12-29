@@ -82,3 +82,22 @@ test("dentro del bundle, y con el error del paquete que falta", async () => {
   await assert.rejects(loadProject(bad.entry), /npm install tailwindcss/);
   assert.equal(bundledCss("/nope/bundle.mjs"), "");
 });
+
+test("dice qué hojas y qué configuración ha leído, y lo que importa la configuración", async () => {
+  const seen = async (files, css) => {
+    const p = project(files);
+    const read = new Set();
+    await tailwind(css, { ...p, read: (f) => read.add(f) });
+    return [...read].filter((f) => !f.includes("node_modules")).map((f) => f.slice(p.root.length + 1)).sort();
+  };
+  const four = { ...V4, "node_modules/tailwindcss/dist/lib.js": 'export const compile = async (css, o) => { await o.loadStylesheet("./theme.css", o.base); await o.loadModule("./plugin.mjs", o.base); return { root: "none", sources: [], build: () => "" }; };' };
+  assert.deepEqual(await seen({ ...four, "src/theme.css": "", "src/plugin.mjs": "export default 1;" }, '@import "tailwindcss";'), ["src/plugin.mjs", "src/theme.css"]);
+  const three = {
+    ...pkg("tailwindcss", "3.4.1", { main: "i.js" }),
+    "node_modules/tailwindcss/i.js": 'module.exports = () => ({ postcssPlugin: "tw", Once() {} });',
+    "node_modules/tailwindcss/loadConfig.js": "module.exports = (file) => require(file);",
+    "tailwind.config.js": 'module.exports = { theme: require("./src/colors.js") };',
+    "src/colors.js": "module.exports = {};",
+  };
+  assert.deepEqual(await seen(three, "@tailwind utilities;"), ["src/colors.js", "tailwind.config.js"]);
+});

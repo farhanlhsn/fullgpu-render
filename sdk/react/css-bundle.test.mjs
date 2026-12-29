@@ -71,3 +71,31 @@ test("sin hojas ni var() el árbol no se toca", async () => {
   assert.equal(css, "");
   assert.equal(draws.length, 1);
 });
+
+test("onBuild cuenta todo lo que se ha leído, también lo que importa una hoja de Sass, y aunque falle", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-css-"));
+  const put = (name, text) => (mkdirSync(dirname(join(dir, name)), { recursive: true }), writeFileSync(join(dir, name), text));
+  put("package.json", "{}");
+  put("node_modules/sass/package.json", '{"name":"sass","main":"i.js"}');
+  put("node_modules/sass/i.js", `const { pathToFileURL } = require("url"); const { join, dirname } = require("path"); const { readFileSync } = require("fs");
+    exports.compileAsync = async (path) => {
+      const url = pathToFileURL(join(dirname(path), "parts/_colors.scss"));
+      if (readFileSync(url, "utf8") === "mal") throw Object.assign(new Error("expected {"), { span: { url } });
+      return { css: ".a{color:red}", loadedUrls: [pathToFileURL(path), url] };
+    };`);
+  put("src/a.scss", "@use 'parts/colors';");
+  put("src/parts/_colors.scss", "$c: red;");
+  put("src/b.css", ".b{background:url(./b.png)}");
+  put("src/b.png", "");
+  put("src/index.jsx", 'import "./a.scss"; import "./b.css"; import { registerRoot } from "remotion"; registerRoot(() => null);');
+  const files = async () => {
+    let got;
+    const error = await loadProject(join(dir, "src/index.jsx"), { mediaRoot: dir, onBuild: (list) => (got = list) }).then(() => null, (e) => e);
+    return { got: ["src/a.scss", "src/b.css", "src/b.png", "src/index.jsx", "src/parts/_colors.scss"].filter((f) => got.includes(join(dir, f))), error };
+  };
+  assert.deepEqual(await files(), { got: ["src/a.scss", "src/b.css", "src/b.png", "src/index.jsx", "src/parts/_colors.scss"], error: null });
+  put("src/parts/_colors.scss", "mal");
+  const { got, error } = await files();
+  assert.match(error.message, /expected \{/);
+  assert.ok(got.includes("src/a.scss") && got.includes("src/parts/_colors.scss"), "para recargar cuando se arregle");
+});

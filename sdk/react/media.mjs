@@ -18,7 +18,8 @@ const component = (tag) => (props) =>
   timed(
     props,
     ({ style, effects, effectsOutputSize, ...rest }, crop) => {
-      return h(Media, { ...rest, ...(tag === "video" && { effects, effectsOutputSize }), tag, ...((style || crop) && { style: { ...style, ...crop?.(style) } }) });
+      const { name, showInTimeline } = props; // para media(): timed() los quita
+      return h(Media, { ...rest, name, showInTimeline, ...(tag === "video" && { effects, effectsOutputSize }), tag, ...((style || crop) && { style: { ...style, ...crop?.(style) } }) });
     },
     OWN,
   );

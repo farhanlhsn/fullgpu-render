@@ -460,12 +460,16 @@ export class Root {
   }
 }
 
-function frameContexts({ frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration }) {
+/**
+ * `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. `track(tramo)` recibe
+ * las secuencias, vídeos y audios que van saliendo (la línea de tiempo del Studio; ver studio/timeline.mjs).
+ */
+function frameContexts({ frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration, track }) {
   const config = { id, width, height, fps, durationInFrames, defaultProps, props: props ?? defaultProps };
-  return new Map([[Timeline, { frame, now: frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration }]]);
+  return new Map([[Timeline, { frame, now: frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration, track }]]);
 }
 
-/** Un fotograma suelto, sin efectos. `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. */
+/** Un fotograma suelto, sin efectos. `options`: ver frameContexts(). */
 export function renderFrame(el, options) {
   const root = new Root();
   const host = root.evaluate(el, frameContexts(options));
@@ -478,12 +482,12 @@ export const setRoot = (component) => {
   registered = component;
 };
 
-/** Composiciones declaradas con registerRoot(() => <Composition ... />). */
 /** Espera a registerRoot(), que puede llegar después de cargar algo (LoadSkia()), como mucho `ms` o hasta que `stop()` dé un error. */
 export async function rootRegistered(ms, stop) {
   for (const end = Date.now() + ms; !registered && Date.now() < end && !stop(); ) await new Promise((r) => setTimeout(r, 5));
   if (!registered && stop()) throw new Error(`The entry file failed before it called registerRoot(): ${stop()}`);
 }
+/** Composiciones declaradas con registerRoot(() => <Composition ... />). */
 export function getCompositions() {
   if (!registered) throw new Error("No root registered: the entry file must call registerRoot()");
   const found = [];
