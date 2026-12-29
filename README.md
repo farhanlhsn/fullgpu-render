@@ -142,7 +142,7 @@ npx fullgpu studio src/index.tsx
 A live preview in the browser, drawn by the same engine as the final video: timeline, props form, sound, reload on save, and a Render button.
 
 To put a composition in a web page, `npx fullgpu bundle src/index.tsx --out public/promo` writes a `<fullgpu-player>` that draws it with WebGPU in the
-visitor's browser, with its stylesheets, fonts and media. React apps can use `Player` from `fullgpu-render/player`.
+visitor's browser, with its stylesheets, fonts, media, effects and canvases (Three.js, Skia, Rive, 2D). React apps can use `Player` from `fullgpu-render/player`.
 
 ## Any format
 
@@ -199,8 +199,8 @@ regions, voice-over) took **~10 min** in Remotion and **43 s** in the native eng
 
 - **The SDK** ([`sdk/`](sdk/)) evaluates your composition frame by frame and compiles it to a compact draw list:
   shapes, texts, images and video streams (one NVDEC decoder per clip, with its own playback rate).
-- **One shader, two runtimes.** [`shaders/compose.wgsl`](shaders/compose.wgsl) runs unchanged in WebGPU (browser
-  engine) and wgpu (native engine). Rounded corners, soft shadows and gradients are signed-distance fields.
+- **The same shaders, two runtimes.** [`shaders/`](shaders/) runs unchanged in WebGPU (web player) and wgpu (native
+  engine). Rounded corners, soft shadows and gradients are signed-distance fields.
 - **Native engine** ([`native/`](native/)):
   - ffmpeg NVDEC with GPU scaling (`scale_cuda`) per clip;
   - wgpu composition, then RGB→NV12 on the GPU, so only 1.5 bytes per pixel are read back;
