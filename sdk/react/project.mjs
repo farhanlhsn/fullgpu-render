@@ -227,19 +227,29 @@ export async function projectFonts(info, options) {
   return fonts;
 }
 
+/** Los vídeos de unos nodos anfitriones: [archivo, componente que lo ha escrito]. */
+const videosIn = (nodes) => nodes.flatMap((n) => (n.type !== "video" ? videosIn(n.children ?? []) : n.props.src ? [[n.props.src, n.owner]] : []));
+
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
  * da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)` da el tamaño natural de una imagen o un
- * vídeo ({ w, h, ratio }), o null (ver media-size.mjs). `track`: ver frameContexts() en runtime.mjs. `fonts`: las de
+ * vídeo ({ w, h, ratio }), o null (ver media-size.mjs); `sourceAhead(srcs, autores)`, antes, los vídeos nuevos de un fotograma,
+ * para mirarlos a la vez, y el componente que ha escrito cada uno. `track`: ver frameContexts() en runtime.mjs. `fonts`: las de
  * projectFonts(). Los componentes siguen montados de un fotograma al siguiente.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, track, fonts = bookOf(info, { warn }) }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, sourceAhead, track, fonts = bookOf(info, { warn }) }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
   const duration = (src) => {
     if (!known.has(src)) known.set(src, sourceDuration(src));
     return known.get(src);
+  };
+  const met = new Set();
+  const meet = (nodes) => {
+    const fresh = new Map(videosIn(nodes).filter(([src]) => !met.has(src)));
+    for (const src of fresh.keys()) met.add(src);
+    return fresh.size && sourceAhead([...fresh.keys()], fresh);
   };
   if (measure) measure = fonts.wrap(measure);
   const styled = frameStyles({ css: info.css, width, height, warn, fonts });
@@ -253,6 +263,7 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     const { host, text } = await styled(tree);
     playTimelines(host); // detrás de las hojas: anima desde lo que ellas dicen
     await localize(host);
+    if (sourceAhead) await meet([host].flat());
     return layoutFrame(host, { width, height, fps, measure, warn, text, sizeOf: sourceSize, scale });
   });
   /** Desmonta los componentes: limpia sus efectos, que podrían dejar temporizadores en marcha. */

@@ -4,12 +4,13 @@
 //! Sincronización: siempre espera la CPU (la valla del submit antes de leer desde CUDA, cuStreamSynchronize antes de
 //! leer desde Vulkan), con varios buffers en vuelo para que nadie se quede parado.
 
-use crate::ffmpeg::{self, padded_row};
+use crate::ffmpeg;
 use crate::gpu::Compositor;
 use crate::feed::{Aborted, Feed};
 use crate::export::{Export, Kind};
 use crate::layout::{rational, Scene, Stream};
 use crate::pixels::{Color, Pixels};
+use crate::source::Packing;
 use crate::Stats;
 use anyhow::{anyhow, bail, ensure, Context};
 use ash::vk;
@@ -233,6 +234,20 @@ impl Drop for Encoder {
     }
 }
 
+/// En qué formato deja los fotogramas de un plano, y lo que ocupa cada fila.
+pub fn stored_pixels(s: &Stream) -> Pixels {
+    match s.source.packing() {
+        Packing::Planes { deep: false } => Pixels::Yuv444p,
+        Packing::Planes { deep: true } => Pixels::Yuv444p16le,
+        _ => Pixels::Nv12,
+    }
+}
+
+pub fn stored_row(s: &Stream) -> u32 {
+    let (w, h) = ffmpeg::stored_size(s);
+    stored_pixels(s).planes(w, h)[0].pitch
+}
+
 /// NVDEC + scale_cuda dentro del proceso; da los mismos fotogramas que `ffmpeg::decode_args`.
 pub struct Decoder(*mut c_void);
 unsafe impl Send for Decoder {}
@@ -302,7 +317,7 @@ struct Job {
 }
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
-    let row = padded_row(ffmpeg::stored_size(&s).0);
+    let row = stored_row(&s);
     let backward = s.is_backward();
     // Lo que se saca de la fuente, y cuál de esos fotogramas va en cada uno de la salida.
     let (all, picks) = ffmpeg::unroll(&s, fps).unwrap_or_else(|| (s.clone(), (0..s.frames).collect()));
@@ -437,7 +452,7 @@ impl Session {
                         _ if s.is_backward() => s.frames,
                         _ => DEC_SLOTS,
                     };
-                    let bufs = buffers(comp.device(), &cuda, Pixels::Nv12, w, h, slots)?;
+                    let bufs = buffers(comp.device(), &cuda, stored_pixels(&s), w, h, slots)?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
@@ -502,7 +517,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::export::Temps;
-    use crate::ffmpeg::{nv12_size, strip_rows};
+    use crate::ffmpeg::{nv12_size, padded_row, strip_rows};
     use crate::layout::Layout;
     use crate::rasters::BUDGET;
     use crate::source::Source;
@@ -561,6 +576,35 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA que decodifique HEVC 4:4:4"]
+    fn los_de_todo_el_color_tambien_van_sin_copias() {
+        let c = Compositor::new(64, 32, "#000000").unwrap();
+        let cuda = Cuda::open(c.device()).unwrap();
+        // El 4:2:2 solo lo decodifican las GPU más nuevas.
+        for (pixels, deep, needed) in [("yuv444p", 1, true), ("yuv444p10le", 2, true), ("yuv422p10le", 2, false)] {
+            let path = format!("{}/target/test-todo-{pixels}.mp4", env!("CARGO_MANIFEST_DIR"));
+            ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1", "-c:v", "libx265", "-x265-params", "log-level=error", "-pix_fmt", pixels, &path]), &Default::default()).unwrap();
+            for (w, h, halve) in [(320u32, 240u32, 0), (200, 150, 0), (100, 74, 1)] {
+                let s = Stream { source: Arc::new(crate::source::Source::probe(&path).unwrap()), frames: 12, w, h, halve, ..Default::default() };
+                let mut dec = match Decoder::open(&cuda, &path, &s, 30.0) {
+                    Err(e) if !needed => return eprintln!("{pixels}: {e}"),
+                    dec => dec.unwrap(),
+                };
+                let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, &s, 30.0, true), ffmpeg::frame_bytes(&s, true)).unwrap();
+                let (row, size) = (stored_row(&s), stored_pixels(&s).size(w, h));
+                let shared = SharedBuffer::new(c.device(), &cuda, size).unwrap();
+                for f in 0..12 {
+                    assert!(dec.next(&shared, row).unwrap());
+                    let mut got = Vec::new();
+                    strip_rows(&shared.read(size as usize), w as usize * deep, row as usize, h as usize * 3, &mut got);
+                    assert!(got == cli.next_frame().unwrap().unwrap(), "{pixels} a {w}x{h}: el fotograma {f} es distinto");
+                }
+            }
+        }
+    }
+
+
     fn temps(out: &str) -> std::mem::ManuallyDrop<Temps> {
         std::mem::ManuallyDrop::new(Temps::new(out, &Export::default()).unwrap())
     }
@@ -569,6 +613,54 @@ mod tests {
     fn frame_md5(path: &str) -> String {
         let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-i", path, "-f", "framemd5", "-"]).output().unwrap();
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Los de todo el color cuyo brillo dice el fotograma (60 + 4 por cada uno, a 25 fps) y con cada columna de un azul: a la mitad de
+    /// color saldrían todas iguales. Por la GPU y por la CPU.
+    #[test]
+    #[ignore = "necesita ffmpeg y una GPU NVIDIA que decodifique HEVC 4:4:4"]
+    fn a_velocidad_variable_tambien_conservan_todo_el_color() {
+        let (there, back) = (vec![0.0, 0.03, 0.05, 0.1, 0.2, 0.4, 0.41, 0.41, 0.6, 1.0], vec![0.9, 0.7, 0.5, 0.5, 0.3, 0.0]);
+        let want: Vec<i32> = there.iter().chain(&back).map(|t| (t * 25.0 + 1e-4) as i32).collect();
+        let lossless = &["-c:v", "libx265", "-x265-params", "lossless=1:log-level=error"][..];
+        for (name, pixels, codec, wide) in [
+            ("444-8.mp4", "yuv444p", lossless, 1),
+            ("444-10.mp4", "yuv444p10le", lossless, 1),
+            ("422-10.mp4", "yuv422p10le", lossless, 2),
+            ("444.mkv", "yuv444p10le", &["-c:v", "ffv1"][..], 1),
+            ("422.mkv", "yuv422p", &["-c:v", "ffv1"][..], 2),
+        ] {
+            let file = format!("test-rampa-{name}");
+            let film = format!("nullsrc=s=256x160:r=25:d=1.2,format={pixels},geq=lum='(60+4*N)*{0}':cb='if(mod(X,2),108,148)*{0}':cr=128*{0}", if pixels.ends_with("10le") { 4 } else { 1 });
+            let path = format!("{}/target/{file}", env!("CARGO_MANIFEST_DIR"));
+            let made = [&["-v", "error", "-y", "-f", "lavfi", "-i", &film, "-pix_fmt", pixels][..], codec, &[path.as_str()]].concat();
+            ffmpeg::run(&ffmpeg::strings(&made), &Default::default()).unwrap();
+            // Cuatro veces más grande: así el color de cada columna se distingue en un vídeo de salida normal.
+            let draw = |id: &str| format!(r#"{{"draws":[{{"kind":"video","source":"{id}","quad":[0,0,1024,640],"rect":[0,0,1024,640],"radius":0,"softness":0.001,"opacity":1}}]}}"#);
+            let stream = |id: &str, from: usize, t: &[f64]| format!(r#"{{"id":"{id}","file":"{file}","srcStartSec":0,"rate":1,"from":{from},"frames":{},"w":256,"h":160,"times":{t:?}}}"#, t.len());
+            let json = format!(
+                r##"{{"scene":{{"width":1024,"height":640,"fps":30,"background":"#000000","texts":[]}},"audio":null,"streams":[{},{}],"frames":[{}]}}"##,
+                stream("a", 0, &there),
+                stream("b", there.len(), &back),
+                [vec![draw("a"); there.len()], vec![draw("b"); back.len()]].concat().join(",")
+            );
+            for zero in [false, true] {
+                let out = format!("{}/target/test-rampa-{zero}.mp4", env!("CARGO_MANIFEST_DIR"));
+                let mut comp = Compositor::new(1024, 640, "#000000").unwrap();
+                let mut feed = Feed::whole(Layout::parse(&json).unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/target"), comp.max_side(), BUDGET);
+                let stats = crate::render_video(&mut comp, &mut feed, &Export::default(), &temps(&out), zero).unwrap();
+                assert_eq!(stats.zero_copy, zero);
+                let raw = std::process::Command::new("ffmpeg").args(["-v", "error", "-i", &format!("{out}.video.mp4"), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).output().unwrap().stdout;
+                let shown: Vec<&[u8]> = raw.chunks(1024 * 640 * 3 / 2).collect();
+                let index: Vec<i32> = shown.iter().map(|f| (f[300 * 1024 + 402] as i32 - 60 + 2) / 4).collect();
+                assert_eq!(index, want, "{name}, sin copias {zero}");
+                for f in shown {
+                    // Columnas 100 a 103 de la fuente, en el centro de cada una. A la mitad de color serían todas 128.
+                    let blue = [100, 101, 102, 103].map(|x| f[1024 * 640 + 150 * 512 + x * 2 + 1] as i32);
+                    assert!((0..4).all(|i| if i / wide % 2 == 0 { blue[i] > 134 } else { blue[i] < 122 }), "{name}, sin copias {zero}: {blue:?}");
+                }
+            }
+        }
     }
 
     #[test]

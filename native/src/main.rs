@@ -23,6 +23,7 @@ mod p3;
 mod paint;
 mod picture;
 mod pixels;
+mod probe;
 mod rasters;
 mod serve;
 mod sharp;

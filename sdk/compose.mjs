@@ -6,7 +6,6 @@
 //     text({ text: "Hola", x: 960, y: 540, size: 120, opacity: interpolate(frame, [0, 20], [0, 1]) }),
 //   ]);
 import { dataFile, download, fromRoot, isData, isRemote, mediaPath } from "./media-cache.mjs";
-import { execFileSync } from "node:child_process";
 import { bitmapStore } from "./bitmap.mjs";
 import { parseColor } from "./color.mjs";
 import { extentOf, overlaps, turnAbout } from "./extent.mjs";
@@ -14,6 +13,7 @@ import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
 import * as mat from "./matrix.mjs";
 import { FontBook } from "./fonts.mjs";
 import { sizeReader } from "./media-size.mjs";
+import { picture, probeFile, probeLater } from "./probe.mjs";
 import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
@@ -512,21 +512,13 @@ function follows(times, at, gap) {
 }
 
 /** Tamaño { w, h } con el que se ve un vídeo, o null si solo tiene sonido. */
-export function probeSize(file) {
-  try {
-    return shownSize(JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-select_streams", "v", "-of", "json", file], { stdio: ["ignore", "pipe", "pipe"] })));
-  } catch (e) {
-    const why = String(e.stderr ?? "").trim().split("\n").at(-1).replace(`${file}: `, "");
-    throw new Error(`could not read the video ${file}: ${why || e.message}`);
-  }
-}
+export const probeSize = (file) => shownSize(probeFile(file));
+/** Lo mismo sin parar el hilo: varios vídeos se miran a la vez. */
+export const probeSizeLater = async (file) => shownSize(await probeLater(file));
 
-/**
- * El tamaño, de lo que dice ffprobe: con el giro del archivo (los vídeos de móvil en vertical) y con la forma de sus píxeles. La
- * pista es la primera que no es una carátula, la misma que decodifica el motor (native/src/source.rs).
- */
-export function shownSize({ streams = [] }) {
-  const track = streams.find((s) => (s.codec_type ?? "video") === "video" && !s.disposition?.attached_pic);
+/** El tamaño, de lo que dice ffprobe: con el giro del archivo (los vídeos de móvil en vertical) y con la forma de sus píxeles. */
+export function shownSize(info) {
+  const track = picture(info);
   if (!track) return null;
   let { width: w, height: h } = track;
   const [n, d] = (track.sample_aspect_ratio ?? "1:1").split(":").map(Number);
@@ -535,11 +527,21 @@ export function shownSize({ streams = [] }) {
   return Math.abs(Math.round(angle / 90)) % 2 ? { w: h, h: w } : { w, h };
 }
 
+/** Los archivos de los vídeos de un árbol de nodos que se ven en el fotograma `frame`. */
+function videosIn(node, frame) {
+  if (Array.isArray(node)) return node.flatMap((n) => videosIn(n, frame));
+  if (!node || node.opacity <= 0) return [];
+  if (node.type === "group") return videosIn(node.children, frame);
+  if (node.type === "transition") return videosIn([node.before, node.after], frame);
+  const local = frame - (node.from ?? 0);
+  if (local < 0 || local >= (node.durationInFrames ?? Infinity)) return [];
+  return node.type === "sequence" ? videosIn(node.render(local), local) : node.type === "video" ? [node.src] : [];
+}
+
 /** Segundos que dura un vídeo o un audio; null si ffprobe no lo sabe leer. */
 export function probeDuration(file) {
   try {
-    const out = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file], { stdio: ["ignore", "pipe", "ignore"] });
-    return Number.parseFloat(String(out)) || null;
+    return Number.parseFloat(probeFile(file).format?.duration) || null;
   } catch {
     return null;
   }
@@ -666,7 +668,7 @@ async function pixelsOf(node) {
  * cierra con dispose() cuando el motor acaba. Sin él, los archivos duran lo que el proceso; con null ni se calculan (solo se
  * quiere el sonido).
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore() } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSizeLater(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore() } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   // Una composición React trae ya las suyas, y mide con ellas.
   const book = comp.fonts instanceof FontBook ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
@@ -762,6 +764,20 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, at: node.at, levels: new Map(), span, ...props });
     }
     clips.get(key).levels.set(ctx.start + ctx.frame, Math.max(0, volume));
+  };
+
+  let drawn; // el fotograma que se está compilando
+  /** Tamaño de un vídeo. Los que salen por primera vez en un fotograma se piden a la vez: uno a uno, cincuenta tardan segundos. */
+  const sizeOfVideo = (src) => {
+    if (!sizes.has(src)) {
+      for (const s of [src, ...videosIn(drawn.tree, drawn.frame)]) {
+        if (sizes.has(s) || isRemote(s) || isData(s)) continue; // lo que aún no se ha descargado, cuando le toque
+        const size = (async () => probe(s))();
+        size.catch(() => {}); // fallará si se llega a pintar
+        sizes.set(s, size);
+      }
+    }
+    return sizes.get(src);
   };
 
   const measured = new Map();
@@ -893,6 +909,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       const draws = [];
       const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: scale, o: 1, m: mat.FLAT };
       const tree = await render({ frame: f, fps, width, height, durationInFrames, scale });
+      drawn = { tree, frame: f };
       await walk(tree, ctx, draws);
       const n = frameCount++;
       const used = assign(f);
@@ -1084,9 +1101,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}|${Object.keys(look)}`}`;
         if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
-        if (!sizes.has(node.src)) sizes.set(node.src, await probe(node.src));
-        const src = sizes.get(node.src);
-        if (!src) return warn(`${node.src} has no video track, so it shows nothing`);
+        const src = await sizeOfVideo(node.src);
+        if (!src) return warn(`${node.src} has no video track, so it shows nothing`, node.src);
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];

@@ -13,7 +13,8 @@ import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bitmapFolder } from "../bitmap.mjs";
 import { fontCache } from "../fonts.mjs";
-import { mediaCache } from "../media-cache.mjs";
+import { mediaCache, mediaPath } from "../media-cache.mjs";
+import { stampOf } from "../probe.mjs";
 import { startMeasurer } from "../react/measure.mjs";
 import { ProjectError, startCompiler } from "./compiler.mjs";
 import { startFrames } from "./frames.mjs";
@@ -99,14 +100,22 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
   // ---------- Proyecto ----------
 
   let root = mediaRoot(/\.mjs$/.test(file) ? "sdk" : "react");
+  // Lo que el motor va diciendo de los archivos. Solo lo dice una vez: cada carga del proyecto lo recibe todo, y se queda con lo que sigue valiendo.
+  const notes = new Map();
+  const warned = ({ about, warning }) => {
+    const note = { file: about, stamp: stampOf(mediaPath(root, about)), message: warning };
+    notes.set(JSON.stringify(note), note);
+    pass(project?.compiler);
+  };
+  const pass = (compiler) => compiler?.call("noted", { notes: [...notes.values()] }).catch(() => {});
   const pixels = bitmapFolder(PIXELS); // los de los lienzos: una carpeta dentro para cada carga del proyecto
   let loads = 0;
-  let frames = startFrames(exe, root, pixels.path);
+  let frames = startFrames(exe, root, { litter: pixels.path, warned });
   let faces = ""; // el juego de fuentes que conoce ese motor
   frames.warm();
   const renew = () => {
     frames.close(); // acaba antes lo que tenía a medias
-    frames = startFrames(exe, root, pixels.path);
+    frames = startFrames(exe, root, { litter: pixels.path, warned });
   };
   /** El motor que pinta con estas fuentes. Tampoco las olvida ni las relee: si ya tiene otras, se estrena uno. */
   const painter = (fonts) => {
@@ -171,6 +180,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       media.clear();
       [project, broken, loading] = [{ rev: ++rev, compiler, comps }, null, null];
       sounds.clear();
+      pass(compiler);
       inputs = own;
       log(`loaded ${comps.length} composition${comps.length === 1 ? "" : "s"} in ${Math.round(performance.now() - t0)} ms`);
       say(state());

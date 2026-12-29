@@ -29,6 +29,7 @@ lines.on("line", (l) => {
   if (m.cancel || m.litter != null) return;
   if (m.audio) { const data = Buffer.alloc(m.samples * 8, 1); process.stdout.write(JSON.stringify({ id: m.id, bytes: data.length }) + "\\n"); return process.stdout.write(data); }
   const { width, height, texts } = m.layout.scene;
+  if (texts.some((t) => t.text === "avisa") && !global.told) process.stdout.write(JSON.stringify({ about: "a.gif", warning: "a.gif is damaged, so some of its pictures may be wrong: x", bytes: (global.told = 0) }) + "\\n"), (global.told = true);
   if (texts.some((t) => t.text === "revienta")) { console.error("GPU lost"); process.exit(9); }
   if (texts.some((t) => t.text === "falla")) return process.stdout.write(JSON.stringify({ id: m.id, bytes: 0, error: "no se puede" }) + "\\n");
   const [w, h] = [width / m.divide || width, height / m.divide || height];
@@ -80,7 +81,10 @@ async function studio(t, entry, options = {}) {
   });
   let id = 0;
   const send = (m) => (ws.send(JSON.stringify({ id: ++id, ...m })), id);
-  return { ...s, ws, next, send, ask: (m) => next(((want) => (r) => r.id === want)(id + 1), (send(m), 0)), project: await next((m) => m.t === "project", 0) };
+  // Si ni siquiera carga, la prueba falla con su motivo, en vez de esperar para siempre.
+  const project = await next((m) => m.t === "project" || m.t === "broken", 0);
+  if (!project.comps?.length) throw new Error((project.error ?? (await next((m) => m.t === "broken", 0)).error).message);
+  return { ...s, ws, next, send, ask: (m) => next(((want) => (r) => r.id === want)(id + 1), (send(m), 0)), project };
 }
 
 const get = (port, path, headers = {}) =>
@@ -230,6 +234,33 @@ test("renderiza el tramo, el formato y el tamaño elegidos, y solo con opciones 
   const bad = await s.ask({ t: "render", comp: "A", out: join(dir, "out", "no.mp4"), format: "constructor" });
   assert.deepEqual([bad.t, bad.what], ["failed", "render"]);
   assert.match((await s.ask({ t: "render", comp: "A", out: join(dir, "out", "no.mp4"), scale: "1 --props x" })).error.message, /scale/);
+});
+
+test("lo que el motor dice de un archivo se sigue viendo al recargar, hasta que cambia el archivo", posix, async (t) => {
+  const gif = Buffer.from("47494638396104000200800000ff00000000ff21f904000a0000002c0000000004000200000203848f050021f904000a0000002c0000000004000200000203848f05003b", "hex");
+  const file = join(dir, "public", "a.gif");
+  writeFileSync(file, gif);
+  const film = (more = "") => TITLE("", 'import { Video, staticFile } from "remotion";').replace("<h1>", `${more}<Video src={staticFile("a.gif")} style={{ width: 9, height: 9 }} /><h1>`);
+  const s = await studio(t, write("avisos.tsx", film()));
+  /** Los avisos de daños de la última carga, con el repaso acabado. */
+  const damage = async (from) => {
+    const { info } = await s.ask({ t: "select", comp: "A", props: { title: "avisa" } });
+    await s.ask({ t: "frame", sel: info.sel, frame: 0 });
+    const said = (m) => m.t === "pass" && m.sel === info.sel && m.finished;
+    const pass = await s.next(said, from);
+    return (pass.warnings.some((w) => /damaged/.test(w)) ? pass : await Promise.race([s.next((m) => said(m) && m.warnings.some((w) => /damaged/.test(w)), from), new Promise((r) => setTimeout(r, 400, pass))])).warnings.filter((w) => /damaged/.test(w));
+  };
+  const said = ["a.gif is damaged, so some of its pictures may be wrong: x (in <Title>)"];
+  assert.deepEqual(await damage(0), said);
+  const reload = async (change) => {
+    const next = s.next((m) => m.t === "project");
+    change();
+    await next;
+  };
+  await reload(() => write("avisos.tsx", film("<i />")));
+  assert.deepEqual(await damage(), said, "el motor no lo repite");
+  await reload(() => writeFileSync(file, Buffer.concat([gif, gif])));
+  assert.deepEqual(await damage(), [], "arreglado");
 });
 
 test("al cerrar no queda ningún motor ni ninguna carpeta", posix, async (t) => {

@@ -4,12 +4,14 @@ struct Source {
   rgb: array<vec4f, 3>,    // filas de la matriz YUV -> RGB, con su desplazamiento
   narrow: array<vec4f, 3>, // filas de la matriz de los colores de la fuente a los de BT.709, en luz lineal
   turn: vec4f,             // de lo que se ve a lo guardado, desde el centro
-  kind: vec4f,             // x: 0 SDR, 1 PQ, 2 HLG; y: 1 si llega en RGBA; z: 1 si hay que pasar por luz lineal
+  kind: vec4f,             // x: 0 SDR, 1 PQ, 2 HLG; y: 1 si llega en RGBA o, en planos, con U y V a la mitad de ancho; z: 1 si hay que
+                           // pasar por luz lineal; w: lo que vale el byte bajo en `planes`
 };
 @group(0) @binding(0) var<uniform> s: Source;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var tex_y: texture_2d<f32>; // o el RGBA entero
 @group(0) @binding(3) var tex_uv: texture_2d<f32>;
+@group(0) @binding(4) var planes: texture_2d_array<f32>; // Y, U y V; con más de 8 bits, el byte bajo en r y el alto en g
 
 struct VOut {
   @builtin(position) pos: vec4f,
@@ -77,16 +79,15 @@ fn camera(l: vec3f) -> vec3f {
   return select(1.099 * pow(max(l, vec3f(0.018)), vec3f(0.45)) - 0.099, l * 4.5, l < vec3f(0.018));
 }
 
-@fragment
-fn fs_source(v: VOut) -> @location(0) vec4f {
-  let p = v.uv - vec2f(0.5);
-  let uv = vec2f(dot(s.turn.xy, p), dot(s.turn.zw, p)) + vec2f(0.5);
-  let y = textureSample(tex_y, samp, uv);
-  let c = textureSample(tex_uv, samp, uv).rg;
-  if (s.kind.y > 0.5) {
-    return y;
-  }
-  var rgb = clamp(rows(s.rgb, vec3f(y.r, c)), vec3f(0.0), vec3f(1.0));
+/// Dónde está guardado lo que se ve en `uv`.
+fn stored(uv: vec2f) -> vec2f {
+  let p = uv - vec2f(0.5);
+  return vec2f(dot(s.turn.xy, p), dot(s.turn.zw, p)) + vec2f(0.5);
+}
+
+/// De YUV al color de la pantalla.
+fn shown(yuv: vec3f) -> vec4f {
+  var rgb = clamp(rows(s.rgb, yuv), vec3f(0.0), vec3f(1.0));
   if (s.kind.z > 0.5) {
     if (s.kind.x > 1.5) {
       rgb = srgb(clamp(rows(s.narrow, dim(hlg(rgb))), vec3f(0.0), vec3f(1.0)));
@@ -97,4 +98,24 @@ fn fs_source(v: VOut) -> @location(0) vec4f {
     }
   }
   return vec4f(rgb, 1.0);
+}
+
+@fragment
+fn fs_source(v: VOut) -> @location(0) vec4f {
+  let uv = stored(v.uv);
+  let y = textureSample(tex_y, samp, uv);
+  let c = textureSample(tex_uv, samp, uv).rg;
+  if (s.kind.y > 0.5) {
+    return y;
+  }
+  return shown(vec3f(y.r, c));
+}
+
+/// Un vídeo con un color para cada píxel, o para cada dos de una fila, que lo repiten. Se lee sin interpolar: sale al mismo tamaño.
+@fragment
+fn fs_planes(v: VOut) -> @location(0) vec4f {
+  let at = vec2i(stored(v.uv) * vec2f(textureDimensions(planes)));
+  let color = vec2i(at.x / (1 + i32(s.kind.y)), at.y);
+  let read = mat3x2f(textureLoad(planes, at, 0, 0).rg, textureLoad(planes, color, 1, 0).rg, textureLoad(planes, color, 2, 0).rg);
+  return shown(vec2f(s.kind.w, 1.0) * read);
 }

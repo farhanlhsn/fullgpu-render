@@ -135,6 +135,13 @@ test("videoFrame() da los colores de cada matriz, rango y curva", { skip }, asyn
   near(at(await videoFrame(pq, 0, { ...pace, toneMapped: false }), 32, 32), [148, 148, 148, 255], 2);
 });
 
+test("videoFrame() repite el color de los 4:2:2, sin mezclarlo con el de al lado", { skip }, async () => {
+  const pairs = "nullsrc=s=64x64:r=30:d=0.2,format=yuv422p,geq=lum=63:cb=102:cr='if(mod(X,2),128,240)'";
+  const frame = await videoFrame(make("pairs.mkv", pairs, "-c:v", "ffv1"), 0, pace);
+  const red = (x) => at(frame, x, 20)[0];
+  assert.ok(red(20) > 240 && red(21) > 240 && red(22) < 70 && red(23) < 70, String([20, 21, 22, 23].map(red)));
+});
+
 test("videoFrame() endereza los vídeos girados o en espejo, y estira los de píxeles alargados", { skip }, async () => {
   make("base.mp4", "color=blue:s=64x32:r=30:d=0.2,drawbox=0:0:16:16:red:fill", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-qp", "0");
   const turned = (name, ...how) => (execFileSync("ffmpeg", ["-v", "error", "-y", ...how, "-i", join(dir, "base.mp4"), "-c", "copy", join(dir, name)]), name);

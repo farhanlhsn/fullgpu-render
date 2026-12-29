@@ -1,6 +1,6 @@
 // Tamaño natural de una imagen leyendo solo su cabecera (PNG, JPEG, WebP, GIF, BMP) o el marcado de un SVG. Hace falta para
 // object-fit, background-size y las <Img> sin ancho o sin alto; lo demás no lee ningún archivo.
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import { mediaPath } from "./media-cache.mjs";
 
 /** Tamaño de un JPEG: el de su marco (SOFn), girado si su EXIF dice que la foto está de lado. */
@@ -70,6 +70,19 @@ export function sizeOfSvg(markup) {
   return { w, h, ratio };
 }
 
+const HEAD = 1 << 20; // de sobra para las cabeceras, también las de un JPEG con miniatura y perfil de color
+
+/** El principio de un archivo: puede ser un vídeo de varios GB. */
+function headOf(file) {
+  const fd = openSync(file);
+  try {
+    const bytes = Buffer.alloc(HEAD);
+    return bytes.subarray(0, readSync(fd, bytes, 0, HEAD, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Lector de tamaños de una carpeta de medios: `size(src)` -> { w, h, ratio } o null si no se sabe. Lee cada archivo una vez;
  * `probe(src)` (ffprobe) se queda con los formatos que no conoce.
@@ -87,9 +100,12 @@ export function sizeReader(mediaRoot, probe = () => null) {
       }
     }
     try {
-      const bytes = readFileSync(mediaPath(mediaRoot, src));
-      if (/\.svg$/i.test(src)) return sizeOfSvg(bytes.toString("utf8"));
-      const size = sizeOfBytes(bytes) ?? probe(src);
+      const file = mediaPath(mediaRoot, src);
+      if (/\.svg$/i.test(src)) return sizeOfSvg(readFileSync(file, "utf8"));
+      const head = headOf(file);
+      let size = sizeOfBytes(head);
+      if (size && head.length === HEAD) size = sizeOfBytes(readFileSync(file)); // el EXIF de un PNG puede ir al final
+      size ??= probe(src);
       return size && { ...size, ratio: size.w / size.h };
     } catch {
       return null;

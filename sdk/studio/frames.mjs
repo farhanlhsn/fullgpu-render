@@ -30,11 +30,11 @@ export function splitReplies(on) {
 }
 
 /**
- * Motor abierto para los medios de `root`. `litter`: carpeta temporal que tiene que borrar él si este proceso muere de golpe. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
+ * Motor abierto para los medios de `root`. `litter`: carpeta temporal que tiene que borrar él si este proceso muere de golpe. `warned({ about, warning })` recibe lo que diga de un archivo. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
  *   render(json, sink) — `json`: los campos de la petición sin el id; `sink`: { head(h), data(b), end(), fail(error) }
  *   bytes(json) — lo mismo, pero junta la respuesta: Promise<{ head, data }>. No le afecta cancel(): se vuelve a pedir
  */
-export function startFrames(exe, root, litter = null) {
+export function startFrames(exe, root, { litter = null, warned = () => {} } = {}) {
   const waiting = new Map();
   let child = null;
   let ids = 0;
@@ -52,6 +52,7 @@ export function startFrames(exe, root, litter = null) {
     let now = null;
     const read = splitReplies({
       head(h) {
+        if (h.warning) warned(h);
         now = waiting.get(h.id);
         waiting.delete(h.id);
         if (h.error || h.cancelled) {

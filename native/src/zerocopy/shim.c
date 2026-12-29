@@ -32,6 +32,7 @@ typedef struct {
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 
 typedef struct {
     size_t srcXInBytes, srcY;
@@ -605,19 +606,18 @@ done:
     return NULL;
 }
 
-/// Copia el siguiente fotograma NV12 a `dst` (memoria compartida): 1 si lo hay, 0 al final, -1 si falla.
+/// Copia el siguiente fotograma, NV12 o tres planos enteros, a `dst` (memoria compartida): 1 si lo hay, 0 al final, -1 si falla.
 int fg_dec_next(Dec *d, uint64_t dst, uint64_t pitch, char *err, int errlen) {
     Err e = {err, errlen};
     int ret = d->have ? 1 : pull(d, e);
     d->have = 0;
     if (ret <= 0) return ret;
-    Memcpy2D y = {.srcMemoryType = MEM_DEVICE, .srcDevice = (CUdeviceptr)d->out->data[0], .srcPitch = d->out->linesize[0], .dstMemoryType = MEM_DEVICE, .dstDevice = dst, .dstPitch = pitch, .WidthInBytes = d->w, .Height = d->h};
-    Memcpy2D uv = y;
-    uv.srcDevice = (CUdeviceptr)d->out->data[1];
-    uv.srcPitch = d->out->linesize[1];
-    uv.dstDevice = dst + pitch * d->h;
-    uv.Height = d->h / 2;
-    CUresult r = copy_planes(ctx_of(d->hw), d->stream, (Memcpy2D[]){y, uv}, 2);
+    enum AVPixelFormat format = ((AVHWFramesContext *)d->out->hw_frames_ctx->data)->sw_format;
+    int n = av_pix_fmt_count_planes(format), size = (av_pix_fmt_desc_get(format)->comp[0].depth + 7) / 8;
+    Memcpy2D planes[3];
+    for (int i = 0; i < n; i++)
+        planes[i] = (Memcpy2D){.srcMemoryType = MEM_DEVICE, .srcDevice = (CUdeviceptr)d->out->data[i], .srcPitch = d->out->linesize[i], .dstMemoryType = MEM_DEVICE, .dstDevice = dst + pitch * d->h * i, .dstPitch = pitch, .WidthInBytes = d->w * size, .Height = n == 2 && i ? d->h / 2 : d->h};
+    CUresult r = copy_planes(ctx_of(d->hw), d->stream, planes, n);
     av_frame_unref(d->out);
     return r ? cu_fail(e, "copy from NVDEC", r) : 1;
 }

@@ -34,6 +34,7 @@ export function parseSource({ streams = [], format = {} }) {
     turn: turnOf(side("displaymatrix")) ?? UPRIGHT,
     alpha: hidden || HAS_ALPHA.some((f) => pixels.startsWith(f)),
     rgb: /rgb|bgr|gbr|pal8/.test(pixels),
+    rich: /422|44[04]|411|nv(16|2|42)|p[24]1|y21|v30|xv|vuy|ayuv/.test(pixels), // guarda más color que un píxel de cada cuatro
     decoder: hidden ? { vp8: "libvpx", vp9: "libvpx-vp9" }[codec] : null,
     // La etiqueta de Matroska dice en qué segundo de su reloj acaba, no cuánto dura.
     end: Number(track.duration) ? start + Number(track.duration) : tag("duration") ? clock(tag("duration")) - zero : null,
@@ -131,8 +132,9 @@ export function decodeArgs(file, s, { at, rate = 1, fps }, table) {
   const color = s.alpha
     ? // Premultiplicado antes de escalar: si no, asoma en los bordes el color de lo que no se ve.
       [`scale=${read}:flags=${exact}`, "format=gbrap", "premultiply=inplace=1", size]
-    : // El color de cuatro píxeles se estira como al leer una textura: centrado entre ellos y en línea recta.
-      [...(s.resized ? [size] : []), `scale=${read}:flags=bilinear+${exact}:in_h_chr_pos=128:in_v_chr_pos=128`, ...(table ? ["format=gbrp16le", `lut3d=file=${table}:interp=tetrahedral`] : s.flat ? ["format=gbrp"] : [])];
+    : // El color de cuatro píxeles se estira como al leer una textura: centrado entre ellos y en línea recta. El de dos (4:2:2) se
+      // repite, como en Chrome.
+      [...(s.resized ? [size] : []), `scale=${read}:flags=${s.rich ? "neighbor" : "bilinear"}+${exact}:in_h_chr_pos=128:in_v_chr_pos=128`, ...(table ? ["format=gbrp16le", `lut3d=file=${table}:interp=tetrahedral`] : s.flat ? ["format=gbrp"] : [])];
   const vf = [timing(s, { at, rate, fps }), ...color, "format=rgba", ...TURNS[s.turn.join()]].join(",");
   return ["-v", "error", ...(s.decoder ? ["-c:v", s.decoder] : []), "-noautorotate", "-noaccurate_seek", "-ss", String(seek(s, at)[0]), "-i", file, "-map", `0:${s.track}`, "-vf", vf, "-f", "rawvideo", "-"];
 }

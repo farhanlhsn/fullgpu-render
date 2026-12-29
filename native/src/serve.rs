@@ -14,6 +14,7 @@
 //!
 //! Por stdout, en el orden en que se acaban, una línea JSON { id, bytes, ... } seguida de esos bytes: RGBA sin premultiplicar (o
 //! PNG), el mismo que guarda `still`, o f32 estéreo entrelazado. Un fallo es { id, bytes: 0, error }; lo cancelado, { id, bytes: 0, cancelled: true }.
+//! Sin que nadie los pida, los avisos de cada archivo: { about: archivo, warning, bytes: 0 }, una vez mientras el archivo no cambie.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -34,6 +35,7 @@ use crate::gpu::Compositor;
 use crate::layout::{Audio, Layout, Scene, Stream};
 use crate::pixels::{Color, Pixels};
 use crate::rasters::{Rasters, BUDGET};
+use crate::{probe, warn};
 #[cfg(feature = "zerocopy")]
 use crate::zerocopy::{self, Cuda, SharedBuffer};
 
@@ -99,6 +101,13 @@ pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write +
         let (root, rasters, cancelled, replies) = (root.to_string(), rasters.clone(), cancelled.clone(), replies.clone());
         thread::spawn(move || read(input, &root, rasters, &cancelled, &shot_tx, &replies));
     }
+    {
+        let (folder, replies) = (format!("{root}/"), replies.clone());
+        let tell = move |path: &str, message: &str| {
+            let _ = replies.send(Reply::Bytes(json!({ "about": path.strip_prefix(&folder).unwrap_or(path), "warning": message }), vec![]));
+        };
+        warn::listen(Some(Box::new(tell)));
+    }
     let mut painter = Painter { view: Preview::new(comp.device()), videos: Videos::new(&comp, root), size: None, free, made: 0 };
     loop {
         let shot: Shot = match shots.recv_timeout(REST) {
@@ -124,6 +133,7 @@ pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write +
         }
     }
     rasters.close();
+    warn::listen(None);
     drop((painter, replies));
     let _ = writer.join();
     Ok(())
@@ -182,13 +192,18 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
             let (scene, mut part) = Part::split(ask.layout.take().ok_or_else(|| anyhow::anyhow!("nothing to do: no layout, audio or cancel"))?);
             anyhow::ensure!(scene.width > 1 && scene.height > 1 && scene.width % 2 == 0 && scene.height % 2 == 0, "the size must be even, got {}x{}", scene.width, scene.height);
             let mut streams = part.take_streams();
-            for s in streams.iter_mut().chain(&mut ask.ahead) {
+            let key = |s: &Stream| {
                 let path = ffmpeg::media_path(root, &s.file);
-                let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok(), s.opaque, s.raw);
+                let changed = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (path, changed, s.opaque, s.raw)
+            };
+            probe::ahead(streams.iter().chain(&ask.ahead).map(key).filter(|k| !known.contains_key(k)).map(|k| k.0).collect());
+            for s in streams.iter_mut().chain(&mut ask.ahead) {
+                let key = key(s);
                 s.source = match known.get(&key) {
                     Some(found) => found.clone(),
                     None => {
-                        let found = Arc::new(crate::source::Source::open(&path, s.opaque, s.raw)?);
+                        let found = Arc::new(crate::source::Source::open(&key.0, s.opaque, s.raw)?);
                         known.insert(key, found.clone());
                         found
                     }
@@ -418,7 +433,17 @@ enum Source {
     Pipe(Receiver<anyhow::Result<Vec<u8>>>),
     /// NVDEC en este proceso, a unos buffers que se turnan (los que retiene la GPU más uno).
     #[cfg(feature = "zerocopy")]
-    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize, row: u32 },
+    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize, row: u32, health: Health },
+}
+
+/// Lo que hace falta para avisar de un vídeo cortado o estropeado, como al renderizar.
+#[cfg(feature = "zerocopy")]
+struct Health {
+    path: String,
+    stream: Stream,
+    fps: f64,
+    got: usize,
+    hurt: bool,
 }
 
 /// Un fotograma decodificado.
@@ -433,9 +458,19 @@ impl Source {
         match self {
             Self::Pipe(rx) => Ok(rx.recv().ok().transpose()?.map(Picture::Bytes)),
             #[cfg(feature = "zerocopy")]
-            Self::Shared { dec, bufs, turn, row } => {
+            Self::Shared { dec, bufs, turn, row, health: h } => {
                 *turn = (*turn + 1) % bufs.len();
-                Ok(dec.next(&bufs[*turn], *row)?.then(|| Picture::Shared(bufs[*turn].buf.clone())))
+                let more = dec.next(&bufs[*turn], *row)?;
+                h.got += more as usize;
+                if !more {
+                    ffmpeg::cut_short(&h.path, &h.stream, h.fps, h.got);
+                }
+                let said = if h.hurt { String::new() } else { dec.said() };
+                if !said.is_empty() {
+                    h.hurt = true;
+                    ffmpeg::damaged(&h.path, &h.stream, &said);
+                }
+                Ok(more.then(|| Picture::Shared(bufs[*turn].buf.clone())))
             }
         }
     }
@@ -558,12 +593,13 @@ impl Videos {
             match zerocopy::Decoder::open(cuda, &path, s, fps) {
                 Ok(dec) => {
                     let (w, h) = ffmpeg::stored_size(s);
-                    let row = padded_row(w);
-                    let size = (row * h * 3 / 2) as u64;
+                    let (row, size) = (zerocopy::stored_row(s), zerocopy::stored_pixels(s).size(w, h));
                     let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
-                    return Ok(Source::Shared { dec, bufs, turn: 0, row });
+                    let health = Health { path, stream: s.clone(), fps, got: 0, hurt: false };
+                    return Ok(Source::Shared { dec, bufs, turn: 0, row, health });
                 }
-                Err(e) if e.to_string().contains("no frames") => return Ok(Source::Pipe(channel().1)), // ya se ha acabado
+                // Ya se ha acabado: lo que se ve lo pone `ending`. Tampoco da fotogramas un vídeo que NVDEC no admite (muy pequeño).
+                Err(e) if e.to_string().contains("no frames") && s.source.end.is_some_and(|end| s.src_start_sec >= end) => return Ok(Source::Pipe(channel().1)),
                 Err(e) => eprintln!("{path}: decoding through a pipe: {e:#}"),
             }
         }
@@ -624,16 +660,31 @@ mod tests {
 
     /// Manda estas peticiones y devuelve las respuestas por id.
     fn ask(root: &str, lines: &[Value]) -> HashMap<u64, (Value, Vec<u8>)> {
+        replies(root, lines, Duration::ZERO).into_iter().filter_map(|(head, data)| Some((head["id"].as_u64()?, (head, data)))).collect()
+    }
+
+    /// Cierra stdin un rato después de la última petición.
+    struct Late(Duration);
+    impl std::io::Read for Late {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            thread::sleep(std::mem::take(&mut self.0));
+            Ok(0)
+        }
+    }
+
+    /// Lo mismo, con todo lo que escribe y en su orden.
+    fn replies(root: &str, lines: &[Value], linger: Duration) -> Vec<(Value, Vec<u8>)> {
         let sink = Sink::default();
         let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
-        serve(root, std::io::Cursor::new(input.into_bytes()), sink.clone()).unwrap();
+        let input = std::io::Read::chain(std::io::Cursor::new(input.into_bytes()), std::io::BufReader::new(Late(linger)));
+        serve(root, input, sink.clone()).unwrap();
         let out = std::mem::take(&mut *sink.0.lock().unwrap());
-        let (mut all, mut rest) = (HashMap::new(), &out[..]);
+        let (mut all, mut rest) = (Vec::new(), &out[..]);
         while !rest.is_empty() {
             let end = rest.iter().position(|b| *b == b'\n').unwrap();
             let head: Value = serde_json::from_slice(&rest[..end]).unwrap();
             let n = head["bytes"].as_u64().unwrap() as usize;
-            all.insert(head["id"].as_u64().unwrap(), (head, rest[end + 1..end + 1 + n].to_vec()));
+            all.push((head, rest[end + 1..end + 1 + n].to_vec()));
             rest = &rest[end + 1 + n..];
         }
         all
@@ -811,6 +862,103 @@ mod tests {
         assert!(!same(1, 2) && !same(2, 3), "el vídeo avanza");
         assert!(same(3, 4) && same(2, 5) && same(3, 6) && same(2, 7));
         assert!(same(8, 9), "tras el final se queda en el último fotograma");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn cuenta_los_avisos_de_cada_archivo_una_vez_hasta_que_cambia() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        let make = |name: &str, args: &str| {
+            let path = format!("{root}/{name}");
+            let line = format!("-v error -y -f lavfi -i testsrc2=s=128x64:r=30:d=2 {args}");
+            ffmpeg::run(&line.split(' ').map(String::from).chain([path.clone()]).collect::<Vec<_>>(), &Default::default()).unwrap();
+            path
+        };
+        make("test-aviso.mov", "-c:v prores_ks");
+        // Cortado: el índice va delante y faltan los últimos fotogramas.
+        let cut = make("test-aviso-corto.mp4", "-pix_fmt yuv420p -g 5 -movflags +faststart");
+        let bytes = std::fs::read(&cut).unwrap();
+        std::fs::write(&cut, &bytes[..bytes.len() * 6 / 10]).unwrap();
+        // Estropeado por el medio.
+        let hurt = make("test-aviso-roto.ts", "-pix_fmt yuv420p");
+        let mut bytes = std::fs::read(&hurt).unwrap();
+        let half = bytes.len() / 2;
+        bytes[half..half + 9000].iter_mut().step_by(7).for_each(|b| *b ^= 0x5a);
+        std::fs::write(&hurt, bytes).unwrap();
+
+        let play = |name: &str| -> Vec<Value> {
+            (0..60)
+                .map(|n| {
+                    let video = json!({ "kind": "video", "source": name, "quad": [0, 0, 64, 32], "rect": [0, 0, 64, 32], "radius": 0, "softness": 0.001, "opacity": 1 });
+                    let stream = json!({ "id": name, "file": name, "srcStartSec": n as f64 / 30.0, "rate": 1, "from": 0, "frames": 60 - n, "w": 64, "h": 32 });
+                    json!({ "id": n + 1, "live": true, "layout": layout(json!([video]), json!([stream])) })
+                })
+                .collect()
+        };
+        let told = |lines: &[Value]| -> Vec<(String, String)> {
+            let text = |v: &Value| v.as_str().unwrap().to_string();
+            let all = replies(root, lines, Duration::from_millis(500)); // por una tubería, el final se sabe al acabar ffmpeg
+            assert!(all.iter().all(|(h, _)| h["error"].is_null()), "{all:?}");
+            all.iter().filter(|(h, _)| h["id"].is_null()).map(|(h, _)| (text(&h["about"]), text(&h["warning"]))).collect()
+        };
+        let slow = [("test-aviso.mov".to_string(), "test-aviso.mov (prores yuv422p10le) is decoded on the CPU, which is slower: the GPU cannot decode it".to_string())];
+        assert_eq!(told(&play("test-aviso.mov")), slow);
+        assert_eq!(told(&play("test-aviso.mov")), [], "ya se ha dicho");
+        std::fs::File::options().write(true).open(format!("{root}/test-aviso.mov")).unwrap().set_modified(SystemTime::now() + Duration::from_secs(9)).unwrap();
+        assert_eq!(told(&play("test-aviso.mov")), slow, "es otro archivo");
+        for (name, what) in [("test-aviso-corto.mp4", "is cut short"), ("test-aviso-roto.ts", "is damaged")] {
+            let said = told(&play(name));
+            assert!(said.iter().any(|(about, m)| about == name && m.contains(what)), "{said:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn sigue_a_uno_de_todo_el_color_que_cambia_de_velocidad() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        // El brillo dice el fotograma, y las columnas son de dos azules.
+        for (name, codec) in [("test-serve-444.mp4", "-c:v libx265 -x265-params lossless=1:log-level=error"), ("test-serve-444.mkv", "-c:v ffv1")] {
+            let film = "nullsrc=s=256x160:r=25:d=1.2,format=yuv444p,geq=lum=60+4*N:cb='if(mod(X,2),108,148)':cr=128";
+            let line = format!("-v error -y -f lavfi -i {film} -pix_fmt yuv444p {codec} {root}/{name}");
+            ffmpeg::run(&line.split(' ').map(String::from).collect::<Vec<_>>(), &Default::default()).unwrap();
+            let times = [0.0, 0.03, 0.05, 0.1, 0.2, 0.41, 0.41, 0.9, 0.5, 0.1];
+            let lines: Vec<Value> = times
+                .iter()
+                .enumerate()
+                .map(|(n, t)| {
+                    let video = json!({ "kind": "video", "source": "r", "quad": [-60, 0, 256, 160], "rect": [-60, 0, 256, 160], "radius": 0, "softness": 0.001, "opacity": 1 });
+                    let stream = json!({ "id": "r", "file": name, "srcStartSec": 0, "rate": 1, "from": 0, "frames": 1, "w": 256, "h": 160, "times": [t] });
+                    json!({ "id": n + 1, "live": n % 2 == 0, "layout": layout(json!([video]), json!([stream])) })
+                })
+                .collect();
+            let r = ask(root, &lines);
+            for (n, t) in times.iter().enumerate() {
+                let (head, data) = &r[&(n as u64 + 1)];
+                assert!(head["error"].is_null(), "{head}");
+                let two = [20, 21].map(|x| pixel(data, 64, x, 16).map(i32::from));
+                // BT.709: el rojo y el verde dicen el brillo, y el azul sube o baja con la columna.
+                let index = ((two[0][0] as f32 / 1.1644 + 16.0 - 60.0) / 4.0).round() as i32;
+                assert_eq!(index, (t * 25.0 + 1e-4) as i32, "{name} en {t}: {two:?}");
+                assert!(two[0][2] - two[1][2] > 60, "{name} en {t}: {two:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn un_video_demasiado_pequeno_para_nvdec_no_se_queda_en_el_final() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        let gray = "color=c=black:s=16x16:r=30:d=2,format=yuv420p,geq=lum='30+N*3':cb=128:cr=128";
+        ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", gray, &format!("{root}/test-diminuto.mp4")]), &Default::default()).unwrap();
+        let at = |id: u64, sec: f64| {
+            let video = json!({ "kind": "video", "source": format!("v{id}"), "quad": [0, 0, 64, 32], "rect": [0, 0, 64, 32], "radius": 0, "softness": 0.001, "opacity": 1 });
+            let stream = json!({ "id": format!("v{id}"), "file": "test-diminuto.mp4", "srcStartSec": sec, "rate": 1, "from": 0, "frames": 60, "w": 16, "h": 16 });
+            json!({ "id": id, "layout": layout(json!([video]), json!([stream])) })
+        };
+        let r = ask(root, &[at(1, 0.0), at(2, 1.0), at(3, 1.96), at(4, 9.0)]);
+        let level = |id: u64| pixel(&r[&id].1, 64, 32, 16)[0] as i32;
+        assert!(level(1) + 60 < level(2) && level(2) + 60 < level(3), "{} {} {}", level(1), level(2), level(3));
+        assert!((level(3) - level(4)).abs() < 5, "tras el final se queda en el último");
     }
 
     #[test]

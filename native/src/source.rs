@@ -2,11 +2,10 @@
 //! cómo se decodifica (ffmpeg.rs) y qué hay que hacerle en la GPU antes de componerlo (develop.rs). Los vídeos que se pintan en JS
 //! (lienzos, texturas, efectos) siguen las mismas reglas en sdk/react/source.mjs: lo que cambie aquí, cambia allí.
 
-use crate::ffmpeg;
 use crate::warn::warn;
+use crate::{ffmpeg, probe};
 use anyhow::Context;
 use serde_json::Value;
-use std::process::Command;
 
 /// Matriz YUV -> RGB.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -49,6 +48,16 @@ pub enum Light {
     Hlg,
 }
 
+/// Cómo llegan sus fotogramas del decodificador.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Packing {
+    Nv12,
+    /// Premultiplicado.
+    Rgba,
+    /// Y, U y V enteros, uno detrás de otro (yuv444p, y yuv444p16le con más de 8 bits).
+    Planes { deep: bool },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     /// Índice de la pista en el archivo.
@@ -66,6 +75,14 @@ pub struct Source {
     pub alpha: bool,
     /// Si no guarda YUV sino RGB.
     pub rgb: bool,
+    /// Si guarda más color que un píxel de cada cuatro (4:2:2, 4:4:4...).
+    pub rich: bool,
+    /// Si en lo que guarda, cada dos píxeles seguidos de una fila comparten el color (4:2:2).
+    pub pairs: bool,
+    /// Si tiene más de 8 bits por canal.
+    pub deep: bool,
+    /// Ancho y alto guardados.
+    pub size: (u32, u32),
     /// Decodificador de la CPU, si no vale el que elige ffmpeg.
     pub decoder: Option<&'static str>,
     /// Fotogramas por segundo: los que hacen falta para caer en todos los suyos, si no van a un ritmo fijo.
@@ -77,12 +94,14 @@ pub struct Source {
     /// Unidad en la que cuenta el tiempo, en segundos (numerador y denominador).
     pub tick: (u64, u64),
     /// Segundos antes del instante buscado en los que hay que empezar a decodificar: los contenedores sin índice no saben dónde
-    /// está el fotograma clave anterior.
+    /// está el fotograma clave anterior. Infinito si no se puede buscar en él.
     pub back: f64,
     /// Segundos entre el principio del archivo y el de la pista, si ffmpeg los quita al leer solo esa pista (MPEG-TS y PS).
     pub late: f64,
     /// NVDEC y scale_cuda (ffmpeg 9.1) descolocan el color de los vídeos de alto impar.
     pub odd: bool,
+    /// MPEG-4 (Xvid, DivX) con fotogramas B: NVDEC (driver de una RTX 5060) saca algunos mal, casi iguales al anterior.
+    pub crossed: bool,
     /// Dolby Vision de perfil 5: sus colores no son YUV y sin sus metadatos salen verdes y morados.
     pub dolby: bool,
 }
@@ -99,6 +118,10 @@ impl Default for Source {
             turn: UPRIGHT,
             alpha: false,
             rgb: false,
+            rich: false,
+            pairs: false,
+            deep: false,
+            size: (0, 0),
             decoder: None,
             fps: 30.0,
             start: 0.0,
@@ -107,6 +130,7 @@ impl Default for Source {
             back: 0.0,
             late: 0.0,
             odd: false,
+            crossed: false,
             dolby: false,
         }
     }
@@ -125,16 +149,14 @@ impl Source {
             found = found.raw();
         }
         if let Some(why) = found.untrue() {
-            warn(format!("{} will show wrong colors: {why}", ffmpeg::name(path)));
+            warn(path, wrong_colors(path, why));
         }
         Ok(found)
     }
 
     pub fn probe(path: &str) -> anyhow::Result<Self> {
-        let out = Command::new("ffprobe").args(["-v", "error", "-show_streams", "-show_format", "-of", "json", path]).output().context("could not run ffprobe")?;
-        let said = String::from_utf8_lossy(&out.stderr);
-        anyhow::ensure!(out.status.success(), "could not read the video {path}: {}", reason(&said, path));
-        Self::parse(&serde_json::from_slice(&out.stdout)?).with_context(|| format!("{path} has no video track"))
+        let found = probe::probe(path).map_err(|why| anyhow::anyhow!("could not read the video {path}: {why}"))?;
+        Self::parse(&found).with_context(|| format!("{path} has no video track"))
     }
 
     /// De lo que dice ffprobe. La pista es la primera que no sea una carátula, como en Remotion.
@@ -173,15 +195,24 @@ impl Source {
             turn: side("displaymatrix").and_then(|m| turn(m.as_str()?)).unwrap_or(UPRIGHT),
             alpha,
             rgb,
+            rich: ["422", "444", "440", "411", "nv16", "nv20", "nv24", "nv42", "p21", "p41", "y21", "v30", "xv", "vuy", "ayuv"].iter().any(|f| pixels.contains(f)),
+            pairs: ["422", "nv16", "nv20", "p21", "y21"].iter().any(|f| pixels.contains(f)),
+            deep: pixels.ends_with("le") || pixels.ends_with("be"),
+            size: ["width", "height"].map(|k| track[k].as_u64().unwrap_or(0) as u32).into(),
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
             // r_frame_rate es la base de tiempos en algunos archivos: entonces se mira cada poco, y basta.
             fps: ratio(text("r_frame_rate")).filter(|fps| *fps <= 480.0).unwrap_or(240.0),
             start,
             end: number(&track["duration"]).map(|d| start + d).or(last),
             tick: text("time_base").split_once('/').and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?))).unwrap_or((1, 90_000)),
-            back: if loose { 10.0 } else { 0.0 },
+            back: match probed["format"]["format_name"].as_str() {
+                Some("webp_anim") => f64::INFINITY,
+                _ if loose => 10.0,
+                _ => 0.0,
+            },
             late: if loose { start } else { 0.0 },
             odd: track["height"].as_u64().is_some_and(|h| h % 2 == 1),
+            crossed: codec == "mpeg4" && track["has_b_frames"].as_u64() > Some(0),
             dolby: side("dv_profile").and_then(number) == Some(5.0),
         })
     }
@@ -207,6 +238,7 @@ impl Source {
             Self { rgb: true, .. } => Some("it is stored as RGB"),
             Self { alpha: true, .. } => Some("it has transparency"),
             Self { odd: true, .. } => Some("the GPU gets the colors of an odd height wrong"),
+            Self { crossed: true, .. } => Some("the GPU gets the B-frames of MPEG-4 wrong"),
             _ => None,
         }
     }
@@ -220,9 +252,17 @@ impl Source {
         }
     }
 
-    /// Si sus fotogramas llegan en RGBA premultiplicado y no en NV12.
+    /// Si sus fotogramas llegan en RGBA premultiplicado.
     pub fn rgba(&self) -> bool {
         self.alpha || self.rgb
+    }
+
+    pub fn packing(&self) -> Packing {
+        match self {
+            s if s.rgba() => Packing::Rgba,
+            Self { rich: true, deep, .. } => Packing::Planes { deep: *deep },
+            _ => Packing::Nv12,
+        }
     }
 
     pub fn tick(&self) -> f64 {
@@ -236,8 +276,17 @@ impl Source {
 
     /// Si la composición la puede leer tal como sale del decodificador.
     pub fn plain(&self) -> bool {
-        self.turn == UPRIGHT && (self.rgba() || (self.matrix == Matrix::Bt709 && self.light == Light::Sdr && !self.wide))
+        let known = match self.packing() {
+            Packing::Nv12 => self.matrix == Matrix::Bt709 && self.light == Light::Sdr && !self.wide,
+            Packing::Rgba => true,
+            Packing::Planes { .. } => false,
+        };
+        self.turn == UPRIGHT && known
     }
+}
+
+fn wrong_colors(path: &str, why: &str) -> String {
+    format!("{} will show wrong colors: {why}", ffmpeg::name(path))
 }
 
 /// Matriz de orientación que escribe ffprobe: tres filas "00000000:  0  65536  0". None si no es de cuartos de vuelta.
@@ -290,6 +339,31 @@ mod tests {
         Source::parse(&json!({ "streams": [full], "format": {} })).unwrap()
     }
 
+    /// Los mismos casos que sdk/probe.test.mjs: `check` y el motor tienen que decir lo mismo.
+    #[test]
+    fn dice_lo_mismo_que_el_sdk() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../../sdk/probe.fixture.json")).unwrap();
+        for c in cases {
+            let file = c["file"].as_str().unwrap();
+            let says: Vec<&str> = c["says"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+            let Some(mut s) = Source::parse(&c["probed"]) else {
+                assert_eq!(says, [format!("{file} has no video track, so it shows nothing")]);
+                continue;
+            };
+            if c["opaque"] == true {
+                s = s.opaque();
+            }
+            if c["raw"] == true {
+                s = s.raw();
+            }
+            // Que NVDEC no puede con un códec lo descubre al abrirlo.
+            let runtime = says.iter().any(|m| m.ends_with("the GPU cannot decode it"));
+            assert!(!(runtime && s.cpu_only().is_some()), "{file}");
+            let slow = (runtime || s.cpu_only().is_some()).then(|| ffmpeg::slow(file, &s));
+            assert_eq!(says, slow.into_iter().chain(s.untrue().map(|why| wrong_colors(file, why))).collect::<Vec<_>>(), "{file}");
+        }
+    }
+
     #[test]
     fn sin_etiquetas_es_bt709_de_rango_limitado() {
         let s = parse(json!({}));
@@ -336,6 +410,28 @@ mod tests {
         assert!(gif.alpha && gif.clone().opaque().rgba(), "sin transparencia sigue siendo RGB");
         assert!(!parse(json!({ "pix_fmt": "gbrp" })).alpha);
         assert!(!parse(json!({ "pix_fmt": "yuv444p" })).rgba());
+    }
+
+    #[test]
+    fn conserva_el_color_de_los_que_guardan_mas_de_un_cuarto() {
+        let of = |pixels: &str| parse(json!({ "pix_fmt": pixels })).packing();
+        for usual in ["yuv420p", "yuvj420p", "yuv420p10le", "yuv420p12le", "p010le", "gray", "yuv410p"] {
+            assert_eq!(of(usual), Packing::Nv12, "{usual}");
+        }
+        for eight in ["yuv422p", "yuvj422p", "yuv444p", "yuv411p", "yuv440p", "uyvy422", "nv16", "vuyx"] {
+            assert_eq!(of(eight), Packing::Planes { deep: false }, "{eight}");
+        }
+        for ten in ["yuv422p10le", "yuv444p12le", "yuv444p10be", "p210le", "y210le", "xv30le"] {
+            assert_eq!(of(ten), Packing::Planes { deep: true }, "{ten}");
+        }
+        for clear in ["yuva444p12le", "gbrp10le", "rgb444le", "bgra"] {
+            assert_eq!(of(clear), Packing::Rgba, "{clear}");
+        }
+        assert_eq!(parse(json!({ "pix_fmt": "yuva444p12le" })).opaque().packing(), Packing::Planes { deep: true });
+        assert_eq!(parse(json!({ "pix_fmt": "yuva420p" })).opaque().packing(), Packing::Nv12);
+        let film = parse(json!({ "pix_fmt": "yuv422p10le" }));
+        assert!(film.pairs && !film.plain() && film.cpu_only().is_none(), "NVDEC puede con algunos");
+        assert!(!parse(json!({ "pix_fmt": "yuv444p10le" })).pairs);
     }
 
     #[test]
