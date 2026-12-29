@@ -65,7 +65,8 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
 - **Transparency.** ProRes `4444`, PNG and WebP keep it. VP8, VP9 and GIF keep it if the SDK composition has `background: "transparent"`, or with
   `--pixel-format yuva420p` (`--image-format png` for a GIF). Everything else is painted over the background, or over black.
 - **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
-  frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched.
+  frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched. In React components texts and boxes
+  sit on whole pixels of the output, as in Chrome, so a line height can change slightly between scales.
 - `calculateMetadata` may return `defaultCodec`, `defaultPixelFormat`, `defaultProResProfile`, `defaultVideoImageFormat` and `defaultSampleRate`.
 - Flags of Remotion that have no meaning here (`--gl`, `--concurrency`...) are accepted, so existing scripts keep working.
 
