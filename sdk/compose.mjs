@@ -5,6 +5,7 @@
 //     rect({ x: 0, y: 0, width: 1920, height: 1080, gradient: { from: "#0b1020", to: "#1d3a8a", angle: 135 } }),
 //     text({ text: "Hola", x: 960, y: 540, size: 120, opacity: interpolate(frame, [0, 20], [0, 1]) }),
 //   ]);
+import { dataFile, download, fromRoot, isData, isRemote, mediaPath } from "./media-cache.mjs";
 import { execFileSync } from "node:child_process";
 import { parseColor } from "./animation.mjs";
 
@@ -352,7 +353,7 @@ function oneClip(a, b) {
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure, sink } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), range, measure, sink } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
@@ -454,6 +455,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
   async function walk(node, ctx, draws) {
     if (!node) return; // como React: "", 0, false, null y undefined no pintan nada
+    // Una URL se descarga (una vez) y una data: URL se escribe: el motor lee archivos.
+    if (isRemote(node.src) || isData(node.src)) node = { ...node, src: fromRoot(mediaRoot, isData(node.src) ? dataFile(node.src) : await download(node.src)) };
     if (Array.isArray(node)) {
       for (const n of node) await walk(n, ctx, draws);
       return;
