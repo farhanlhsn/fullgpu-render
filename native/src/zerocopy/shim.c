@@ -30,6 +30,7 @@ typedef struct {
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 
 typedef struct {
@@ -229,12 +230,12 @@ void fg_free_mem(AVBufferRef *hw, void *mem, uint64_t ptr) {
     cu.CtxPopCurrent(&old);
 }
 
-/// Copia un NV12 (plano Y y debajo UV, con el mismo paso de fila) entre memorias y espera a que termine.
-static CUresult copy_nv12(CUcontext ctx, CUstream s, Memcpy2D y, Memcpy2D uv) {
+/// Copia los planos de un fotograma entre memorias y espera a que termine.
+static CUresult copy_planes(CUcontext ctx, CUstream s, const Memcpy2D *planes, int n) {
     CUcontext old;
     cu.CtxPushCurrent(ctx);
-    CUresult r = cu.Memcpy2DAsync(&y, s);
-    if (!r) r = cu.Memcpy2DAsync(&uv, s);
+    CUresult r = 0;
+    for (int i = 0; i < n && !r; i++) r = cu.Memcpy2DAsync(&planes[i], s);
     if (!r) r = cu.StreamSynchronize(s);
     cu.CtxPopCurrent(&old);
     return r;
@@ -252,6 +253,15 @@ int fg_read(AVBufferRef *hw, uint64_t src, uint8_t *dst, uint64_t len) {
 }
 
 // ---------------------------------------------------------------- NVENC
+
+/// Lo que hay que codificar y cómo (EncSpec en zerocopy.rs).
+typedef struct {
+    const char *path, *encoder;
+    const char *pixels;  // formato de píxel, con el nombre de ffmpeg
+    const char *options; // líneas "opción=valor", como en encode_args (export.rs): las dos rutas deben dar el mismo vídeo
+    const char *tag;     // etiqueta del códec en el contenedor, o NULL
+    int w, h, fps_num, fps_den, bt2020;
+} EncSpec;
 
 typedef struct {
     AVBufferRef *base, *hw, *frames;
@@ -279,64 +289,70 @@ void fg_enc_free(Enc *c) {
     av_free(c);
 }
 
-/// Mismos ajustes que `encode_args` en ffmpeg.rs: las dos rutas deben dar el mismo vídeo.
-Enc *fg_enc_open(AVBufferRef *base, const char *path, int w, int h, int fps, char *err, int errlen) {
+Enc *fg_enc_open(AVBufferRef *base, const EncSpec *s, char *err, int errlen) {
     Err e = {err, errlen};
     int ret = 0;
+    AVDictionary *opts = NULL;
     const char *what = "alloc";
     Enc *c = av_mallocz(sizeof *c);
     if (!c) return NULL;
     c->base = av_buffer_ref(base);
     if (!(c->hw = with_stream(base, &c->stream, e))) goto done;
-    const AVCodec *codec = avcodec_find_encoder_by_name("h264_nvenc");
+    const AVCodec *codec = avcodec_find_encoder_by_name(s->encoder);
     if (!codec) {
-        fail(e, 0, "libavcodec has no h264_nvenc");
+        fail(e, 0, "libavcodec has no %s", s->encoder);
         goto done;
     }
     c->frames = av_hwframe_ctx_alloc(c->hw);
     AVHWFramesContext *f = (AVHWFramesContext *)c->frames->data;
     f->format = AV_PIX_FMT_CUDA;
-    f->sw_format = AV_PIX_FMT_NV12;
-    f->width = w;
-    f->height = h;
+    f->sw_format = av_get_pix_fmt(s->pixels);
+    f->width = s->w;
+    f->height = s->h;
     what = "hwframes";
     if ((ret = av_hwframe_ctx_init(c->frames)) < 0) goto bad;
     what = "output";
-    if ((ret = avformat_alloc_output_context2(&c->mux, NULL, NULL, path)) < 0) goto bad;
+    if ((ret = avformat_alloc_output_context2(&c->mux, NULL, NULL, s->path)) < 0) goto bad;
 
     AVCodecContext *x = c->enc = avcodec_alloc_context3(codec);
-    x->width = w;
-    x->height = h;
+    x->width = s->w;
+    x->height = s->h;
     x->pix_fmt = AV_PIX_FMT_CUDA;
-    x->sw_pix_fmt = AV_PIX_FMT_NV12;
+    x->sw_pix_fmt = f->sw_format;
     x->hw_frames_ctx = av_buffer_ref(c->frames);
-    x->time_base = (AVRational){1, fps};
-    x->framerate = (AVRational){fps, 1};
-    x->bit_rate = 8000000;
-    x->gop_size = 2 * fps;
-    x->colorspace = AVCOL_SPC_BT709;
-    x->color_primaries = AVCOL_PRI_BT709;
-    x->color_trc = AVCOL_TRC_BT709;
+    x->time_base = (AVRational){s->fps_den, s->fps_num};
+    x->framerate = (AVRational){s->fps_num, s->fps_den};
+    x->colorspace = s->bt2020 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
+    x->color_primaries = s->bt2020 ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    x->color_trc = s->bt2020 ? AVCOL_TRC_BT2020_10 : AVCOL_TRC_BT709;
     x->color_range = AVCOL_RANGE_MPEG;
     if (c->mux->oformat->flags & AVFMT_GLOBALHEADER) x->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    av_opt_set(x->priv_data, "preset", "p4", 0);
-    av_opt_set(x->priv_data, "tune", "hq", 0);
-    what = "h264_nvenc";
-    if ((ret = avcodec_open2(x, codec, NULL)) < 0) goto bad;
+    what = s->options;
+    if ((ret = av_dict_parse_string(&opts, s->options, "=", "\n", 0)) < 0) goto bad;
+    what = s->encoder;
+    if ((ret = avcodec_open2(x, codec, &opts)) < 0) goto bad;
+    const AVDictionaryEntry *extra = av_dict_get(opts, "", NULL, AV_DICT_IGNORE_SUFFIX);
+    if (extra) {
+        fail(e, 0, "%s has no option %s", s->encoder, extra->key);
+        goto done;
+    }
 
     c->st = avformat_new_stream(c->mux, NULL);
     c->st->time_base = x->time_base;
     c->st->avg_frame_rate = x->framerate;
     avcodec_parameters_from_context(c->st->codecpar, x);
-    what = path;
-    if ((ret = avio_open(&c->mux->pb, path, AVIO_FLAG_WRITE)) < 0) goto bad;
+    if (s->tag) c->st->codecpar->codec_tag = MKTAG(s->tag[0], s->tag[1], s->tag[2], s->tag[3]);
+    what = s->path;
+    if ((ret = avio_open(&c->mux->pb, s->path, AVIO_FLAG_WRITE)) < 0) goto bad;
     if ((ret = avformat_write_header(c->mux, NULL)) < 0) goto bad;
     c->header = 1;
     c->pkt = av_packet_alloc();
+    av_dict_free(&opts);
     return c;
 bad:
     fail(e, ret, "%s", what);
 done:
+    av_dict_free(&opts);
     fg_enc_free(c);
     return NULL;
 }
@@ -352,8 +368,8 @@ static int drain(Enc *c, Err e) {
     }
 }
 
-/// Codifica el NV12 que hay en `src` (memoria compartida). Al volver, `src` se puede reutilizar.
-int fg_enc_frame(Enc *c, uint64_t src, uint64_t pitch, char *err, int errlen) {
+/// Codifica el fotograma que hay en `src` (memoria compartida), con cada plano en su sitio. Al volver, `src` se puede reutilizar.
+int fg_enc_frame(Enc *c, uint64_t src, const uint64_t *offsets, const uint64_t *pitches, char *err, int errlen) {
     Err e = {err, errlen};
     AVFrame *f = av_frame_alloc();
     int ret = av_hwframe_get_buffer(c->frames, f, 0);
@@ -361,14 +377,18 @@ int fg_enc_frame(Enc *c, uint64_t src, uint64_t pitch, char *err, int errlen) {
         av_frame_free(&f);
         return fail(e, ret, "CUDA frame");
     }
-    size_t w = c->enc->width, h = c->enc->height;
-    Memcpy2D y = {.srcMemoryType = MEM_DEVICE, .srcDevice = src, .srcPitch = pitch, .dstMemoryType = MEM_DEVICE, .dstDevice = (CUdeviceptr)f->data[0], .dstPitch = f->linesize[0], .WidthInBytes = w, .Height = h};
-    Memcpy2D uv = y;
-    uv.srcDevice = src + pitch * h;
-    uv.dstDevice = (CUdeviceptr)f->data[1];
-    uv.dstPitch = f->linesize[1];
-    uv.Height = h / 2;
-    CUresult r = copy_nv12(ctx_of(c->hw), c->stream, y, uv);
+    enum AVPixelFormat fmt = c->enc->sw_pix_fmt;
+    int n = av_pix_fmt_count_planes(fmt), dx, dy;
+    av_pix_fmt_get_chroma_sub_sample(fmt, &dx, &dy);
+    Memcpy2D planes[4] = {0};
+    for (int i = 0; i < n; i++)
+        planes[i] = (Memcpy2D){
+            .srcMemoryType = MEM_DEVICE, .srcDevice = src + offsets[i], .srcPitch = pitches[i],
+            .dstMemoryType = MEM_DEVICE, .dstDevice = (CUdeviceptr)f->data[i], .dstPitch = f->linesize[i],
+            .WidthInBytes = av_image_get_linesize(fmt, c->enc->width, i),
+            .Height = i ? AV_CEIL_RSHIFT(c->enc->height, dy) : c->enc->height,
+        };
+    CUresult r = copy_planes(ctx_of(c->hw), c->stream, planes, n);
     if (r) {
         av_frame_free(&f);
         return cu_fail(e, "copy to NVENC", r);
@@ -390,7 +410,7 @@ int fg_enc_finish(Enc *c, char *err, int errlen) {
     int ret = avcodec_send_frame(c->enc, NULL);
     if (ret < 0) return fail(e, ret, "NVENC flush");
     if (drain(c, e) < 0) return -1;
-    if ((ret = av_write_trailer(c->mux)) < 0) return fail(e, ret, "mp4 trailer");
+    if ((ret = av_write_trailer(c->mux)) < 0) return fail(e, ret, "trailer");
     return 0;
 }
 
@@ -570,7 +590,7 @@ int fg_dec_next(Dec *d, uint64_t dst, uint64_t pitch, char *err, int errlen) {
     uv.srcPitch = d->out->linesize[1];
     uv.dstDevice = dst + pitch * d->h;
     uv.Height = d->h / 2;
-    CUresult r = copy_nv12(ctx_of(d->hw), d->stream, y, uv);
+    CUresult r = copy_planes(ctx_of(d->hw), d->stream, (Memcpy2D[]){y, uv}, 2);
     av_frame_unref(d->out);
     return r ? cu_fail(e, "copy from NVDEC", r) : 1;
 }

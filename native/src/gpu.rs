@@ -1,11 +1,13 @@
 //! Compositor wgpu: sube NV12 decodificado por NVDEC, compone con shaders/compose.wgsl (el mismo shader que
-//! usa el navegador), convierte a NV12 en la GPU y lo lee de vuelta para NVENC con un anillo de buffers.
+//! usa el navegador), convierte en la GPU a NV12 (o a otro formato: pixels.rs) y lo lee de vuelta con un anillo de buffers.
 
 use crate::ffmpeg::{padded_row, strip_rows};
 use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Mask};
 use crate::matrix::Matrix;
 use crate::paint::{self, Paint, PaintUniform};
+use crate::pixels::{Color, Part, Pixels, Plane};
 use crate::rasters::{Gpu, Key, Raster};
+use crate::picture;
 use crate::sharp;
 use crate::svg;
 use crate::text::TextImage;
@@ -19,6 +21,7 @@ const EFFECTS: &str = include_str!("../../shaders/effects.wgsl");
 const TRANSITIONS: &str = include_str!("../../shaders/transitions.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
+const RGB_TO_PLANES: &str = include_str!("../../shaders/rgb_to_planes.wgsl");
 const SLOT: u64 = (std::mem::size_of::<DrawUniform>() as u64).next_multiple_of(256);
 /// Dibujos que caben en cada buffer de uniformes; si un fotograma lleva más, se añaden buffers.
 const CHUNK: u64 = 512;
@@ -231,6 +234,8 @@ struct Target {
     area: [f32; 4],
     clip: Option<Clip>,
     format: wgpu::TextureFormat,
+    /// Si es donde se acumulan las capas que suman (record_sum), que puede pasar de 1.
+    sums: bool,
     /// Lo que tendrá debajo cuando se mezcle, que un filtro o una mezcla de dentro también ven: texturas y sus `canvas`.
     behind: Vec<(wgpu::TextureView, [f32; 4])>,
 }
@@ -254,6 +259,8 @@ impl Target {
 
 /// Las capas que suman no caben en 8 bits.
 const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// El modo de fs_blend que devuelve la suma entera, con lo de detrás.
+const SUM_MODE: f32 = 17.0;
 /// Papeles de las texturas de una capa (ver LayerPool): los filtros de su contenido usan del 0 al 9 y los de lo que tiene
 /// detrás, los diez siguientes.
 const BACKDROP: u8 = 10;
@@ -342,8 +349,12 @@ struct LayerTex {
     view: wgpu::TextureView,
 }
 
-/// Texturas de las capas por (profundidad, reducción, papel). Se conservan entre fotogramas y solo crecen.
-type LayerPool = HashMap<(usize, u32, u8), LayerTex>;
+/// Texturas de las capas por (profundidad, reducción, papel). Dentro de un fotograma solo crecen; cada uno empieza de nuevo,
+/// porque del tamaño depende cómo se redondea al leerlas y pintarlas, y tiene que salir igual venga detrás del que venga.
+type LayerPool = HashMap<LayerKey, LayerTex>;
+type LayerKey = (usize, u32, u8);
+/// Las que usó un fotograma, con su tamaño, para que las aproveche el siguiente.
+type SpareLayers = HashMap<(LayerKey, [u32; 2]), LayerTex>;
 
 struct Pass {
     view: wgpu::TextureView,
@@ -358,6 +369,7 @@ struct Recording<'a> {
     paints: Vec<PaintUniform>,
     passes: Vec<Pass>,
     layers: LayerPool,
+    used: SpareLayers,
     /// Buffers para `uniforms` y para `paints`, de CHUNK en CHUNK.
     chunks: Vec<wgpu::Buffer>,
     paint_chunks: Vec<wgpu::Buffer>,
@@ -395,8 +407,13 @@ pub struct Compositor {
     layer: wgpu::RenderPipeline,
     halve: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
-    to_y: wgpu::RenderPipeline,
-    to_uv: wgpu::RenderPipeline,
+    compose: wgpu::ShaderModule,
+    to_nv12: wgpu::ShaderModule,
+    to_planes: wgpu::ShaderModule,
+    pixels: Pixels,
+    color: Color,
+    /// Formato del lienzo y de sus capas: el de la salida pide más de 8 bits si tiene 10 o si guarda transparencia.
+    canvas: wgpu::TextureFormat,
     /// Buffers de los uniformes de los dibujos y de los que llevan además los `Draw::Paint`.
     chunks: [Vec<wgpu::Buffer>; 2],
     /// Lo que hace falta para los `Draw::Paint`, desde el primero que aparece.
@@ -404,43 +421,46 @@ pub struct Compositor {
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
+    /// Ampliación de toda la salida.
+    pub scale: f32,
     /// Por id, con cada ampliación (sharp::step) que esté en uso.
     texts: HashMap<String, Vec<(u32, Text)>>,
     images: HashMap<String, (u32, u32, wgpu::TextureView)>,
     svgs: HashMap<(String, i32), Svg>,
-    layers: LayerPool,
+    layers: SpareLayers,
     /// Lo de effects.wgsl, que solo se compila si una escena lo usa.
     effects: OnceCell<wgpu::ShaderModule>,
     transitions: OnceCell<wgpu::ShaderModule>,
     composites: RefCell<HashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>>,
 }
 
-/// Lo que depende del tamaño del vídeo: el lienzo, su conversión a NV12 y los huecos para leerla.
+/// Lo que depende del tamaño y del formato del vídeo: el lienzo, su conversión y los huecos para leerla.
 struct Output {
     canvas: wgpu::Texture,
-    y: wgpu::Texture,
-    uv: wgpu::Texture,
+    planes: Vec<(Plane, wgpu::Texture, wgpu::RenderPipeline)>,
     ring: Vec<Readback>,
 }
 
 impl Output {
-    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
-        use wgpu::TextureFormat as F;
+    fn new(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, pixels: Pixels, plane: impl Fn(&Plane) -> (wgpu::TextureFormat, wgpu::RenderPipeline)) -> Self {
         use wgpu::TextureUsages as U;
         let readback = || Readback {
             buf: device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: (padded_row(w) * h + padded_row(w) * h / 2) as u64,
+                size: pixels.size(w, h),
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
             ready: Arc::new(AtomicBool::new(false)),
             submission: None,
         };
+        let planes = pixels.planes(w, h).into_iter().map(|p| {
+            let (format, pipe) = plane(&p);
+            (p, texture(device, p.w, p.h, format, U::RENDER_ATTACHMENT | U::COPY_SRC), pipe)
+        });
         Self {
-            canvas: texture(device, w, h, F::Rgba8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING),
-            y: texture(device, w, h, F::R8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC),
-            uv: texture(device, w / 2, h / 2, F::Rg8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC),
+            canvas: texture(device, w, h, format, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING),
+            planes: planes.collect(),
             ring: (0..RING).map(|_| readback()).collect(),
         }
     }
@@ -476,6 +496,11 @@ impl Gpu for Compositor {
 }
 
 pub fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, mix: Mix) -> wgpu::RenderPipeline {
+    pipeline_with(device, module, vs, fs, format, mix, &[])
+}
+
+/// `constants`: los `override` del shader.
+fn pipeline_with(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, mix: Mix, constants: &[(&str, f64)]) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs),
         layout: None,
@@ -486,7 +511,7 @@ pub fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(fs),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: mix.state(),
@@ -499,10 +524,15 @@ pub fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs
 }
 
 fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    layered(device, w, h, 1, format, usage)
+}
+
+/// Textura con `levels` niveles, cada uno la mitad del anterior.
+fn layered(device: &wgpu::Device, w: u32, h: u32, levels: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
+        mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -542,6 +572,10 @@ impl Compositor {
             label: Some("rgb_to_nv12"),
             source: wgpu::ShaderSource::Wgsl(RGB_TO_NV12.into()),
         });
+        let to_planes = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rgb_to_planes"),
+            source: wgpu::ShaderSource::Wgsl(RGB_TO_PLANES.into()),
+        });
         use wgpu::TextureFormat as F;
         let s = Self {
             shape: pipeline(&device, &compose, "vs", "fs_shape", F::Rgba8Unorm, Mix::Over),
@@ -550,8 +584,6 @@ impl Compositor {
             layer: pipeline(&device, &compose, "vs", "fs_layer", F::Rgba8Unorm, Mix::Over),
             halve: pipeline(&device, &compose, "vs", "fs_layer", F::Rgba16Float, Mix::Replace),
             blur: pipeline(&device, &compose, "vs", "fs_blur", F::Rgba16Float, Mix::Replace),
-            to_y: pipeline(&device, &convert, "vs_full", "fs_y", F::R8Unorm, Mix::Replace),
-            to_uv: pipeline(&device, &convert, "vs_full", "fs_uv", F::Rg8Unorm, Mix::Replace),
             chunks: Default::default(),
             paint: OnceCell::new(),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -559,8 +591,9 @@ impl Compositor {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            frame: Output::new(&device, 2, 2),
+            frame: Output { canvas: texture(&device, 2, 2, F::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING), planes: vec![], ring: vec![] },
             sources: HashMap::new(),
+            scale: 1.0,
             texts: HashMap::new(),
             images: HashMap::new(),
             svgs: HashMap::new(),
@@ -568,6 +601,12 @@ impl Compositor {
             effects: OnceCell::new(),
             transitions: OnceCell::new(),
             composites: RefCell::default(),
+            compose,
+            to_nv12: convert,
+            to_planes,
+            pixels: Pixels::default(),
+            color: Color::default(),
+            canvas: F::Rgba8Unorm,
             adapter: info,
             background: [0.0; 4],
             device,
@@ -581,19 +620,54 @@ impl Compositor {
         Ok(s)
     }
 
-    #[cfg(feature = "zerocopy")]
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
 
-    #[cfg(all(test, feature = "zerocopy"))]
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
 
+    /// El lienzo tal como lo deja el último `submit`, sin convertir.
+    pub fn canvas_view(&self) -> wgpu::TextureView {
+        self.frame.canvas.create_view(&Default::default())
+    }
+
+    /// Formato en el que salen los fotogramas; vale desde el siguiente `resize`.
+    pub fn output(&mut self, pixels: Pixels, color: Color) {
+        (self.pixels, self.color) = (pixels, color);
+    }
+
     pub fn resize(&mut self, w: u32, h: u32, background: &str) {
+        use wgpu::TextureFormat as F;
         (self.w, self.h, self.background) = (w, h, hex_color(background));
-        self.frame = Output::new(&self.device, w, h);
+        let (pixels, clear) = (self.pixels, self.pixels.alpha() && self.background[3] < 1.0);
+        // Con 8 bits, quitar el premultiplicado de algo casi transparente deja muy pocos niveles de color.
+        let canvas = if clear || pixels.bits() > 8 { F::Rgba16Float } else { F::Rgba8Unorm };
+        if canvas != self.canvas {
+            let onto = |fs| pipeline(&self.device, &self.compose, "vs", fs, canvas, Mix::Over);
+            (self.shape, self.image, self.video, self.layer) = (onto("fs_shape"), onto("fs_image"), onto("fs_video"), onto("fs_layer"));
+            self.paint = OnceCell::new();
+            self.canvas = canvas;
+            self.layers.clear();
+        }
+        let plane = |p: &Plane| {
+            if (pixels, self.color) == (Pixels::Nv12, Color::Bt709) {
+                let (fs, format) = if p.part == Part::Y { ("fs_y", F::R8Unorm) } else { ("fs_uv", F::Rg8Unorm) };
+                return (format, pipeline(&self.device, &self.to_nv12, "vs_full", fs, format, Mix::Replace));
+            }
+            let format = match (p.part, pixels.bits() > 8) {
+                (Part::Rgba, _) => F::Rgba8Uint,
+                (Part::Uv, false) => F::Rg8Uint,
+                (Part::Uv, true) => F::Rg16Uint,
+                (_, false) => F::R8Uint,
+                (_, true) => F::R16Uint,
+            };
+            let matrix = if pixels.jpeg() { 2 } else { (self.color == Color::Bt2020) as u32 };
+            let set = [("part", p.part as u32), ("dx", p.div[0]), ("dy", p.div[1]), ("bits", pixels.bits()), ("lift", pixels.lift()), ("matrix", matrix), ("straight", clear as u32)];
+            (format, pipeline_with(&self.device, &self.to_planes, "vs_full", "fs_plane", format, Mix::Replace, &set.map(|(k, v)| (k, v as f64))))
+        };
+        self.frame = Output::new(&self.device, w, h, canvas, pixels, plane);
     }
 
     pub fn add_source(&mut self, name: &str, w: u32, h: u32, full_range: bool) {
@@ -610,8 +684,16 @@ impl Compositor {
 
     fn rgba_texture(&self, img: &TextImage) -> (u32, u32, wgpu::TextureView) {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let tex = texture(&self.device, img.w, img.h, wgpu::TextureFormat::Rgba8Unorm, usage);
-        self.write(&tex, &img.rgba, img.w * 4, img.w, img.h);
+        // Una imagen trae detrás sus versiones reducidas; un texto o un SVG, no.
+        let sizes: Vec<_> = if img.rgba.len() > (img.w * img.h * 4) as usize { picture::levels(img.w, img.h).collect() } else { vec![[img.w, img.h]] };
+        let tex = layered(&self.device, img.w, img.h, sizes.len() as u32, wgpu::TextureFormat::Rgba8Unorm, usage);
+        let mut from = 0;
+        for (level, [w, h]) in sizes.into_iter().enumerate() {
+            let to = wgpu::TexelCopyTextureInfo { mip_level: level as u32, ..tex.as_image_copy() };
+            let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None };
+            self.queue.write_texture(to, &img.rgba[from..], rows, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+            from += (w * h * 4) as usize;
+        }
         (img.w, img.h, tex.create_view(&Default::default()))
     }
 
@@ -643,7 +725,7 @@ impl Compositor {
     }
 
     fn text(&self, id: &str, scale: f32) -> &Text {
-        let step = sharp::step(scale);
+        let step = sharp::step(scale / self.scale);
         self.texts.get(id).and_then(|all| all.iter().find(|(s, _)| *s == step)).map(|(_, t)| t).expect("texto sin raster")
     }
 
@@ -667,6 +749,24 @@ impl Compositor {
         let y_len = (s.w * s.h) as usize;
         self.write(&s.y, &nv12[..y_len], s.w, s.w, s.h);
         self.write(&s.uv, &nv12[y_len..], s.w, s.w / 2, s.h / 2);
+    }
+
+    /// Copia ya un fotograma NV12 de la GPU (filas de `padded_row(w)` bytes) a la textura de una fuente.
+    #[cfg(feature = "zerocopy")]
+    pub fn fill(&self, name: &str, buffer: &wgpu::Buffer) {
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        self.copy_source(&mut enc, name, buffer);
+        self.queue.submit([enc.finish()]);
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    fn copy_source(&self, enc: &mut wgpu::CommandEncoder, name: &str, buffer: &wgpu::Buffer) {
+        let s = &self.sources[name];
+        let row = padded_row(s.w);
+        for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
+            let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None };
+            enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, tex.as_image_copy(), tex.size());
+        }
     }
 
     /// Recursos del dibujo que va a ocupar el siguiente hueco de `rec.uniforms`.
@@ -774,13 +874,14 @@ impl Compositor {
                 continue;
             }
             match d {
-                Draw::Shape { quad, rect, radius, softness, color, opacity, gradient, stroke, cutout } => {
+                Draw::Shape { quad, rect, radius, softness, color, opacity, gradient, stroke, cutout, under } => {
                     let mut u = DrawUniform::new(*quad, *rect, *color, [*radius, *softness, *opacity, 0.0]);
                     if let Some(g) = gradient {
                         u.color2 = g.to;
                         u.extra = [g.dir[0], g.dir[1], 1.0, 0.0];
                     }
                     u.extra[3] = *stroke;
+                    u.points[0] = under.unwrap_or_default();
                     if let Some(c) = cutout {
                         u.color2 = *c;
                         u.extra[2] = 2.0;
@@ -843,7 +944,7 @@ impl Compositor {
     }
 
     fn record_paint(&self, rec: &mut Recording, p: &Paint, turn: Turn, to: &Target) {
-        let pipes = self.paint.get_or_init(|| paint::Pipelines::new(&self.device));
+        let pipes = self.paint.get_or_init(|| paint::Pipelines::new(&self.device, self.canvas));
         // Sin caja propia, el fondo ocupa la del texto.
         let around = p.text.as_ref().and_then(|t| if let Draw::Text { id, scale, .. } = &**t { Some((self.text_quads(t).0, self.text(id, *scale), *scale)) } else { None });
         let rect = match (p.rect, &around) {
@@ -933,7 +1034,7 @@ impl Compositor {
         let dims = [(x1 - x0) as u32, (y1 - y0) as u32];
         let [before, after] = [(BEFORE, before), (AFTER, after)].map(|(role, draws)| {
             let tex = self.layer_tex(rec, (depth, 0, role), dims);
-            let scene = Target { view: tex.view.clone(), canvas: [tex.w as f32, tex.h as f32, x0, y0], area: [x0, y0, x1, y1], clip: None, format: wgpu::TextureFormat::Rgba8Unorm, behind: vec![] };
+            let scene = Target { view: tex.view.clone(), canvas: [tex.w as f32, tex.h as f32, x0, y0], area: [x0, y0, x1, y1], clip: None, format: self.canvas, sums: false, behind: vec![] };
             rec.passes.push(Pass { view: tex.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
             self.record(rec, draws, Turn::NONE, &scene, depth + 1);
             tex
@@ -954,7 +1055,7 @@ impl Compositor {
         }
         let dims = [(area[2] - area[0]) as u32, (area[3] - area[1]) as u32];
         let sum = self.layer_tex(rec, (depth, 0, SUM), dims);
-        let all = Target { view: sum.view.clone(), canvas: [sum.w as f32, sum.h as f32, area[0], area[1]], area, clip: to.clip, format: SUM_FORMAT, behind: to.stack() };
+        let all = Target { view: sum.view.clone(), canvas: [sum.w as f32, sum.h as f32, area[0], area[1]], area, clip: to.clip, format: SUM_FORMAT, sums: true, behind: to.stack() };
         rec.passes.push(Pass { view: sum.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
         for d in groups {
             self.record_group(rec, d, turn, &all, depth, false);
@@ -995,11 +1096,11 @@ impl Compositor {
     }
 
     /// Copia de la parte `area` del lienzo (en px enteros) de lo pintado en `from`. Fuera de `edges` sale reflejado lo de dentro.
-    fn grab(&self, rec: &mut Recording, from: &Target, area: [f32; 4], edges: [f32; 4], key: (usize, u32, u8)) -> LayerTex {
+    fn grab(&self, rec: &mut Recording, from: &Target, area: [f32; 4], edges: [f32; 4], key: LayerKey) -> LayerTex {
         let dims = [(area[2] - area[0]) as u32, (area[3] - area[1]) as u32];
         let copy = self.layer_tex(rec, key, dims);
         let quad = [0.0, 0.0, dims[0] as f32, dims[1] as f32];
-        let to = Target { view: copy.view.clone(), canvas: [copy.w as f32, copy.h as f32, 0.0, 0.0], area: quad, clip: None, format: SUM_FORMAT, behind: vec![] };
+        let to = Target { view: copy.view.clone(), canvas: [copy.w as f32, copy.h as f32, 0.0, 0.0], area: quad, clip: None, format: SUM_FORMAT, sums: false, behind: vec![] };
         rec.passes.push(Pass { view: copy.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
         for (view, canvas) in from.stack() {
             let u = DrawUniform::new(quad, edges, [area[0], area[1], canvas[2], canvas[3]], [0.0; 4]);
@@ -1012,11 +1113,13 @@ impl Compositor {
     fn mix(&self, rec: &mut Recording, (src, dims): (&LayerTex, [u32; 2]), mut u: DrawUniform, turn: Turn, blend: Blend, to: &Target, depth: usize) {
         u.color2 = [0.0, 0.0, dims[0] as f32 / src.w as f32, dims[1] as f32 / src.h as f32];
         // Con algo más debajo que `to`, la GPU no puede mezclar con ello al escribir.
-        let direct = to.behind.is_empty() || to.format == SUM_FORMAT;
+        let direct = to.sums || to.behind.is_empty();
+        // Un lienzo en coma flotante no se queda en 1 al sumar, como sí hace uno de 8 bits: la suma se escribe ya recortada.
+        let capped = blend == Blend::PlusLighter && !to.sums && direct && to.format != wgpu::TextureFormat::Rgba8Unorm;
         let mix = match blend {
             Blend::Normal => Some(Mix::Over),
             Blend::Screen if direct => Some(Mix::Screen),
-            Blend::PlusLighter if direct => Some(Mix::Add),
+            Blend::PlusLighter if direct && !capped => Some(Mix::Add),
             _ => None,
         };
         let Some(mix) = mix else {
@@ -1028,13 +1131,13 @@ impl Compositor {
                 return;
             }
             let copy = self.grab(rec, to, at, at, (depth, 0, COPY));
-            (u.params[0], u.params[1], u.params[3]) = (at[0] - to.canvas[2], at[1] - to.canvas[3], blend as u32 as f32);
+            (u.params[0], u.params[1], u.params[3]) = (at[0] - to.canvas[2], at[1] - to.canvas[3], if capped { SUM_MODE } else { blend as u32 as f32 });
             rec.passes.push(Pass { view: to.view.clone(), clear: None, draws: Vec::new() });
             let [samp, img] = self.sampled(src);
-            return self.push(rec, &self.composite("fs_blend", to.format, Mix::Over), u, turn, to, &[samp, img, (3, wgpu::BindingResource::TextureView(&copy.view))]);
+            return self.push(rec, &self.composite("fs_blend", to.format, if capped { Mix::Replace } else { Mix::Over }), u, turn, to, &[samp, img, (3, wgpu::BindingResource::TextureView(&copy.view))]);
         };
         let pipe = match (turn.m, mix, to.format) {
-            (None, Mix::Over, wgpu::TextureFormat::Rgba8Unorm) => self.layer.clone(),
+            (None, Mix::Over, format) if format == self.canvas => self.layer.clone(),
             (None, ..) => self.composite("fs_layer", to.format, mix),
             _ => self.composite("fs_warped", to.format, mix),
         };
@@ -1130,7 +1233,7 @@ impl Compositor {
         let mut u = DrawUniform::new(quad, quad, [0.0; 4], [0.0; 4]);
         u.color2 = [0.0, 0.0, from.1[0] as f32 / from.0.w as f32, from.1[1] as f32 / from.0.h as f32];
         set(&mut u);
-        let target = Target { view: to.0.view.clone(), canvas: [to.0.w as f32, to.0.h as f32, 0.0, 0.0], area: quad, clip: None, format: SUM_FORMAT, behind: vec![] };
+        let target = Target { view: to.0.view.clone(), canvas: [to.0.w as f32, to.0.h as f32, 0.0, 0.0], area: quad, clip: None, format: SUM_FORMAT, sums: false, behind: vec![] };
         rec.passes.push(Pass { view: target.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
         let all: Vec<_> = self.sampled(from.0).into_iter().chain(extra.iter().cloned()).collect();
         self.push(rec, &self.composite(fs, SUM_FORMAT, Mix::Replace), u, Turn::NONE, &target, &all);
@@ -1188,7 +1291,8 @@ impl Compositor {
             canvas: [src.w as f32, src.h as f32, x0, y0],
             area: [x0, y0, x1, y1],
             clip: None,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: self.canvas,
+            sums: false,
             behind: if alone { to.stack() } else { vec![] },
         };
         rec.passes.push(Pass { view: src.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
@@ -1214,7 +1318,7 @@ impl Compositor {
         let quad = [0.0, 0.0, to.1[0] as f32, to.1[1] as f32];
         let mut u = DrawUniform::new(quad, quad, [0.0; 4], params);
         u.color2 = [0.0, 0.0, from.1[0] as f32 / from.0.w as f32, from.1[1] as f32 / from.0.h as f32];
-        let target = Target { view: to.0.view.clone(), canvas: [to.0.w as f32, to.0.h as f32, 0.0, 0.0], area: quad, clip: None, format: SUM_FORMAT, behind: vec![] };
+        let target = Target { view: to.0.view.clone(), canvas: [to.0.w as f32, to.0.h as f32, 0.0, 0.0], area: quad, clip: None, format: SUM_FORMAT, sums: false, behind: vec![] };
         rec.passes.push(Pass { view: target.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
         self.push(rec, pipe, u, Turn::NONE, &target, &self.sampled(from.0));
     }
@@ -1223,54 +1327,49 @@ impl Compositor {
         [(1, wgpu::BindingResource::Sampler(&self.sampler)), (2, wgpu::BindingResource::TextureView(&tex.view))]
     }
 
-    /// Textura de una capa con sitio para `dims`; el contenido va en 8 bits, como el lienzo, y lo difuminado en 16.
-    fn layer_tex(&self, rec: &mut Recording, key: (usize, u32, u8), [w, h]: [u32; 2]) -> LayerTex {
+    /// Textura de una capa con sitio para `dims`; el contenido va como el lienzo (8 bits casi siempre) y lo difuminado en 16.
+    fn layer_tex(&self, rec: &mut Recording, key: LayerKey, [w, h]: [u32; 2]) -> LayerTex {
         let old = rec.layers.get(&key).map_or((0, 0), |t| (t.w, t.h));
         if old.0 < w || old.1 < h {
             use wgpu::TextureFormat as F;
             let limit = self.device.limits().max_texture_dimension_2d;
             let (w, h) = (w.next_multiple_of(256).min(limit).max(old.0), h.next_multiple_of(256).min(limit).max(old.1));
-            let format = if key.1 == 0 && [0, BEFORE, AFTER].contains(&key.2) { F::Rgba8Unorm } else { F::Rgba16Float };
-            let tex = texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-            rec.layers.insert(key, LayerTex { w, h, view: tex.create_view(&Default::default()) });
+            let format = if key.1 == 0 && [0, BEFORE, AFTER].contains(&key.2) { self.canvas } else { F::Rgba16Float };
+            let new = || {
+                let tex = texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+                LayerTex { w, h, view: tex.create_view(&Default::default()) }
+            };
+            let tex = self.layers.get(&(key, [w, h])).cloned().unwrap_or_else(new);
+            rec.used.insert((key, [w, h]), tex.clone());
+            rec.layers.insert(key, tex);
         }
         rec.layers[&key].clone()
     }
 
-    /// Compone un fotograma y deja su NV12 en `dst`, con filas de `padded_row(w)` bytes. `uploads` son fotogramas NV12
+    /// Compone un fotograma y deja sus planos en `dst` (ver Pixels::planes). `uploads` son fotogramas NV12
     /// que ya están en la GPU (mismo formato) y se copian antes a la textura de su fuente.
     pub fn submit(&mut self, draws: &[Draw], uploads: &[(&str, &wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
-        let (layers, [chunks, paint_chunks]) = (std::mem::take(&mut self.layers), std::mem::take(&mut self.chunks));
+        let [chunks, paint_chunks] = std::mem::take(&mut self.chunks);
         let canvas_view = self.frame.canvas.create_view(&Default::default());
         let [r, g, b, a] = self.background.map(|v| v as f64);
+        let (r, g, b) = (r * a, g * a, b * a);
         let videos = self
             .sources
             .iter()
             .map(|(k, s)| (k.as_str(), (s.y.create_view(&Default::default()), s.uv.create_view(&Default::default()))))
             .collect();
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
-        let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers, chunks, paint_chunks };
+        let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers: HashMap::new(), used: HashMap::new(), chunks, paint_chunks };
         let (w, h) = (self.w as f32, self.h as f32);
-        let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None, format: wgpu::TextureFormat::Rgba8Unorm, behind: vec![] };
+        let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None, format: self.canvas, sums: false, behind: vec![] };
         self.record(&mut rec, draws, Turn::NONE, &to, 0);
-        let Recording { uniforms, paints, passes, layers, chunks, paint_chunks, .. } = rec;
+        let Recording { uniforms, paints, passes, used, chunks, paint_chunks, .. } = rec;
         write_chunks(&self.queue, &chunks, SLOT, &uniforms);
         write_chunks(&self.queue, &paint_chunks, paint::SLOT, &paints);
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {
-            let s = &self.sources[*name];
-            let row = padded_row(s.w);
-            for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
-                enc.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None },
-                    },
-                    tex.as_image_copy(),
-                    tex.size(),
-                );
-            }
+            self.copy_source(&mut enc, name, buffer);
         }
         for p in passes.iter().filter(|p| p.clear.is_some() || !p.draws.is_empty()) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1296,10 +1395,10 @@ impl Compositor {
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&canvas_view) }],
             })
         };
-        for (pipe, target) in [(&self.to_y, &self.frame.y), (&self.to_uv, &self.frame.uv)] {
+        for (plane, target, pipe) in &self.frame.planes {
             let view = target.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nv12"),
+                label: Some("planes"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -1311,37 +1410,35 @@ impl Compositor {
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &canvas_group(pipe), &[]);
             pass.draw(0..3, 0..1);
-        }
-        let row = padded_row(self.w);
-        for (tex, offset, h) in [(&self.frame.y, 0u64, self.h), (&self.frame.uv, (row * self.h) as u64, self.h / 2)] {
+            drop(pass);
             enc.copy_texture_to_buffer(
-                tex.as_image_copy(),
+                target.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
                     buffer: dst,
-                    layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None },
+                    layout: wgpu::TexelCopyBufferLayout { offset: plane.offset, bytes_per_row: Some(plane.pitch), rows_per_image: None },
                 },
-                wgpu::Extent3d { width: tex.width(), height: h, depth_or_array_layers: 1 },
+                target.size(),
             );
         }
         let submission = self.queue.submit([enc.finish()]);
-        (self.layers, self.chunks) = (layers, [chunks, paint_chunks]);
+        (self.layers, self.chunks) = (used, [chunks, paint_chunks]);
         submission
     }
 
-    /// Espera la lectura del hueco `slot` y devuelve el NV12 compacto (sin relleno de fila).
+    /// Espera la lectura del hueco `slot` y devuelve sus planos compactos (sin relleno de fila), como los quiere ffmpeg.
     pub fn read(&mut self, slot: usize) -> anyhow::Result<Vec<u8>> {
         let rb = &mut self.frame.ring[slot];
         let idx = rb.submission.take().expect("hueco sin render");
         while !rb.ready.load(Ordering::Acquire) {
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx.clone()), timeout: None })?;
         }
-        let row = padded_row(self.w) as usize;
-        let (w, h) = (self.w as usize, self.h as usize);
-        let mut out = Vec::with_capacity(w * h * 3 / 2);
+        let planes = self.frame.planes.iter().map(|(p, ..)| p);
+        let mut out = Vec::with_capacity(planes.clone().map(|p| (p.row * p.h) as usize).sum());
         {
             let data = rb.buf.slice(..).get_mapped_range()?;
-            strip_rows(&data, w, row, h, &mut out);
-            strip_rows(&data[row * h..], w, row, h / 2, &mut out);
+            for p in planes {
+                strip_rows(&data[p.offset as usize..], p.row as usize, p.pitch as usize, p.h as usize, &mut out);
+            }
         }
         rb.buf.unmap();
         Ok(out)
@@ -1366,6 +1463,107 @@ mod tests {
         assert_eq!(c.adapter.vendor, 0x10DE, "adaptador: {:?}", c.adapter);
     }
 
+    /// Un fotograma de `w` x `h` con `draws` en el formato pedido.
+    fn frame_in(pixels: Pixels, color: Color, w: u32, h: u32, background: &str, draws: &str) -> Vec<u8> {
+        let mut c = Compositor::open().unwrap();
+        c.output(pixels, color);
+        c.resize(w, h, background);
+        c.render(&serde_json::from_str::<Vec<Draw>>(draws).unwrap(), 0);
+        c.read(0).unwrap()
+    }
+
+    fn words(bytes: &[u8]) -> Vec<u16> {
+        bytes.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+    }
+
+    fn box_of(color: &str, x: u32, w: u32) -> String {
+        format!(r#"{{"kind":"shape","quad":[{x},0,{w},8],"rect":[{x},-50,{w},100],"radius":0,"softness":1,"color":{color},"opacity":1}}"#)
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn los_formatos_opacos_dan_los_valores_de_la_norma() {
+        // Naranja [1, 0.5, 0] por todo el lienzo: BT.709, Y = 0.5702, Cb = -0.30728, Cr = 0.27292.
+        let orange = format!("[{}]", box_of("[1,0.5,0,1]", 0, 16));
+        let of = |p| frame_in(p, Color::Bt709, 16, 8, "#000000", &orange);
+        let near = |got: &[u16], want: f32, what: &str| assert!(got.iter().all(|v| (*v as f32 - want).abs() <= 1.0), "{what}: {:?} != {want}", &got[..4]);
+        let (y, cb, cr) = (0.2126 + 0.7152 * 0.5, -(0.2126 + 0.7152 * 0.5) / 1.8556, (1.0 - (0.2126 + 0.7152 * 0.5)) / 1.5748);
+        let ten = |v: f32, black: f32, span: f32| (black + span * v) * 4.0;
+        for (p, chroma) in [(Pixels::Yuv420p10le, 32), (Pixels::Yuv422p10le, 64), (Pixels::Yuv444p10le, 128)] {
+            let w = words(&of(p));
+            assert_eq!(w.len(), 128 + 2 * chroma);
+            near(&w[..128], ten(y, 16.0, 219.0), p.name());
+            near(&w[128..128 + chroma], ten(cb, 128.0, 224.0), p.name());
+            near(&w[128 + chroma..], ten(cr, 128.0, 224.0), p.name());
+        }
+        let p010 = words(&of(Pixels::P010le));
+        assert!(p010.iter().all(|v| v & 63 == 0), "P010 lleva el valor arriba");
+        near(&p010[..128].iter().map(|v| v >> 6).collect::<Vec<_>>(), ten(y, 16.0, 219.0), "p010 Y");
+        near(&p010[128..].iter().step_by(2).map(|v| v >> 6).collect::<Vec<_>>(), ten(cb, 128.0, 224.0), "p010 U");
+        let bytes = |v: &[u8]| v.iter().map(|b| *b as u16).collect::<Vec<_>>();
+        let full = of(Pixels::Yuv444p);
+        near(&bytes(&full[..128]), 16.0 + 219.0 * y, "444 Y");
+        near(&bytes(&full[256..]), 128.0 + 224.0 * cr, "444 V");
+        // JPEG: BT.601 de rango completo.
+        let jpeg = of(Pixels::Yuvj420p);
+        let y601 = 0.299 + 0.587 * 0.5;
+        near(&bytes(&jpeg[..128]), 255.0 * y601, "jpeg Y");
+        near(&bytes(&jpeg[160..]), 128.0 + 255.0 * (1.0 - y601) / 1.402, "jpeg V");
+        assert_eq!(&frame_in(Pixels::Rgba, Color::Bt709, 16, 8, "#000000", &format!("[{}]", box_of("[1,0.2,0,1]", 0, 16)))[..4], [255, 51, 0, 255]);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn bt2020_conserva_los_grises_y_mete_el_rojo_en_su_gama() {
+        let of = |c: &str| words(&frame_in(Pixels::P010le, Color::Bt2020, 16, 8, "#000000", &format!("[{}]", box_of(c, 0, 16)))).iter().map(|v| (v >> 6) as f32).collect::<Vec<_>>();
+        let gray = of("[0.5,0.5,0.5,1]");
+        assert!((gray[0] - 4.0 * (16.0 + 219.0 * 0.5)).abs() <= 1.0 && (gray[128] - 512.0).abs() <= 1.0, "{gray:?}");
+        // El rojo de BT.709 en BT.2020 lineal es (0.6274, 0.0691, 0.0164); con la curva, (0.7918, 0.2315, 0.0738).
+        let (r, g, b) = (0.7918f32, 0.2315, 0.0738);
+        let y = 0.2627 * r + 0.678 * g + 0.0593 * b;
+        let red = of("[1,0,0,1]");
+        assert!((red[0] - 4.0 * (16.0 + 219.0 * y)).abs() <= 2.0, "{} {y}", red[0]);
+        assert!((red[129] - 4.0 * (128.0 + 224.0 * (r - y) / 1.4746)).abs() <= 2.0, "{}", red[129]);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn el_fondo_transparente_guarda_el_color_sin_premultiplicar() {
+        // Mitad izquierda, naranja al 20 %; la derecha se queda vacía.
+        let draws = format!("[{}]", box_of("[1,0.6,0,0.2]", 0, 8));
+        let rgba = frame_in(Pixels::Rgba, Color::Bt709, 16, 8, "#00000000", &draws);
+        assert_eq!((&rgba[..4], &rgba[60..64]), (&[255u8, 153, 0, 51][..], &[0u8; 4][..]));
+        let yuva = frame_in(Pixels::Yuva420p, Color::Bt709, 16, 8, "#00000000", &draws);
+        let y = 16.0 + 219.0 * (0.2126 + 0.7152 * 0.6);
+        assert!((yuva[0] as f32 - y).abs() <= 1.0, "la luma es la del color, no la del color oscurecido: {}", yuva[0]);
+        assert_eq!((yuva[15], yuva[192], yuva[192 + 15]), (16, 51, 0));
+        let deep = words(&frame_in(Pixels::Yuva444p10le, Color::Bt709, 16, 8, "#00000000", &draws));
+        assert_eq!((deep[384], deep[384 + 15]), (205, 0));
+        // Con un fondo opaco, todo es opaco; y a medias, el fondo también cuenta.
+        assert_eq!(&frame_in(Pixels::Rgba, Color::Bt709, 16, 8, "#000000", &draws)[..4], [51, 31, 0, 255]);
+        assert_eq!(&frame_in(Pixels::Rgba, Color::Bt709, 16, 8, "#FF000080", "[]")[..4], [255, 0, 0, 128]);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_degradado_se_pinta_en_un_lienzo_de_mas_de_8_bits() {
+        let draws = r#"[{ "kind": "paint", "rect": [0, 0, 16, 8], "gradient": { "kind": "linear", "angle": 1.5707964, "stops": [[0, 1, 0, 0, 0.5], [1, 1, 0, 0, 0.5]] } }]"#;
+        assert_eq!(&frame_in(Pixels::Rgba, Color::Bt709, 16, 8, "#00000000", draws)[..4], [255, 0, 0, 128]);
+        frame_in(Pixels::P010le, Color::Bt709, 16, 8, "#000000", draws);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn las_capas_tambien_guardan_su_transparencia() {
+        // Un grupo al 50 % con un rectángulo opaco, y otro difuminado: los dos pasan por su propia textura.
+        let draws = format!(r#"[{{"kind":"group","opacity":0.5,"draws":[{}]}},{{"kind":"group","blur":1,"draws":[{}]}}]"#, box_of("[0,1,0,1]", 0, 8), box_of("[0,0,1,1]", 24, 8));
+        let rgba = frame_in(Pixels::Rgba, Color::Bt709, 32, 8, "#00000000", &draws);
+        assert_eq!(&rgba[4..8], [0, 255, 0, 128]);
+        assert_eq!(&rgba[27 * 4..28 * 4 - 1], [0, 0, 255]);
+        let edge = &rgba[24 * 4..25 * 4];
+        assert!(edge[2] == 255 && edge[3] > 100 && edge[3] < 220, "el borde difuminado es azul puro a medias: {edge:?}");
+    }
+
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
     fn compone_y_devuelve_nv12_con_la_luma_esperada() {
@@ -1380,6 +1578,7 @@ mod tests {
             gradient: None,
             stroke: 0.0,
             cutout: None,
+            under: None,
         };
         c.render(&[black], 0);
         let nv12 = c.read(0).unwrap();
@@ -1405,6 +1604,7 @@ mod tests {
             gradient: None,
             stroke: 3.0,
             cutout: None,
+            under: None,
         };
         c.render(&[ring], 0);
         let nv12 = c.read(0).unwrap();
@@ -1412,6 +1612,39 @@ mod tests {
         assert!((y(9, 16) - 16).abs() <= 2, "borde izquierdo negro Y={}", y(9, 16));
         assert!((y(16, 16) - 223).abs() <= 1, "dentro se ve el fondo Y={}", y(16, 16));
         assert!((y(40, 16) - 223).abs() <= 1, "fuera, fondo Y={}", y(40, 16));
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn el_fondo_de_una_caja_redonda_no_asoma_por_fuera_de_su_borde() {
+        let r = "[4,4,40,40]";
+        let radii = "[[20,20],[20,20],[20,20],[20,20]]";
+        let four = |v: &str| format!("[{v},{v},{v},{v}]");
+        // Las dos formas de decir lo mismo: con dibujos "shape" y con "paint".
+        let boxes = |fill: &str, line: &str, alpha: f32| {
+            let shape = |more: &str| format!(r#"{{"kind":"shape","quad":{r},"rect":{r},"radius":20,"softness":1,"opacity":1,{more}}}"#);
+            let paint = |more: &str| format!(r#"{{"kind":"paint","rect":{r},"radii":{radii},{more}}}"#);
+            let edge = format!(r#"{{"widths":[3,3,3,3],"colors":{}}}"#, four(line));
+            [
+                format!("[{},{}]", shape(&format!(r#""color":{fill},"under":[3,{alpha}]"#)), shape(&format!(r#""color":{line},"stroke":3"#))),
+                format!("[{},{}]", paint(&format!(r#""color":{fill},"under":{edge}"#)), paint(&format!(r#""border":{edge}"#))),
+            ]
+        };
+        let far = |i: usize| ((i % 48) as f32 + 0.5 - 24.0).hypot((i / 48) as f32 + 0.5 - 24.0);
+        for draws in boxes("[1,0,0,1]", "[1,1,1,1]", 1.0) {
+            let rgba = frame_in(Pixels::Rgba, Color::Bt709, 48, 48, "#ffffff", &draws);
+            let worst = rgba.chunks(4).enumerate().filter(|(i, _)| far(*i) > 18.6).map(|(_, p)| p[1]).min();
+            assert_eq!(worst, Some(255), "un borde blanco sobre blanco no deja ver el rojo");
+            assert_eq!(&rgba[(24 * 48 + 24) * 4..][..3], [255, 0, 0]);
+        }
+        // Con uno translúcido, la mezcla de los dos es la misma en el canto que dentro.
+        for draws in boxes("[0,0,1,1]", "[1,1,1,0.5]", 0.5) {
+            let rgba = frame_in(Pixels::Rgba, Color::Bt709, 48, 48, "#000000", &draws);
+            for (i, p) in rgba.chunks(4).enumerate().filter(|(i, _)| far(*i) > 18.6) {
+                assert!((p[0] as i32 * 2 - p[2] as i32).abs() <= 4, "{} {:?}", far(i), p);
+            }
+            assert!((rgba[(24 * 48 + 5) * 4] as i32 - 128).abs() <= 1);
+        }
     }
 
     #[test]
@@ -1428,6 +1661,7 @@ mod tests {
             gradient: None,
             stroke: 0.0,
             cutout: Some([12.0, 12.0, 8.0, 8.0]),
+            under: None,
         };
         c.render(&[shadow], 0);
         let nv12 = c.read(0).unwrap();
@@ -1493,6 +1727,7 @@ mod tests {
             gradient: Some(crate::layout::Gradient { to: [1.0, 1.0, 1.0, 1.0], dir: [1.0, 0.0] }),
             stroke: 0.0,
             cutout: None,
+            under: None,
         };
         c.render(&[g], 0);
         let nv12 = c.read(0).unwrap();
@@ -1619,6 +1854,7 @@ mod tests {
                 gradient: None,
                 stroke: 0.0,
                 cutout: None,
+                under: None,
             };
             c.render(&[shadow], 0);
             let nv12 = c.read(0).unwrap();
@@ -1725,6 +1961,31 @@ mod tests {
         // (44, 16) gira 90° en torno a (32, 16) -> (32, 28); y 90° en torno a (32, 32) -> (36, 32).
         assert!(got[32 * 64 + 36] > 0.95, "centro girado {}", got[32 * 64 + 36]);
         assert!(got[16 * 64 + 44] < 0.05, "sin girar {}", got[16 * 64 + 44]);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn una_imagen_a_menos_de_la_mitad_usa_su_version_reducida() {
+        let mut c = Compositor::new(64, 64, "#FFFFFF").unwrap();
+        // Una raya negra de un píxel de cada cuatro: reducida a la cuarta parte es un 25 % en todas partes.
+        let rgba: Vec<u8> = (0..128 * 128).flat_map(|i| if i % 4 == 0 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+        let stripes = TextImage { w: 128, h: 128, rgba, ..Default::default() };
+        c.add_image("plain", &stripes);
+        c.add_image("i", &picture::with_levels(stripes));
+        let image = |id: &str, [x, y, w, h]: [f32; 4]| format!(r#"[{{"kind":"image","id":"{id}","quad":[{x},{y},{w},{h}],"radius":0,"opacity":1}}]"#);
+        let paint = |id: &str, [x, y, w, h]: [f32; 4]| format!(r#"[{{"kind":"paint","rect":[{x},{y},{w},{h}],"image":"{id}","tile":[0,0,{w},{h}]}}]"#);
+        for draw in [&image as &dyn Fn(&str, [f32; 4]) -> String, &paint] {
+            for x in [0.0, 0.25, 0.5] {
+                let got = ink(&mut c, &draw("i", [x, 0.0, 32.0, 32.0]));
+                for px in 2..30 {
+                    assert!((got[16 * 64 + px] - 0.25).abs() < 0.02, "en {px} con x = {x}: {}", got[16 * 64 + px]);
+                }
+            }
+            // Desde la mitad de su tamaño, lo de siempre.
+            for side in [64.0, 90.0, 200.0] {
+                assert_eq!(ink(&mut c, &draw("i", [0.3, 0.0, side, side])), ink(&mut c, &draw("plain", [0.3, 0.0, side, side])), "{side}");
+            }
+        }
     }
 
     #[test]

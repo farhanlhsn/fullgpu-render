@@ -9,7 +9,7 @@ struct Paint {
   hole: vec4f,     // borde: el interior; sombra: la caja que la tapa; sombra interior: la caja en la que se ve
   hole_x: vec4f,
   hole_y: vec4f,
-  mode: vec4f,     // 0 relleno, 1 borde, 2 sombra o 3 sombra interior; clase de relleno (0 liso, 1 lineal, 2 radial, 3 cónico); paradas; 1 si se repite
+  mode: vec4f,     // 0 relleno, 1 borde, 2 sombra, 3 sombra interior o 4 relleno que lleva encima el borde descrito; clase de relleno (0 liso, 1 lineal, 2 radial, 3 cónico); paradas; 1 si se repite
   geo: vec4f,      // en la baldosa: extremos del lineal, centro y radios del radial, o centro y ángulo (en vueltas) del cónico
   tile: vec4f,     // primera baldosa del fondo: x, y, w, h
   step: vec4f,     // cada cuánto se repite en x y en y (0: no se repite); sigma de la sombra
@@ -173,22 +173,27 @@ fn plain(px: vec2f) -> vec4f {
 }
 
 // Color del fondo sacado de la textura de una imagen.
-fn picture_at(px: vec2f, unit: vec2f) -> vec4f {
+fn picture_at(px: vec2f, unit: vec2f, lod: f32) -> vec4f {
   let q = in_tile(px) - p.art.xy;
   let seam = select(vec2f(0.0), p.step.xy, p.art.zw >= p.tile.zw - vec2f(1e-3));
   let inside = along(q.x, p.art.z, seam.x, unit.x) * along(q.y, p.art.w, seam.y, unit.y);
-  return textureSampleLevel(img, samp, q / max(p.art.zw, vec2f(1e-3)), 0.0) * inside;
+  return textureSampleLevel(img, samp, q / max(p.art.zw, vec2f(1e-3)), lod) * inside;
 }
 
 fn picture(px: vec2f) -> vec4f {
   let unit = grid(px);
+  let each = vec2f(textureDimensions(img)) / max(p.art.zw, vec2f(1e-3)); // texels por px de la caja
+  let flat_lod = level_at(px * each);
   if (d.mat[0].w != 1.0) {
-    return picture_at(px, unit);
+    return picture_at(px, unit, flat_lod);
   }
-  let n = taps(px, vec2f(textureDimensions(img)) / max(p.art.zw, vec2f(1e-3)) * d.quad.zw);
+  let size = each * d.quad.zw;
+  let step = texels(px, size);
+  let lod = min(level(min(step.x, step.y)), f32(textureNumLevels(img) - 1u));
+  let n = taps(px, size / exp2(lod));
   var sum = vec4f(0.0);
   for (var i = 0; i < n.x * n.y; i++) {
-    sum += picture_at(px + tap(px, n, i) * d.quad.zw, unit);
+    sum += picture_at(px + tap(px, n, i) * d.quad.zw, unit, lod);
   }
   return sum / f32(n.x * n.y);
 }
@@ -207,7 +212,12 @@ fn glyph(v: VOut) -> f32 {
 }
 
 fn box_coverage(px: vec2f) -> f32 {
-  return soft(sd_box(px, d.rect, p.radii_x, p.radii_y)) * thin(px, d.rect);
+  let outer = soft(sd_box(px, d.rect, p.radii_x, p.radii_y));
+  // Con homografía, `border` mira cuánto cambia de un píxel al de al lado: tienen que llegar todos.
+  if (p.mode.x < 3.5 || (d.mat[0].w != 1.0 && (outer <= 0.0 || outer >= 1.0))) {
+    return outer * thin(px, d.rect);
+  }
+  return under_border(outer, border(px).a) * thin(px, d.rect);
 }
 
 // Parte de un trazo a rayas (o a puntos) de ancho w que cubre el punto a `s` px de su principio y a `n` de su eje. Un píxel

@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, resolve, Mixed, setViewport, color, transform, angle, filter, font, fontWeight, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
+import { length, number, factor, resolve, Mixed, setViewport, color, transform, angle, filter, font, fontWeight, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -36,6 +36,11 @@ test("length: calc(), min(), max() y clamp(), con su precedencia y sus paréntes
   const l = length("calc(100% - 20px)");
   assert.ok(l instanceof Mixed);
   assert.deepEqual([resolve(l, 200), resolve(length("min(50%, 80px)"), 100), resolve(length("50%"), 60), resolve(7, 1)], [180, 50, 30, 7]);
+  assert.deepEqual(length("calc(100% / 4)"), { percent: 25 });
+  assert.equal(length("calc(infinity * 1px)"), 1e7);
+  assert.deepEqual([number("calc(1.5 / 1)"), number("2"), factor("150%"), number("x")], [1.5, 2, 1.5, NaN]);
+  assert.deepEqual([angle("calc(1turn / 4)"), angle("atan2(1px, 1px)")], [90, 45]);
+  assert.throws(() => length("calc(10px + 1deg)"), /not supported/);
   assert.throws(() => length("calc(10px +)"), /not supported/);
   assert.throws(() => length("calc(100% - 1foo)"), /not supported/);
 });
@@ -136,6 +141,7 @@ test("maskImage: el alfa de un degradado lineal, con la línea de CSS y sus para
   assert.deepEqual(at("linear-gradient(90deg, black, red, transparent, black)").stops.map(([p]) => Math.round(p * 100)), [0, 33, 67, 100], "sin sitio: repartidas");
   assert.deepEqual(at("linear-gradient(90deg, black 50%, transparent 20%)").stops, [[0.5, 1], [0.5, 0]], "una parada no va antes que la anterior");
   assert.deepEqual(at("linear-gradient(90deg, black 10% 40%, transparent)").stops, [[0.1, 1], [0.4, 1], [1, 0]]);
+  assert.deepEqual(at("linear-gradient(to right in oklab, black, transparent)"), at("linear-gradient(90deg, black, transparent)"));
 });
 
 test("maskImage: degradado radial, con su forma, tamaño y centro", () => {

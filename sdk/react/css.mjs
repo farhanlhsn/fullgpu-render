@@ -5,6 +5,9 @@
 import { parseColor } from "../color.mjs";
 import * as plain from "../filters.mjs";
 import * as mat from "../matrix.mjs";
+import { angle, evaluate, factor, isMath, number, setViewport, split } from "./values.mjs";
+
+export { angle, factor, isMath, number, setViewport };
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis o de comillas. */
 export function splitTop(s, sep = ",") {
@@ -12,148 +15,11 @@ export function splitTop(s, sep = ",") {
   let out = seen.get(s);
   if (!out) {
     if (seen.size > 5000) seen.clear(); // un valor animado es uno nuevo por fotograma
-    seen.set(s, (out = split(s, sep)));
+    seen.set(s, (out = split(String(s), sep).filter(Boolean)));
   }
   return out.slice();
 }
 const [words, pieces] = [new Map(), new Map()];
-
-function split(s, sep) {
-  const out = [];
-  let depth = 0;
-  let quote = "";
-  let cur = "";
-  for (const ch of s) {
-    if (quote || ch === '"' || ch === "'") {
-      quote = quote === ch ? "" : quote || ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === "(") depth++;
-    if (ch === ")") depth--;
-    const isSep = sep === " " ? /\s/.test(ch) : ch === sep;
-    if (isSep && depth === 0) {
-      if (cur.trim()) out.push(cur.trim());
-      cur = "";
-    } else cur += ch;
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-}
-
-// Tamaño de la composición, para vw, vh...: lo pone layoutFrame antes de leer estilos.
-let view = [1920, 1080];
-export const setViewport = (w, h) => {
-  view = [w, h];
-};
-
-/** px que mide una unidad de longitud, o undefined si no se conoce. */
-function unitPx(unit, fontSize, ch = fontSize / 2) {
-  switch (unit) {
-    case "px":
-      return 1;
-    case "em":
-      return fontSize;
-    case "rem":
-      return 16;
-    case "vw":
-      return view[0] / 100;
-    case "vh":
-      return view[1] / 100;
-    case "vmin":
-      return Math.min(...view) / 100;
-    case "vmax":
-      return Math.max(...view) / 100;
-    case "pt":
-      return 4 / 3;
-    case "pc":
-      return 16;
-    case "in":
-      return 96;
-    case "cm":
-      return 96 / 2.54;
-    case "mm":
-      return 9.6 / 2.54;
-    case "q":
-      return 2.4 / 2.54;
-    case "ch":
-      return ch;
-    case "ex":
-      return fontSize / 2; // lo que mide en casi todas las letras; Chrome lo lee de la fuente
-  }
-  return /^[sld]v(w|h|min|max)$/.test(unit) ? unitPx(unit.slice(1), fontSize) : undefined;
-}
-
-const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
-const MATH = /(?:^|[^\w-])(?:calc|min|max|clamp|abs|sign|round|mod|rem|sin|cos|tan|asin|acos|atan|atan2|pow|sqrt|hypot|log|exp)\(/i;
-export const isMath = (s) => MATH.test(s);
-const steps = { nearest: (v, s) => Math.floor(v / s + 0.5) * s, up: (v, s) => Math.ceil(v / s) * s, down: (v, s) => Math.floor(v / s) * s, "to-zero": (v, s) => Math.trunc(v / s) * s };
-const FUNCS = {
-  calc: (v) => v, min: Math.min, max: Math.max, clamp: (lo, v, hi) => Math.max(lo, Math.min(v, hi)), abs: Math.abs, sign: Math.sign,
-  mod: (a, b) => a - b * Math.floor(a / b), rem: (a, b) => a % b, pow: Math.pow, sqrt: Math.sqrt, hypot: Math.hypot, exp: Math.exp,
-  log: (v, base) => (base == null ? Math.log(v) : Math.log(v) / Math.log(base)),
-  // Los ángulos se cuentan en grados; un número suelto son radianes, y eso no se distingue: ver `angles`.
-  asin: (v) => (Math.asin(v) * 180) / Math.PI, acos: (v) => (Math.acos(v) * 180) / Math.PI, atan: (v) => (Math.atan(v) * 180) / Math.PI, atan2: (y, x) => (Math.atan2(y, x) * 180) / Math.PI,
-};
-
-/** Valor de una expresión de CSS (calc, min, clamp...) en px o en grados. `size`: lo que mide el 100 %. */
-function calculate(s, { fontSize = 16, ch } = {}, size = 0) {
-  const tokens = s.toLowerCase().match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:%|[a-z]+)?|[a-z][\w-]*\(?|[-+*/(),]|\S/g) ?? [];
-  let at = 0;
-  let angles = false;
-  const fail = () => {
-    throw new Error(`"${s}" is not supported`);
-  };
-  const expect = (t) => (tokens[at++] === t ? null : fail());
-  const args = () => {
-    const out = [sum()];
-    while (tokens[at] === ",") at++, out.push(sum());
-    expect(")");
-    return out;
-  };
-  const value = () => {
-    const t = tokens[at++] ?? fail();
-    if (t === "(") return args()[0];
-    if (t === "-") return -value();
-    if (t.endsWith("(")) {
-      const name = t.slice(0, -1);
-      if (name === "round") {
-        const how = steps[tokens[at]] && tokens[at + 1] === "," ? steps[tokens[at]] : null;
-        if (how) at += 2;
-        const [v, step = 1] = args();
-        return (how ?? steps.nearest)(v, step);
-      }
-      if (/^(sin|cos|tan)$/.test(name)) {
-        angles = false;
-        const [v] = args();
-        return Math[name](angles ? (v * Math.PI) / 180 : v);
-      }
-      return FUNCS[name] ? FUNCS[name](...args()) : fail();
-    }
-    if (t === "pi") return Math.PI;
-    if (t === "e") return Math.E;
-    if (t === "infinity") return Infinity;
-    const [, n, unit] = t.match(/^([-+]?[\d.]+(?:e[-+]?\d+(?![a-z]))?)(%|[a-z]*)$/) ?? fail();
-    if (unit === "%") return (Number(n) * size) / 100;
-    if (TURN[unit]) angles = true;
-    return Number(n) * (unit ? TURN[unit] ?? unitPx(unit, fontSize, ch) ?? fail() : 1);
-  };
-  const product = () => {
-    let v = value();
-    while (tokens[at] === "*" || tokens[at] === "/") v = tokens[at++] === "*" ? v * value() : v / value();
-    return v;
-  };
-  const sum = () => {
-    let v = product();
-    for (;;) {
-      if (tokens[at] === "+" || tokens[at] === "-") v = tokens[at++] === "+" ? v + product() : v - product();
-      else return v;
-    }
-  };
-  const v = sum();
-  if (at < tokens.length || Number.isNaN(v)) fail();
-  return v;
-}
 
 /** Longitud que mezcla px con el tamaño de otra caja ("calc(100% - 20px)"): solo se sabe al colocarla. */
 export class Mixed {
@@ -163,23 +29,39 @@ export class Mixed {
   }
 }
 
+/** Altura de línea que dice el propio estilo; una `normal` solo se sabe midiendo la letra. */
+const lineOf = ({ lineHeight: v, fontSize = 16 }) => (typeof v === "number" ? v * fontSize : /^[\d.]+px$/.test(v) ? parseFloat(v) : undefined);
+
 /** Longitud CSS -> px (número), { percent }, un Mixed, "auto" o undefined. `fontSize` para em y `ch`, lo que mide un "0". */
 export function length(v, opts = {}) {
   if (v == null || v === "") return undefined;
   if (typeof v === "number") return v;
-  const { fontSize = 16, ch } = opts;
   const s = String(v).trim();
   if (s === "auto") return "auto";
-  const m = s.match(/^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/i);
-  if (m) {
-    if (m[2] === "%") return { percent: Number(m[1]) };
-    const px = m[2] ? unitPx(m[2].toLowerCase(), fontSize, ch) : 1;
-    if (px != null && Number.isFinite(Number(m[1]) * px)) return Number(m[1]) * px;
+  const { fontSize, ch, rlh, lh = lineOf(opts) } = opts;
+  const read = (size) => {
+    const q = evaluate(s, { fontSize, ch, lh, rlh, size });
+    if (!q || (q.px ?? q.n) == null || !Number.isFinite(q.px ?? q.n)) throw new Error("not a length");
+    return q;
+  };
+  const fail = () => {
+    throw new Error(`length "${s}" is not supported`);
+  };
+  let q;
+  try {
+    q = read();
+  } catch {
+    // Compara px con %: hasta saber cuánto mide la caja no se sabe cuál gana.
+    if (!s.includes("%") || !isMath(s)) fail();
+    try {
+      read(1);
+    } catch {
+      fail();
+    }
+    return new Mixed((size) => read(size).px);
   }
-  if (!isMath(s)) throw new Error(`length "${s}" is not supported`);
-  if (!s.includes("%")) return calculate(s, opts);
-  calculate(s, opts, 1); // si está mal escrita, que se diga ya
-  return new Mixed((size) => calculate(s, opts, size));
+  if (!q.pct) return q.px ?? q.n;
+  return q.px ? new Mixed((size) => q.px + (size * q.pct) / 100) : { percent: q.pct };
 }
 
 /** px de una longitud ya leída, si el 100 % mide `size`. */
@@ -272,6 +154,15 @@ function gradientAngle(first, w, h) {
   return (Math.atan2(dx * h, -dy * w) * 180) / Math.PI;
 }
 
+/** Quita de la primera parte de un degradado en qué espacio se mezclan sus colores ("in oklch longer hue"), que puede ir antes o después de la dirección -> { space, route } o {}. */
+export function mixing(parts) {
+  const [all, space, route] = parts[0].match(/(?:^|\s)in\s+([\w-]+)(?:\s+(shorter|longer|increasing|decreasing)\s+hue)?(?=\s|$)/) ?? [];
+  if (!space) return {};
+  parts[0] = parts[0].replace(all, " ").trim();
+  if (!parts[0]) parts.shift();
+  return { space, route };
+}
+
 /** Paradas de un degradado de `size` px -> [[posición (0 a 1), opacidad]], con las que no dicen dónde van ya repartidas. */
 function alphaStops(parts, size, opts) {
   const stops = parts.flatMap((p) => {
@@ -298,6 +189,7 @@ export function maskImage(v, w, h, opts) {
   const linear = one && inside(s, "linear-gradient");
   if (linear) {
     const parts = splitTop(linear);
+    mixing(parts); // el alfa cambia igual en todos los espacios
     const turn = gradientAngle(parts[0].trim(), w, h);
     if (turn != null) parts.shift();
     const a = ((turn ?? 180) * Math.PI) / 180;
@@ -309,6 +201,7 @@ export function maskImage(v, w, h, opts) {
   const radial = one && inside(s, "radial-gradient");
   if (radial) {
     const parts = splitTop(radial);
+    mixing(parts);
     const [, shape = "", at] = parts[0].trim().match(/^(circle\b|ellipse\b|closest-|farthest-|at\s|[\d.]+(?:px|em|rem|%))/) ? parts.shift().trim().match(/^(.*?)(?:\s*\bat\s+(.*))?$/) : [];
     const center = at ? position(at, w, h, opts) : [w / 2, h / 2];
     const words = shape ? splitTop(shape, " ") : [];
@@ -332,16 +225,16 @@ const px = (v, opts) => {
   return l;
 };
 /** Si un trozo de un valor es un largo (y no un color ni una palabra). */
-export const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || isMath(t);
+export const isLength = (t) => /^[-+]?(\d|\.\d)/.test(t) || (isMath(t) && !/^(rgb|hsl|hwb|lab|lch|ok|color|url)/i.test(t));
 
-/** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
 /** opacity: un número o un porcentaje, entre 0 y 1. */
 export function opacity(v) {
-  const n = typeof v === "string" && /^[-+.\d]+%$/.test(v.trim()) ? parseFloat(v) / 100 : Number(v);
+  const n = factor(v);
   if (Number.isNaN(n)) throw new Error(`${v} is not a number`);
   return Math.min(1, Math.max(0, n));
 }
 
+/** text-shadow -> [{ x, y, blur, color? }], la primera encima; sin color es la del texto. */
 export function textShadow(v, opts) {
   if (v == null || String(v).trim() === "none") return [];
   return splitTop(String(v)).map((one) => {
@@ -372,17 +265,13 @@ export function textDecoration(style, opts) {
   return out;
 }
 
-/** Ángulo CSS -> grados. */
-export const angle = (v) => (isMath(String(v)) ? calculate(String(v)) : plain.angle(v));
-/** Número o porcentaje (50 % es 0.5). */
-const ratio = (v) => (isMath(String(v)) ? calculate(String(v), {}, 1) : plain.ratio(v));
 
 /**
  * filter (o backdrop-filter) -> { blur, steps, unsupported }: con solo desenfoques, su sigma en px; si no, todos los pasos en
  * orden (ver filters.mjs). `unsupported`: un mensaje por cada función que se salta.
  */
 export function filter(v, opts = {}) {
-  const { steps, errors } = plain.parseFilter(v, { length: (l) => px(l, opts), ratio, angle, ...(opts.color && { color: opts.color }) });
+  const { steps, errors } = plain.parseFilter(v, { length: (l) => px(l, opts), ...(opts.color && { color: opts.color }) });
   const blur = plain.onlyBlur(steps);
   return blur == null ? { blur: 0, steps, unsupported: errors } : { blur, steps: [], unsupported: errors };
 }
@@ -423,12 +312,12 @@ function transformStep(name, args, w, h, opts) {
     return dz ? { matrix: mat.translation(dx, dy, dz) } : { move: [dx, dy] };
   };
   const size = (x, y = x, z = "1") => {
-    const [sx, sy, sz] = [x, y, z].map(ratio);
+    const [sx, sy, sz] = [x, y, z].map(plain.ratio);
     return sx > 0 && Math.abs(sx - sy) <= 1e-6 && (sz === 1 || sz === sx) ? { scale: sx } : { matrix: mat.scaling(sx, sy, sz) };
   };
   const numbers = (count) => {
     if (args.length !== count) throw new Error(`it takes ${count} numbers`);
-    return { matrix: mat.matrix4(args.map(ratio)) };
+    return { matrix: mat.matrix4(args.map(plain.ratio)) };
   };
   switch (name) {
     case "translate":
@@ -448,7 +337,7 @@ function transformStep(name, args, w, h, opts) {
     case "scaleY":
       return size("1", args[0]);
     case "scaleZ":
-      return { matrix: mat.scaling(1, 1, ratio(args[0])) };
+      return { matrix: mat.scaling(1, 1, plain.ratio(args[0])) };
     case "rotate":
     case "rotateZ":
       return { turn: angle(args[0]) };
@@ -457,7 +346,7 @@ function transformStep(name, args, w, h, opts) {
     case "rotateY":
       return { matrix: mat.rotation(angle(args[0]), 0, 1, 0) };
     case "rotate3d": {
-      const [x, y, z] = args.slice(0, 3).map(ratio);
+      const [x, y, z] = args.slice(0, 3).map(plain.ratio);
       return { matrix: mat.rotation(angle(args[3]), x, y, z) };
     }
     case "skew":

@@ -46,8 +46,9 @@ function Rays({ rays, colors, rotation, smoothness, vignette, originOffsetX, ori
   for (let i = 0; i < rays; i++) {
     sector(i, i + 1 + (i < rays - 1 ? under : 0), color(i));
     for (const [edge, side, other] of soft > 0 ? [[i, 1, color(i - 1)], [i + 1, -1, color(i + 1)]] : []) {
-      for (let k = 0; k < STEPS; k++) {
-        const [a, b] = [edge + (side * soft * k) / STEPS, edge + (side * soft * (k + 1)) / STEPS];
+      // Del más ancho al más estrecho, uno encima de otro: entre dos vecinos no asoma el rayo.
+      for (let k = STEPS - 1; k >= 0; k--) {
+        const [a, b] = [edge, edge + (side * soft * (k + 1)) / STEPS];
         sector(Math.min(a, b), Math.max(a, b), interpolateColors(smooth((k + 0.5) / STEPS), [0, 1], [other, color(i)]));
       }
     }

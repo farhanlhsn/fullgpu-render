@@ -1,7 +1,7 @@
 // Une la rejilla de grid.mjs con Yoga. Para Yoga, un contenedor `display: grid` es una hoja que se mide sola; cada elemento
 // tiene su propio árbol, que se calcula con el tamaño de su celda, y su sitio (`cell`) se sabe al final, cuando el contenedor
 // ya tiene el suyo.
-import { Align, Direction, Edge, FlexDirection, MeasureMode, PositionType } from "yoga-layout";
+import { Align, Direction, Edge, FlexDirection, MeasureMode } from "yoga-layout";
 import * as css from "./css.mjs";
 import { isGrid, parse, solve } from "./grid.mjs";
 
@@ -25,25 +25,32 @@ const isPercent = (v) => typeof v === "string" && v.includes("%");
 const isHug = (v) => /^(-webkit-)?(fit|max|min)-content$/.test(v);
 
 export class Cells {
-  /** `tools`: lo que hace falta de layout.mjs ({ yogaTree, calculate, measureText, boxSides, nowrap }). */
+  /** `tools`: lo que hace falta de layout.mjs ({ yogaTree, hang, calculate, measureText, contentWidth, boxSides, nowrap }). */
   constructor(b, texts, warn, tools) {
-    Object.assign(this, { b, texts, tools, last: null });
+    Object.assign(this, { b, texts, warn, tools, last: null, wide: [], top: null });
+    b.grid = this;
     this.items = b.children.filter((c) => !isOut(c));
     this.spec = parse(b.style, this.items.map((c) => c.style), b.ts, warn);
     for (const c of this.items) {
       // area: lo que mide su sitio ([ancho, alto], null si no se sabe) y si lo llena a lo alto.
-      Object.assign(c, { late: [], area: { size: [null, null], tall: false } });
-      texts.inline.push(tools.yogaTree(c, texts, warn, c.late));
+      Object.assign(c, { late: [], area: { size: [null, null], tall: false, known: false }, inside: b, widths: null, sizes: new Map() });
+      tools.yogaTree(c, texts, warn, c.late);
     }
-    // Lo que sale del flujo se coloca en una caja del tamaño del contenedor.
-    const out = b.children.filter(isOut);
-    if (out.length) {
-      this.over = tools.yogaTree({ kind: "element", tag: "#over", style: {}, ts: b.ts, children: out }, texts, warn, (this.late = []));
-      this.over.setPositionType(PositionType.Relative);
-      this.over.setFlexDirection(FlexDirection.Column);
-      this.over.setAlignItems(Align.FlexStart);
-      texts.inline.push(this.over);
+    for (const c of b.children.filter(isOut)) {
+      Object.assign(c, { parent: this.over, parentFlex: false });
+      tools.hang(c, this.over, texts, warn);
     }
+  }
+
+  /** Una caja del tamaño del contenedor, donde se coloca lo que sale del flujo. */
+  get over() {
+    if (!this.top) {
+      this.top = { kind: "element", tag: "#over", style: {}, ts: this.b.ts, children: [], inside: this.b };
+      const node = this.tools.yogaTree(this.top, this.texts, this.warn, []);
+      node.setFlexDirection(FlexDirection.Column);
+      node.setAlignItems(Align.FlexStart);
+    }
+    return this.top;
   }
 
   align(c, own, all) {
@@ -65,86 +72,58 @@ export class Cells {
     const owner = (v, ...props) => (v != null && props.some((p) => isPercent(s[p])) ? v : undefined);
     const tall = h != null && s.aspectRatio == null && fills("height", this.align(c, "alignSelf", "alignItems"), "Top", "Bottom");
     const ownerH = owner(h, "height", "minHeight", "maxHeight");
-    c.area = { size: [w, h], tall };
-    const calc = (ow) => this.tools.calculate(n, c.late, ow, ownerH);
-    // Para lo que pide su contenido, lo de dentro que mezcla % y px cuenta como `auto`, y no como en la vuelta anterior.
-    const loose = (ow) => {
-      for (const e of c.late) {
-        e.size = e.b === c ? c.area.size[e.axis] : undefined;
-        e.put(e.size == null && !e.space ? undefined : e.l.at(e.size ?? 0));
+    c.area = { size: [w, h], tall, known: true };
+    // Lo de dentro que mezcla % y px, o que se midió después de calcular, empieza de cero y no como lo dejó la vuelta anterior.
+    for (const e of c.late) {
+      if (e.check) {
+        e.reset?.();
+        continue;
       }
-      n.calculateLayout(ow, ownerH, Direction.LTR);
-    };
-    const side = (v, a, b) => Math.max(0, v - margins(n, a, b));
-    if (w == null) {
-      loose(undefined);
-      return outer(n);
+      e.size = e.b === c ? c.area.size[e.axis] : undefined;
+      e.put(e.size == null && !e.space ? undefined : e.l.at(e.size ?? 0));
     }
-    loose(owner(w, "width", "minWidth", "maxWidth"));
+    const side = (v, a, b) => Math.max(0, v - margins(n, a, b));
+    // Los márgenes en % y el tamaño de una imagen se saben después de calcular.
+    if (w == null || isReplaced(c) || Object.values(m).some(isPercent)) n.calculateLayout(owner(w, "width", "minWidth", "maxWidth"), ownerH, Direction.LTR);
+    if (w == null) return outer(n);
     if (tall) n.setHeight(side(h, Edge.Top, Edge.Bottom));
     // Sin decirle un ancho, Yoga estira la raíz: el de uno que no llena su sitio es el de su contenido, partido si no cabe.
     const fill = fills("width", this.align(c, "justifySelf", "justifyItems"), "Left", "Right");
     if (auto("width")) {
-      const [own, room] = [n.getComputedWidth(), side(w, Edge.Left, Edge.Right)];
-      const least = fill || isReplaced(c) || (own <= room && !isHug(s.width)) ? 0 : this.narrow(c) - margins(n, Edge.Left, Edge.Right);
+      const room = side(w, Edge.Left, Edge.Right);
+      const own = isReplaced(c) ? n.getComputedWidth() : fill ? 0 : this.widths(c).own;
+      const least = fill || isReplaced(c) || (own <= room && !isHug(s.width)) ? 0 : this.widths(c).least;
       n.setWidth(fill ? room : isReplaced(c) || /max-content$/.test(s.width) ? own : Math.min(own, Math.max(/min-content$/.test(s.width) ? 0 : room, least)));
     }
-    calc(w);
+    this.tools.calculate(n, c.late, w, ownerH);
     return outer(n);
   }
 
-  /** Ancho de un elemento con su contenido partido todo lo que se pueda, con márgenes. Después de calcularlo sin límite. */
-  narrow(c) {
-    if (isOut(c)) return 0;
-    if (c.kind === "text") return this.word(c);
-    const n = c.node;
-    const s = c.style;
-    const pad = edges(n, Edge.Left, Edge.Right);
-    let w;
-    if (pxOf(c, "width") != null) w = Math.max(pad, pxOf(c, "width"));
-    else if (isReplaced(c)) w = isPercent(s.width) ? 0 : n.getComputedWidth();
-    else if (c.text != null) w = pad + this.word(c);
-    else if (isGrid(s)) w = pad + c.grid.size(null, null, true).width;
-    else {
-      const kids = c.children.filter((k) => !isOut(k)).map((k) => this.narrow(k));
-      const row = /flex$/.test(s.display ?? "") && !/^column/.test(s.flexDirection ?? "row") && !/^wrap/.test(s.flexWrap ?? "nowrap");
-      const gap = pxOf(c, "columnGap") ?? pxOf(c, "gap") ?? 0;
-      w = pad + (row ? kids.reduce((a, b) => a + b, 0) + gap * Math.max(0, kids.length - 1) : Math.max(0, ...kids));
+  /** Lo que mide de ancho un elemento con su contenido sin partir (`own`) y partido todo lo que se pueda (`least`), y con márgenes (`max` y `min`). */
+  widths(c) {
+    if (!c.widths) {
+      const { area, node: n } = c;
+      this.lay(c, null, null);
+      c.area = area;
+      const { tools, texts } = this;
+      // Yoga le quita al max-width de lo que no tiene padre sus márgenes.
+      const own = c.style.maxWidth != null && !isReplaced(c) ? tools.contentWidth(c, texts, true) : n.getComputedWidth();
+      const around = margins(n, Edge.Left, Edge.Right);
+      let least;
+      c.widths = {
+        max: own + around,
+        own,
+        around,
+        frame: edges(n, Edge.Left, Edge.Right),
+        get least() {
+          return (least ??= Math.min(own, tools.contentWidth(c, texts, false)));
+        },
+        get min() {
+          return this.least + around;
+        },
+      };
     }
-    w = Math.max(Math.min(w, pxOf(c, "maxWidth") ?? Infinity), pxOf(c, "minWidth") ?? 0);
-    return w + margins(n, Edge.Left, Edge.Right);
-  }
-
-  /** Ancho de la palabra más larga de un texto. */
-  word(c) {
-    const { measureText, nowrap } = this.tools;
-    if (nowrap(c.ts)) return measureText(c, this.texts, null).width;
-    let [best, now] = [0, c.ts.textIndent ?? 0];
-    for (const r of c.runs ?? [{ text: c.text, ts: c.ts }]) {
-      now += r.pad?.[0] ?? 0;
-      if (r.box) {
-        best = Math.max(best, now, this.narrow(r.box));
-        now = 0;
-        continue;
-      }
-      // Se parte en los espacios, tras un guion y entre caracteres de lenguas que no separan palabras; o por cualquier sitio.
-      const loose = /^(break-all|break-word)$/.test(r.ts.wordBreak) || r.ts.overflowWrap === "anywhere";
-      for (const part of r.text.match(loose ? /\s+|\P{M}\p{M}*/gu : /\s+|[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|(?:(?![\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])[^-])+-*|-+/gu) ?? []) {
-        if (/^\s/.test(part)) {
-          best = Math.max(best, now);
-          now = 0;
-          continue;
-        }
-        now += measureText({ text: part, ts: { ...r.ts, textIndent: 0 }, exact: c.exact }, this.texts, null).width;
-        if (loose || /-$|^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(part)) {
-          best = Math.max(best, now);
-          now = 0;
-        }
-      }
-      now += r.pad?.[1] ?? 0;
-    }
-    // Un poco más, en 1/64 px como Chrome: que al redondear el ancho del texto no se parta la palabra.
-    return (Math.ceil(Math.max(best, now) * 64) + 1) / 64;
+    return c.widths;
   }
 
   /** Línea base de la primera línea de texto de una caja, desde su borde superior; null si no tiene. */
@@ -152,7 +131,7 @@ export class Cells {
     const n = c.node;
     if (c.text != null) {
       const [x, y] = c.kind === "text" ? [0, 0] : [edges(n, Edge.Left, Edge.Right), n.getComputedPadding(Edge.Top) + n.getComputedBorder(Edge.Top)];
-      const m = this.tools.measureText({ ...c, exact: true, spec: null }, this.texts, this.tools.nowrap(c.ts) ? null : n.getComputedWidth() - x);
+      const m = this.tools.measureText(c, this.texts, this.tools.nowrap(c.ts) ? null : n.getComputedWidth() - x);
       return y + m.baseline - (m.height / m.lines) * (m.lines - 1);
     }
     c.grid?.settle();
@@ -165,6 +144,7 @@ export class Cells {
 
   /** Resuelve la rejilla para un contenido de `width` x `height` (null: el que salga). */
   size(width, height, tight = false) {
+    this.last = null; // los elementos quedan como los haya medido
     const { justifyContent: justify, alignContent: align } = this.b.style;
     // El mínimo de un elemento: el que dice su estilo o, si no, su contenido hasta donde dejan sus pistas.
     const least = (c, floor, frame, around, { none, cap }, content) => {
@@ -174,42 +154,47 @@ export class Cells {
     const ask = {
       width: (i, crossed) => {
         const c = this.items[i];
-        const [max] = this.lay(c, null, null);
-        let narrow;
-        const min = () => (narrow ??= Math.min(max, this.narrow(c)));
+        const widths = this.widths(c);
         return {
-          max,
+          max: widths.max,
           get min() {
-            return min();
+            return widths.min;
           },
           get minimum() {
-            if (pxOf(c, "width") != null) return max;
-            const [frame, around] = [edges(c.node, Edge.Left, Edge.Right), margins(c.node, Edge.Left, Edge.Right)];
-            return least(c, "minWidth", frame, around, crossed, min);
+            if (pxOf(c, "width") != null) return widths.max;
+            return least(c, "minWidth", widths.frame, widths.around, crossed, () => widths.min);
           },
         };
       },
       height: (i, w, crossed) => {
         const c = this.items[i];
-        const [, h] = this.lay(c, w, null);
-        const [frame, around] = [edges(c.node, Edge.Top, Edge.Bottom), margins(c.node, Edge.Top, Edge.Bottom)];
+        let known = c.sizes.get(w);
+        if (!known) {
+          const [, h] = this.lay(c, w, null);
+          known = { h, frame: edges(c.node, Edge.Top, Edge.Bottom), around: margins(c.node, Edge.Top, Edge.Bottom) };
+          if (this.align(c, "alignSelf", "alignItems") === "baseline") known.baseline = (this.first(c) ?? h) + c.node.getComputedMargin(Edge.Top);
+          c.sizes.set(w, known);
+        }
+        const { h, frame, around, baseline } = known;
         const minimum = pxOf(c, "height") != null ? h : least(c, "minHeight", frame, around, crossed, () => h);
-        const out = { minimum, min: h, max: h };
-        if (this.align(c, "alignSelf", "alignItems") === "baseline") out.baseline = (this.first(c) ?? h) + c.node.getComputedMargin(Edge.Top);
-        return out;
+        return { minimum, min: h, max: h, ...(baseline != null && { baseline }) };
       },
     };
     return solve(this.spec, { width, height, tight }, ask, { justify, align });
   }
 
+  /** Ancho del contenido sin partir nada (`max`) o partido todo lo que se pueda. No depende del sitio que haya. */
+  across(max) {
+    return (this.wide[max ? 1 : 0] ??= this.size(null, null, !max).width);
+  }
+
   /** Lo que Yoga pregunta: el tamaño del contenido con el sitio que hay. */
   measure(w, wMode, h, hMode) {
-    this.last = null;
     const tall = hMode === MeasureMode.Exactly ? h : null;
     let width = wMode === MeasureMode.Exactly ? w : null;
     if (width == null) {
-      width = this.size(null, tall).width;
-      if (wMode === MeasureMode.AtMost && width > w) width = Math.max(w, this.size(null, tall, true).width);
+      width = this.across(true);
+      if (wMode === MeasureMode.AtMost && width > w) width = Math.max(w, this.across(false));
     }
     return { width, height: tall ?? this.size(width, null).height };
   }
@@ -233,15 +218,16 @@ export class Cells {
       };
       c.cell = [left + x + put(this.align(c, "justifySelf", "justifyItems"), width - w, "Left", "Right"), top + y + shift + put(this.align(c, "alignSelf", "alignItems"), height - h, "Top", "Bottom")];
     });
-    if (this.over) {
-      this.over.setWidth(W);
-      this.over.setHeight(H);
-      for (const e of [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom]) {
-        this.over.setBorder(e, n.getComputedBorder(e));
-        this.over.setPadding(e, n.getComputedPadding(e));
-      }
-      this.tools.calculate(this.over, this.late, W, H);
-    }
     this.last = key;
+    if (this.top) {
+      const { node, turns } = this.top;
+      node.setWidth(W);
+      node.setHeight(H);
+      for (const e of [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom]) {
+        node.setBorder(e, n.getComputedBorder(e));
+        node.setPadding(e, n.getComputedPadding(e));
+      }
+      this.tools.calculate(node, turns, W, H);
+    }
   }
 }

@@ -1,8 +1,13 @@
 //! ffmpeg como E/S de vídeo por hardware: NVDEC (+ scale_cuda) para leer y NVENC para escribir.
 //! Los fotogramas cruzan por tuberías en NV12 crudo; la composición la hace wgpu.
 
+use crate::picture;
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+use crate::feed::{Aborted, Cancel};
+use crate::layout::rational;
 
 use crate::layout::Stream;
 
@@ -22,6 +27,12 @@ pub fn strip_rows(src: &[u8], row: usize, padded: usize, rows: usize, dst: &mut 
     }
 }
 
+/// Filtro que muestrea una fuente a `fps`; con `step`, a `fps * step`, y se queda uno de cada `step` fotogramas.
+pub fn sampling(fps: f64, step: usize) -> String {
+    let (n, d) = rational(fps * step as f64);
+    if step > 1 { format!("fps={n}/{d},framestep={step}") } else { format!("fps={n}/{d}") }
+}
+
 /// Lo que hay que decodificar de un plano (los argumentos de `decode_args`) y cuál de esos fotogramas va en cada uno de la salida.
 pub struct Cut {
     pub start: f64,
@@ -33,13 +44,13 @@ pub struct Cut {
 
 impl Cut {
     /// `fps` son los de la salida.
-    pub fn new(s: &Stream, path: &str, fps: u32) -> anyhow::Result<Self> {
+    pub fn new(s: &Stream, path: &str, fps: f64) -> anyhow::Result<Self> {
         // Se sacan todos los fotogramas de la fuente, y de cada momento se ve el último que ya ha empezado, como en un navegador.
         let (n, d) = probe_fps(path)?;
         let rate = n / d;
         let index = |t: f64| t.max(0.0) * rate + 1e-4;
         // A velocidad fija, de fotograma a fotograma se avanzan siempre `step` de la fuente desde `zero`.
-        let (zero, step) = (index(s.src_start_sec), s.rate * rate / fps as f64);
+        let (zero, step) = (index(s.src_start_sec), s.rate * rate / fps);
         let at: Vec<_> = match &s.times {
             Some(times) => times.iter().map(|&t| index(t).floor() as usize).collect(),
             None => (0..s.frames).map(|k| (zero + k as f64 * step).floor() as usize).collect(),
@@ -97,8 +108,8 @@ pub fn deal(picks: &[usize], mut next: impl FnMut() -> Option<Vec<u8>>, mut send
     }
 }
 
-/// Decodifica un plano: `frames` fotogramas a `fps` (un filtro) desde `start` a velocidad `rate` (setpts + fps), escalado
-/// en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
+/// Decodifica un plano: `frames` fotogramas a `fps` desde `start` a velocidad `rate` (setpts + fps), escalado
+/// (`fps` es el filtro de `sampling`) en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, frames: usize, w: u32, h: u32) -> Vec<String> {
     let vf = format!(
@@ -122,34 +133,33 @@ pub fn media_path(root: &str, file: &str) -> String {
     }
 }
 
+/// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
+pub fn quick_args(path: &str, start: f64, w: u32, h: u32) -> Vec<String> {
+    strings(&["-v", "error", "-ss", &start.to_string(), "-i", path, "-an", "-vf", &format!("scale={w}:{h}:flags=bicubic,format=nv12"), "-frames:v", "1", "-f", "rawvideo", "-"])
+}
+
 pub fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// Codifica NV12 crudo de stdin con NVENC (solo vídeo; el audio lo mezcla audio.rs y se une con `mux_args`).
-pub fn encode_args(w: u32, h: u32, fps: u32, out: &str) -> Vec<String> {
-    let size = format!("{w}x{h}");
-    let gop = (2 * fps).to_string();
-    let fps = fps.to_string();
-    strings(&[
-        "-v", "error", "-y", "-f", "rawvideo",
-        // El shader ya entrega BT.709 limitado: sin decirlo en la entrada, ffmpeg lo reconvierte por CPU (auto_scale).
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-        "-pix_fmt", "nv12", "-s", &size, "-r", &fps, "-i", "-",
-        "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-b:v", "8M", "-g", &gop,
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-        out,
-    ])
-}
-
-/// Une vídeo y audio sin recodificar.
-pub fn mux_args(video: &str, audio: &str, out: &str) -> Vec<String> {
-    strings(&["-v", "error", "-y", "-i", video, "-i", audio, "-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart", out])
+/// Espera a que acabe un proceso; si entretanto se cancela el render, lo mata.
+fn wait(child: &mut Child, cancel: &Cancel) -> anyhow::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if cancel.is_set() {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(Aborted.into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Ejecuta ffmpeg hasta el final y falla si no termina bien.
-pub fn run(args: &[String]) -> anyhow::Result<()> {
-    let status = Command::new("ffmpeg").args(args).status()?;
+pub fn run(args: &[String], cancel: &Cancel) -> anyhow::Result<()> {
+    let status = wait(&mut Command::new("ffmpeg").args(args).stdin(Stdio::null()).spawn()?, cancel)?;
     anyhow::ensure!(status.success(), "ffmpeg terminó con {status}");
     Ok(())
 }
@@ -161,10 +171,12 @@ fn load_png(path: &str) -> Option<crate::text::TextImage> {
         return None;
     }
     let p = resvg::tiny_skia::Pixmap::decode_png(&data).ok()?;
-    Some(crate::text::TextImage { w: p.width(), h: p.height(), rgba: p.take(), bleed: [0, 0] })
+    let image = crate::text::TextImage { w: p.width(), h: p.height(), rgba: p.take(), bleed: [0, 0] };
+    Some(picture::with_levels(picture::upright(image, picture::orientation(&data))))
 }
 
-/// Carga una imagen (PNG, JPEG, WebP...) como RGBA premultiplicado.
+/// Carga una imagen (PNG, JPEG, WebP...) como RGBA premultiplicado, derecha y con sus versiones reducidas detrás
+/// (ver picture.rs).
 pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     match load_png(path) {
         Some(image) => Ok(image),
@@ -179,7 +191,9 @@ fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let dims = String::from_utf8_lossy(&probe.stdout);
     let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("could not read the size of {path}"))?;
     let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
-    let out = Command::new("ffmpeg").args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
+    // Girarla según su EXIF es cosa nuestra: no todos los ffmpeg lo hacen, y ffprobe da el tamaño sin girar.
+    let turn = std::fs::read(path).map_or(1, |bytes| picture::orientation(&bytes));
+    let out = Command::new("ffmpeg").args(["-v", "error", "-noautorotate", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
     anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
     for p in rgba.chunks_mut(4) {
@@ -188,7 +202,7 @@ fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
+    Ok(picture::with_levels(picture::upright(crate::text::TextImage { w, h, rgba, bleed: [0, 0] }, turn)))
 }
 
 /// true si la fuente es de rango completo (color_range=pc, p. ej. yuvj420p).
@@ -213,6 +227,12 @@ fn probe_fps(path: &str) -> anyhow::Result<(f64, f64)> {
         .filter_map(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
         .find(|(n, d)| *n > 0.0 && *d > 0.0 && n / d <= 480.0)
         .ok_or_else(|| anyhow::anyhow!("could not read the frame rate of {path}"))
+}
+
+/// Segundos que dura un archivo.
+pub fn probe_duration(path: &str) -> anyhow::Result<f64> {
+    let out = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]).output()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| anyhow::anyhow!("could not read the duration of {path}"))
 }
 
 pub struct Decoder {
@@ -246,9 +266,11 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait(); // en un proceso que dura (serve.rs) se acumularían los terminados
     }
 }
 
+/// Un ffmpeg que codifica lo que se le escribe. Si se suelta sin `finish`, se mata.
 pub struct Encoder {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -256,20 +278,27 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn spawn(args: &[String]) -> anyhow::Result<Self> {
-        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).spawn()?;
+        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
         let stdin = child.stdin.take();
         Ok(Self { child, stdin })
     }
 
-    pub fn write(&mut self, nv12: &[u8]) -> anyhow::Result<()> {
-        Ok(self.stdin.as_mut().unwrap().write_all(nv12)?)
+    pub fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        Ok(self.stdin.as_mut().unwrap().write_all(bytes)?)
     }
 
-    pub fn finish(mut self) -> anyhow::Result<()> {
+    pub fn finish(mut self, cancel: &Cancel) -> anyhow::Result<()> {
         drop(self.stdin.take());
-        let status = self.child.wait()?;
+        let status = wait(&mut self.child, cancel)?;
         anyhow::ensure!(status.success(), "ffmpeg terminó de codificar con {status}");
         Ok(())
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill(); // no hace nada si ya ha terminado
+        let _ = self.child.wait();
     }
 }
 
@@ -293,7 +322,7 @@ mod tests {
         for format in ["rgba", "rgb24", "gray", "ya8", "pal8", "rgba64be"] {
             let path = dir.join(format!("{format}.png")).to_str().unwrap().to_string();
             let source = "testsrc2=s=97x61,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)'";
-            run(&strings(&["-v", "error", "-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", format, &path])).unwrap();
+            run(&strings(&["-v", "error", "-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", format, &path]), &Cancel::default()).unwrap();
             assert_eq!(load_png(&path).is_some(), format != "rgba64be", "{format}");
             let (own, reference) = (load_image(&path).unwrap(), decode_image(&path).unwrap());
             assert_eq!((own.w, own.h), (reference.w, reference.h), "{format}");
@@ -325,12 +354,15 @@ mod tests {
 
     #[test]
     fn decodifica_un_plano_a_su_velocidad_y_escala_en_la_gpu_nvidia() {
-        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, "fps=30", 162, 360, 796).join(" ");
+        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, &sampling(30.0, 1), 162, 360, 796).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda"));
         assert!(a.contains("-ss 2 -t 7.55 -i in.mp4"));
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
-        assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30,scale_cuda=w=360:h=796:interp_algo=bicubic"));
+        assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30/1,scale_cuda=w=360:h=796:interp_algo=bicubic"));
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
+        // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
+        assert!(decode_args("in.mp4", 0.0, 1.0, 1.0, &sampling(60.0, 1), 60, 360, 796).join(" ").contains(",fps=60/1,"));
+        assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1,framestep=7");
     }
 
     #[test]
@@ -358,12 +390,12 @@ mod tests {
         assert!(Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=64x36:r=25:d=4", path]).status().unwrap().success());
         let stream = |times: &str| serde_json::from_str::<Stream>(&format!(r#"{{"id":"a","file":"x","srcStartSec":1,"rate":1,"from":0,"frames":4,"w":64,"h":36{times}}}"#)).unwrap();
         // 25 fps: 1,0 s es el fotograma 25; 1,05, el 26; 1,3, el 32.
-        let c = Cut::new(&stream(r#","times":[1,1.05,1.07,1.3]"#), path, 30).unwrap();
+        let c = Cut::new(&stream(r#","times":[1,1.05,1.07,1.3]"#), path, 30.0).unwrap();
         assert_eq!((c.picks.as_slice(), c.frames, c.fps.as_str(), c.start, c.dur), ([0, 1, 1, 7].as_slice(), 8, "fps=25/1", 0.98, 0.32));
-        let c = Cut::new(&stream(r#","times":[1.3,1.05,1]"#), path, 30).unwrap();
+        let c = Cut::new(&stream(r#","times":[1.3,1.05,1]"#), path, 30.0).unwrap();
         assert_eq!((c.picks.as_slice(), c.frames), ([7, 1, 0].as_slice(), 8));
         // A velocidad fija: 1,0, 1,033, 1,067 y 1,1 s.
-        let c = Cut::new(&stream(""), path, 30).unwrap();
+        let c = Cut::new(&stream(""), path, 30.0).unwrap();
         assert_eq!((c.picks.as_slice(), c.start), ([0, 0, 1, 2].as_slice(), 0.98));
         // Al triple sobran: de 25 a 30 fps se avanzan 2,5 fotogramas de la fuente cada vez (25, 27, 30, 32...).
         let of = |vf: String, frames: usize| {
@@ -372,29 +404,10 @@ mod tests {
         };
         let mut fast = stream("");
         fast.rate = 3.0;
-        let c = Cut::new(&fast, path, 30).unwrap();
+        let c = Cut::new(&fast, path, 30.0).unwrap();
         assert_eq!((c.picks.as_slice(), c.start, c.dur), ([0, 1, 2, 3].as_slice(), 0.98, 0.32));
         let (all, some) = (of("fps=25/1".into(), 8), of(c.fps, 4));
         assert_eq!(some, [0, 2, 5, 7].map(|k| all[k].clone()));
-    }
-
-    #[test]
-    fn codifica_nv12_con_nvenc() {
-        let a = encode_args(1920, 1080, 30, "out.mp4").join(" ");
-        assert!(a.contains("-pix_fmt nv12 -s 1920x1080 -r 30 -i -"));
-        assert!(a.contains("-c:v h264_nvenc"));
-        assert!(a.contains("-g 60"));
-        assert!(!a.contains("-map"));
-        assert!(a.ends_with("out.mp4"));
-    }
-
-    #[test]
-    fn etiqueta_el_color_de_la_entrada_cruda() {
-        // Sin etiquetas en la entrada, ffmpeg inserta un auto_scale por CPU (csp unknown -> bt709) que desvía el color.
-        let a = encode_args(1920, 1080, 30, "out.mp4").join(" ");
-        let (input, _) = a.split_once(" -i - ").unwrap();
-        assert!(input.contains("-colorspace bt709"), "{input}");
-        assert!(input.contains("-color_range tv"), "{input}");
     }
 
     #[test]
@@ -405,11 +418,14 @@ mod tests {
         let mut frame = vec![yuv[0]; (w * h) as usize];
         frame.extend([yuv[1], yuv[2]].repeat((w * h / 4) as usize));
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-color.mp4");
-        let mut enc = Encoder::spawn(&encode_args(w, h, 30, path)).unwrap();
+        let (export, cancel) = (crate::export::Export::default(), Cancel::default());
+        let temps = crate::export::Temps::new(path, &export).unwrap();
+        let mut enc = Encoder::spawn(&export.encode_args(w, h, 30.0, &temps)).unwrap();
         for _ in 0..10 {
             enc.write(&frame).unwrap();
         }
-        enc.finish().unwrap();
+        enc.finish(&cancel).unwrap();
+        export.finish(&temps, path, false, &cancel).unwrap();
         let out = Command::new("ffmpeg")
             .args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"])
             .output()
@@ -420,10 +436,20 @@ mod tests {
     }
 
     #[test]
-    fn multiplexa_sin_recodificar() {
-        let a = mux_args("v.mp4", "voz.m4a", "out.mp4").join(" ");
-        assert!(a.contains("-i v.mp4 -i voz.m4a"));
-        assert!(a.ends_with("-map 0:v -map 1:a -c copy -movflags +faststart out.mp4"));
+    #[ignore = "necesita ffmpeg"]
+    fn carga_derecha_una_foto_guardada_de_lado() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-exif.jpg");
+        // Roja a la izquierda y azul a la derecha, y luego un EXIF que dice que hay que girarla 90 grados.
+        let args = ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=16x16[a];color=c=blue:s=16x16[b];[a][b]hstack", "-frames:v", "1", "-q:v", "1", path];
+        assert!(Command::new("ffmpeg").args(args).status().unwrap().success());
+        let mut bytes = std::fs::read(path).unwrap();
+        let exif = b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        bytes.splice(2..2, exif.iter().copied());
+        std::fs::write(path, bytes).unwrap();
+        let img = load_image(path).unwrap();
+        assert_eq!((img.w, img.h), (16, 32));
+        let at = |y: usize| &img.rgba[(y * 16 + 8) * 4..][..3];
+        assert!(at(4)[0] > 200 && at(4)[2] < 60 && at(28)[2] > 200 && at(28)[0] < 60, "{:?} {:?}", at(4), at(28));
     }
 
     #[test]
@@ -436,7 +462,7 @@ mod tests {
             .unwrap();
         assert!(ok.success());
         let img = load_image(path).unwrap();
-        assert_eq!((img.w, img.h, img.rgba.len()), (4, 2, 32));
+        assert_eq!((img.w, img.h, img.rgba.len()), (4, 2, 32 + 8)); // y la mitad, 2 x 1
         let p = &img.rgba[..4];
         assert!((p[3] as i32 - 128).abs() <= 1, "alfa {}", p[3]);
         assert!((p[0] as i32 - p[3] as i32).abs() <= 1, "rojo premultiplicado {}", p[0]);

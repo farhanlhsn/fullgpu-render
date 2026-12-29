@@ -132,6 +132,9 @@ fn fs_blend(v: VOut) -> @location(0) vec4f {
   let s = layer_color(v) * d.params.z * mask_opacity(v.pos, v.px) * clip_coverage(v.pos);
   let b = textureLoad(under, vec2i(floor(v.pos.xy - d.params.xy)), 0);
   let mode = i32(d.params.w);
+  if (mode == 17) { // plus-lighter en un lienzo que no se recorta solo: sustituye a lo que había
+    return min(s + b, vec4f(1.0));
+  }
   if (mode == 16) {
     return vec4f(min(s.rgb + s.a * b.rgb, vec3f(1.0)), s.a);
   }

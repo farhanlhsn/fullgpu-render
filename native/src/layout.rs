@@ -6,16 +6,24 @@ use crate::paint::Paint;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+use crate::export::Export;
+
 #[derive(Deserialize)]
 pub struct Layout {
     pub scene: Scene,
     pub streams: Vec<Stream>,
     pub audio: Option<Audio>,
+    /// Fuentes que trae el proyecto.
+    #[serde(default)]
+    pub fonts: Vec<crate::fonts::FontSpec>,
     #[serde(default)]
     pub images: Vec<ImageSpec>,
     #[serde(default)]
     pub svgs: Vec<SvgSpec>,
     pub frames: Vec<Frame>,
+    /// Qué archivo sale (ver export.rs).
+    #[serde(default)]
+    pub output: Export,
 }
 
 /// Imagen (PNG, JPEG...) que se carga una vez como textura.
@@ -57,8 +65,11 @@ fn one() -> f32 {
 pub struct Scene {
     pub width: u32,
     pub height: u32,
-    pub fps: u32,
+    pub fps: f64,
     pub background: String,
+    /// Ampliación de toda la salida (`--scale`), que ya va en los dibujos: los textos se rasterizan a ese tamaño y no al normal.
+    #[serde(default = "unit")]
+    pub scale: f32,
     #[serde(default)]
     pub texts: Vec<TextSpec>,
 }
@@ -121,6 +132,9 @@ pub struct TextSpec {
     /// Reparte el texto en líneas de ancho parecido (`text-wrap: balance`).
     #[serde(default)]
     pub balance: bool,
+    /// Fracción de píxel de la página en la que empieza el texto: cada línea base se redondea contando con ella, como en Chrome.
+    /// Sin ella se trunca.
+    pub snap: Option<f32>,
 }
 
 /// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
@@ -232,12 +246,39 @@ impl Default for TextSpec {
             max_lines: None,
             ellipsis: false,
             balance: false,
+            snap: None,
         }
     }
 }
 
 fn is_left<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(String::deserialize(d)? == "left")
+}
+
+/// Fotogramas por segundo como fracción: las tasas de televisión (29,97, 23,976...) son n * 1000 / 1001.
+pub fn rational(fps: f64) -> (i32, i32) {
+    let whole = fps.round();
+    if (fps - whole).abs() < 1e-6 {
+        return (whole as i32, 1);
+    }
+    let ntsc = fps * 1.001;
+    if (ntsc - ntsc.round()).abs() < 2e-3 {
+        return (ntsc.round() as i32 * 1000, 1001);
+    }
+    let (mut a, mut b) = ((fps * 1000.0).round() as i32, 1000);
+    let (n, d) = (a, b);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (n / a, d / a)
+}
+
+fn unit() -> f32 {
+    1.0
+}
+
+fn every_frame() -> usize {
+    1
 }
 
 /// Un tramo de una fuente: el fotograma `from + k` muestra el segundo `src_start_sec + k * rate / fps`.
@@ -255,6 +296,10 @@ pub struct Stream {
     /// El segundo de la fuente que muestra cada fotograma, si la velocidad cambia: entonces `rate` no cuenta. No cambia de sentido.
     #[serde(default)]
     pub times: Option<Vec<f64>>,
+    /// Si solo sale uno de cada `step` fotogramas de la composición: la fuente se muestrea a todos sus fps y se queda uno de
+    /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
+    #[serde(default = "every_frame")]
+    pub step: usize,
     /// Si la fuente es de rango completo; lo averigua el motor.
     #[serde(skip)]
     pub full_range: bool,
@@ -264,6 +309,11 @@ impl Stream {
     /// ¿Va hacia atrás? Entonces se decodifica entero antes de mostrar el primer fotograma.
     pub fn is_backward(&self) -> bool {
         self.times.as_ref().is_some_and(|t| t.last() < t.first())
+    }
+
+    /// Segundos de fuente que hay que decodificar (con un fotograma de margen).
+    pub fn src_duration(&self, fps: f64) -> f64 {
+        (self.frames + 1) as f64 * self.rate / fps
     }
 }
 
@@ -349,6 +399,10 @@ pub enum Draw {
         /// Rectángulo (x, y, w, h, con el mismo radio) que se recorta de la forma: una sombra no se ve debajo de su caja.
         #[serde(default)]
         cutout: Option<[f32; 4]>,
+        /// Ancho y opacidad del borde que irá encima, por todo el canto: los dos se recortan a la vez y este relleno no asoma por
+        /// fuera.
+        #[serde(default)]
+        under: Option<[f32; 2]>,
     },
     /// `uv`: parte de la fuente que se muestra (u0, v0, u1, v1), para recortar como `object-fit: cover`.
     Video {
@@ -602,7 +656,7 @@ mod tests {
     #[test]
     fn parsea_textos_flujos_voz_y_primitivas() {
         let l = Layout::parse(SAMPLE).unwrap();
-        assert_eq!((l.scene.width, l.scene.height, l.scene.fps), (1920, 1080, 30));
+        assert_eq!((l.scene.width, l.scene.height, l.scene.fps), (1920, 1080, 30.0));
         assert_eq!(l.scene.texts[0].weight, Some(700));
         assert_eq!(l.scene.texts[0].max_width, Some(1440.0));
         assert_eq!(l.streams[0].from, 2261);
@@ -625,6 +679,18 @@ mod tests {
         assert_eq!((old.file.as_deref(), old.rate, old.preserve_pitch, &old.volume), (None, 1.0, true, &Volume::Level(1.0)));
         assert_eq!((new.file.as_deref(), new.rate, new.preserve_pitch, &new.volume), (Some("b.mp4"), 1.5, false, &Volume::Level(0.3)));
         assert_eq!(faded.volume, Volume::Curve(vec![[0.0, 0.0], [0.5, 1.0]]));
+    }
+
+    #[test]
+    fn duracion_de_fuente_con_margen() {
+        let l = Layout::parse(SAMPLE).unwrap();
+        assert!((l.streams[0].src_duration(30.0) - 572.0 * 0.3 / 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn los_fps_con_decimales_son_una_fraccion_exacta() {
+        let all = [30.0, 60.0, 29.97, 30000.0 / 1001.0, 23.976, 59.94, 12.5, 7.5, 14.985, 10.0 / 3.0].map(rational);
+        assert_eq!(all, [(30, 1), (60, 1), (30000, 1001), (30000, 1001), (24000, 1001), (60000, 1001), (25, 2), (15, 2), (15000, 1001), (3333, 1000)]);
     }
 
     #[test]

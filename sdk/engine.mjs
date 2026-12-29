@@ -2,16 +2,38 @@
 // native/src/feed.rs) y va renderizando lo que llega, así que calcular y pintar se solapan.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 
-export function startEngine(exe) {
-  const child = spawn(exe, ["--stream"], { stdio: ["pipe", "pipe", "inherit"] });
+/**
+ * `mode`: "--stream", o "--audio" para sacar solo el sonido. Con `attended` (y lo mismo en la cabecera), stdin sigue abierto hasta
+ * que acaba el motor, y así se puede cancelar también cuando ya lo ha recibido todo. `onFrames(n)` oye cuántos fotogramas
+ * lleva y `onLog(línea)`, lo que escribe en stderr, que sin él sale tal cual.
+ */
+export function startEngine(exe, { mode = "--stream", attended = false, onFrames, onLog } = {}) {
+  // En su propio grupo, un Ctrl-C de la terminal no lo mata a medias: lo cancela quien lo ha lanzado, y borra sus temporales.
+  const child = spawn(exe, [mode], { stdio: ["pipe", "pipe", onLog ? "pipe" : "inherit"], detached: attended && process.platform !== "win32" });
   let out = "";
   let failure = null;
-  child.stdout.setEncoding("utf8").on("data", (d) => (out += d));
+  const said = [];
+  const line = (text) => {
+    if (!text.startsWith('{"progress"')) out += text;
+    else onFrames?.(JSON.parse(text).progress.frames);
+  };
+  createInterface({ input: child.stdout }).on("line", line);
+  if (onLog) {
+    createInterface({ input: child.stderr }).on("line", (text) => {
+      if (!/^wgpu adapter|^\s*$/.test(text)) said.push(text.replace(/^Error: /, ""));
+      if (said.length > 5) said.shift();
+      onLog(text);
+    });
+  }
   child.stdin.on("error", () => {}); // se ha cerrado: el motivo es su código de salida
   const closed = new Promise((resolve) => {
     child.on("error", (e) => resolve((failure = e)));
-    child.on("close", (code) => resolve((failure ??= code === 0 ? null : new Error(`The engine exited with code ${code}`))));
+    child.on("close", (code) => {
+      const why = said.length ? `: ${said.join("\n")}` : "";
+      resolve((failure ??= code === 0 ? null : new Error(`The engine exited with code ${code}${why}`)));
+    });
   });
   const send = (part) => child.stdin.write(JSON.stringify(part) + "\n");
 
@@ -23,7 +45,7 @@ export function startEngine(exe) {
     },
     /** Ya está todo: espera a que acabe y devuelve sus métricas. */
     async finish() {
-      child.stdin.end();
+      if (!attended) child.stdin.end();
       await closed;
       if (failure) throw failure;
       return JSON.parse(out || "{}");

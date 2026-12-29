@@ -22,11 +22,26 @@ export function resetEnv({ mediaRoot = ".", inputProps = {}, measurer = null } =
 export const inputProps = () => state.inputProps;
 export const mediaRoot = () => state.mediaRoot;
 
-/** Avisa de algo que no está soportado. Lo que se avisa antes de saber a quién (al cargar el proyecto) se guarda. */
-export const warn = (message) => (state.warn ? state.warn(message) : void state.notes.push(message));
+// Componente al que se le apuntan los avisos: el que se está evaluando, o aquel cuyo efecto corre ahora.
+let author;
+/** Lo que devuelve `fn`; los avisos que dé, hasta su primera espera, son del componente `name`. */
+export function authored(name, fn) {
+  const last = author;
+  author = name;
+  try {
+    return fn();
+  } finally {
+    author = last;
+  }
+}
+/**
+ * Avisa de algo que no está soportado, y en qué componente (null si no se sabe, o si ya lo dice el aviso). Lo que se avisa antes de
+ * saber a quién (al cargar el proyecto) se guarda.
+ */
+export const warn = (message, component = author) => (state.warn ? state.warn(message, component) : void state.notes.push([message, component]));
 export function setWarn(fn) {
   state.warn = fn;
-  for (const m of state.notes.splice(0)) fn(m);
+  for (const note of state.notes.splice(0)) fn(...note);
 }
 
 /** Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. */
@@ -70,6 +85,8 @@ export const pending = () => state.handles.size > 0 || state.jobs.size > 0;
 export function throwIfCancelled() {
   if (state.failure) throw state.failure;
 }
+/** Sigue después de un error, con los demás fotogramas (en el Studio). */
+export const forgetFailure = () => void (state.failure = null);
 const tick = () => new Promise((r) => setImmediate(r));
 
 /** Un efecto ha fallado (casi siempre porque aquí no hay DOM). */
@@ -93,6 +110,7 @@ export async function settle({ woken, subscribe }) {
     }
     const late = [...state.handles.values()].find((h) => waited >= h.timeout);
     if (late) {
+      state.handles.clear(); // por si se sigue con otro fotograma: no hay que volver a esperarlos
       const what = late.label ? `"${late.label}"` : "without a label";
       const why = lastRejection ? ` An unhandled error happened meanwhile: ${lastRejection}` : "";
       throw new Error(`A delayRender() ${what} was not cleared with continueRender() after ${late.timeout / 1000} s.${why}`);

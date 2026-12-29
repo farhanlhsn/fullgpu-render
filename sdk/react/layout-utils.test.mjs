@@ -9,10 +9,11 @@ import { fillTextBox, fitText, fitTextOnNLines, measureText } from "./layout-uti
 
 const exe = fileURLToPath(new URL("../../native/target/release/fullgpu-render", import.meta.url)) + (process.platform === "win32" ? ".exe" : "");
 const half = (specs) =>
-  specs.map(({ text, fontSize, letterSpacing = 0, font = "" }) => {
+  specs.map(({ text, fontSize, lineHeight, letterSpacing = 0, font = "" }) => {
     const lines = text.split("\n");
     const letter = /Missing/.test(font) && /monospace/.test(font) ? 0.6 : 0.5;
-    return { width: Math.max(...lines.map((l) => l.length * (fontSize * letter + letterSpacing))), lines: lines.length, normalLineHeight: fontSize, height: lines.length * fontSize, baseline: fontSize };
+    const high = typeof lineHeight === "number" ? lineHeight : fontSize;
+    return { width: Math.max(...lines.map((l) => l.length * (fontSize * letter + letterSpacing))), lines: lines.length, normalLineHeight: fontSize, height: lines.length * high, baseline: fontSize };
   });
 const font = { fontFamily: "Any" };
 test.beforeEach(() => {

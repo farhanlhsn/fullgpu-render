@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { composition, rect, text, image, svg, video, audio, group, sequence, transition, compile, drawCount, measureSpec } from "./compose.mjs";
+import * as mat from "./matrix.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
 const comp = (render, opts = {}) => composition({ width: 200, height: 100, fps: 30, durationInFrames: 10, background: "#101010", ...opts }, render);
@@ -273,6 +274,22 @@ test("render puede ser asíncrono (la capa React calcula el layout así)", async
 test("rect: el radio no pasa de la mitad del lado corto (como CSS)", async () => {
   const [r] = await draws(() => rect({ x: 0, y: 0, width: 100, height: 20, radius: 999, color: "#000" }));
   assert.equal(r.radius, 10);
+});
+
+test("un relleno redondo sabe qué borde lleva encima, para no asomar por fuera de él", async () => {
+  const box = { x: 0, y: 0, width: 50, height: 30, radius: 8 };
+  const under = async (node) => (await draws(() => node))[0].under;
+  assert.deepEqual(await under(rect({ ...box, color: "red", border: { width: 2, color: "rgba(0,0,0,0.5)" } })), [2, 0.5]);
+  const sides = { widths: [0, 0, 3, 0], colors: Array(4).fill([1, 0, 0, 1]), styles: Array(4).fill("solid") };
+  assert.deepEqual(await under(rect({ ...box, color: "blue", border: { width: [0, 0, 3, 0], color: "red" } })), sides);
+  assert.deepEqual((await under(rect({ ...box, gradient: { type: "radial", stops: ["red", "blue"] }, border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  assert.deepEqual((await under(rect({ ...box, radius: [8, 0, 0, 0], color: "blue", border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  // En una caja cuadrada Chrome los pinta uno detrás de otro, como hasta ahora.
+  assert.equal(await under(rect({ ...box, radius: 0, color: "red", border: { width: 2 } })), undefined);
+  assert.equal(await under(rect({ ...box, radius: [0, 0, 0, 0], color: "red", border: { width: [1, 2, 1, 2] } })), undefined);
+  // Uno que se pinta aparte (varios fondos en React).
+  assert.deepEqual(await under(rect({ ...box, color: "red", under: { width: 2, color: "#000" } })), [2, 1]);
+  assert.deepEqual((await under(image({ ...box, src: "a.png", under: { width: 2, color: "#000" } }))).widths, [2, 2, 2, 2]);
 });
 
 test("rect: border dibuja un trazo encima del relleno; sin color ni degradado solo el trazo", async () => {
@@ -687,6 +704,29 @@ test("filter, backdrop y blend: en un group o en un nodo suelto, a la escala con
   assert.deepEqual(await one(rect({ ...box, blend: "normal", filter: "none" })), await one(rect(box)), "lo que no hace nada no cambia nada");
 });
 
+test("planos 3D que se atraviesan: se avisa, porque no se parten por donde se cortan", async () => {
+  const said = new Set();
+  const face = (deg) => group({ matrix: mat.rotation(deg, 0, 1, 0), box: [-20, -20, 40, 40] }, [rect({ x: -20, y: -20, width: 40, height: 40 })]);
+  const scene = (...faces) => compile(composition({ width: 100, height: 100, durationInFrames: 3 }, () => group({ matrix: mat.rotation(30, 1, 0, 0), preserve3d: true }, faces)), { warn: (m) => said.add(m) });
+  await scene(face(10));
+  assert.equal(said.size, 0);
+  await scene(face(10), face(80));
+  assert.deepEqual([...said], ["3D planes that pass through each other are drawn one in front of the other, not cut where they meet"]);
+});
+
+test("compile con scale: un group en 3D, filtrado y con lo de detrás, como si estuviera escrito a ese tamaño", async () => {
+  const at = (k) => composition({ width: 200 * k, height: 100 * k, durationInFrames: 1 }, () => [
+    group({ matrix: mat.multiply(mat.around(mat.perspective(300 * k), 100 * k, 50 * k), mat.translation(130 * k, 50 * k), mat.around(mat.rotation(-50, 0, 1, 0), 30 * k, 20 * k)), box: [0, 0, 60 * k, 40 * k], filter: `drop-shadow(${3 * k}px ${4 * k}px ${2 * k}px red) hue-rotate(20deg)` }, [rect({ x: 0, y: 0, width: 60 * k, height: 40 * k, radius: 6 * k })]),
+    group({ matrix: mat.around(mat.skewing(20), 10 * k, 5 * k), backdrop: { filter: `blur(${5 * k}px)`, x: 5 * k, y: 6 * k, width: 70 * k, height: 30 * k, radius: 8 * k }, mask: { kind: "linear", from: [5 * k, 0], to: [70 * k, 0], stops: [[0, 1], [1, 0]] } }, [rect({ x: 5 * k, y: 6 * k, width: 9 * k, height: 9 * k })]),
+  ]);
+  const flat = (v) => (typeof v === "object" && v ? Object.entries(v).flatMap(([k, x]) => flat(x).map(([p, y]) => [`${k}.${p}`, y])) : [["", v]]);
+  for (const k of [2, 0.5]) {
+    const [a, b] = [(await compile(at(1), { scale: k })).frames[0].draws, (await compile(at(k))).frames[0].draws].map(flat);
+    assert.deepEqual(a.map(([p]) => p), b.map(([p]) => p));
+    a.forEach(([p, v], i) => (typeof v === "number" ? close(v, b[i][1], 1e-6) : assert.equal(v, b[i][1], p)));
+  }
+});
+
 test("drawCount: filtros, mezclas y lo de detrás", () => {
   const d = { kind: "shape" };
   const g = (more) => drawCount([{ kind: "group", draws: [d], ...more }]);
@@ -698,6 +738,73 @@ test("drawCount: filtros, mezclas y lo de detrás", () => {
   assert.equal(g({ blend: "plus-lighter" }), 2);
   assert.equal(g({ isolate: true }), 2);
   assert.equal(g({ backdrop: { filters: [{ kind: "blur", sigma: 13 }] } }), 7);
+});
+
+const clipAt = (t) => [
+  audio({ src: "a.mp3", from: 0, volume: 1 }),
+  video({ src: "v.mp4", x: 0, y: 0, width: 100, height: 100, startFrom: 1 }),
+  text({ text: `f${t.frame}`, x: 0, y: 0, size: 20 }),
+];
+const small = { width: 100, height: 100, fps: 30, durationInFrames: 90 };
+const probe100 = async () => ({ w: 100, h: 100 });
+
+test("compile con frames: un tramo con el fin incluido; vídeo y sonido se cortan a lo que dura", async () => {
+  const l = await compile(composition(small, clipAt), { probe: probe100, frames: [[30, 44]] });
+  assert.equal(l.frames.length, 15);
+  assert.equal(l.scene.texts[0].text, "f30");
+  const [s] = l.streams;
+  assert.deepEqual([s.from, s.srcStartSec], [0, 2]);
+  assert.deepEqual(l.audio.clips.map((c) => [c.fromSec, c.srcStartSec, c.durationSec]), [[0, 1, 0.5]]);
+});
+
+test("compile con varios tramos: cada uno lleva su plano y su trozo de sonido, uno detrás de otro", async () => {
+  const l = await compile(composition(small, clipAt), { probe: probe100, frames: [[0, 14], [60, 89]] });
+  assert.equal(l.frames.length, 45);
+  assert.deepEqual(l.scene.texts.map((t) => t.text).slice(14, 16), ["f14", "f60"]);
+  assert.deepEqual(l.streams.map((s) => [s.from, s.frames, s.srcStartSec]), [[0, 15, 1], [15, 30, 3]]);
+  assert.deepEqual(l.audio.clips.map((c) => [c.fromSec, c.srcStartSec, c.durationSec]), [[0, 0, 0.5], [0.5, 2, 1]]);
+});
+
+test("compile con every: uno de cada n fotogramas, a 1/n de los fps, y el sonido dura lo mismo", async () => {
+  const l = await compile(composition(small, clipAt), { probe: probe100, every: 4 });
+  assert.equal(l.scene.fps, 7.5);
+  assert.equal(l.frames.length, 23);
+  assert.deepEqual(l.scene.texts.map((t) => t.text).slice(0, 3), ["f0", "f4", "f8"]);
+  assert.deepEqual([l.streams[0].from, l.streams[0].frames, l.streams[0].rate], [0, 23, 1]);
+  assert.equal(l.audio.clips[0].durationSec, 3);
+  // Un plano que entra entre dos de los que salen empieza en el siguiente, con la fuente ya avanzada.
+  const late = await compile(composition(small, () => video({ src: "v.mp4", from: 5, x: 0, y: 0, width: 100, height: 100 })), { probe: probe100, every: 4 });
+  assert.equal(late.streams[0].from, 2);
+  close(late.streams[0].srcStartSec, 3 / 30);
+});
+
+test("compile con every: el volumen de un sonido que está mientras se ve no cae a cero entre medias", async () => {
+  const l = await compile(composition(small, ({ frame }) => ({ ...audio({ src: "a.mp3", volume: 1 + frame / 90 }), whileShown: true })), { every: 3 });
+  const [c] = l.audio.clips;
+  assert.ok(c.volume.every(([, v]) => v >= 1), JSON.stringify(c.volume));
+  assert.equal(c.durationSec, 3);
+});
+
+test("compile con scale: amplía el lienzo y todo lo que hay en él; los bordes siguen nítidos", async () => {
+  const comp = composition({ ...small, width: 101 }, () => [rect({ x: 10, y: 0, width: 20, height: 20, radius: 4, border: { width: 2 } }), text({ text: "a", x: 5, y: 5, size: 20 })]);
+  const l = await compile(comp, { scale: 1.5, frames: [[0, 0]] });
+  assert.deepEqual([l.scene.width, l.scene.height], [151, 150]);
+  const [r, t] = l.frames[0].draws;
+  assert.deepEqual([r.rect, r.radius, r.stroke, r.softness, t.scale, t.cx], [[15, 0, 30, 30], 6, 3, 1, 1.5, 7.5]);
+  assert.deepEqual((({ width, height }) => [width, height])((await compile(comp, { scale: 1.5, size: { width: 150, height: 150 }, frames: [[0, 0]] })).scene), [150, 150]);
+});
+
+test("compile con alpha: el fondo conserva su transparencia; sin él sale opaco, como siempre", async () => {
+  const of = async (background, alpha) => (await compile(composition({ ...small, background }, () => []), { alpha, frames: [[0, 0]] })).scene.background;
+  assert.deepEqual([await of("transparent", true), await of("transparent", false), await of("#ff000080", true), await of("#123456", true)], ["#00000000", "#000000", "#ff000080", "#123456"]);
+});
+
+test("compile con signal: se para aunque la composición no espere a nada", async () => {
+  const c = new AbortController();
+  let n = 0;
+  setTimeout(() => c.abort(new Error("ya basta")), 5);
+  await assert.rejects(compile(composition({ ...small, durationInFrames: 1e9 }, () => (n++, [])), { signal: c.signal, sink: async () => {} }), /ya basta/);
+  assert.ok(n < 1e7);
 });
 
 // ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------
