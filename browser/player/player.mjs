@@ -210,6 +210,10 @@ export class Player extends EventTarget {
     if (++this.painted % 60 === 0) renderer.trim();
     this.frame = packet.frame;
     this.emit("frameupdate", { frame: packet.frame });
+    if (performance.now() - (this.told ?? 0) > 250 || !this.run) {
+      this.told = performance.now();
+      this.emit("timeupdate", { frame: packet.frame });
+    }
   }
 
   painted = 0;
@@ -258,7 +262,8 @@ export class Player extends EventTarget {
     this.playing = true;
     this.sound();
     this.emit("play");
-    this.begin(this.frame >= this.last ? this.first : this.frame);
+    this.started = this.frame >= this.last ? this.first : this.frame;
+    this.begin(this.started);
   }
 
   pause() {

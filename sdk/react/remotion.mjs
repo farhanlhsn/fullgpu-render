@@ -1,6 +1,6 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, environment } from "./runtime.mjs";
 
 export { interpolate, spring, measureSpring, Easing, interpolateColors } from "../animation.mjs";
 
@@ -17,7 +17,7 @@ export const useVideoConfig = () => {
 };
 export const useCurrentScale = () => 1;
 export const getInputProps = () => ({});
-export const getRemotionEnvironment = () => ({ isStudio: false, isRendering: true, isPlayer: false, isReadOnlyStudio: false, isClientSideRendering: false });
+export const getRemotionEnvironment = () => ({ ...environment });
 
 let handles = 0;
 export const delayRender = () => ++handles;

@@ -2,7 +2,8 @@
 // composición del SDK. Así el reproductor no sabe nada de React, y un paquete hecho con `fullgpu bundle` puede traer su propia
 // copia del SDK sin chocar con la de la página. Las de React están en react-composition.mjs, que arrastra Yoga.
 
-const registry = new Map();
+// En globalThis y no en el módulo: en una página puede haber varios paquetes, cada uno con su copia de este archivo.
+const registry = (globalThis[Symbol.for("fullgpu.compositions")] ??= new Map());
 
 /** Entrada para una composición del SDK. */
 export const sdkEntry = (comp, id = comp.id ?? "video") => {

@@ -1,0 +1,226 @@
+// `fullgpu bundle <entrada> --out <carpeta>`: una composición lista para una página web. Deja player.js (el reproductor, el SDK y
+// la composición, sin dependencias), assets/ con los medios que usa y un index.html de muestra. No necesita GPU ni el motor.
+import { build } from "esbuild";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
+const PLAYER = join(ROOT, "browser/player");
+
+export const USAGE = `Usage: fullgpu bundle <entry> [CompositionId...] --out <dir> [options]
+
+Makes a folder that plays the composition in a web page, drawn in the visitor's browser with WebGPU:
+  player.js    the player and the composition, without dependencies
+  assets/      the media it uses
+  index.html   an example page
+
+Options:
+  --out <dir>           output folder; its player.js is replaced, and nothing in it is deleted
+  --props <json>        input props used to find which media are needed
+  --public-dir <dir>    where media paths and staticFile() resolve (alias: --media-root)
+  --all-assets          copy the whole public folder, for compositions that choose their media from their props
+  --no-minify           keep player.js readable
+  --json                print one JSON object on stdout`;
+
+export function parseBundleArgs(argv) {
+  const args = { ids: [], minify: true, allAssets: false, json: false };
+  const value = (i, name) => {
+    if (argv[i] == null || argv[i].startsWith("--")) throw new Error(`${name} needs a value`);
+    return argv[i];
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--help" || a === "-h") return { help: true };
+    else if (a === "--json") args.json = true;
+    else if (a === "--all-assets") args.allAssets = true;
+    else if (a === "--no-minify") args.minify = false;
+    else if (a === "--out") args.out = value(++i, a);
+    else if (a === "--public-dir" || a === "--media-root") args.mediaRoot = value(++i, a);
+    else if (a === "--props") {
+      try {
+        args.props = JSON.parse(value(++i, a));
+      } catch {
+        throw new Error("--props must be valid JSON");
+      }
+    } else if (a.startsWith("--")) throw new Error(`Unknown option: ${a}`);
+    else if (args.entry == null) args.entry = a;
+    else args.ids.push(a);
+  }
+  if (!args.entry) throw new Error("bundle needs an entry file");
+  if (!args.out) throw new Error("bundle needs an output folder: --out <dir>");
+  return args;
+}
+
+const quoted = (path) => JSON.stringify(path.split(sep).join("/"));
+
+/** Módulo que une el reproductor con la composición. `kind`: "sdk" o "react"; `ids`: cuáles entran (vacío: todas). */
+export function entryModule({ file, kind, ids }) {
+  const at = (name) => quoted(join(PLAYER, name));
+  const own = kind === "sdk"
+    ? [`import { sdkEntry } from ${at("compositions.mjs")};`, `import comp from ${quoted(file)};`, `const all = [sdkEntry(comp, ${JSON.stringify(basename(file, extname(file)))})];`]
+    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(file)};`, "const all = getCompositions().map(reactEntry);"];
+  return [
+    `import { registerCompositions } from ${at("compositions.mjs")};`,
+    ...own,
+    `const ids = ${JSON.stringify(ids)};`,
+    'export const base = new URL("assets/", import.meta.url).href;',
+    "export const compositions = ids.length ? all.filter((c) => ids.includes(c.id)) : all;",
+    "registerCompositions(compositions, base);",
+    `export { FullgpuPlayerElement, definePlayer } from ${at("element.mjs")};`,
+    `export { Player } from ${at("player.mjs")};`,
+  ].join("\n");
+}
+
+/** Empaqueta para el navegador y devuelve los avisos de esbuild. */
+export async function bundleForWeb({ file, kind, ids = [], outfile, minify = true }) {
+  const { reactShims } = await import("./react/project.mjs");
+  const { warnings, metafile } = await build({
+    stdin: { contents: entryModule({ file, kind, ids }), resolveDir: ROOT, sourcefile: "fullgpu-bundle.mjs" },
+    outfile,
+    bundle: true,
+    minify,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    jsx: "automatic",
+    legalComments: "linked",
+    define: { "process.env.NODE_ENV": '"production"' },
+    plugins: [...(kind === "react" ? [reactShims({ external: false })] : []), nodeModules],
+    loader: { ".css": "empty" },
+    logLevel: "silent",
+    metafile: true,
+  });
+  return { warnings: warnings.map((w) => w.text), bytes: Object.entries(metafile.outputs).find(([f]) => f.endsWith(".js"))[1].bytes };
+}
+
+/** Un módulo de Node no existe en la web: se dice quién lo pide. */
+const nodeModules = {
+  name: "fullgpu-node",
+  setup(b) {
+    b.onResolve({ filter: /^node:/ }, (a) => ({ errors: [{ text: `${a.path} does not exist in a browser (imported from ${a.importer}): the composition must not use Node modules` }] }));
+  },
+};
+
+/** Medios que usa una composición en todos sus fotogramas. Los textos se estiman: su tamaño no cambia qué archivos salen. */
+async function usedFiles(info, { kind, mediaRoot, props, estimateText }) {
+  const { compile, probeSize, probeDuration } = await import("./compose.mjs");
+  const at = (src) => join(mediaRoot, src);
+  let comp = info.comp;
+  let own = info;
+  if (kind === "react") {
+    if (info.calculateMetadata) {
+      const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: info.id });
+      own = { ...info, ...Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")) };
+      props = meta?.props ?? props;
+    }
+    const { reactComposition } = await import("./react/project.mjs");
+    comp = reactComposition(own, { props, measure: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null) });
+  }
+  const layout = await compile(comp, { mediaRoot, measure: estimateText, probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
+  const hrefs = (layout.svgs ?? []).flatMap((v) => [...(v.svg ?? "").matchAll(/<image\b[^>]*?\shref=["']([^"']+)["']/g)].map((m) => m[1]));
+  return [
+    ...layout.streams.map((s) => s.file),
+    ...(layout.images ?? []).map((i) => i.file),
+    ...(layout.svgs ?? []).flatMap((v) => v.file ?? []),
+    ...hrefs,
+    ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).map((c) => c.file)] : []),
+  ].filter((f) => f && !/^([a-z][\w+.-]*:|\/\/)/i.test(f));
+}
+
+const escaped = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+const MADE_HERE = "<!-- made by fullgpu bundle -->";
+
+export const examplePage = (comps) => `<!doctype html>
+${MADE_HERE}
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escaped(comps[0].id)}</title>
+<style>
+  body { margin: 0; padding: 24px; background: #0b1020; color: #e2e8f0; font: 16px/1.5 system-ui, sans-serif; }
+  section { max-width: 960px; margin: 0 auto 32px; }
+  h2 { font-size: 16px; font-weight: 600; }
+  fullgpu-player { border-radius: 12px; max-height: 85vh; }
+</style>
+<script type="module" src="player.js"></script>
+${comps.map((c) => `<section>
+  <h2>${escaped(c.id)}</h2>
+  <fullgpu-player src="player.js" composition="${escaped(c.id)}" controls>This video needs a browser with WebGPU.</fullgpu-player>
+</section>`).join("\n")}
+</html>
+`;
+
+export async function bundle(args) {
+  const { loadEntry, defaultMediaRoot, estimateText } = await import("./cli.mjs");
+  const { kind, comps } = await loadEntry(args.entry);
+  const missing = args.ids.filter((id) => !comps.some((c) => c.id === id));
+  if (missing.length) throw new Error(`No composition "${missing[0]}" (found: ${comps.map((c) => c.id).join(", ") || "none"})`);
+  const chosen = comps.filter((c) => !args.ids.length || args.ids.includes(c.id));
+  if (!chosen.length) throw new Error("The entry registers no composition");
+
+  const out = resolve(args.out);
+  const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  if ((mediaRoot + sep).startsWith(join(out, "assets") + sep)) throw new Error(`--out ${args.out} would replace the media folder ${mediaRoot}`);
+  mkdirSync(out, { recursive: true });
+  const { warnings, bytes } = await bundleForWeb({ file: resolve(args.entry), kind, ids: args.ids, outfile: join(out, "player.js"), minify: args.minify });
+
+  const assets = join(out, "assets");
+  let files = [];
+  if (args.allAssets) cpSync(mediaRoot, assets, { recursive: true, filter: (from) => !resolve(from).startsWith(out) && basename(from) !== "node_modules" && basename(from) !== ".git" });
+  else {
+    const used = new Set();
+    for (const info of chosen) for (const f of await usedFiles(info, { kind, mediaRoot, props: args.props, estimateText })) used.add(f);
+    files = [...used].sort();
+    for (const f of files) {
+      const [from, to] = [resolve(mediaRoot, f), resolve(assets, f)];
+      if (!to.startsWith(assets + sep)) {
+        warnings.push(`${f} is outside the media folder: copy it by hand`);
+        continue;
+      }
+      if (!existsSync(from)) {
+        warnings.push(`missing media: ${f} (looked in ${mediaRoot})`);
+        continue;
+      }
+      mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(from, to);
+    }
+  }
+  // La página de muestra no pisa una que haya escrito otro.
+  const page = join(out, "index.html");
+  if (!existsSync(page) || readFileSync(page, "utf8").includes(MADE_HERE)) writeFileSync(page, examplePage(chosen));
+  else warnings.push(`${page} was not made by fullgpu bundle: it is left as it is`);
+  const media = files.reduce((n, f) => n + (statSync(join(assets, f), { throwIfNoEntry: false })?.size ?? 0), 0);
+  return {
+    result: { out: args.out, compositions: chosen.map((c) => c.id), playerBytes: bytes, assets: args.allAssets ? "all" : files, assetBytes: args.allAssets ? null : media, warnings },
+    text: `${args.out}: ${chosen.map((c) => c.id).join(", ")}, player.js ${Math.round(bytes / 1024)} kB, ${args.allAssets ? "the whole media folder" : `${files.length} media files (${(media / 1e6).toFixed(1)} MB)`}\nServe the folder over HTTP and open index.html, or use <fullgpu-player src=".../player.js" composition="${chosen[0].id}" controls> in your page.`,
+  };
+}
+
+/** Orden de la CLI: `argv` es lo que va detrás de `bundle`. Devuelve el código de salida. */
+export async function main(argv) {
+  const json = argv.includes("--json");
+  let args;
+  try {
+    args = parseBundleArgs(argv);
+  } catch (e) {
+    if (json) console.log(JSON.stringify({ ok: false, command: "bundle", error: e.message }));
+    else console.error(`${e.message}\n\n${USAGE}`);
+    return 2;
+  }
+  if (args.help) return console.log(USAGE), 0;
+  try {
+    const { result, text } = await bundle(args);
+    if (json) console.log(JSON.stringify({ ok: true, command: "bundle", ...result }));
+    else {
+      for (const w of result.warnings) console.error(`warning: ${w}`);
+      console.log(text);
+    }
+    return 0;
+  } catch (e) {
+    if (json) console.log(JSON.stringify({ ok: false, command: "bundle", error: e.message }));
+    else console.error(`Error: ${e.message}`);
+    return 1;
+  }
+}

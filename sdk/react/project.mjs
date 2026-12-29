@@ -21,14 +21,15 @@ const SHIMS = {
 };
 
 // Los sustitutos quedan fuera del bundle (como URL file://) para que el proyecto y la CLI compartan la misma instancia
-// del runtime: registerRoot() dentro del bundle es el que lee getCompositions() aquí.
-const shims = {
+// del runtime: registerRoot() dentro del bundle es el que lee getCompositions() aquí. Un paquete para la web (sdk/bundle.mjs)
+// los lleva dentro: `external: false`.
+export const reactShims = ({ external = true } = {}) => ({
   name: "fullgpu-react",
   setup(b) {
-    b.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-dom|remotion|@remotion\/media)$/ }, (a) => ({
-      path: pathToFileURL(join(HERE, SHIMS[a.path])).href,
-      external: true,
-    }));
+    b.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-dom|remotion|@remotion\/media)$/ }, (a) => {
+      const path = join(HERE, SHIMS[a.path]);
+      return external ? { path: pathToFileURL(path).href, external } : { path };
+    });
     // Estos solo calculan trazados o los pintan con <svg>: valen los del proyecto.
     const bundled = new Set(["@remotion/paths", "@remotion/shapes"]);
     b.onResolve({ filter: /^(@remotion\/|react-dom\/)/ }, (a) => {
@@ -36,7 +37,7 @@ const shims = {
       return { errors: [{ text: `${a.path} is not supported yet by fullgpu-render (supported: react, remotion, @remotion/media, ${[...bundled].join(", ")})` }] };
     });
   },
-};
+});
 
 /** Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra. */
 export async function loadProject(entry) {
@@ -50,7 +51,7 @@ export async function loadProject(entry) {
     platform: "node",
     format: "esm",
     jsx: "automatic",
-    plugins: [shims],
+    plugins: [reactShims()],
     loader: { ".css": "empty" },
     logLevel: "silent",
   });

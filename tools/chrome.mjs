@@ -37,9 +37,9 @@ export async function serveFolders(folders) {
   return { url: `http://127.0.0.1:${server.address().port}`, close: () => (server.closeAllConnections(), new Promise((r) => server.close(r))) };
 }
 
-export async function launchChrome({ exe = CHROME, args = (process.env.FULLGPU_CHROME_ARGS ?? SOFTWARE).split(" ").filter(Boolean) } = {}) {
+export async function launchChrome({ onEvent, exe = CHROME, args = (process.env.FULLGPU_CHROME_ARGS ?? SOFTWARE).split(" ").filter(Boolean) } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "fullgpu-chrome-"));
-  const child = spawn(exe, ["--headless=new", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-extensions", "--disable-component-extensions-with-background-pages", "--font-render-hinting=none", "--autoplay-policy=no-user-gesture-required", ...args, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(exe, ["--headless=new", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--font-render-hinting=none", "--autoplay-policy=no-user-gesture-required", ...args, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let log = "";
   const address = await new Promise((ok, fail) => {
     child.stderr.setEncoding("utf8").on("data", (d) => {
@@ -57,6 +57,7 @@ export async function launchChrome({ exe = CHROME, args = (process.env.FULLGPU_C
   const listeners = [];
   socket.onmessage = ({ data }) => {
     const m = JSON.parse(data);
+    if (!m.id) onEvent?.(m);
     if (!m.id) return listeners.forEach((l) => l(m));
     const w = waiting.get(m.id);
     waiting.delete(m.id);
@@ -69,9 +70,15 @@ export async function launchChrome({ exe = CHROME, args = (process.env.FULLGPU_C
       socket.send(JSON.stringify({ id: last, method, params, sessionId }));
     });
 
+  // Algún Chromium trae un bloqueador de anuncios de serie que, mientras arranca, retiene las peticiones y luego recarga la página.
+  const { targetInfos } = await send("Target.getTargets", { filter: [{}] });
+  if (targetInfos.some((t) => t.url.startsWith("chrome-extension:"))) await new Promise((r) => setTimeout(r, 5000));
+
   /** Abre una página: { evaluate(código), screenshot(), send, logs }. */
   async function open(url, { width = 1280, height = 800, deviceScaleFactor = 1 } = {}) {
-    const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+    // Cada página en su propio contexto, como una ventana de incógnito: sin nada de otras ni extensiones del navegador.
+    const { browserContextId } = await send("Target.createBrowserContext");
+    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const own = (method, params) => send(method, params, sessionId);
     const logs = [];

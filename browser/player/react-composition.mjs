@@ -1,5 +1,8 @@
 // Composiciones de React/Remotion para el reproductor (ver compositions.mjs).
 import { reactComposition } from "../../sdk/react/composition.mjs";
+import { environment } from "../../sdk/react/runtime.mjs";
+
+Object.assign(environment, { isRendering: false, isPlayer: true });
 
 /** Entrada para una composición como las que da getCompositions(): { id, component, width, height, fps, durationInFrames... }. */
 export const reactEntry = (info) => ({

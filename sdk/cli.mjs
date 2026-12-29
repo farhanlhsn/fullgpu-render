@@ -22,6 +22,7 @@ export const USAGE = `Usage:
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
                                                            features, missing media, draw limits
+  fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -177,7 +178,7 @@ async function findBinary({ download = true } = {}) {
 }
 
 /** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. */
-async function loadEntry(entry) {
+export async function loadEntry(entry) {
   const file = resolve(entry);
   if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
   if (/\.m?js$/.test(file)) {
@@ -196,7 +197,7 @@ async function loadEntry(entry) {
   return { kind: "react", comps: await loadProject(file) };
 }
 
-const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+export const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
 async function textMeasurer({ download, warnings }) {
@@ -365,7 +366,14 @@ async function doctor() {
 
 const HANDLERS = { render, still, compositions, check, doctor };
 
+/** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
+const OWN = { bundle: "./bundle.mjs" };
+
 export async function main(argv = process.argv.slice(2)) {
+  if (Object.hasOwn(OWN, argv[0] ?? "")) {
+    process.exitCode = await (await import(OWN[argv[0]])).main(argv.slice(1));
+    return;
+  }
   let args;
   try {
     args = parseArgs(argv);

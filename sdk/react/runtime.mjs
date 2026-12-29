@@ -2,13 +2,16 @@
 // fotogramas, como Remotion cuando renderiza fotogramas sueltos en paralelo), y devuelve nodos anfitrión:
 //   { type: "div" | "img" | "video" | "audio" | ..., props, children, media? }  y  { type: "#text", text, children: [] }
 // No hay DOM ni reconciliación: los hooks devuelven su valor inicial y los efectos no se ejecutan.
+// En una página con su propio React (browser/player/react.mjs) los elementos, los contextos y lazy() son los suyos: también valen.
 const ELEMENT = Symbol.for("react.transitional.element");
+const OLD_ELEMENT = Symbol.for("react.element"); // React 18
 export const Fragment = Symbol.for("react.fragment");
 const PROVIDER = Symbol.for("react.provider");
 const CONTEXT = Symbol.for("react.context");
 const CONSUMER = Symbol.for("react.consumer");
 const MEMO = Symbol.for("react.memo");
 const FORWARD_REF = Symbol.for("react.forward_ref");
+const LAZY = Symbol.for("react.lazy");
 
 const element = (type, props, key = null) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key) });
 
@@ -22,7 +25,7 @@ export function createElement(type, config, ...children) {
 /** Lo que genera esbuild con `jsx: "automatic"`: los hijos ya vienen en props. */
 export const jsx = (type, props, key) => element(type, { ...props }, key);
 
-export const isValidElement = (v) => typeof v === "object" && v !== null && v.$$typeof === ELEMENT;
+export const isValidElement = (v) => typeof v === "object" && v !== null && (v.$$typeof === ELEMENT || v.$$typeof === OLD_ELEMENT);
 
 export function cloneElement(el, config, ...children) {
   const { key = el.key, ...props } = config ?? {};
@@ -67,10 +70,8 @@ const dispatcher = () => {
   return current;
 };
 
-export const useContext = (ctx) => {
-  const { contexts } = dispatcher();
-  return contexts.has(ctx) ? contexts.get(ctx) : ctx._default;
-};
+const contextValue = (contexts, ctx) => (contexts.has(ctx) ? contexts.get(ctx) : "_currentValue" in ctx ? ctx._currentValue : ctx._default);
+export const useContext = (ctx) => contextValue(dispatcher().contexts, ctx);
 export const useState = (init) => (dispatcher(), [typeof init === "function" ? init() : init, () => {}]);
 export const useReducer = (_reducer, arg, init) => (dispatcher(), [init ? init(arg) : arg, () => {}]);
 export const useRef = (initial = null) => (dispatcher(), { current: initial });
@@ -103,7 +104,7 @@ function evaluate(node, contexts) {
   if (!isValidElement(node)) throw new Error(`Objects are not valid as a React child (found: ${Object.prototype.toString.call(node)})`);
 
   const { type, props } = node;
-  if (type === Fragment) return evaluate(props.children, contexts);
+  if (typeof type === "symbol") return evaluate(props.children, contexts); // Fragment, y StrictMode o Suspense del React de la página
   if (typeof type === "string") {
     const { children, __media, ...rest } = props;
     const host = { type, props: rest, children: evaluate(children, contexts) };
@@ -115,15 +116,18 @@ function evaluate(node, contexts) {
     return evaluate(call(type, [props], contexts), contexts);
   }
   switch (type?.$$typeof) {
-    case CONTEXT: // React 19: <Context value={...}> es el Provider
+    case CONTEXT: // React 19: <Context value={...}> es el Provider; en React 18 es el Consumer
+      if (typeof props.children === "function") return evaluate(props.children(contextValue(contexts, type)), contexts);
+    // falls through
     case PROVIDER: {
       const ctx = type.$$typeof === CONTEXT ? type : type._context;
       return evaluate(props.children, new Map(contexts).set(ctx, props.value));
     }
     case CONSUMER: {
-      const ctx = type._context;
-      return evaluate(props.children(contexts.has(ctx) ? contexts.get(ctx) : ctx._default), contexts);
+      return evaluate(props.children(contextValue(contexts, type._context)), contexts);
     }
+    case LAZY: // si aún no ha llegado lanza su promesa, y quien compila espera y repite
+      return evaluate(element(type._init(type._payload), props, node.key), contexts);
     case MEMO:
       return evaluate(element(type.type, props, node.key), contexts);
     case FORWARD_REF: {
@@ -133,6 +137,9 @@ function evaluate(node, contexts) {
   }
   throw new Error(`Unsupported element type: ${String(type?.toString?.() ?? type)}`);
 }
+
+/** Lo que contesta getRemotionEnvironment(). El reproductor web lo cambia. */
+export const environment = { isStudio: false, isRendering: true, isPlayer: false, isReadOnlyStudio: false, isClientSideRendering: false };
 
 /** Línea de tiempo vista por un componente: fotograma local, inicio y fin absolutos del tramo, el primero que se ve (`first`) y su duración. */
 export const Timeline = createContext(null);

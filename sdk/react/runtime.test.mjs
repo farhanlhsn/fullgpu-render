@@ -201,3 +201,22 @@ test("random() es determinista y coincide con el de Remotion", async (t) => {
   }
   for (const seed of ["fondo", "particula-12", 0, 1, 42, 3.5]) assert.equal(random(seed), R.random(seed), `semilla ${seed}`);
 });
+
+// Lo que hace el React de una página, que es el que ven sus componentes dentro del reproductor web.
+test("acepta elementos, contextos, lazy() y Suspense de un React de verdad", async () => {
+  const el = (type, props) => ({ $$typeof: Symbol.for("react.element"), type, props: props ?? {}, key: null });
+  const old = { $$typeof: Symbol.for("react.context"), _currentValue: "de fuera" };
+  old.Provider = { $$typeof: Symbol.for("react.provider"), _context: old };
+  const Read = () => useContext(old);
+  const page = { width: 10, height: 10, fps: 30, durationInFrames: 1, frame: 0 };
+  assert.equal(renderFrame(el("p", { children: el(Read) }), page)[0].children[0].text, "de fuera");
+  assert.equal(renderFrame(el(old.Provider, { value: "dentro", children: el(old, { children: (v) => `${v}!` }) }), page)[0].text, "dentro!");
+  assert.equal(renderFrame(el(Symbol.for("react.suspense"), { fallback: "x", children: "listo" }), page)[0].text, "listo");
+
+  let ready;
+  const lazy = { $$typeof: Symbol.for("react.lazy"), _payload: {}, _init: () => { if (ready) return ready; throw Promise.resolve().then(() => (ready = () => "tarde")); } };
+  let wait;
+  assert.throws(() => renderFrame(el(lazy), page), (p) => (wait = p, typeof p.then === "function"));
+  await wait;
+  assert.equal(renderFrame(el(lazy), page)[0].text, "tarde");
+});
