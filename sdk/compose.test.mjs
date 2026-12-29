@@ -291,6 +291,12 @@ test("un relleno redondo sabe qué borde lleva encima, para no asomar por fuera 
   assert.deepEqual((await under(image({ ...box, src: "a.png", under: { width: 2, color: "#000" } }))).widths, [2, 2, 2, 2]);
 });
 
+test("text: lang va al motor, también en un trozo", async () => {
+  const comp = composition({ ...small }, () => [text({ x: 0, y: 0, size: 40, text: ["直", { text: "骨", lang: "zh-Hans" }], lang: "ja" })]);
+  const [spec] = (await compile(comp)).scene.texts;
+  assert.deepEqual([spec.lang, spec.spans], ["ja", [{ text: "直" }, { text: "骨", lang: "zh-Hans" }]]);
+});
+
 test("rect: border dibuja un trazo encima del relleno; sin color ni degradado solo el trazo", async () => {
   const [fill, ring] = await draws(() => rect({ x: 0, y: 0, width: 50, height: 30, radius: 8, color: "rgba(255,255,255,0.1)", border: { width: 2, color: "#ffffff" } }));
   assert.deepEqual([fill.stroke, fill.color[3]], [undefined, 0.1]);

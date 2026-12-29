@@ -127,7 +127,7 @@ function textSpan(piece, stroke) {
   const alpha = (piece.color == null ? 1 : parseColor(piece.color)[3]) * (piece.opacity ?? 1);
   if (piece.color != null) span.color = hex(piece.color);
   if (alpha !== 1) span.opacity = alpha;
-  for (const k of ["weight", "font", "italic", "letterSpacing"]) if (piece[k] != null) span[k] = piece[k];
+  for (const k of ["weight", "font", "italic", "letterSpacing", "lang"]) if (piece[k] != null) span[k] = piece[k];
   if (piece.lineHeight != null && piece.lineHeight !== "normal") span.lineHeight = piece.lineHeight;
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
   if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
@@ -150,6 +150,7 @@ export function textSpec(node) {
   const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
+  if (node.lang) spec.lang = node.lang;
   if (node.lineHeight && node.lineHeight !== "normal") spec.lineHeight = node.lineHeight;
   if (node.textAlign) spec.textAlign = node.textAlign;
   if (node.italic) spec.italic = true;

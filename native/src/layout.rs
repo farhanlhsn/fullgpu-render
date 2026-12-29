@@ -134,6 +134,9 @@ pub struct TextSpec {
     /// Fracción de píxel de la página en la que empieza el texto: cada línea base se redondea contando con ella, como en Chrome.
     /// Sin ella se trunca.
     pub snap: Option<f32>,
+    /// Idioma (`lang` de HTML): con `normal_line_height`, decide qué fuente de reserva sale en Linux y la forma de los ideogramas. Sin
+    /// él, inglés.
+    pub lang: Option<String>,
 }
 
 /// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
@@ -164,6 +167,8 @@ pub struct Stroke {
 #[serde(rename_all = "camelCase")]
 pub struct TextSpan {
     pub text: String,
+    /// Ver TextSpec::lang.
+    pub lang: Option<String>,
     pub font_size: Option<f32>,
     pub color: Option<String>,
     pub opacity: Option<f32>,
@@ -246,6 +251,7 @@ impl Default for TextSpec {
             ellipsis: false,
             balance: false,
             snap: None,
+            lang: None,
         }
     }
 }

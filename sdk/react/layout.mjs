@@ -248,6 +248,9 @@ const MEASURED = {
   },
 };
 
+/** Un elemento con `lang` lo pone en su texto y en el de dentro. */
+const langOf = (n, ts) => (typeof n.props?.lang === "string" ? { ...ts, lang: n.props.lang } : ts);
+
 function inherit(parentTs, style, warn) {
   const ts = { ...parentTs };
   for (const k of INHERITED) {
@@ -376,7 +379,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
         warn(`style.${k} on <${n.type}> inside a line of text is not supported yet${hint}`);
       }
     }
-    const [own, o] = [{ ...inherit(ts, style, warn), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
+    const [own, o] = [{ ...langOf(n, inherit(ts, style, warn)), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
     if (style.verticalAlign != null) own.rise = (ts.rise ?? 0) + risen(style.verticalAlign, ts, own, warn);
     const wrap = Object.keys(style).some(isBoxProp) ? [...wraps, inlineBox(style, own, o, warn)] : wraps;
     collectRuns(n.children, own, o, warn, style, wrap, out);
@@ -451,7 +454,7 @@ function smallCaps(runs) {
 }
 
 const lookOf = ({ ts, opacity, wraps }) =>
-  JSON.stringify([ts.color, ts.fontFamily, ts.fontSize, ts.fontWeight, ts.fontStyle, ts.letterSpacing, ts.lineHeight, ts.textShadow, ts.lines ?? [], ts.rise ?? 0, strokeOf(ts), ts.WebkitTextFillColor, ts.wordSpacing, ts.visibility, featuresOf(ts), opacity, wraps?.map((w) => w.id) ?? []]);
+  JSON.stringify([ts.color, ts.fontFamily, ts.fontSize, ts.fontWeight, ts.fontStyle, ts.letterSpacing, ts.lineHeight, ts.textShadow, ts.lines ?? [], ts.rise ?? 0, strokeOf(ts), ts.WebkitTextFillColor, ts.wordSpacing, ts.visibility, featuresOf(ts), ts.lang, opacity, wraps?.map((w) => w.id) ?? []]);
 
 /** Junta los trozos seguidos con el mismo estilo y quita los vacíos. */
 function mergeRuns(runs, key) {
@@ -531,7 +534,7 @@ function box(n, parent, warn) {
     const { width, height, ...rest } = style;
     style = { ...svgSize(n.props, style), ...rest };
   }
-  const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), children: [] };
+  const b = { kind: "element", tag: n.type, host: n, style, ts: langOf(n, inherit(parent.ts, style, warn)), children: [] };
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   b.layer = layerOf(style, parent, warn);
   if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
@@ -805,6 +808,7 @@ function textProps(b) {
   // exact: con las medidas de Chrome (ascendente y descendente redondeados uno a uno), también si la altura de línea es fija.
   const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, exact: true };
   if (ts.fontStyle === "italic") node.italic = true;
+  if (ts.lang) node.lang = ts.lang;
   if (ts.letterSpacing) node.letterSpacing = ts.letterSpacing;
   const features = featuresOf(ts);
   const stroke = strokeOf(ts);
@@ -822,6 +826,7 @@ function textProps(b) {
       if (r.ts.fontWeight !== ts.fontWeight) p.weight = r.ts.fontWeight;
       if (r.ts.fontFamily !== ts.fontFamily) p.font = r.ts.fontFamily;
       if (r.ts.fontStyle !== ts.fontStyle) p.italic = r.ts.fontStyle === "italic";
+      if (r.ts.lang !== ts.lang) p.lang = r.ts.lang;
       if (r.ts.letterSpacing !== ts.letterSpacing) p.letterSpacing = r.ts.letterSpacing;
       if (lineHeightOf(r.ts) !== lineHeight) p.lineHeight = lineHeightOf(r.ts);
       if (r.ts.wordSpacing !== ts.wordSpacing) p.wordSpacing = r.ts.wordSpacing;
