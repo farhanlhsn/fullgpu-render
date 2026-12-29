@@ -29,12 +29,16 @@ it. A Remotion entry needs no `package.json`, `react`, `remotion` or `tsconfig` 
 
 ```
 Usage:
-  fullgpu render <entry> [CompositionId] <out.mp4>         render a video
+  fullgpu render <entry> [CompositionId] <out.mp4>         render a video, a GIF, the sound alone (out.mp3) or,
+                                                           with --sequence, a folder of images
   fullgpu still <entry> [CompositionId] <out.png> [--frame N[,N...]]
-                                                           render single frames as PNG (default: frame 0)
+                                                           render single frames as PNG, JPEG or WebP (default: frame 0)
+  fullgpu studio <entry> [--port N] [--no-open]            live preview in the browser (alias: preview)
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
-                                                           features, missing media, draw limits
+                                                           features, missing media
+  fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
+  fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -42,10 +46,38 @@ Usage:
 (.tsx/.jsx/.ts/.js that calls registerRoot). CompositionId is needed when the entry registers more than one.
 
 Options:
-  --props <json>        input props for a Remotion composition
+  --props <json|file>   input props for a Remotion composition, as JSON or the path of a JSON file
   --public-dir <dir>    where media paths and staticFile() resolve (alias: --media-root)
                         default: ./public for Remotion entries if it exists, otherwise the current directory
+  --port <n>            studio: port to listen on (default: a free one)
+  --no-open             studio: do not open the browser
   --json                print one JSON object on stdout ({ "ok": true|false, ... })
+
+Options of render and still (named as in Remotion; --name value or --name=value):
+  --scale <n>           enlarge the output; texts and SVG are drawn at that size
+  --width --height --fps --duration <n>   override the composition (duration in frames)
+  --no-overwrite        fail if the output already exists
+  --image-format <png|jpeg|webp>, --jpeg-quality <0-100>   format of stills and image sequences (quality: 80)
+  --log <error|warn|info|verbose|trace>, --quiet           how much to print
+  --progress            print the progress to stderr also without a terminal (with --json, one JSON object per line)
+
+Options of render:
+  --codec <name>        h264, h265, av1 (NVENC); vp8, vp9, prores (CPU); gif; mp3, aac, wav (only sound).
+                        Default, from the extension: .mp4 .mkv .ts h264, .mov prores, .webm vp8, .gif, .mp3, .wav, .aac .m4a
+  --crf <n>             constant quality, lower is better; or --video-bitrate <8M> (default for NVENC: 8M),
+                        with --max-rate and --buffer-size
+  --preset <p1..p7>     speed (p1) or quality (p7) of NVENC, default p4; --x264-preset names also work
+  --gop <n>             frames between keyframes (default: 2 seconds)
+  --pixel-format <f>    yuv420p, yuv444p, yuv420p10le, yuv422p10le, yuv444p10le, yuva420p, yuva444p10le (depends on the codec)
+  --color-space <s>     bt709 (default) or bt2020-ncl
+  --prores-profile <p>  proxy, light, standard, hq (default), 4444, 4444-xq (these two keep transparency)
+  --audio-codec <c>, --audio-bitrate <192K>, --sample-rate <48000>   aac, mp3, opus or pcm-16
+  --muted, --enforce-audio-track, --separate-audio-to <file>
+  --frames <range>      5, 0-59, 100- or 0-29,60-89 (inclusive)
+  --every-nth-frame <n> render one of every n frames (a GIF at 30 fps with 2 plays at 15)
+  --number-of-gif-loops <n>   0 plays once; default: forever
+  --sequence            write one image per frame into the output folder; --image-sequence-pattern "element-[frame].[ext]"
+  --metadata <key=value>      repeatable
 
 Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
@@ -56,15 +88,77 @@ Environment:
 Every command prints exactly one JSON object on stdout. Engine logs go to stderr.
 
 - `ok: true` plus the result, or `ok: false` plus `error` (a sentence that says what to change).
-- `render`: `{ ok, command, out, composition, frames, durationSeconds, width, height, fps, compileSeconds, renderFps, totalSeconds, warnings }`
-- `still`: `{ ok, command, composition, files: ["shot-0.png", ...], frames, warnings }`
+- `render`: `{ ok, command, out, composition, codec, pixelFormat, frames, durationSeconds, width, height, fps, files, compileSeconds,
+  renderFps, totalSeconds, warnings }`. `files` is the list of images of `--sequence`; `pixelFormat` is missing when there is no picture.
+- `still`: `{ ok, command, composition, files: ["shot-0.png", ...], frames, width, height, warnings }`
 - `compositions`: `{ ok, command, compositions: [{ id, width, height, fps, durationInFrames }] }`
 - `check`: `{ ok, command, composition, frames, durationSeconds, maxDraws, missing, errors, warnings }`. `ok` is false when it would not
-  render (missing media, too many draws in a frame); `warnings` are effects that will be skipped. If the engine is not
+  render (media that is missing or cannot be read, missing font files); `warnings` are effects that will be skipped and videos that are slow to decode, cut
+  short or shown with wrong colors. It reads the files but does not decode them, so damage in the middle of one is only seen by `render` and the Studio. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
-Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments.
+Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments, 130 cancelled (Ctrl-C leaves no half-written file).
+
+## Output formats
+
+The extension of the output chooses the format, and `--codec` changes it. Impossible combinations fail before rendering and say what is valid.
+
+| Output | Codec | Drawn and encoded on |
+|---|---|---|
+| `.mp4`, `.mkv`, `.ts` | `h264` (default), `h265`, `av1` (not in `.ts`) | GPU |
+| `.mov` | `prores` (default, profile `hq`), `h264`, `h265` | ProRes: CPU |
+| `.webm` | `vp8` (default), `vp9`, `av1` | VP8, VP9: CPU, slower |
+| `.gif` | `gif` | CPU |
+| `.mp3`, `.wav`, `.aac`, `.m4a` | only the sound | CPU |
+| a folder, with `--sequence` | `png`, `jpeg` or `webp` images | CPU |
+
+- **Quality.** NVENC formats use 8 Mbit/s unless you pass `--crf` or `--video-bitrate`. `--crf` takes the usual x264, x265 and SVT-AV1
+  numbers (18 is close to lossless, 28 is small) and is translated to the NVENC setting that looks the same.
+- **Transparency.** ProRes `4444`, PNG and WebP keep it. VP8, VP9 and GIF keep it if the SDK composition has `background: "transparent"`, or with
+  `--pixel-format yuva420p` (`--image-format png` for a GIF). Everything else is painted over the background, or over black.
+- **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
+  frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched. In React components texts and boxes
+  sit on whole pixels of the output, as in Chrome, so a line height can change slightly between scales.
+- `calculateMetadata` may return `defaultCodec`, `defaultPixelFormat`, `defaultProResProfile`, `defaultVideoImageFormat` and `defaultSampleRate`.
+- Flags of Remotion that have no meaning here (`--gl`, `--concurrency`...) are accepted, so existing scripts keep working.
+
+## Rendering from JavaScript
+
+```js
+import { render, still, getCompositions } from "fullgpu-render";
+
+const abort = new AbortController();
+const comps = await getCompositions("src/index.tsx"); // [{ id, width, height, fps, durationInFrames }]
+await render({
+  entry: "src/index.tsx", id: "Promo", out: "out/promo.mp4",
+  props: { title: "Hello" }, codec: "h265", crf: 20, frames: "0-89",
+  onProgress: ({ progress, etaSeconds }) => console.log(progress, etaSeconds),
+  signal: abort.signal,
+});
+await still({ entry: "src/index.tsx", id: "Promo", out: "out/cover.png", frame: 45, scale: 2 });
+```
+
+- `render(options)` and `still(options)` (also exported as `renderVideo` and `renderStill`) take `entry` or `composition` (one made with
+  `composition()`), `id`, `out`, `props`, `publicDir`, `overwrite`, `onProgress`, `onLog`, `signal`, and every output flag of the CLI in camelCase
+  (`videoBitrate`, `pixelFormat`, `proResProfile`, `everyNthFrame`, `numberOfGifLoops`...). They resolve to the same object as `--json`, and throw on failure.
+- `getCompositions(entry, { publicDir, props })` lists what an entry registers. The two options are only for entries that need them while they load.
+
+## Studio
+
+`npx fullgpu studio src/index.tsx` (alias `preview`) opens a live preview in the browser. The frames are drawn by the same native engine as the
+final video, so what you see is what `render` writes. It listens only on this computer, and reloads when a file of the project is saved: code, CSS, Sass, the
+Tailwind config, fonts, images and videos. A font installed in the system while it runs needs a restart.
+
+- Compositions and folders, play, step, seek, loop, speed (0.25x to 4x), volume, in and out points, zoom, transparency grid, and a timeline with the
+  nested sequences, videos and sounds.
+- A form for the props (from the zod `schema`, or guessed from `defaultProps`) and the same props as JSON.
+- Canvases (Three.js, Skia, Rive, 2D, effects) look as in the final video. The Studio keeps up to 512 MB of their pixels in memory while it is open.
+- Warnings and errors with file and line, or the component they come from (also of damaged or slow video files, until the file is fixed), a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
+- Keys: Space plays; Enter stops and goes back to where playback started; arrows step (with Shift, one second); A and E (or Home and End) go to
+  the first and last frame; G goes to a frame; J, K and L; I and O mark the range and X clears it; Page Up and Page Down change the composition,
+  Ctrl+K finds one; T shows the transparency grid; F is full screen; M mutes; R renders; + and - zoom and 0 fits; ? shows the list.
+- For agents: the Studio is for people. To look at frames yourself use `still`.
 
 ## Workflow for agents
 
@@ -100,16 +194,17 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
 ```
 
 - `composition(config, render)`: config `{ width, height, fps = 30, durationInFrames, background = "#000000" }`.
+  `fonts: [{ family, src, weight, style }]` adds font files (see Fonts). `background: "transparent"` keeps transparency in the formats that have it.
   `render({ frame, fps, width, height, durationInFrames })` returns a node, an array (nested arrays are fine) or a
   Promise of them. Falsy children (`null`, `false`, `""`, `0`) are ignored. Must be pure: same frame, same output.
-- `rect({ x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { x, y, blur, color, clip }, border: { width, color }, opacity })`.
-  `x, y` is the top-left corner. Colors are CSS strings (hex, `rgb()`, `rgba()`, basic names). Angles are CSS angles
-  (`90` = left to right). The radius is clamped to half the shorter side. `shadow.blur` is a CSS `box-shadow` blur radius.
+- `rect({ x, y, width, height, radius, color | gradient, shadow: { x, y, blur, spread, color, inset, clip }, border: { width, color }, opacity })`.
+  `x, y` is the top-left corner. Colors are any CSS color. `gradient` is `{ from, to, angle }`, or `{ type: "linear" | "radial" | "conic", stops: [[0, "#f00"], [1, "#00f"]], angle,
+  center, radius, repeat }`. Angles are CSS angles (`90` = left to right). `radius` is a number or a list of four corners, clamped to half the shorter side. `shadow` can be a list. `shadow.blur` is a CSS `box-shadow` blur radius.
   `shadow.clip: true` hides the shadow under the box like CSS; without it the shadow also shows under a translucent box (handy for glows). With `border` and no
   `color`/`gradient` only the border is drawn.
 - `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, italic, letterSpacing, shadow, decoration, anchor, background, scale, opacity })`.
   `(x, y)` is the **center** of the text box, or the left edge with `align: "left"`. `font` is a family or a CSS family
-  list (default Segoe UI, or the system sans-serif where it is missing); the font must be installed on the machine. On
+  list (default Segoe UI, or the system sans-serif where it is missing), from the composition's `fonts` or installed on the machine. On
   Linux, generic families and Arial, Times New Roman and Courier New use the same substitutes as Chrome (Liberation). `maxWidth` wraps lines; `textAlign`
   (`"left" | "center" | "right"`) aligns wrapped lines; `lineHeight` is in px, or `"normal"` for the font's own. `letterSpacing` is in px. To style single
   words, pass `text` as a list of strings and `{ text, size, weight, color, font, italic, letterSpacing, lineHeight,
@@ -118,9 +213,11 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `scale`, `rotate` or `blur` moves on its own around its center without shifting the other words:
   `{ text: "40%", scale: spring({ frame, fps }) }`. Such a piece never breaks across lines; `opacity` alone does not need it. `anchor: "bottom"` makes `y` the bottom
   edge. `background: { color, padX, padY, radius }` draws a pill behind it. Bidi, Arabic and CJK work.
-  `shadow: { x, y, blur, color }`, or a list with the first one on top, is CSS `text-shadow`. `decoration` is `"underline"`,
+  `shadow: { x, y, blur, color }`, or a list with the first one on top, is CSS `text-shadow`. `stroke: { width, color, under }` outlines the letters and
+  `gradient` paints them. `maxLines` with `ellipsis`, `balance`, `indent`, `wordSpacing` and `features` (`{ tnum: 1 }`) are the CSS properties of the same idea. `decoration` is `"underline"`,
   `"overline"`, `"line-through"`, `{ line, color, thickness, offset }` or a list of them. Pieces take both too.
-- `image({ src, x, y, width, height, radius, opacity })`: PNG, JPEG or WebP, stretched to the box. An `.svg` file or a
+- `image({ src, x, y, width, height, fit, position, radius, opacity })`: PNG, JPEG or WebP, a file or a URL. `fit` is `"fill"` (default, stretched), `"cover"`, `"contain"`,
+  `"none"` or `"scale-down"`, and `position` is the CSS `object-position`. An `.svg` file or a
   `data:image/svg+xml` URL is drawn like `svg()`.
 - `svg({ svg | src, x, y, width, height, radius, opacity, overflow })`: `svg` is the markup (`"<svg viewBox=...>...</svg>"`), `src` an
   `.svg` file. It is drawn at the size it is shown, so it stays sharp at any `scale`. Give it a `viewBox`. What leaves the box is cut
@@ -130,6 +227,10 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `from` is the start frame (relative to the enclosing `sequence`), `startFrom` is the offset into the file in
   **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. It
   is silent unless you pass `volume` (`1` plays the file's own sound as it is); a file without sound is fine.
+  The picture is the last one of the file that has already started, as in a browser, at any frame rate and speed.
+  For a **speed that changes** pass `at`, the second of the file to show in this frame, instead of `startFrom` and `playbackRate`:
+  `video({ src, at: interpolate(frame, [0, 60, 120], [0, 1, 5]), ... })`. It can stop and go backwards, and the sound follows it; `audio` takes it too.
+  `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
@@ -142,7 +243,25 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `{ kind: "radial", center, radius, stops }`, `{ kind: "ellipse", center, radius }` or `{ kind: "polygon", points }`;
   `radius` is a number or `[rx, ry]`, and stops and points are at most 32. Both are in the children's coordinates and turn
   with them.
-- `sequence({ from, durationInFrames }, render)`: `render(localFrame)` runs only inside its span.
+- `transition({ effect, progress, x, y, width, height, opacity }, before, after)`: goes from one scene to another with a shader. `progress` is from `0` to `1`, and `before`
+  and `after` are nodes, or lists of them, in the same coordinates as the box. Both are drawn, and what falls outside the box is cut. Effects and their options:
+  `"dissolve"` (`lineWidth`, `spreadColor`, `hotColor`, `pow`, `intensity`), `"linearBlur"` (`intensity`), `"zoomBlur"` (`rotation`, in radians), `"ripple"` (`amplitude`, `speed`),
+  `"crosswarp"`, `"crossZoom"` (`strength`), `"dreamyZoom"` (`rotation`, `scale`), `"swap"` (`reflection`, `perspective`, `depth`),
+  `"bookFlip"` (`direction`: `"from-right"`, `"from-left"`, `"from-top"`, `"from-bottom"`) and `"filmBurn"` (`seed`).
+  More options of `group`, which `rect`, `image`, `svg`, `video` and `text` take too:
+  - Transforms: `scale` (a number or `[sx, sy]`), `skew: [x, y]` or a number (degrees), `rotateX`, `rotateY` (degrees), `z` and `perspective` (px), or `matrix`
+    (6 or 16 numbers, as in CSS). `preserve3d: true` puts the children of a group in the same 3D space and paints them from back to front (a cube,
+    a card that flips); `backface: "hidden"` hides what looks away.
+  - `filter`: a CSS filter list, such as `"brightness(1.2) saturate(0) drop-shadow(0 4px 8px #0008)"`; every function except `url()`.
+  - `backdrop: { filter, x, y, width, height, radius }` filters what is already painted behind the box (frosted glass). On a leaf it is just the
+    filter string.
+  - `blend`: `"multiply"`, `"screen"`, `"overlay"`... (the CSS blend modes and `"plus-lighter"`), and `isolate: true` so that the children only blend with each
+    other. An `opacity` below 1 multiplies into the children; add `isolate: true` to fade them together as one layer.
+- `bitmap({ data, pixelWidth, pixelHeight, x, y, width, height, radius, opacity, key })`: RGBA pixels made in JavaScript, 4 bytes per pixel, in rows of
+  `pixelWidth` (by default `width` x `height`). `data` is a `Uint8Array`, or a function, async or not, that returns it and is called only for the frames that are
+  drawn. Pixels that do not change are sent once; with the same `key` as in the frame before, `data` is not even called. `premultiplied: true` if the
+  colors are already multiplied by their alpha.
+- `sequence({ from, durationInFrames, name }, render)`: `render(localFrame)` runs only inside its span. `name` is for the Studio's timeline.
 - `compile(comp, { mediaRoot, range, measure })`: turns a composition into the engine's layout JSON (used by the CLI).
   `measure` is only needed for text pieces that move on their own; the CLI passes it.
 - Animation helpers with Remotion's signatures, checked value by value against Remotion: `interpolate(input,
@@ -151,92 +270,255 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `Easing` (linear, ease, quad, cubic, poly, sin, circle, exp, bezier, elastic, back, bounce, in/out/inOut),
   `interpolateColors(input, inputRange, colors)`.
 
+### Fonts
+
+Fonts installed on the machine work by name. To bring your own, which also makes the video look the same on every machine:
+
+- SDK: `composition({ fonts: [{ family: "Inter", src: "fonts/Inter.woff2", weight: "100 900" }] }, ...)`. `src` is a path from the media folder, a URL, a data
+  URL or `{ local: "Full Font Name" }`; woff2, woff, ttf and otf, variable fonts included. `weight` is a number, `"bold"` or a range.
+- React: `@remotion/google-fonts/*`, `@remotion/fonts`, `@font-face` in a stylesheet, `@import url("https://fonts.googleapis.com/...")`, or `new FontFace()`
+  with `document.fonts.add()`.
+- Only the weights and character ranges that the texts use are downloaded. They are kept in the user's cache folder, so the next renders need no network.
+- A family that is neither declared nor installed gives a warning that names the font used instead.
+- Letters that the font does not have are drawn with another installed font; on Linux it is the one Chrome picks. `lang` (`ja`, `ko`, `zh-Hans`, `zh-Hant`...) on
+  a React element, or on an SDK `text` or one of its pieces with `lineHeight: "normal"`, chooses the regional shapes. Emoji are in color.
+
+### Input videos
+
+Any file that the installed ffmpeg reads works, in the SDK and in React. The rotation of phone videos, the shape of the pixels, variable frame rates and the
+color tags of the file are honored.
+
+| File | Decoded on |
+|---|---|
+| H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, MJPEG | GPU. Some 10-bit, 4:2:2 and 4:4:4 files only on some GPUs |
+| ProRes, DNxHD, GIF, animated WebP, other codecs, MPEG-4 with B-frames (Xvid, DivX), anything with transparency, stored as RGB or with an odd height, and very small videos | CPU: slower, with a warning |
+
+- To make a slow file fast, if it needs no transparency: `ffmpeg -i in.mov -c:v libx264 -crf 16 -pix_fmt yuv420p out.mp4`.
+- **Transparency** of WebM (VP8, VP9), ProRes 4444, QuickTime Animation, GIF and animated WebP. The SDK keeps it unless `transparent: false`; in React,
+  `<OffthreadVideo>` needs `transparent`, as in Remotion, and the other components always keep it. Without it, a WebM is decoded on the GPU.
+- 4:2:2 and 4:4:4 videos keep all their color and, in a 10-bit output, their 10 bits. In 4K they are the slowest ones: a ProRes 422 renders at about 35 fps on an RTX 5060.
+- **HDR** (HLG and PQ) and BT.2020 colors are converted to SDR as Chrome does. `toneMapped: false` (`toneMapped={false}` in React) leaves them as stored.
+  Dolby Vision profile 5 and HDR in a video with transparency are not converted: a warning says so.
+- **Problems.** A file that cannot be read stops the render, and is an error of `check`. A damaged file, one that is cut short (its last picture stays on screen) and one
+  without a video track give a warning that names the file, and the render goes on.
+- Every video on screen has its own decoder: with 50 at once, the first frame takes about 3 s on an RTX 5060.
+- **Differences from Remotion.** Mono sound is as loud as in a browser, 3 dB more than in a video exported by Remotion. A file without color tags is read as BT.709, like
+  `<Video>` of `@remotion/media`; Remotion's `<OffthreadVideo>` reads the small ones (SD) as BT.601. If the colors of an old SD video look slightly wrong, tag it:
+  `ffmpeg -i in.mp4 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
+
 ## Remotion projects
 
 ```bash
 npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --props '{"title":"Hi"}'
 ```
 
-`react`, `react/jsx-runtime`, `remotion` and `@remotion/media` are replaced at bundle time (esbuild) by fullgpu-render's
-own modules. `@remotion/paths`, `@remotion/shapes` and any other package (d3, lucide-react, react-icons...) bundle normally from the
-project's `node_modules`. `react-dom` is a stub without a DOM. Other `@remotion/*` packages are rejected with a clear error.
+`react`, `react/jsx-runtime` and `remotion` are replaced at bundle time (esbuild) by fullgpu-render's own modules. `react-dom` is a stub without a
+DOM. Any other package (d3, lucide-react, react-icons, zod...) bundles normally from the project's `node_modules`.
 
-Exports of `remotion`: `AbsoluteFill`, `Audio`, `Composition`, `Easing`, `Folder`, `Freeze`, `Html5Audio`, `Html5Video`, `HtmlInCanvas`, `Img`, `Interactive`, `Loop`, `OffthreadVideo`, `Sequence`, `Series`, `Still`, `Video`, `cancelRender`, `continueRender`, `delayRender`, `getInputProps`, `getRemotionEnvironment`, `interpolate`, `interpolateColors`, `measureSpring`, `media`, `prefetch`, `random`, `registerRoot`, `spring`, `staticFile`, `useCurrentFrame`, `useCurrentScale`, `useVideoConfig`.
+| Package | Notes |
+|---|---|
+| `@remotion/media`, `media-utils`, `preload`, `gif`, `layout-utils`, `motion-blur`, `fonts`, `google-fonts`, `noise`, `paths`, `shapes`, `captions`, `animation-utils`, `rounded-text-box`, `rough-notation`, `animated-emoji`, `sfx`, `zod-types`, `openai-whisper`, `elevenlabs`, `starburst` | Work as they are |
+| `@remotion/transitions` | `TransitionSeries`, timings and all the presentations, also those that are a shader. With a warning: the `effects` of a presentation are left out, `blurSlide()` slides without blur, and `makeHtmlInCanvasPresentation()` cross-fades |
+| `@remotion/light-leaks` | `<LightLeak>` has the timing and colors of Remotion, but its own pattern: a `seed` gives another shape |
+| `@remotion/gsap` | Needs `gsap` in the project. `useGsapTimeline()` animates styles, transforms and SVG attributes. What depends on a size that only the layout knows is taken as 0, with a warning: give the element a size in px. CSS custom properties (`--x`) are not animated |
+| `@remotion/media-parser` | `parseMedia()` and `downloadAndParseMedia()`, with URLs and `staticFile()` |
+| `@remotion/lottie` | Needs `lottie-web` in the project |
+| `@remotion/three`, `skia`, `rive`, `effects` | Need more packages: see Canvases |
+| `@remotion/renderer`, `lambda`, `cloudrun`, `bundler`, `cli`... | They are for Node programs, not for compositions: the error names them |
 
-Exports of `react`: `Children`, `Fragment`, `StrictMode`, `Suspense`, `cloneElement`, `createContext`, `createElement`, `createRef`, `forwardRef`, `isValidElement`, `memo`, `startTransition`, `useCallback`, `useContext`, `useDebugValue`, `useDeferredValue`, `useEffect`, `useId`, `useImperativeHandle`, `useInsertionEffect`, `useLayoutEffect`, `useMemo`, `useReducer`, `useRef`, `useState`, `useSyncExternalStore`, `useTransition`, `version`.
+Exports of `remotion`: `AbsoluteFill`, `AnimatedImage`, `Artifact`, `Audio`, `CanvasImage`, `Composition`, `Config`, `Easing`, `Experimental`, `Folder`, `FolderContext`, `Freeze`, `HTML_IN_CANVAS_UNSUPPORTED_MESSAGE`, `Html5Audio`, `Html5Video`, `HtmlInCanvas`, `IFrame`, `Img`, `Interactive`, `Loop`, `Marker`, `MediaPlaybackError`, `OffthreadVideo`, `Sequence`, `Series`, `Solid`, `Still`, `Track`, `Video`, `absoluteFillSchema`, `assertValidInterpolateEasingOption`, `assertValidInterpolatePosterizeOption`, `cancelRender`, `continueRender`, `createEffect`, `createEffectImplementation`, `delayRender`, `getHtmlInCanvasUnsupportedMessage`, `getInputProps`, `getRemotionEnvironment`, `getStaticFiles`, `interpolate`, `interpolateColors`, `isHtmlInCanvasSupported`, `measureSpring`, `media`, `mediaFrame`, `prefetch`, `random`, `registerRoot`, `seriesChildren`, `spring`, `staticFile`, `tapped`, `timed`, `timeline`, `useBufferState`, `useCurrentFrame`, `useCurrentScale`, `useDelayRender`, `useIsInsideNonPremountFreeze`, `usePixelDensity`, `useRemotionEnvironment`, `useVideoConfig`, `watchStaticFile`.
+
+Exports of `react`: `Activity`, `Children`, `Component`, `Fragment`, `Profiler`, `PureComponent`, `StrictMode`, `Suspense`, `act`, `cache`, `cloneElement`, `createContext`, `createElement`, `createRef`, `forwardRef`, `isValidElement`, `lazy`, `memo`, `startTransition`, `use`, `useActionState`, `useCallback`, `useContext`, `useDebugValue`, `useDeferredValue`, `useEffect`, `useEffectEvent`, `useId`, `useImperativeHandle`, `useInsertionEffect`, `useLayoutEffect`, `useMemo`, `useOptimistic`, `useReducer`, `useRef`, `useState`, `useSyncExternalStore`, `useTransition`, `version`.
 
 Semantics to keep in mind:
 
-- Each frame is rendered from scratch. `useState` returns its initial value, `useRef` starts fresh, effects never run.
-  Animate from `useCurrentFrame()`, as Remotion recommends anyway.
-- `delayRender`/`continueRender` are accepted and do nothing: load data in `calculateMetadata` instead (it is awaited).
+- Animate from `useCurrentFrame()`, as Remotion recommends anyway: frames may be rendered in any order. State and refs live as long as the component is mounted.
+- Dates in `--props` are ISO strings: they arrive as a `Date` when the default value or the zod schema has a date.
+- Data can be loaded in `calculateMetadata`, or with `useEffect` + `delayRender` / `continueRender`: the frame waits, and the load runs once per composition.
 - `<Video>`/`<OffthreadVideo>`/`@remotion/media` `<Video>`: `trimBefore`/`trimAfter` (or `startFrom`/`endAt`) in
   frames, `playbackRate`, `objectFit` (`cover`, `contain` (the default), `fill`), `muted`. Give it a size, for example
   `style={{ width: "100%", height: "100%" }}`. Its sound is mixed unless it is `muted`.
+- A video shows the same picture of its file as in Remotion, at any frame rate and speed. The speed can change: `playbackRate` as a function on
+  `@remotion/media`'s `<Video>` and `<Audio>` and on `<Sequence>`, or a `<Sequence from={frame}>` with another `trimBefore` in every frame. It costs one decoder, and the
+  sound follows the speed.
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
   keeps the pitch in `remotion`'s components and changes it in `@remotion/media`'s; set `preservePitch` to choose.
   A sound plays only on the frames where its component is mounted. Mono files play at full level on both channels.
-- `<Img>`: stretched to its box (`objectFit` other than `fill` is ignored).
+- `src` of images, videos, sounds, GIFs and Lottie files, and `url()` in a `background`, can be an `https://` or `data:` URL. Downloads are kept for 14 days in the user's cache folder
+  (`FULLGPU_MEDIA_CACHE` changes it).
 - `<Sequence>` wraps children in an `AbsoluteFill` unless `layout="none"`, like Remotion, and `useCurrentFrame()`
   inside it starts at 0 at the sequence's `from`. `useVideoConfig().durationInFrames` is the sequence's duration.
 
+### Canvases
+
+What the project paints by itself needs packages that fullgpu-render does not install:
+
+| To use | Install in the project | Notes |
+|---|---|---|
+| `<canvas ref>` with `getContext("2d")` | `npm install @napi-rs/canvas` | Paint in an effect that depends on the frame |
+| `<canvas ref>` with `getContext("webgpu")` | `npm install webgpu` | The same. There is no WebGL |
+| `@remotion/three` | `npm install @remotion/three three @react-three/fiber webgpu` | `three` 0.167 or later, drawn with its WebGPU renderer. What is written in GLSL (`ShaderMaterial`, `onBeforeCompile`, `@react-three/postprocessing`) is skipped with a warning: use node materials (TSL) |
+| `@remotion/skia` | `npm install @remotion/skia @shopify/react-native-skia` | Drawn on the CPU, the slowest of these. Give the size with `width` and `height`: there is no `onSize` |
+| `@remotion/rive` | `npm install @remotion/rive @napi-rs/canvas` | Images deformed by a mesh are not drawn |
+| `@remotion/effects`, and `effects` on `<Img>`, `<CanvasImage>`, `<Video>` and `<Solid>` | `npm install @remotion/effects webgpu @napi-rs/canvas` | Without them the content is drawn without effects, with a warning. Your own `createEffect()` can use `2d` or `webgpu`, not WebGL |
+
+- Each canvas is copied through the CPU on every frame: use CSS and `<svg>` for what they can draw.
+- To paint a video in a 2D or WebGPU canvas, use `onVideoFrame` of `<Video>` or `<OffthreadVideo>`, or `drawImage()` with the `ref` of an `<Html5Video>`. Its colors
+  (HDR too), rotation, transparency and timing are the same as in a video that is not in a canvas.
+- `window.devicePixelRatio` is the `--scale` of the render, and 1 in the Studio. Three.js and Skia use it by themselves; for a sharp 2D canvas, multiply its
+  `width` and `height` by it and keep the size in `style`.
+- The fonts of the project (see Fonts) also work in the texts of 2D and Skia canvases. `local()` fonts, `size-adjust` and `ascent-override`, `descent-override` and
+  `line-gap-override` do not, and give a warning. `matchFont()` of Skia draws a variable font with its default weight.
+- `<HtmlInCanvas>` draws its children as normal HTML, without its `effects` or `onPaint`, and gives a warning.
+
 ### CSS
 
-Style properties the layout reads: `WebkitMask`, `WebkitMaskImage`, `alignContent`, `alignItems`, `alignSelf`, `aspectRatio`, `background`, `backgroundColor`, `backgroundImage`, `border`, `borderColor`, `borderRadius`, `borderStyle`, `borderWidth`, `bottom`, `boxShadow`, `boxSizing`, `clipPath`, `color`, `columnGap`, `display`, `filter`, `flex`, `flexBasis`, `flexDirection`, `flexGrow`, `flexShrink`, `flexWrap`, `font`, `fontFamily`, `fontSize`, `fontStyle`, `fontWeight`, `gap`, `height`, `inset`, `justifyContent`, `left`, `letterSpacing`, `lineHeight`, `margin`, `marginBlock`, `marginBottom`, `marginInline`, `marginLeft`, `marginRight`, `marginTop`, `mask`, `maskImage`, `maxHeight`, `maxWidth`, `minHeight`, `minWidth`, `objectFit`, `opacity`, `overflow`, `overflowX`, `overflowY`, `padding`, `paddingBlock`, `paddingBottom`, `paddingInline`, `paddingLeft`, `paddingRight`, `paddingTop`, `pointerEvents`, `position`, `right`, `rotate`, `rowGap`, `textAlign`, `textDecoration`, `textDecorationColor`, `textDecorationLine`, `textDecorationStyle`, `textDecorationThickness`, `textShadow`, `textTransform`, `textUnderlineOffset`, `top`, `transform`, `transformOrigin`, `userSelect`, `verticalAlign`, `whiteSpace`, `width`, `willChange`, `zIndex`.
+Styles come from `style`, from classes and from stylesheets, with the cascade of a browser:
 
-- Values: numbers are px; strings may use `px`, `%`, `em`, `rem`. No `calc()`, `vw`, `vh`.
-- Layout is flexbox (Yoga). `display: block` (the default) stacks children vertically and stretches them; `display:
+- **Stylesheets**: `import "./style.css"`, CSS modules (`import styles from "./x.module.css"`), `.scss` / `.sass` (needs `sass` in the project), `<style>` and
+  `@import`. Selectors, specificity, `!important`, `@layer`, `@media`, `@supports`, nesting, `var()`, `::before` and `::after`.
+- **Tailwind** 4 and 3, compiled with the `tailwindcss` of the project (`npm install tailwindcss`): the stylesheet with `@import "tailwindcss"` or the
+  `@tailwind` lines only has to be imported by the entry. `tailwind.config.*` is read.
+- `@keyframes`, `animation` and `transition` do not run (warning): animate from the frame.
+
+Style properties the layout reads: `WebkitBackdropFilter`, `WebkitBackfaceVisibility`, `WebkitBackgroundClip`, `WebkitBackgroundSize`, `WebkitBoxOrient`, `WebkitLineClamp`, `WebkitMask`, `WebkitMaskImage`, `WebkitTextFillColor`, `WebkitTextStroke`, `WebkitTextStrokeColor`, `WebkitTextStrokeWidth`, `alignContent`, `alignItems`, `alignSelf`, `aspectRatio`, `backdropFilter`, `backfaceVisibility`, `background`, `backgroundAttachment`, `backgroundClip`, `backgroundColor`, `backgroundImage`, `backgroundOrigin`, `backgroundPosition`, `backgroundPositionX`, `backgroundPositionY`, `backgroundRepeat`, `backgroundSize`, `blockSize`, `border`, `borderBlock`, `borderBlockColor`, `borderBlockEnd`, `borderBlockEndColor`, `borderBlockEndStyle`, `borderBlockEndWidth`, `borderBlockStart`, `borderBlockStartColor`, `borderBlockStartStyle`, `borderBlockStartWidth`, `borderBlockStyle`, `borderBlockWidth`, `borderBottom`, `borderBottomColor`, `borderBottomLeftRadius`, `borderBottomRightRadius`, `borderBottomStyle`, `borderBottomWidth`, `borderColor`, `borderEndEndRadius`, `borderEndStartRadius`, `borderInline`, `borderInlineColor`, `borderInlineEnd`, `borderInlineEndColor`, `borderInlineEndStyle`, `borderInlineEndWidth`, `borderInlineStart`, `borderInlineStartColor`, `borderInlineStartStyle`, `borderInlineStartWidth`, `borderInlineStyle`, `borderInlineWidth`, `borderLeft`, `borderLeftColor`, `borderLeftStyle`, `borderLeftWidth`, `borderRadius`, `borderRight`, `borderRightColor`, `borderRightStyle`, `borderRightWidth`, `borderStartEndRadius`, `borderStartStartRadius`, `borderStyle`, `borderTop`, `borderTopColor`, `borderTopLeftRadius`, `borderTopRightRadius`, `borderTopStyle`, `borderTopWidth`, `borderWidth`, `bottom`, `boxShadow`, `boxSizing`, `clipPath`, `color`, `columnGap`, `display`, `filter`, `flex`, `flexBasis`, `flexDirection`, `flexGrow`, `flexShrink`, `flexWrap`, `font`, `fontFamily`, `fontFeatureSettings`, `fontKerning`, `fontSize`, `fontStyle`, `fontVariant`, `fontVariantCaps`, `fontVariantLigatures`, `fontVariantNumeric`, `fontWeight`, `gap`, `gridArea`, `gridAutoColumns`, `gridAutoFlow`, `gridAutoRows`, `gridColumn`, `gridColumnEnd`, `gridColumnGap`, `gridColumnStart`, `gridGap`, `gridRow`, `gridRowEnd`, `gridRowGap`, `gridRowStart`, `gridTemplate`, `gridTemplateAreas`, `gridTemplateColumns`, `gridTemplateRows`, `height`, `inlineSize`, `inset`, `insetBlock`, `insetBlockEnd`, `insetBlockStart`, `insetInline`, `insetInlineEnd`, `insetInlineStart`, `isolation`, `justifyContent`, `justifyItems`, `justifySelf`, `left`, `letterSpacing`, `lineClamp`, `lineHeight`, `listStyle`, `listStyleImage`, `listStylePosition`, `listStyleType`, `margin`, `marginBlock`, `marginBlockEnd`, `marginBlockStart`, `marginBottom`, `marginInline`, `marginInlineEnd`, `marginInlineStart`, `marginLeft`, `marginRight`, `marginTop`, `mask`, `maskImage`, `maxBlockSize`, `maxHeight`, `maxInlineSize`, `maxWidth`, `minBlockSize`, `minHeight`, `minInlineSize`, `minWidth`, `mixBlendMode`, `objectFit`, `objectPosition`, `opacity`, `order`, `outline`, `outlineColor`, `outlineOffset`, `outlineStyle`, `outlineWidth`, `overflow`, `overflowWrap`, `overflowX`, `overflowY`, `padding`, `paddingBlock`, `paddingBlockEnd`, `paddingBlockStart`, `paddingBottom`, `paddingInline`, `paddingInlineEnd`, `paddingInlineStart`, `paddingLeft`, `paddingRight`, `paddingTop`, `paintOrder`, `perspective`, `perspectiveOrigin`, `placeContent`, `placeItems`, `placeSelf`, `pointerEvents`, `position`, `right`, `rotate`, `rowGap`, `scale`, `textAlign`, `textDecoration`, `textDecorationColor`, `textDecorationLine`, `textDecorationStyle`, `textDecorationThickness`, `textIndent`, `textOverflow`, `textShadow`, `textTransform`, `textUnderlineOffset`, `textWrap`, `top`, `transform`, `transformOrigin`, `transformStyle`, `translate`, `userSelect`, `verticalAlign`, `visibility`, `whiteSpace`, `width`, `willChange`, `wordBreak`, `wordSpacing`, `wordWrap`, `zIndex`.
+
+- **Values**: px (also plain numbers), `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax`, `lh`, `rlh`, `in`, `cm`, `mm`, `pt`, `calc()`, `min()`, `max()`, `clamp()`.
+  Colors: every CSS name, hex, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `color-mix()`, `currentColor`.
+- **Layout** is flexbox (Yoga) and grid. `display: block` (the default) stacks children vertically and stretches them; `display:
   flex` defaults to `flexDirection: "row"` like the web. `position: absolute` is relative to the parent box;
-  `left` + `right` (or `top` + `bottom`) without a size stretch the box between them, as in CSS.
-- Browser defaults that apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`;
-  `h1`, `h2`, `h3`, `p`, `strong`, `b`, `em`, `i`, `small`, `code` have their usual sizes, weights and margins. Set `fontFamily` explicitly.
-- Text: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
-  keeps its own `color`, `opacity`, `fontSize`, `fontWeight`, `fontStyle`, `fontFamily`, `letterSpacing`, `lineHeight`
-  and `textTransform`. It also takes `background`, `padding`, `margin`, `border`, `borderRadius` and `boxShadow` (not in %):
+  `left` + `right` (or `top` + `bottom`) without a size stretch the box between them, as in CSS. `inset`, `aspectRatio`, `zIndex` and stacking contexts work.
+  Margins between blocks collapse, flex items do not shrink below their content (`minWidth: 0` lets them), and sizes take `min-content`, `max-content` and
+  `fit-content`.
+- **Grid**: `gridTemplateColumns` / `gridTemplateRows` with px, %, `fr`, `auto`, `min-content`, `max-content`, `minmax()`, `fit-content()`, `repeat()` (also `auto-fill` and
+  `auto-fit`), named lines and areas; spans, negative lines, `gridAutoFlow`, `gap`, and every `justify-*`, `align-*` and `place-*`. No `subgrid`.
+- **Browser defaults** apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`; headings, paragraphs, lists (with their markers),
+  `strong`, `em`, `small`, `code`, `pre`, `blockquote`, `hr`, `sup`, `sub` and links look as in a page without styles. Set `fontFamily` explicitly.
+- **Text**: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
+  keeps its own text styles. It also takes `background`, `padding`, `margin`, `border`, `borderRadius` and `boxShadow` (not in %):
   the box follows the text and is split where the line breaks, as in a browser. `transform` has no effect on it.
-- `textShadow` (any number of shadows) and `textDecoration` (`underline`, `overline`, `line-through`, with
-  `textDecorationColor` and `textDecorationThickness`; `wavy`, `dotted`, `dashed` and `double` are drawn solid, with a warning).
-- Words that move on their own: give the child `display: "inline-block"` (or `"inline-flex"`). It is then a box that
-  takes its place in the line, wraps with the text and sits on its baseline, and `transform`, `filter: blur()`,
+  - `textAlign` (also `justify`), `lineHeight`, `letterSpacing`, `wordSpacing`, `textIndent`, `textTransform`, `whiteSpace`, `wordBreak`, `overflowWrap`,
+    `textWrap: "balance"`, `textOverflow: "ellipsis"`, `WebkitLineClamp`, `fontVariant*`, `fontFeatureSettings`, `verticalAlign`.
+  - `textShadow` (any number of shadows) and `textDecoration` (`underline`, `overline`, `line-through`, with
+    `textDecorationColor` and `textDecorationThickness`; `wavy`, `dotted`, `dashed` and `double` are drawn solid, with a warning).
+  - Gradient text: `backgroundImage` with `backgroundClip: "text"` and a transparent `color` or `WebkitTextFillColor`. Outlines: `WebkitTextStroke`, with
+    `paintOrder: "stroke"` to keep the stroke behind the letters.
+  - A line break in the source is a space unless `whiteSpace` keeps it; `<br>` always breaks.
+- **Words that move on their own**: give the child `display: "inline-block"` (or `"inline-flex"`). It is then a box that
+  takes its place in the line, wraps with the text and sits on its baseline, and `transform`, `filter`,
   `opacity`, `margin`, `padding`, `background`, `border`, `borderRadius` and `width`/`height` work on it. Animating
   `transform` never moves the other words. Spaces go between the boxes, not inside them:
   `{words.map((w, i) => <Fragment key={i}><span style={{ display: "inline-block", transform }}>{w}</span>{" "}</Fragment>)}`.
-  Of `verticalAlign`, these boxes take `baseline`, `middle` and lengths.
 - Text enlarged with `scale` stays sharp: the engine also draws it at 2x, 4x, 8x... when a draw needs it. Texts and SVGs
   are drawn shortly before the frame that shows them and dropped from GPU memory when it fills up, so a text that changes on
   every frame of a long video is fine.
-- `<svg>`: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
+- **Boxes**: `background` with several layers, each a color, `linear-gradient()`, `radial-gradient()`, `conic-gradient()` (also `repeating-`, up to 32 stops) or
+  `url()`, with `backgroundSize`, `backgroundPosition`, `backgroundRepeat`, `backgroundOrigin` and `backgroundClip`; `border` per side, solid, dashed, dotted, double,
+  inset or outset; `borderRadius` per corner, also elliptical; any number of `boxShadow`, with spread and `inset`; `outline`; `opacity`; `visibility`.
+- **Images and videos**: `objectFit` and `objectPosition`. An `<Img>` without a size takes the size of its file, and photos are turned as their EXIF data says.
+  Inside a line of text they sit on its baseline.
+- **Transforms**: every function of `transform`, 2D and 3D, and `rotate`, `scale`, `translate`, `transformOrigin`, `perspective`, `perspectiveOrigin`, `transformStyle:
+  "preserve-3d"`, `backfaceVisibility`.
+- **Effects**: `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.
+- **Clipping and masking**: `overflow: "hidden"` (with the rounded corners); `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32
+  points); `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`.
+- **`<svg>`**: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
   `<use>`, `strokeDasharray` / `strokeDashoffset` (lines that draw themselves), `currentColor`, and `transform`, `transformOrigin` and
   `transformBox: "fill-box"` in the `style` of its children. The `<svg>` itself is a box: it takes size, margin, `opacity`,
-  `transform`, `filter: blur()`, `background` and so on, and sits in a line of text like an icon. `className` and
-  stylesheets outside the `<svg>` do nothing; `<foreignObject>` is skipped with a warning. `<Img src="x.svg">` works too.
+  `transform`, `filter`, `background` and so on, and sits in a line of text like an icon. `<foreignObject>` is skipped with a warning. `<Img src="x.svg">` works too.
   An `<svg>` whose content changes is drawn again on every frame (on the CPU, in parallel); one that only moves, scales or
   fades is drawn once per size.
-- Also for text: `textTransform`, `textAlign`, `whiteSpace: "nowrap" | "pre"`, `lineHeight` (number, px or %).
-  Line breaks follow CSS: a `
-` in the text is a space unless `whiteSpace: "pre"`; `<br>` always breaks. Lines
-  (wrapped or broken) are aligned with each other by `textAlign`.
-- Paint: `background` / `backgroundColor` / `backgroundImage` with a color or a `linear-gradient(...)` (first and last
-  stop), `border` (one width and color for all sides), `borderRadius` (one value, px or %), `boxShadow` (first shadow;
-  no `inset`, no spread), `opacity`, `transform` with `translate`, `translateX/Y`, `translate3d`, uniform `scale`
-  and `rotate` / `rotateZ` (also the `rotate` property), `transformOrigin`, `filter: blur()`, `overflow: "hidden"` (cuts
-  the content to the box, with its rounded corners).
-- Clipping and masking: `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32 points);
-  `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`, every stop included.
-- Colors: hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, basic names, `transparent`.
 
-Not supported yet (reported as warnings by `check` and skipped): `<canvas>`, 3D transforms (`rotateX/Y`,
-`perspective`), `skew` (it works inside `<svg>`), filters other than `blur()`, `backdropFilter`, masks made of an image or of several
-layers, `clipPath` with `path()` or `url()`, `mixBlendMode`, `zIndex` ordering (paint order is tree order), `toneFrequency`,
-`audioStreamIndex`.
+Not supported (reported as warnings by `check` and skipped): `@keyframes`, `transition`, `@container`, `::first-letter`, `subgrid`, `url()` filters,
+`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>`, `<table>` and form
+elements, `toneFrequency`, `audioStreamIndex`.
+
+## In a web page
+
+`npx fullgpu bundle src/index.tsx Promo --out public/promo` writes `player.js` (the player, the composition and its stylesheets, without dependencies), `assets/` with the media
+and the fonts it uses and an example `index.html`. It needs no GPU. The page draws the composition live in the visitor's browser, with the same shaders as the engine:
+
+```html
+<script type="module" src="promo/player.js"></script>
+<fullgpu-player composition="Promo" props='{"title":"Hello"}' controls loop style="width: 100%"></fullgpu-player>
+```
+
+- Attributes: `src` (a `player.js`), `composition`, `props` (JSON), `base` (folder of the media), `controls`, `loop`, `autoplay`, `muted`, `volume`, `playbackrate`,
+  `initialframe`, `inframe`, `outframe`, `resolution` (`"auto"` or a factor), `noclick`, `nokeyboard`.
+- Methods: `play()`, `pause()`, `toggle()`, `seekTo(frame)`, `getCurrentFrame()`, `isPlaying()`, `setVolume()`, `mute()`, `unmute()`, `requestFullscreen()`... Events:
+  `loadedmetadata`, `frameupdate`, `timeupdate`, `play`, `pause`, `ended`, `seeked`, `waiting`, `error`...
+- Stylesheets, Tailwind and fonts look the same as in the render. Font files of the project are copied to `assets/`; Google Fonts and other fonts from
+  the web are downloaded by each visitor. Files that the code or a stylesheet imports go to `assets/imported/`, with a hash in the name.
+- `useEffect`, `delayRender()`, `fetch()` and `measureText()` work as in a render. `getStaticFiles()` is empty and warns.
+- The page looks like the video: 3D transforms, filters, blend modes, backdrops, gradients, borders, shadows, text strokes, grid, shader transitions, everything that
+  a render draws.
+  The layout is the one of the video, whatever the size of the player.
+- **Canvases** use the 2D, WebGL and WebGPU of the browser: `<canvas>`, `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `effects` and `bitmap()`. They do
+  not need the npm packages `webgpu` and `@napi-rs/canvas`, and only Skia paints on the CPU. Three.js uses its WebGL renderer, so a page also shows the GLSL
+  materials that a render skips: check them with `fullgpu still`. While a composition has canvases, no frame is prepared ahead.
+- **Videos** are decoded by the browser, with their rotation and transparency, also when their speed changes or they go backwards, and so are their sounds. A file that it cannot decode (ProRes, MPEG-4 Part 2, MJPEG, HEVC in some browsers) is not
+  shown, and an `error` event gives its name: H.264, VP9 and AV1 are safe. HDR and BT.2020 videos are shown with the colors of the browser, and a warning says that
+  they are not the ones of the render.
+- Media and fonts from other sites need CORS. If the props choose the media, bundle with `--all-assets`. In browsers without `ImageDecoder` a GIF shows its first
+  frame and warns. A composition without a background is shown on black, like in an MP4.
+- What the page cannot show gives a `warning` event and a line in the console, once.
+- It needs WebGPU: Chrome and Edge, Safari 26, and Firefox on Windows and Apple silicon; on Linux, only recent Chrome with some GPUs. Elsewhere it shows the
+  element's own children. Serve the page over HTTP, not `file://`.
+
+In a React app, `import { Player, Thumbnail } from "fullgpu-render/player"` takes the props and `ref` methods of `@remotion/player` (`component`, `inputProps`,
+`durationInFrames`, `fps`, `compositionWidth`, `compositionHeight`, `controls`...), and `base`, the URL of the media folder. The app's bundler must resolve
+these packages to ours. With Vite:
+
+```js
+const ours = { remotion: "remotion", "@remotion/media": "media", "@remotion/gif": "gif", "@remotion/layout-utils": "layout-utils",
+  "@remotion/motion-blur": "motion-blur", "@remotion/preload": "preload", "@remotion/transitions": "transitions" };
+export default { resolve: { alias: Object.entries(ours).map(([name, own]) => ({
+  find: new RegExp(`^${name}${own === "transitions" ? "(/.*)?" : ""}$`), replacement: `fullgpu-render/${own}`, // also @remotion/transitions/fade...
+})) } };
+```
+
+- The styles of the page do not reach the composition, so a `className` does nothing and warns. Pass the compiled stylesheet as text in the `css` prop:
+  `import css from "./video.css?inline"` and `<Player css={css} />` (in Vite; it also works with Tailwind). Inline styles and a `<style>` inside the composition work.
+- Fonts that the page loads work, also with `@remotion/google-fonts` and `@remotion/fonts`.
+- React contexts outside the `Player` do not reach the composition: pass `inputProps`.
+- `staticFile()` gives a full URL from `base` inside a component. Outside, before the first `Player` opens, it only gives the relative path.
+- `<canvas>` works, but `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects`, `@remotion/lottie`, `@remotion/media-utils`, `@remotion/gsap`,
+  `@remotion/rough-notation` and `@remotion/light-leaks` only work in a page made with `fullgpu bundle`.
+
+## On other machines
+
+`npx fullgpu serve --entry promo=src/index.tsx` turns a machine with a GPU into a render server, and this renders on it from any other:
+
+```js
+import { renderOnServer } from "fullgpu-render/remote";
+
+await renderOnServer({
+  url: ["https://gpu-1.example", "https://gpu-2.example"], token: process.env.FULLGPU_TOKEN,
+  entry: "promo", composition: "Promo", props: { title: "Hello" }, out: "promo.mp4",
+  onProgress: ({ progress }) => console.log(progress),
+});
+```
+
+- With several servers each one renders a part, and the parts are joined here with ffmpeg without encoding again. On a single GPU splitting is slower.
+- A server only renders its `--entry` projects. `--allow-bundles` also accepts folders made with `fullgpu bundle` (`bundle: "out/web"` instead of `entry`): their
+  code runs on the server, so give the token only to people you trust.
+- It listens on this computer unless you pass `--host`, which then needs a token (`FULLGPU_TOKEN`). It speaks plain HTTP: put HTTPS or a VPN in front.
+- A request that brings props cannot choose what the server reads. A URL (media, font or stylesheet) loads if it is whole in the project's code or
+  stylesheets. The others are refused; with `--allow-remote-media` they load, but only from public addresses.
+- `fetch()` in your code can complete a URL with the props (`https://api.example.com/users/${id}`) if the site is written in the code and is public. To reach
+  this machine or its network, the whole URL must be in the code. Each redirect is checked too.
+- Components can only read files from the media folder and files that the code imports. These rules do not cover other ways to use the network or the disk from
+  Node, such as `node:http` or `node:fs` in your own code.
+- `renderOnServer` takes the output options of `render` (`codec`, `crf`, `scale`, `frames`, `muted`...), and `stillOnServer` renders images. Only h264, h265 and av1 can be split.
+- [`examples/cloud`](https://github.com/WassimAarab08/fullgpu-render/tree/main/examples/cloud) has a Dockerfile and a worker for Runpod serverless, not tested yet on a real cloud.
 
 ## Limits and pitfalls
 
-- At most 512 draws per frame (a box with background, border and shadow is up to 3; an `<svg>` is 1 whatever it has inside; a mask or
-  a translucent group adds 1; a blurred layer adds 3 to 8). `check` reports the maximum.
-- Fonts come from the system. Use families that exist on the render machine, and give a fallback list.
-- Output is H.264 (NVENC) MP4 at the composition's size and fps, with the mixed audio if there is any.
+- There is no limit of elements per frame. What costs is layers as large as the frame: `filter`, `backdrop-filter`, blend modes other than `screen` and `plus-lighter`.
+- Fonts that are not in the project come from the system: declare them (see Fonts) or give a fallback list.
+- Intersecting planes in `preserve-3d` are sorted by depth, not cut where they cross.
 - Renders are deterministic: the same code, props and media give the same frames.
 - When the GPU is missing or busy the engine fails with an error from wgpu or ffmpeg; run `npx fullgpu doctor`.
+- If the engine crashes in the middle of a render, the command ends with exit code 1 and the reason. In the Studio, the frame shows the error and the next one starts the engine again.

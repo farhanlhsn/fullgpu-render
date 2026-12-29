@@ -1,8 +1,8 @@
 // API para renderizar desde JavaScript (`import { render, still, getCompositions } from "fullgpu-render"`); la CLI está hecha
 // con ella. No escribe en stdout ni cierra el proceso: devuelve el resultado o lanza el error.
-import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, chmodSync, realpathSync, rmSync } from "node:fs";
 import { resolve, dirname, join, basename, extname } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
 import { bitmapStore } from "./bitmap.mjs";
@@ -90,6 +90,26 @@ export function pickComposition(comps, id) {
 /** Una composición del SDK, con la misma forma que las de un proyecto React. */
 export const sdkEntry = (c, id) => ({ kind: "sdk", comps: [{ id, width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] });
 
+/**
+ * El módulo de un player.js. Es para una página, donde da igual la extensión; en Node, si el package.json de más arriba dice
+ * "type": "commonjs", solo se puede leer una copia que acabe en .mjs, que sigue creyendo que está en su carpeta.
+ */
+async function importPlayer(code) {
+  const url = pathToFileURL(code).href;
+  try {
+    return await import(url);
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e;
+  }
+  const copy = join(mkdtempSync(join(tmpdir(), "fullgpu-player-")), "player.mjs");
+  try {
+    writeFileSync(copy, readFileSync(code, "utf8").replaceAll("import.meta.url", JSON.stringify(url)));
+    return await import(pathToFileURL(copy).href);
+  } finally {
+    rmSync(dirname(copy), { recursive: true, force: true });
+  }
+}
+
 /** Si es una carpeta hecha con `fullgpu bundle`. */
 export const isBundle = (path) => existsSync(join(path, "player.js"));
 
@@ -110,7 +130,7 @@ export async function loadEntry(entry, { mediaRoot, props, onCode = () => {} } =
     globalThis[Symbol.for("fullgpu.env")] = state;
     globalThis[Symbol.for("fullgpu.platform")] = await import("./platform.mjs");
     globalThis[Symbol.for("fullgpu.canvas")] = await import("./react/canvas.mjs");
-    return { kind: "bundle", comps: (await import(pathToFileURL(code).href)).compositions };
+    return { kind: "bundle", comps: (await importPlayer(code)).compositions };
   }
   if (/\.m?js$/.test(file)) {
     let mod = null;

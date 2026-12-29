@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compileWith, prepare } from "./api.mjs";
+import { compileWith, getCompositions, prepare } from "./api.mjs";
 import { blocks } from "../tools/font.mjs";
 import { bundle, bundleForWeb, examplePage, parseBundleArgs } from "./bundle.mjs";
 
@@ -48,6 +48,15 @@ test("un proyecto React queda en player.js, sin módulos de Node, con los medios
   const js = readFileSync(join(out, "player.js"), "utf8");
   assert.ok(!/from\s*"node:|import\s*"node:|require\("/.test(js));
   assert.match(readFileSync(join(out, "index.html"), "utf8"), /composition="Promo"/);
+});
+
+test("un paquete se renderiza también desde un proyecto CommonJS, que es lo que deja `npm init`", async (t) => {
+  const dir = folder(t);
+  writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');
+  writeFileSync(join(dir, "index.tsx"), TSX);
+  const out = join(dir, "web");
+  await bundle({ entry: join(dir, "index.tsx"), ids: ["Promo"], out, mediaRoot: join(dir, "public"), minify: true });
+  assert.deepEqual((await getCompositions(out)).map((c) => c.id), ["Promo"]);
 });
 
 test("no borra ni pisa lo que ya hubiera en la carpeta", async (t) => {
