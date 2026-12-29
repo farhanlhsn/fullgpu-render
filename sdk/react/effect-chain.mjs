@@ -2,10 +2,10 @@
 // 2D, y aquí se encadenan sobre Dawn. La imagen de partida sube a la GPU una vez y de un efecto a otro no sale de ella; el
 // resultado sí se lee y va al motor como un mapa de bits.
 import { localMedia } from "./assets.mjs";
-import { cancelRender, currentAuthor, track, warn } from "./env.mjs";
+import { authored, cancelRender, currentAuthor, track, warn } from "./env.mjs";
 import { videoFrame } from "./frames.mjs";
 import { GpuCanvas, openGpu } from "./gpu.mjs";
-import { bitmapOf, createCanvas, loadImage, openCanvas, pixelsOfImage } from "./image.mjs";
+import { canvasFrom, createCanvas, loadImage, openCanvas, pixelsOfImage } from "./image.mjs";
 import { color as parse } from "./css.mjs";
 import { useLayoutEffect, useRef, useState } from "./hooks.mjs";
 import { createElement as h, passThrough } from "./runtime.mjs";
@@ -55,7 +55,7 @@ export class Chain {
       }
       const { target, state } = this.stage(n++, own[backend], backend, width, height);
       const paint = (from) => own[backend].apply({ source: from, target, state, params, width, height, outputWidth, outputHeight, contentRect: { x: 0, y: 0, width, height }, gpuDevice: gpu?.device ?? null, flipSourceY: true });
-      const onCpu = async () => (image instanceof GpuCanvas ? asCanvas(await image.read()) : image.getContext ? image : asCanvas(pixelsOfImage(image)));
+      const onCpu = async () => (image instanceof GpuCanvas ? canvasFrom(await image.read()) : image.getContext ? image : canvasFrom(pixelsOfImage(image)));
       if (backend === "2d" || reads2D.has(own[backend])) paint(await onCpu());
       else {
         try {
@@ -104,25 +104,13 @@ export class Chain {
   }
 }
 
-/** Lo que da `opening`, o null con un aviso si falta su paquete: entonces la imagen sale sin sus efectos. */
-const orWarn = (opening, who) =>
+/** Lo que da `opening`, o null con un aviso si falta su paquete; `then`: qué pasa entonces. */
+const orWarn = (opening, who, then = "images are drawn without their effects") =>
   opening.catch((e) => {
     if (!e.missing) throw e;
-    warn(`${e.message} (until then, images are drawn without their effects)`, who);
+    warn(`${e.message} (until then, ${then})`, who);
     return null;
   });
-
-/** Unos píxeles (los de una imagen, o lo leído de la GPU) en un lienzo 2D. */
-function asCanvas({ data, width, height, stride = width * 4, premultiplied, release }) {
-  const flat = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) flat.set(data.subarray(y * stride, y * stride + width * 4), y * width * 4);
-  release?.();
-  for (let i = 0; premultiplied && i < flat.length; i += 4) {
-    const a = flat[i + 3];
-    if (a && a !== 255) for (let c = i; c < i + 3; c++) flat[c] = (flat[c] * 255) / a;
-  }
-  return bitmapOf({ data: flat, width, height });
-}
 
 /** La imagen en un lienzo de otro tamaño, colocada como `object-fit`. */
 function resized(image, width, height, fit) {
@@ -131,7 +119,7 @@ function resized(image, width, height, fit) {
   const k = fit === "cover" ? Math.max(sx, sy) : Math.min(sx, sy);
   const [dw, dh] = fit === "fill" ? [width, height] : [w * k, h * k];
   const canvas = createCanvas(width, height);
-  canvas.getContext("2d").drawImage(image.getContext ? image : asCanvas(pixelsOfImage(image)), (width - dw) / 2, (height - dh) / 2, dw, dh);
+  canvas.getContext("2d").drawImage(image.getContext ? image : canvasFrom(pixelsOfImage(image)), (width - dw) / 2, (height - dh) / 2, dw, dh);
   return canvas;
 }
 
@@ -183,13 +171,31 @@ export function EffectSolid({ width, height, color, pixelDensity = 1, style, ...
   return h(EffectCanvas, { ...rest, id: `${color}|${w}|${hh}`, load, width: w, height: hh, style: { width, height, ...style } });
 }
 
-/** @param media dónde está el vídeo en la línea de tiempo (ver media() en remotion.mjs); `now`: el fotograma de la composición. */
-export function EffectVideo({ src, media, now, fps, style, ...rest }) {
-  const time = media.startFromSec + ((now - media.start) / fps) * media.rate;
-  return h(EffectCanvas, { ...rest, id: `${src}|${time}`, load: () => videoFrame(src, time, media.rate / fps), style: { objectFit: "contain", ...style } });
+/** Segundo de su fuente por el que va un vídeo. `media`: dónde está en la línea de tiempo (ver media() en remotion.mjs). */
+export const sourceTime = (media, now, fps) => media.startFromSec + ((now - media.start) / fps) * media.rate;
+
+/** @param now el fotograma de la composición */
+export function EffectVideo({ src, media, now, fps, transparent, toneMapped, style, ...rest }) {
+  const time = sourceTime(media, now, fps);
+  const load = () => videoFrame(src, time, { rate: media.rate, fps, transparent, toneMapped });
+  return h(EffectCanvas, { ...rest, id: `${src}|${time}|${transparent}|${toneMapped}`, load, style: { objectFit: "contain", ...style } });
 }
 
-passThrough(EffectCanvas, EffectImage, EffectSolid, EffectVideo);
+/** Da a `onVideoFrame` cada fotograma de un vídeo, en un lienzo que se puede pintar en otro. `load()` da sus píxeles o su imagen. */
+export function FrameTap({ id, load, onVideoFrame }) {
+  useLayoutEffect(() => {
+    const [who, name] = [currentAuthor(), "onVideoFrame"];
+    const send = async () => {
+      if (!(await orWarn(openCanvas(name), who, `${name} is not called`))) return;
+      const image = await load();
+      authored(who, () => onVideoFrame(image.getContext || image.src ? image : canvasFrom(image)));
+    };
+    track(send()).catch(fail);
+  }, [id]);
+  return null;
+}
+
+passThrough(EffectCanvas, EffectImage, EffectSolid, EffectVideo, FrameTap);
 
 /** Spline cúbico natural que pasa por `v` en los instantes `t`. */
 function spline(t, v) {

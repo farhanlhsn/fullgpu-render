@@ -40,6 +40,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
   What the GPU cannot decode is decoded on the CPU, with a warning.
 - Warnings for video files that are damaged, cut short, slow to decode, without a picture or with colors that are not supported. `check` finds most of them without
   rendering, and the Studio lists them with their component until the file is fixed.
+- `onVideoFrame` on `<Video>` and `<OffthreadVideo>`, and `drawImage()` with a `<video>`, to paint a video in a canvas.
 - Images, videos and sounds from `https://` and `data:` URLs, and `<Gif>` / `<AnimatedImage>`.
 - Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
 - Inline children (`<span>`) with `background`, `padding`, `margin`, `border`, `borderRadius` or `boxShadow`. `verticalAlign`
@@ -101,6 +102,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- Videos in Three.js textures, in canvases, with `effects` and inside `<Freeze>` look like the ones that the engine draws: BT.601, full range, HDR, rotated and
+  mirrored files, pixels that are not square, transparency, and the same frame at any frame rate or speed. Damaged and cut-short files give the same warnings.
 - Videos in compositions that are not 30 fps played at the wrong speed.
 - A render or a still that starts after the end of a clip shows its last frame instead of green.
 - A video that starts before frame 0 (`<Sequence from={-15}>`) or whose length is not a whole number of frames

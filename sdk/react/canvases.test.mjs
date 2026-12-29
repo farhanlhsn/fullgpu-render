@@ -2,7 +2,7 @@
 // buscan aquí o en el proyecto de FULLGPU_TEST_PROJECT, y sin ellos se saltan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,7 +10,6 @@ import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
 import { createCurveSampler } from "./effect-chain.mjs";
 import { resetEnv, setWarn, warn } from "./env.mjs";
-import { videoFrame } from "./frames.mjs";
 import { useLayoutEffect, useProjectReact, useState } from "./hooks.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { findPackage, setProjectDir } from "./optional.mjs";
@@ -209,6 +208,44 @@ test("los avisos de un <canvas> dicen su componente aunque salgan más tarde, o 
     ),
   );
   assert.deepEqual(told, [`getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": Chart`, `getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": undefined`]);
+});
+
+test("onVideoFrame recibe cada fotograma de un vídeo para pintarlo en un <canvas>, también congelado o con efectos", needs("@napi-rs/canvas"), async () => {
+  // Cada fotograma es un gris: 40 veces su número, y los que se piden son 1, 3 y 5.
+  const file = join(mkdtempSync(join(tmpdir(), "fullgpu-test-")), "v.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=16x8:r=30:d=0.3,format=gray,geq=lum='N*40'", "-c:v", "ffv1", file]);
+  const body = `
+    const refs = [useRef(null), useRef(null), useRef(null)];
+    const paint = refs.map((ref) => (image) => { const ctx = ref.current.getContext("2d"); ctx.drawImage(image, 0, 0); ctx.fillStyle = "red"; ctx.fillRect(0, 0, 4, 4); });
+    const video = { src: staticFile("v.mkv"), style: { position: "absolute", opacity: 0, width: 16, height: 8 } };
+    return <AbsoluteFill>
+      <OffthreadVideo {...video} startFrom={1} playbackRate={2} onVideoFrame={paint[0]} />
+      <Freeze frame={2}><Video {...video} onVideoFrame={paint[1]} /></Freeze>
+      <Media {...video} trimBefore={4} effects={[invert()]} onVideoFrame={paint[2]} />
+      {refs.map((ref, i) => <canvas key={i} ref={ref} width={16} height={8} />)}
+    </AbsoluteFill>;`;
+  const imports = `
+    import { Freeze, OffthreadVideo, Video, createEffect } from "remotion";
+    import { Video as Media } from "@remotion/media";
+    const invert = createEffect({ type: "invert", label: "invert()", backend: "2d", setup: (to) => to.getContext("2d"), calculateKey: () => "", cleanup() {}, validateParams() {},
+      apply: ({ source, state, width, height }) => { state.globalCompositeOperation = "copy"; state.drawImage(source, 0, 0, width, height); state.globalCompositeOperation = "difference"; state.fillStyle = "white"; state.fillRect(0, 0, width, height); } });`;
+  const { frames, warnings } = await project(entry(body, imports), { "public/v.mkv": readFileSync(file) });
+  assert.deepEqual(warnings, []);
+  const canvases = frames.map((f) => f.filter((c) => c.width === 16).slice(-3));
+  canvases.forEach((all, f) => {
+    near(all[0].at(10, 6), [40 * (1 + 2 * f), 40 * (1 + 2 * f), 40 * (1 + 2 * f), 255]);
+    near(all[1].at(10, 6), [80, 80, 80, 255]);
+    near(all[2].at(10, 6), [160 + 40 * f, 160 + 40 * f, 160 + 40 * f, 255].map((v) => Math.min(255, v)));
+    near(all[0].at(1, 1), [255, 0, 0, 255]);
+  });
+
+  // También desde un efecto, con el <video> de una ref.
+  const drawn = await project(entry(`
+    const [video, canvas] = [useRef(null), useRef(null)];
+    useLayoutEffect(() => { canvas.current.getContext("2d").drawImage(video.current, 0, 0, 32, 16); }, [frame]);
+    return <AbsoluteFill><Video ref={video} src={staticFile("v.mkv")} style={{ position: "absolute", opacity: 0, width: 16, height: 8 }} /><canvas ref={canvas} width={32} height={16} /></AbsoluteFill>;`, imports), { "public/v.mkv": readFileSync(file) });
+  assert.deepEqual(drawn.warnings, []);
+  drawn.frames.forEach(([c], f) => near(c.at(20, 12), [40 * f, 40 * f, 40 * f, 255]));
 });
 
 test("un <canvas> puede pintar con WebGPU", needs("@napi-rs/canvas", "webgpu"), async () => {
@@ -448,19 +485,4 @@ test("los efectos de @remotion/effects se encadenan en la GPU, también con uno 
   const [r, g, b] = frames[2][2].at(32, 16);
   assert.ok(r === g && g === b && r > 100 && r < 200, `${[r, g, b]}`);
   near(frames[2][3].at(32, 16), [255, 128, 0, 255]); // tile() lee la imagen en un lienzo 2D suyo
-});
-
-const ffmpeg = (...args) => spawnSync("ffmpeg", ["-v", "error", "-y", ...args]).status === 0;
-test("videoFrame() lee un vídeo pequeño sin etiquetas de color como BT.709, igual que el motor", { skip: ffmpeg("-version") ? false : "falta ffmpeg" }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "fullgpu-video-"));
-  try {
-    const file = join(dir, "a.mkv");
-    // Y, U y V de un verde puro en BT.709; leídos como BT.601 el rojo y el verde cambian.
-    assert.ok(ffmpeg("-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=0.2,format=yuv420p,geq=lum=173:cb=42:cr=26", "-c:v", "ffv1", file));
-    resetEnv({ mediaRoot: dir });
-    const { data } = await videoFrame("a.mkv", 0, 1 / 30);
-    near([...data.subarray(0, 4)], [0, 255, 0, 255], 4);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
 });

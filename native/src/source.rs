@@ -1,5 +1,6 @@
 //! Qué hay en un archivo de vídeo de entrada: su pista, su color, su orientación y si tiene transparencia. De ahí sale
-//! cómo se decodifica (ffmpeg.rs) y qué hay que hacerle en la GPU antes de componerlo (develop.rs).
+//! cómo se decodifica (ffmpeg.rs) y qué hay que hacerle en la GPU antes de componerlo (develop.rs). Los vídeos que se pintan en JS
+//! (lienzos, texturas, efectos) siguen las mismas reglas en sdk/react/source.mjs: lo que cambie aquí, cambia allí.
 
 use crate::warn::warn;
 use crate::{ffmpeg, probe};
