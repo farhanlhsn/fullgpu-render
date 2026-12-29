@@ -3,6 +3,7 @@
 
 use crate::ffmpeg::{padded_row, strip_rows};
 use crate::layout::{hex_color, ClipRect, Draw, Mask};
+use crate::matrix::Matrix;
 use crate::rasters::{Gpu, Key, Raster};
 use crate::sharp;
 use crate::svg;
@@ -14,8 +15,9 @@ use std::sync::Arc;
 const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
-const SLOT: u64 = 512;
-const MAX_DRAWS: u64 = 512;
+const SLOT: u64 = (std::mem::size_of::<DrawUniform>() as u64).next_multiple_of(256);
+/// Dibujos que caben en cada buffer de uniformes; si un fotograma lleva más, se añaden buffers.
+const CHUNK: u64 = 512;
 pub const RING: usize = 3;
 
 #[repr(C)]
@@ -33,6 +35,8 @@ struct DrawUniform {
     clip_turn: [f32; 4],
     clip_extra: [f32; 4],
     points: [[f32; 2]; Mask::MAX_POINTS],
+    mat: [[f32; 4]; 3],
+    clip_mat: [[f32; 4]; 3],
 }
 
 impl DrawUniform {
@@ -55,23 +59,33 @@ impl DrawUniform {
         self.rect = rect;
         self.color = turn.uniform();
         self.extra = [kind, n as f32, 0.0, 0.0];
+        if let Some(m) = turn.m {
+            self.mat = m.inverse().map_or([[0.0; 4]; 3], |m| m.rows([2.0, 0.0, 0.0]));
+        }
     }
 }
 
-/// Giro y desplazamiento acumulados de los grupos: p' = R p + t.
+/// Giro y desplazamiento acumulados de los grupos: p' = R p + t. Con `m`, algo más que un giro, y lo demás no cuenta.
 #[derive(Clone, Copy, PartialEq)]
 struct Turn {
     cos: f32,
     sin: f32,
     x: f32,
     y: f32,
+    m: Option<Matrix>,
 }
 
 impl Turn {
-    const NONE: Self = Self { cos: 1.0, sin: 0.0, x: 0.0, y: 0.0 };
+    const NONE: Self = Self { cos: 1.0, sin: 0.0, x: 0.0, y: 0.0, m: None };
 
     fn apply(self, x: f32, y: f32) -> [f32; 2] {
         [self.cos * x - self.sin * y + self.x, self.sin * x + self.cos * y + self.y]
+    }
+
+    /// `m` dentro de este.
+    fn then(self, m: &Matrix) -> Self {
+        let outer = self.m.unwrap_or_else(|| Matrix::turn(self.cos, self.sin, self.x, self.y));
+        Self { m: Some(outer.then(m)), ..Self::NONE }
     }
 
     fn uniform(self) -> [f32; 4] {
@@ -80,6 +94,10 @@ impl Turn {
 
     /// Caja del lienzo (x0, y0, x1, y1) que ocupa girado un rectángulo (x, y, w, h).
     fn bounds(self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        if let Some(m) = self.m {
+            // Lo que no se ve no ocupa nada: una caja del revés no cambia una unión ni se cruza con nada.
+            return m.bounds([x, y, w, h]).unwrap_or([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        }
         let c = [self.apply(x, y), self.apply(x + w, y), self.apply(x, y + h), self.apply(x + w, y + h)];
         let edge = |k: usize, pick: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(pick).unwrap();
         [edge(0, f32::min), edge(1, f32::min), edge(0, f32::max), edge(1, f32::max)]
@@ -88,9 +106,18 @@ impl Turn {
     /// Un giro de `angle` en torno a (px, py) dentro de este.
     fn around(self, [angle, px, py]: [f32; 3]) -> Self {
         let (sin, cos) = angle.sin_cos();
+        if self.m.is_some() {
+            return self.then(&Matrix::turn(cos, sin, px - (cos * px - sin * py), py - (sin * px + cos * py)));
+        }
         let [x, y] = self.apply(px - (cos * px - sin * py), py - (sin * px + cos * py));
-        Self { cos: self.cos * cos - self.sin * sin, sin: self.sin * cos + self.cos * sin, x, y }
+        Self { cos: self.cos * cos - self.sin * sin, sin: self.sin * cos + self.cos * sin, x, y, m: None }
     }
+}
+
+/// Dónde caen los dibujos de un grupo que está en `turn`.
+fn place(turn: Turn, matrix: &Option<Matrix>, rotate: &Option<[f32; 3]>) -> Turn {
+    let turn = matrix.as_ref().map_or(turn, |m| turn.then(m));
+    rotate.map_or(turn, |r| turn.around(r))
 }
 
 /// Recorte en vigor: un rectángulo redondeado en las coordenadas de un grupo girado.
@@ -205,6 +232,8 @@ struct Recording<'a> {
     uniforms: Vec<DrawUniform>,
     passes: Vec<Pass>,
     layers: LayerPool,
+    /// Buffers para `uniforms`, de CHUNK en CHUNK.
+    chunks: Vec<wgpu::Buffer>,
 }
 
 /// Con más sigma que esto se difumina a la mitad de resolución (o a un cuarto...): cuesta mucho menos y no se nota.
@@ -241,7 +270,7 @@ pub struct Compositor {
     blur: wgpu::RenderPipeline,
     to_y: wgpu::RenderPipeline,
     to_uv: wgpu::RenderPipeline,
-    ubuf: wgpu::Buffer,
+    chunks: Vec<wgpu::Buffer>,
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
@@ -389,12 +418,7 @@ impl Compositor {
             blur: pipeline(&device, &compose, "vs", "fs_blur", F::Rgba16Float, false),
             to_y: pipeline(&device, &convert, "vs_full", "fs_y", F::R8Unorm, false),
             to_uv: pipeline(&device, &convert, "vs_full", "fs_uv", F::Rg8Unorm, false),
-            ubuf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: SLOT * MAX_DRAWS,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            chunks: Vec::new(),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
@@ -507,12 +531,22 @@ impl Compositor {
         self.write(&s.uv, &nv12[y_len..], s.w, s.w / 2, s.h / 2);
     }
 
-    fn bind(&self, pipe: &wgpu::RenderPipeline, slot: u64, extra: &[(u32, wgpu::BindingResource)]) -> wgpu::BindGroup {
+    /// Recursos del dibujo que va a ocupar el siguiente hueco de `rec.uniforms`.
+    fn bind(&self, rec: &mut Recording, pipe: &wgpu::RenderPipeline, extra: &[(u32, wgpu::BindingResource)]) -> wgpu::BindGroup {
+        let slot = rec.uniforms.len() as u64;
+        if slot / CHUNK == rec.chunks.len() as u64 {
+            rec.chunks.push(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: SLOT * CHUNK,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &self.ubuf,
-                offset: slot * SLOT,
+                buffer: &rec.chunks[(slot / CHUNK) as usize],
+                offset: slot % CHUNK * SLOT,
                 size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniform>() as u64),
             }),
         }];
@@ -566,9 +600,9 @@ impl Compositor {
                     let (quad, pill) = self.text_quads(d);
                     Some(pill.map_or(turned(quad), |p| union(turned(quad), turned(p))))
                 }
-                Draw::Group { draws, rotate, blur, clip, .. } => {
+                Draw::Group { draws, rotate, matrix, blur, clip, .. } => {
                     let m = 3.0 * blur;
-                    let turn = rotate.map_or(turn, |r| turn.around(r));
+                    let turn = place(turn, matrix, rotate);
                     let all = self.bounds(draws, turn).map(|b| [b[0] - m, b[1] - m, b[2] + m, b[3] + m])?;
                     let [x0, y0, x1, y1] = clip.map_or(all, |c| overlap(all, turn.bounds(c.rect)));
                     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
@@ -581,10 +615,18 @@ impl Compositor {
     fn push(&self, rec: &mut Recording, pipe: &wgpu::RenderPipeline, mut u: DrawUniform, turn: Turn, to: &Target, extra: &[(u32, wgpu::BindingResource)]) {
         u.canvas = to.canvas;
         u.turn = turn.uniform();
+        if let Some(m) = turn.m {
+            let Some([x, y]) = m.grow(u.quad) else { return };
+            u.mat = m.rows([1.0, x, y]);
+        }
         if let Some(c) = to.clip {
             (u.clip, u.clip_turn, u.clip_extra) = (c.rect, c.turn.uniform(), [c.radius, 1.0, 0.0, 0.0]);
+            if let Some(m) = c.turn.m {
+                let Some(m) = m.inverse() else { return };
+                u.clip_mat = m.rows([1.0, 0.0, 0.0]);
+            }
         }
-        let group = self.bind(pipe, rec.uniforms.len() as u64, extra);
+        let group = self.bind(rec, pipe, extra);
         rec.uniforms.push(u);
         rec.passes.last_mut().expect("sin pasada").draws.push((pipe.clone(), group));
     }
@@ -639,8 +681,8 @@ impl Compositor {
                     let u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, *opacity, 0.0]);
                     self.push(rec, &self.image, u, turn, to, &[(1, samp.clone()), (2, wgpu::BindingResource::TextureView(view))]);
                 }
-                Draw::Group { draws, rotate, blur, opacity, clip, mask } => {
-                    let inner = rotate.map_or(turn, |r| turn.around(r));
+                Draw::Group { draws, rotate, matrix, blur, opacity, clip, mask } => {
+                    let inner = place(turn, matrix, rotate);
                     let own = clip.as_ref().map(|c| Clip::new(c, inner));
                     let clip = match (to.clip, own) {
                         (Some(a), Some(b)) => match a.and(b) {
@@ -749,7 +791,7 @@ impl Compositor {
     /// Compone un fotograma y deja su NV12 en `dst`, con filas de `padded_row(w)` bytes. `uploads` son fotogramas NV12
     /// que ya están en la GPU (mismo formato) y se copian antes a la textura de su fuente.
     pub fn submit(&mut self, draws: &[Draw], uploads: &[(&str, &wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
-        let layers = std::mem::take(&mut self.layers);
+        let (layers, chunks) = (std::mem::take(&mut self.layers), std::mem::take(&mut self.chunks));
         let canvas_view = self.frame.canvas.create_view(&Default::default());
         let [r, g, b, a] = self.background.map(|v| v as f64);
         let videos = self
@@ -758,18 +800,19 @@ impl Compositor {
             .map(|(k, s)| (k.as_str(), (s.y.create_view(&Default::default()), s.uv.create_view(&Default::default()))))
             .collect();
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
-        let mut rec = Recording { videos, uniforms: Vec::new(), passes: vec![background], layers };
+        let mut rec = Recording { videos, uniforms: Vec::new(), passes: vec![background], layers, chunks };
         let (w, h) = (self.w as f32, self.h as f32);
         let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None };
         self.record(&mut rec, draws, Turn::NONE, &to, 0);
-        let Recording { uniforms, passes, layers, .. } = rec;
-        assert!(uniforms.len() as u64 <= MAX_DRAWS, "demasiadas primitivas en un fotograma: {}", uniforms.len());
-        let mut padded = vec![0u8; uniforms.len() * SLOT as usize];
-        for (i, u) in uniforms.iter().enumerate() {
-            let b = bytemuck::bytes_of(u);
-            padded[i * SLOT as usize..i * SLOT as usize + b.len()].copy_from_slice(b);
+        let Recording { uniforms, passes, layers, chunks, .. } = rec;
+        for (uniforms, buffer) in uniforms.chunks(CHUNK as usize).zip(&chunks) {
+            let mut padded = vec![0u8; uniforms.len() * SLOT as usize];
+            for (i, u) in uniforms.iter().enumerate() {
+                let b = bytemuck::bytes_of(u);
+                padded[i * SLOT as usize..i * SLOT as usize + b.len()].copy_from_slice(b);
+            }
+            self.queue.write_buffer(buffer, 0, &padded);
         }
-        self.queue.write_buffer(&self.ubuf, 0, &padded);
 
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {
@@ -838,7 +881,7 @@ impl Compositor {
             );
         }
         let submission = self.queue.submit([enc.finish()]);
-        self.layers = layers;
+        (self.layers, self.chunks) = (layers, chunks);
         submission
     }
 
@@ -861,6 +904,9 @@ impl Compositor {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod effects_test;
 
 #[cfg(test)]
 mod tests {

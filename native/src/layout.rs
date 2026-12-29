@@ -1,6 +1,7 @@
 //! Formato de entrada del motor (lo generan `scene/scene.mjs` y `timeline/compile.mjs`):
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
+use crate::matrix::Matrix;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -322,6 +323,10 @@ pub enum Draw {
         /// Ángulo horario en radianes y punto en torno al que giran, en las coordenadas sin girar de `draws`.
         #[serde(default)]
         rotate: Option<[f32; 3]>,
+        /// Transformación de `draws`, ya girados, a las coordenadas de fuera. Conviene que `draws` vaya más o menos al tamaño
+        /// con que se ve: de él depende el de los textos y los SVG.
+        #[serde(default)]
+        matrix: Option<Matrix>,
         /// Sigma del desenfoque, en px del lienzo.
         #[serde(default)]
         blur: f32,
