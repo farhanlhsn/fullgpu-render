@@ -139,11 +139,12 @@ class FrameReader {
   }
 
   /** Lo que da at() de un fotograma decodificado. */
-  shot(sample) {
+  async shot(sample) {
     if (this.closed) return null;
     const { rotation, flip } = sample;
     let frame = sample.toVideoFrame();
     let alpha = /A/.test(frame.format ?? "");
+    if (alpha && this.space) frame = await recolored(frame, this.space);
     if (alpha && this.opaque) {
       const whole = frame;
       frame = new VideoFrame(whole, { alpha: "discard" });
@@ -177,7 +178,13 @@ class FrameReader {
     const { video } = await this.info;
     if (!video) throw new Error(`${this.src} has no video track`);
     if (!(await video.canDecode())) throw new Error(`this browser cannot decode ${nameOf(this.src)} (${(await video.getCodecParameterString()) ?? (await video.getInternalCodecId()) ?? "unknown codec"}), so it is not shown: use H.264 to see it here`);
-    const { primaries, matrix, transfer } = await video.getColorSpace();
+    const { primaries, matrix, transfer, fullRange } = await video.getColorSpace();
+    this.space = matrix === "smpte170m" || matrix === "bt470bg" ? { matrix, primaries: "bt709", transfer: "bt709", fullRange: !!fullRange } : null;
+    if (this.space) {
+      // Chrome convertiría además los primarios, que aquí se dejan como están (en H.264 manda lo que dice el propio vídeo).
+      const config = { ...(await video.getDecoderConfig()), colorSpace: this.space };
+      video.getDecoderConfig = async () => config;
+    }
     const hdr = transfer === "pq" || transfer === "hlg";
     if (hdr || primaries === "bt2020" || matrix === "bt2020-ncl") this.warn(`${nameOf(this.src)} ${hdr ? "is HDR" : "has BT.2020 colors"}: the browser converts its colors in its own way, so they are not exactly the ones of the render`);
     // Quien junta la transparencia, que llega como otro vídeo, necesita los fotogramas en la memoria.
@@ -199,6 +206,15 @@ class FrameReader {
     this.closed = true;
     this.tail = this.tail.then(() => this.drop());
   }
+}
+
+/** Al juntar un fotograma con su transparencia se pierde de qué matriz son sus colores, y el navegador supone BT.709: se le dice. */
+async function recolored(frame, colorSpace) {
+  const data = new Uint8Array(frame.allocationSize());
+  const layout = await frame.copyTo(data);
+  const { format, displayWidth, displayHeight, timestamp, visibleRect: { width: codedWidth, height: codedHeight } } = frame;
+  frame.close();
+  return new VideoFrame(data, { format, codedWidth, codedHeight, displayWidth, displayHeight, timestamp, layout, colorSpace, transfer: [data.buffer] });
 }
 
 /** Decodifica una pista de audio a la frecuencia del contexto. Lo que empieza tarde en el archivo conserva su hueco. */
