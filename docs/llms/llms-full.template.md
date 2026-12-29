@@ -342,6 +342,10 @@ Style properties the layout reads: {{CSS_PROPS}}.
   `fit-content`.
 - **Grid**: `gridTemplateColumns` / `gridTemplateRows` with px, %, `fr`, `auto`, `min-content`, `max-content`, `minmax()`, `fit-content()`, `repeat()` (also `auto-fill` and
   `auto-fit`), named lines and areas; spans, negative lines, `gridAutoFlow`, `gap`, and every `justify-*`, `align-*` and `place-*`. No `subgrid`.
+- **Tables**: `<table>` with all its parts, and `display: table`, `inline-table` and `table-*` on any element (the missing boxes are added, so a lone `table-cell` with
+  `verticalAlign: "middle"` centers). `tableLayout`, sizes in px and % on tables, columns, rows and cells, `colSpan`, `rowSpan`, `borderSpacing`, `borderCollapse`,
+  `captionSide`, `emptyCells`, and the HTML attributes `width`, `height`, `align`, `valign`, `border`, `cellPadding`, `cellSpacing` and `bgcolor`. A `<tr>` or a `<td>` takes
+  `opacity`, `transform` and `filter`, so rows can come in one by one. Not drawn: `visibility: collapse` on a column, `rules`, `frame`, and `align="left"` or `"right"` on a table.
 - **Browser defaults** apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`; headings, paragraphs, lists (with their markers),
   `strong`, `em`, `small`, `code`, `pre`, `blockquote`, `hr`, `sup`, `sub` and links look as in a page without styles. Set `fontFamily` explicitly.
 - **Text**: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
@@ -380,7 +384,7 @@ Style properties the layout reads: {{CSS_PROPS}}.
   fades is drawn once per size.
 
 Not supported (reported as warnings by `check` and skipped): `@keyframes`, `transition`, `@container`, `::first-letter`, `subgrid`, `url()` filters,
-`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>`, `<table>` and form
+`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>` and form
 elements, `toneFrequency`, `audioStreamIndex`.
 
 ## In a web page
