@@ -971,3 +971,12 @@ test("group({ opacity }) multiplica la de sus hijos aunque se pisen; isolate: tr
   const [g] = await paintOf([group({ opacity: 0.5, isolate: true }, two)]);
   assert.deepEqual([g.isolate, g.opacity, g.draws.map((d) => d.opacity)], [true, 0.5, [1, 1]]);
 });
+
+test("softEdges: una caja entre dos píxeles pinta todos los que toca, y las demás salen igual", async () => {
+  const nodes = [rect({ x: 10.25, y: 20.5, width: 60, height: 40, color: "#ff0000" }), rect({ x: 10, y: 20, width: 60, height: 40, color: "#ff0000" })];
+  const draws = async (more) => (await compile({ ...composition({ width: 200, height: 100, durationInFrames: 1 }, () => nodes), ...more })).frames[0].draws;
+  const [plain, soft] = [await draws(), await draws({ softEdges: true })];
+  assert.deepEqual(plain.map((d) => d.quad), [[10.25, 20.5, 60, 40], [10, 20, 60, 40]]);
+  assert.deepEqual(soft.map((d) => d.quad), [[10, 20, 61, 41], [10, 20, 60, 40]]);
+  assert.deepEqual(soft.map((d) => d.rect), plain.map((d) => d.rect), "la forma no cambia");
+});

@@ -5,9 +5,9 @@
 import { parseColor } from "../color.mjs";
 import * as plain from "../filters.mjs";
 import * as mat from "../matrix.mjs";
-import { angle, evaluate, factor, isMath, number, setViewport, split } from "./values.mjs";
+import { angle, evaluate, factor, inPixels, isMath, number, pixelRatio, pixelSpan, setDensity, setViewport, split, toPixel, toUnit } from "./values.mjs";
 
-export { angle, factor, isMath, number, setViewport };
+export { angle, factor, inPixels, isMath, number, pixelRatio, pixelSpan, setDensity, setViewport, toPixel, toUnit };
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis o de comillas. */
 export function splitTop(s, sep = ",") {

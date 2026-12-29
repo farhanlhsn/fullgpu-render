@@ -74,6 +74,9 @@ test("resume lo que dice ffmpeg", () => {
 test("se ve el último fotograma que ya ha empezado", () => {
   assert.deepEqual([0, 0.0399, 0.04, 1, -3].map((t) => frameAt(t, 25)), [0, 0, 1, 25, 0]);
   assert.equal(frameAt(100 / (30000 / 1001), 30000 / 1001), 100, "aunque el redondeo se quede corto");
+  // Los mismos casos que `frame_at` en native/src/source.rs: un vídeo se ve igual en un lienzo y fuera de él.
+  assert.deepEqual([1, 1.05, 1.07, 1.3, -1].map((t) => frameAt(t, 25)), [25, 26, 26, 32, 0]);
+  assert.deepEqual([1, 1.001, 2.002].map((t) => frameAt(t, 30000 / 1001)), [29, 30, 60]);
   assert.deepEqual([30, 29.97, 30000 / 1001, 23.976, 12.5, 10 / 3].map(rational), [[30, 1], [30000, 1001], [30000, 1001], [24000, 1001], [25, 2], [3333, 1000]]);
 });
 

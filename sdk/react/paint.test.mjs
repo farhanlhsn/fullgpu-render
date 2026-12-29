@@ -140,6 +140,7 @@ test("box-shadow: todas, con spread, inset y el color del texto si no lo dicen",
 
 test("outline: ancho, estilo, color y separación", () => {
   assert.deepEqual(outlineOf({ outline: "2px dashed red", outlineOffset: 4 }, TS), { width: 2, style: "dashed", color: "red", offset: 4 });
+  assert.equal(outlineOf({ outline: "2.5px solid red", outlineOffset: 2.5 }, TS).offset, 2, "Chrome lo trunca a píxeles enteros");
   assert.equal(outlineOf({ outline: "none" }, TS), null);
   assert.equal(outlineOf({ outlineWidth: 3 }, TS), null);
 });
