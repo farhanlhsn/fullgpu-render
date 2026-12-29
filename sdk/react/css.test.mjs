@@ -58,11 +58,15 @@ test("angle: deg, rad, turn y grad -> grados", () => {
   assert.throws(() => angle("10px"), /angle/);
 });
 
-test("filter: suma los blur() en px y devuelve aparte lo que no se soporta", () => {
-  assert.deepEqual(filter("blur(8px)"), { blur: 8, unsupported: [] });
-  assert.deepEqual(filter("brightness(1.2) blur(4px) drop-shadow(0 0 2px rgba(0,0,0,.5))"), { blur: 4, unsupported: ["brightness", "drop-shadow"] });
-  assert.equal(filter("blur(3px) blur(4px)").blur, 5, "dos gaussianas seguidas suman varianzas");
-  for (const none of [undefined, "none", "blur()", "blur(0)"]) assert.deepEqual(filter(none), { blur: 0, unsupported: [] });
+test("filter: solo con blur() da su sigma en px; con algo más, todos los pasos en orden", () => {
+  assert.deepEqual(filter("blur(8px)"), { blur: 8, steps: [], unsupported: [] });
+  assert.deepEqual(filter("blur(3px) blur(4px)").blur, 5, "dos gaussianas seguidas suman varianzas");
+  assert.deepEqual(filter("blur(1.5em)", { fontSize: 20 }).blur, 30);
+  for (const none of [undefined, "none", "blur()", "blur(0)"]) assert.deepEqual(filter(none), { blur: 0, steps: [], unsupported: [] });
+  const { blur, steps, unsupported } = filter("blur(2px) opacity(50%) url(#x) drop-shadow(1em 0 2px)", { fontSize: 10, color: "#ff0000" });
+  assert.equal(blur, 0);
+  assert.deepEqual(steps, [{ kind: "blur", sigma: 2 }, { kind: "opacity", amount: 0.5 }, { kind: "shadow", offset: [10, 0], sigma: 2, color: [1, 0, 0, 1] }]);
+  assert.deepEqual(unsupported, ["filter url(#x): it is not supported"]);
 });
 
 test("font: el atajo CSS se reparte en peso, tamaño, altura de línea y familia", () => {

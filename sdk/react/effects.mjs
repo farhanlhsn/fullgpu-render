@@ -1,14 +1,17 @@
 // Transformaciones de una caja (transform, translate, rotate, scale, perspective, preserve-3d...) -> opciones de su group
 // del SDK. Lo que ya hacía un group sin matriz (desplazar, escalar por igual y girar) se sigue diciendo así.
 import * as css from "./css.mjs";
+import { BLEND_MODES } from "../filters.mjs";
 import * as mat from "../matrix.mjs";
 
 /** Propiedades de este módulo, además de `transform`. */
-export const EFFECT_PROPS = ["scale", "translate", "perspective", "perspectiveOrigin", "transformStyle", "backfaceVisibility", "WebkitBackfaceVisibility"];
+export const EFFECT_PROPS = ["scale", "translate", "perspective", "perspectiveOrigin", "transformStyle", "backfaceVisibility", "WebkitBackfaceVisibility", "backdropFilter", "WebkitBackdropFilter", "mixBlendMode", "isolation"];
 /** Las que mueven o deforman un elemento: en uno en línea no hacen nada. */
 export const TRANSFORMS = new Set(["transform", "transformOrigin", "rotate", "scale", "translate", "perspective", "perspectiveOrigin", "transformStyle", "backfaceVisibility"]);
 
 const isSet = (v, none = "none") => v != null && String(v).trim() !== none && String(v).trim() !== "";
+/** Lo que hace de una caja una sola capa: se filtra, se recorta o se mezcla entera. */
+const isLayer = (s) => Number(s.opacity ?? 1) < 1 || ["filter", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "backdropFilter", "WebkitBackdropFilter"].some((k) => isSet(s[k])) || isSet(s.mixBlendMode, "normal");
 
 /** transform-origin o perspective-origin en una caja de w x h -> [x, y, z]. */
 export function origin(v, w, h, opts) {
@@ -46,9 +49,8 @@ function wholeTransform(s) {
 /** Si una caja mantiene a sus hijos en su mismo espacio 3D. Lo que la convierte en una sola capa la aplana, como en CSS. */
 function keeps3d(s) {
   if (s.transformStyle !== "preserve-3d") return false;
-  const one = (k, none) => isSet(s[k], none);
   const clips = ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
-  return !(clips || Number(s.opacity ?? 1) < 1 || ["filter", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "backdropFilter", "WebkitBackdropFilter"].some((k) => one(k)) || one("mixBlendMode", "normal") || s.isolation === "isolate");
+  return !clips && !isLayer(s) && s.isolation !== "isolate";
 }
 
 /**
@@ -89,4 +91,39 @@ export function viewOf(s, W, H, opts, warn) {
     warn(`perspective: ${e.message}`);
     return undefined;
   }
+}
+
+/** Si una caja es un contexto de apilamiento: lo que se mezcla dentro no ve lo que hay detrás de ella. */
+const stacks = (s) =>
+  isLayer(s) || s.isolation === "isolate" || ["transform", "rotate", "scale", "translate", "perspective"].some((k) => isSet(s[k])) || s.transformStyle === "preserve-3d" ||
+  (isSet(s.zIndex, "auto") && s.position != null && s.position !== "static") || ["fixed", "sticky"].includes(s.position) || /\b(transform|opacity|filter|perspective|mix-blend-mode|isolation)\b/.test(s.willChange ?? "");
+
+/**
+ * Filtros y mezcla de una caja de W x H con esquinas `radius`, como opciones de su group: { blur, filter, backdrop, blend,
+ * isolate }, solo lo que lleve.
+ */
+export function looks(s, W, H, radius, opts, warn) {
+  const out = { blur: 0 };
+  const read = (name, v) => {
+    try {
+      const f = css.filter(v, opts);
+      for (const m of f.unsupported) warn(name === "filter" ? m : m.replace(/^filter/, name));
+      return f;
+    } catch (e) {
+      warn(`${name}: ${e.message}`);
+      return { blur: 0, steps: [] };
+    }
+  };
+  const own = read("filter", s.filter);
+  out.blur = own.blur;
+  if (own.steps.length) out.filter = own.steps;
+  const behind = read("backdropFilter", s.backdropFilter ?? s.WebkitBackdropFilter);
+  const steps = behind.blur > 0 ? [{ kind: "blur", sigma: behind.blur }] : behind.steps;
+  if (steps.length) out.backdrop = { filter: steps, x: 0, y: 0, width: W, height: H, radius };
+  if (isSet(s.mixBlendMode, "normal")) {
+    if (BLEND_MODES.includes(s.mixBlendMode)) out.blend = s.mixBlendMode;
+    else warn(`mixBlendMode "${s.mixBlendMode}" is not supported`);
+  }
+  if (stacks(s)) out.isolate = "auto";
+  return out;
 }

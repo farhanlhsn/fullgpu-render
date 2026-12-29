@@ -433,9 +433,9 @@ test("filter: blur difumina el elemento con sus hijos en su propia escala", asyn
 
 test("lo que filter no soporta se avisa y el elemento se pinta igual", async () => {
   const warnings = [];
-  const [r] = await draw(h("div", { style: { width: 10, height: 10, background: "red", filter: "grayscale(1)" } }), { warnings });
+  const [r] = await draw(h("div", { style: { width: 10, height: 10, background: "red", filter: "url(#x)" } }), { warnings });
   assert.equal(r.type, "rect");
-  assert.match(warnings.join("\n"), /filter grayscale\(\) is not supported/);
+  assert.match(warnings.join("\n"), /filter url\(#x\): it is not supported/);
   const more = [];
   await draw(h("div", { style: { zIndex: 2, width: 1, height: 1 } }), { warnings: more });
   assert.match(more[0], /zIndex is ignored/);

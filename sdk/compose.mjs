@@ -7,6 +7,7 @@
 //   ]);
 import { execFileSync } from "node:child_process";
 import { parseColor } from "./animation.mjs";
+import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
 import * as mat from "./matrix.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
@@ -249,7 +250,37 @@ const WARPS = ["skew", "rotateX", "rotateY", "z", "perspective", "matrix"];
 const isPlain = (n) => !WARPS.some((k) => n[k] != null) && !Array.isArray(n.scale) && !(n.scale < 0);
 
 /** Lo que hace de un group una sola capa, que en CSS aplana lo que lleve dentro en 3D. */
-const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || n.clip != null || n.mask != null;
+const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || n.isolate === true;
+
+// ---------- Filtros y mezclas de un group ----------
+
+/** `filter`: texto CSS o los pasos ya leídos. */
+function stepsOf(filter) {
+  if (Array.isArray(filter)) return filter;
+  const { steps, errors } = parseFilter(filter);
+  if (errors.length) throw new Error(errors[0]);
+  return steps;
+}
+
+function blendOf(blend) {
+  if (blend != null && !BLEND_MODES.includes(blend)) throw new Error(`blend "${blend}" is not supported (use ${BLEND_MODES.join(", ")})`);
+  return blend === "normal" ? undefined : blend;
+}
+
+/** Si entre unos dibujos hay algo que mira lo que tiene detrás: { blend, backdrop }. Lo de dentro de otra capa no cuenta. */
+function looksBehind(draws) {
+  const out = { blend: false, backdrop: false };
+  for (const d of draws) {
+    if (d.kind !== "group") continue;
+    if (d.blend) out.blend = true;
+    if (d.backdrop) out.backdrop = true;
+    if (d.isolate || d.blend || d.blur || d.filters || d.mask || (d.opacity ?? 1) < 1) continue;
+    const inner = looksBehind(d.draws);
+    out.blend ||= inner.blend;
+    out.backdrop ||= inner.backdrop;
+  }
+  return out;
+}
 
 /** Matriz 4x4 de un group: translate(x, y) perspective translateZ(z) rotateX rotateY rotate skew scale matrix, en ese orden. */
 function matrixOf(n) {
@@ -266,7 +297,7 @@ function matrixOf(n) {
 }
 
 /** Un nodo suelto con efectos -> un group con el nodo dentro, en torno a su centro (text, en torno a su punto). */
-const LEAF_FX = ["rotate", "blur", ...WARPS, "backface"];
+const LEAF_FX = ["rotate", "blur", ...WARPS, "backface", "filter", "backdrop", "blend"];
 function asGroup(node) {
   const array = node.type === "text" ? Array.isArray(node.scale) || node.scale < 0 : node.scale != null && node.scale !== 1;
   if (!["rect", "text", "image", "svg", "video"].includes(node.type) || !(array || LEAF_FX.some((k) => node[k]))) return node;
@@ -274,6 +305,8 @@ function asGroup(node) {
   const leaf = Object.fromEntries(Object.entries(node).filter(([k]) => !(k in fx) && k !== "opacity"));
   const { x = 0, y = 0, opacity } = node;
   const [w, h] = [node.width ?? 0, node.height ?? 0];
+  // Lo de detrás se ve filtrado a través de la caja del nodo, con sus esquinas.
+  if (typeof fx.backdrop === "string") fx.backdrop = { filter: fx.backdrop, x: -w / 2, y: -h / 2, width: w, height: h, radius: node.radius };
   return group({ x: x + w / 2, y: y + h / 2, ...fx, opacity, ...(w && h && { box: [-w / 2, -h / 2, w, h] }) }, { ...leaf, x: -w / 2, y: -h / 2 });
 }
 
@@ -292,7 +325,7 @@ function extentOf(draws, find) {
       const h = lineHeight * Math.max(text.split("\n").length, Math.ceil(long / maxWidth)) * d.scale;
       return union(all, sides([d.align === "left" ? d.cx : d.cx - w / 2, d.anchorBottom ? d.cy - h : d.cy - h / 2, w, h]));
     }
-    let box = extentOf(d.draws, find);
+    let box = union(extentOf(d.draws, find), d.backdrop && sides(d.backdrop.rect));
     if (box && d.clip) box = [Math.max(box[0], d.clip.rect[0]), Math.max(box[1], d.clip.rect[1]), Math.min(box[2], d.clip.rect[0] + d.clip.rect[2]), Math.min(box[3], d.clip.rect[1] + d.clip.rect[3])];
     if (!box) return all;
     const [x0, y0, x1, y1] = box;
@@ -683,23 +716,52 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   async function grouped(node, own, turn, ctx, draws) {
     const { tx, ty, s } = own;
     const opacity = ctx.o * (node.opacity ?? 1);
-    const blur = opacity > 0 ? (node.blur ?? 0) * s : 0;
-    const { clip, mask } = node;
-    const layer = blur > 0 || (mask != null && opacity > 0);
-    if (!turn && !layer && !clip) return walk(node.children, { ...own, o: opacity }, draws);
-    // Difuminado, la opacidad se aplica a la capa ya compuesta y no a cada hijo.
-    const inner = [];
-    await walk(node.children, { ...own, o: layer ? 1 : opacity }, inner);
-    if (!inner.length) return;
-    const g = { kind: "group", draws: inner, ...turn };
-    if (blur > 0) g.blur = blur;
-    if (layer) g.opacity = opacity;
-    // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
-    if (clip) {
-      const rect = [tx + (clip.x ?? 0) * s, ty + (clip.y ?? 0) * s, (clip.width ?? 0) * s, (clip.height ?? 0) * s];
-      g.clip = { rect, radius: Math.min((clip.radius ?? 0) * s, rect[2] / 2, rect[3] / 2) };
+    const { clip, mask, backdrop } = node;
+    const place = ({ x = 0, y = 0, width = 0, height = 0, radius = 0 }) => {
+      const rect = [tx + x * s, ty + y * s, width * s, height * s];
+      return { rect, radius: Math.min(radius * s, rect[2] / 2, rect[3] / 2) };
+    };
+    const fx = {};
+    if (opacity > 0) {
+      const steps = node.filter == null ? [] : stepsOf(node.filter);
+      const only = onlyBlur(steps);
+      const blur = Math.hypot(node.blur ?? 0, only ?? 0) * s;
+      if (blur > 0) fx.blur = blur;
+      if (only == null) fx.filters = scaleSteps(steps, s);
+      if (backdrop) fx.backdrop = { filters: scaleSteps(stepsOf(backdrop.filter), s), ...place(backdrop) };
+      const blend = blendOf(node.blend);
+      if (blend) fx.blend = blend;
+      if (node.isolate === true) fx.isolate = true;
+      if (mask) fx.mask = true;
     }
-    if (layer && mask) g.mask = placeMask(mask, own);
+    let layer = Object.keys(fx).length > 0;
+    // Como una capa, la opacidad se aplica a lo ya compuesto y no a cada hijo.
+    let inner = [];
+    await walk(node.children, { ...own, o: layer ? 1 : opacity }, inner);
+    if (!layer && (opacity < 1 || node.isolate)) {
+      const { blend, backdrop } = looksBehind(inner);
+      if (opacity > 0 && opacity < 1 && (blend || backdrop)) {
+        layer = true;
+        inner = [];
+        await walk(node.children, { ...own, o: 1 }, inner);
+      } else if (node.isolate && blend) layer = fx.isolate = true;
+    }
+    if (!turn && !layer && !clip) return void draws.push(...inner);
+    if (!inner.length && !fx.backdrop) return;
+    const g = { kind: "group", draws: inner, ...turn };
+    if (layer) Object.assign(g, fx, { mask: undefined, opacity });
+    // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.
+    if (clip) g.clip = place(clip);
+    delete g.mask;
+    if (fx.mask) g.mask = placeMask(mask, own);
+    if (fx.backdrop) {
+      // Lo de detrás no pasa por el filtro del propio group, y lo de dentro no lo ve.
+      const { blur, filters } = fx;
+      const behind = looksBehind(inner);
+      delete g.blur;
+      delete g.filters;
+      if (blur || filters || behind.blend || behind.backdrop) g.draws = [{ kind: "group", draws: inner, ...(blur && { blur }), ...(filters && { filters }), ...(!blur && !filters && { isolate: true }) }];
+    }
     draws.push(g);
   }
 

@@ -6,7 +6,7 @@ import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, 
 import * as css from "./css.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
-import { EFFECT_PROPS, placement, TRANSFORMS, viewOf } from "./effects.mjs";
+import { EFFECT_PROPS, looks, placement, TRANSFORMS, viewOf } from "./effects.mjs";
 
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
@@ -615,7 +615,7 @@ function filled(b, { x, y, width, height, radius }) {
     const [n, s] = [c.node, c.style];
     const near = [[n.getComputedLeft(), x], [n.getComputedTop(), y], [n.getComputedWidth(), width], [n.getComputedHeight(), height]].every(([a, b]) => Math.abs(a - b) < 0.5);
     const own = s.borderRadius == null || radiusOf(s, width, height, () => {}) >= radius;
-    const still = ["transform", "rotate", "scale", "translate", "boxShadow", "filter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
+    const still = ["transform", "rotate", "scale", "translate", "boxShadow", "filter", "backdropFilter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
     return near && own && still && filled(c, { x: 0, y: 0, width, height, radius });
   });
 }
@@ -634,7 +634,9 @@ function masked(group, s, W, H, ts, warn) {
   const mask = read(css.maskImage, s.maskImage ?? s.WebkitMaskImage ?? s.mask ?? s.WebkitMask);
   if (mask && cut?.mask) {
     // CSS difumina, recorta y luego enmascara.
-    const inner = { type: "group", blur: group.blur, ...cut, children: [] };
+    if (group.backdrop) warn("backdropFilter with both a mask and a clipPath that is not a rectangle: the clipPath does not cut the backdrop");
+    const inner = { type: "group", blur: group.blur, ...(group.filter && { filter: group.filter }), ...cut, children: [] };
+    delete group.filter;
     Object.assign(group, { blur: 0, mask }).children.push(inner);
     return inner.children;
   }
@@ -655,22 +657,14 @@ function emit(b, corners, texts, opts) {
 
   const s = b.style;
   const units = { fontSize: b.ts.fontSize };
-  let blur = 0;
-  try {
-    const f = css.filter(s.filter);
-    blur = f.blur;
-    for (const name of f.unsupported) warn(`filter ${name}() is not supported yet`);
-  } catch (e) {
-    warn(`filter: ${e.message}`);
-  }
+  const radius = radiusOf(s, W, H, warn) || corners;
   const { moved, ...place } = placement(s, { L, T, W, H }, b.view, units, warn);
-  const group = { type: "group", ...place, blur, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
+  const group = { type: "group", ...place, ...looks(s, W, H, radius, { ...units, color: b.ts.color }, warn), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
   b.here = moved ? [0, 0] : [at[0] + L, at[1] + T];
 
   const kids = masked(group, s, W, H, b.ts, warn);
 
-  const radius = radiusOf(s, W, H, warn) || corners;
   const bw = [Edge.Left, Edge.Top, Edge.Right, Edge.Bottom].map((e) => n.getComputedPadding(e) + n.getComputedBorder(e));
   const content = [bw[0], bw[1], W - bw[0] - bw[2], H - bw[1] - bw[3]];
 

@@ -140,3 +140,34 @@ test("una función de transform que no existe se avisa y el elemento se pinta si
   assert.deepEqual(r.at, [100, 200, 180, 240]);
   assert.deepEqual(warnings, ["transform spin(3deg): it is not supported", 'perspective: "50%" is not supported (use px, em or rem)']);
 });
+
+test("filter, backdrop-filter y mix-blend-mode llegan al motor en el group de su caja", async () => {
+  const warnings = [];
+  const [g] = await draws(at({ filter: "brightness(2) blur(4px)", mixBlendMode: "multiply", opacity: 0.5 }), warnings);
+  assert.deepEqual([g.filters.map((f) => f.kind), g.blend, g.opacity, g.blur], [["color", "blur"], "multiply", 0.5, undefined]);
+  const [b] = await draws(at({ background: "none", backdropFilter: "blur(6px)", borderRadius: 10, transform: "scale(2)" }));
+  assert.deepEqual(b.backdrop, { filters: [{ kind: "blur", sigma: 12 }], rect: [60, 180, 160, 80], radius: 20 });
+  assert.deepEqual(b.draws, [], "sin nada dentro también se ve");
+  // Su propio filtro no toca lo de detrás.
+  const [f] = await draws(at({ backdropFilter: "invert(1)", filter: "blur(2px)" }));
+  assert.deepEqual([f.blur, f.draws[0].blur, f.draws[0].draws[0].kind], [undefined, 2, "shape"]);
+  await draws(at({ mixBlendMode: "plus-darker", backdropFilter: "url(#a)" }), warnings);
+  assert.deepEqual(warnings, ["backdropFilter url(#a): it is not supported", 'mixBlendMode "plus-darker" is not supported']);
+});
+
+test("un contexto de apilamiento solo es una capa aparte si dentro algo se mezcla", async () => {
+  const child = (style) => h("div", { style: { width: 10, height: 10, background: "#00ff00", ...style } });
+  const isolated = async (style, inner = { mixBlendMode: "screen" }) => (await draws(at(style, child(inner)))).some((d) => d.kind === "group" && d.isolate);
+  assert.equal(await isolated({}), false);
+  assert.equal(await isolated({ isolation: "isolate" }), true);
+  assert.equal(await isolated({ transform: "translateX(1px)" }), true);
+  assert.equal(await isolated({ zIndex: 1 }), true);
+  assert.equal(await isolated({ isolation: "isolate" }, {}), false);
+  assert.equal(await isolated({ isolation: "isolate" }, { opacity: 0.5 }), false);
+  // Translúcido, la opacidad es de la capa entera y no de cada dibujo.
+  const [g] = await draws(at({ opacity: 0.5 }, child({ mixBlendMode: "screen" })));
+  assert.deepEqual([g.opacity, g.draws[0].opacity, g.draws[1].blend], [0.5, 1, "screen"]);
+  // Lo que se filtra detrás de una caja de cristal no ve el cristal de fuera.
+  const [glass] = await draws(at({ backdropFilter: "blur(1px)" }, child({ backdropFilter: "blur(1px)" })));
+  assert.equal(glass.draws[0].isolate, true);
+});

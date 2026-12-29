@@ -2,7 +2,10 @@
 // pintar (rotaciones, sombras interiores, calc()...) lanza un error con el nombre de la propiedad: el layout lo convierte
 // en un aviso y sigue sin ese efecto.
 import { parseColor } from "../animation.mjs";
+import { angle, functions, onlyBlur, parseFilter, ratio } from "../filters.mjs";
 import * as mat from "../matrix.mjs";
+
+export { angle };
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis. */
 export function splitTop(s, sep = ",") {
@@ -257,53 +260,15 @@ export function textDecoration(style, opts) {
   return out;
 }
 
-const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
-
-/** Ángulo CSS -> grados. */
-export function angle(v) {
-  const m = String(v).trim().match(/^([-+]?[\d.]+(?:e[-+]?\d+)?)(deg|rad|turn|grad)?$/i);
-  if (!m || (!m[2] && Number(m[1]) !== 0)) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
-  return Number(m[1]) * (m[2] ? TURN[m[2].toLowerCase()] : 1);
+/**
+ * filter (o backdrop-filter) -> { blur, steps, unsupported }: con solo desenfoques, su sigma en px; si no, todos los pasos en
+ * orden (ver filters.mjs). `unsupported`: un mensaje por cada función que se salta.
+ */
+export function filter(v, opts = {}) {
+  const { steps, errors } = parseFilter(v, { length: (l) => px(l, opts), color: opts.color });
+  const blur = onlyBlur(steps);
+  return blur == null ? { blur: 0, steps, unsupported: errors } : { blur, steps: [], unsupported: errors };
 }
-
-/** filter -> { blur: sigma en px, unsupported: nombres de las demás funciones }. */
-export function filter(v) {
-  const out = { blur: 0, unsupported: [] };
-  if (v == null || String(v).trim() === "none") return out;
-  for (const fn of splitTop(String(v).trim(), " ")) {
-    const [, name, arg] = fn.match(/^([\w-]+)\((.*)\)$/s) ?? [null, fn, ""];
-    if (name === "blur") out.blur = Math.hypot(out.blur, length(arg.trim() || 0)); // dos seguidos suman varianzas
-    else out.unsupported.push(name);
-  }
-  return out;
-}
-
-/** Funciones de un valor CSS ("a(1) b(2, c(3))") -> [[nombre, argumentos], ...]. */
-export function functions(v) {
-  const out = [];
-  let rest = String(v).trim();
-  while (rest) {
-    const open = rest.indexOf("(");
-    let [depth, end] = [0, open];
-    do {
-      if (rest[end] === "(") depth++;
-      else if (rest[end] === ")") depth--;
-      end++;
-    } while (depth > 0 && end < rest.length);
-    const name = rest.slice(0, open).trim();
-    if (open < 0 || depth > 0 || !/^[\w-]+$/.test(name)) throw new Error(`"${String(v).slice(0, 60)}" is not a list of functions`);
-    out.push([name, rest.slice(open + 1, end - 1).trim()]);
-    rest = rest.slice(end).trim();
-  }
-  return out;
-}
-
-/** Número o porcentaje ("50%" es 0.5). */
-const ratio = (v) => {
-  const n = /^[-+]?[\d.]+(e[-+]?\d+)?%?$/i.test(v) ? parseFloat(v) / (v.endsWith("%") ? 100 : 1) : NaN;
-  if (Number.isNaN(n)) throw new Error(`"${v}" is not a number`);
-  return n;
-};
 
 /**
  * transform -> { tx, ty, scale, rotate }: p' = t + scale * R(rotate) * p (alrededor del transform-origin, que aplica el

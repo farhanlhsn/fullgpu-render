@@ -589,3 +589,19 @@ test("un svg sin tamaño no pinta nada, y sin SVG no hay lista de svgs", async (
   const out = await compile(composition({ width: 100, height: 100, durationInFrames: 1 }, () => svg({ svg: "<svg/>", width: 0, height: 10 })));
   assert.deepEqual([out.frames[0].draws, "svgs" in out], [[], false]);
 });
+
+test("filter, backdrop y blend: en un group o en un nodo suelto, a la escala con que se ven", async () => {
+  const one = async (node) => (await compile(composition({ width: 100, height: 100, durationInFrames: 1 }, () => node))).frames[0].draws;
+  const box = { x: 10, y: 20, width: 30, height: 40 };
+  const [g] = await one(group({ scale: 2, filter: "drop-shadow(1px 2px 3px #ff0000) opacity(0.5)", blend: "overlay", opacity: 0.5 }, [rect(box)]));
+  assert.deepEqual(g.filters, [{ kind: "shadow", offset: [2, 4], sigma: 6, color: [1, 0, 0, 1] }, { kind: "opacity", amount: 0.5 }]);
+  assert.deepEqual([g.blend, g.opacity, g.draws[0].opacity], ["overlay", 0.5, 1]);
+  assert.deepEqual((await one(group({ filter: "blur(3px)" }, [rect(box)])))[0], (await one(group({ blur: 3 }, [rect(box)])))[0], "solo blur es el de siempre");
+  const [r] = await one(rect({ ...box, radius: 5, color: "#ffffff", opacity: 0.4, backdrop: "blur(2px)" }));
+  assert.deepEqual([r.backdrop, r.opacity], [{ filters: [{ kind: "blur", sigma: 2 }], rect: [10, 20, 30, 40], radius: 5 }, 0.4]);
+  const [b] = await one(group({ backdrop: { filter: "invert(1)", x: 1, y: 2, width: 3, height: 4 } }, []));
+  assert.deepEqual(b.backdrop.rect, [1, 2, 3, 4]);
+  await assert.rejects(one(rect({ ...box, blend: "add" })), /blend "add" is not supported/);
+  await assert.rejects(one(rect({ ...box, filter: "glow(3px)" })), /filter glow\(3px\): it is not supported/);
+  assert.deepEqual(await one(rect({ ...box, blend: "normal", filter: "none" })), await one(rect(box)), "lo que no hace nada no cambia nada");
+});
