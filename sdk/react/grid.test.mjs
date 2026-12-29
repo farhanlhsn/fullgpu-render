@@ -1,0 +1,175 @@
+// Tests de la rejilla: sola, con elementos que dicen sus medidas, y con Yoga y textos.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createElement as h } from "./react.mjs";
+import { renderFrame } from "./runtime.mjs";
+import { layoutFrame } from "./layout.mjs";
+import { parse, solve } from "./grid.mjs";
+
+/** Celdas "x y ancho alto" de unos elementos ({ style, min, max, tall }) en una rejilla con ese estilo. */
+function cells(style, items, box = {}, keep = {}) {
+  const warnings = [];
+  const spec = parse(style, items.map((it) => it.style ?? {}), {}, (m) => warnings.push(m));
+  const ask = {
+    width: (i) => ({ minimum: items[i].min ?? 0, min: items[i].min ?? 0, max: items[i].max ?? items[i].min ?? 0 }),
+    height: (i) => ({ minimum: items[i].tall ?? 0, min: items[i].tall ?? 0, max: items[i].tall ?? 0 }),
+  };
+  const out = solve(spec, { width: null, height: null, ...box }, ask, keep);
+  const r = (v) => Math.round(v * 100) / 100;
+  return { size: [out.width, out.height].map(r), cells: out.cells.map((c) => [c.x, c.y, c.width, c.height].map(r).join(" ")), warnings };
+}
+const n = (count, more = {}) => Array.from({ length: count }, () => ({ min: 10, max: 30, tall: 20, ...more }));
+const at = (style, more = {}) => ({ min: 10, max: 30, tall: 20, ...more, style });
+
+test("px, %, fr y huecos", () => {
+  assert.deepEqual(cells({ gridTemplateColumns: "1fr 2fr 100px", gap: 10 }, n(4), { width: 400, height: 150 }).cells, ["0 0 93.33 70", "103.33 0 186.67 70", "300 0 100 70", "0 80 93.33 70"]);
+  assert.deepEqual(cells({ gridTemplateColumns: "25% 1fr", rowGap: 5, columnGap: 20 }, n(3), { width: 400 }).cells, ["0 0 100 20", "120 0 280 20", "0 25 100 20"]);
+  assert.deepEqual(cells({ gridTemplateColumns: "0.25fr 0.25fr" }, n(2), { width: 400 }).cells, ["0 0 100 20", "100 0 100 20"], "menos de un fr en total no llena");
+});
+
+test("un fr no baja de lo que exige su contenido", () => {
+  assert.deepEqual(cells({ gridTemplateColumns: "1fr 1fr" }, [at({}, { min: 150 }), at({})], { width: 200 }).cells, ["0 0 150 20", "150 0 50 20"]);
+  assert.deepEqual(cells({ gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)" }, [at({}, { min: 150 }), at({})], { width: 200 }).cells, ["0 0 100 20", "100 0 100 20"]);
+});
+
+test("auto, min-content, max-content, minmax y fit-content", () => {
+  const c = (gridTemplateColumns, width = 400) => cells({ gridTemplateColumns }, n(3), { width }).cells.map((v) => Number(v.split(" ")[2]));
+  assert.deepEqual(c("min-content max-content 1fr"), [10, 30, 360]);
+  assert.deepEqual(c("auto auto auto"), [133.33, 133.33, 133.33], "lo que sobra se reparte");
+  assert.deepEqual(c("auto 100px auto"), [150, 100, 150]);
+  assert.deepEqual(c("auto auto auto", 60), [20, 20, 20], "si falta sitio, entre el mínimo y el máximo");
+  assert.deepEqual(c("minmax(60px, 120px) minmax(100px, 1fr) 20%"), [120, 200, 80]);
+  assert.deepEqual(c("minmax(50px, 20px) 1fr 1fr"), [50, 175, 175], "el mínimo manda");
+  assert.deepEqual(c("fit-content(20px) fit-content(200px) 1fr"), [20, 30, 350]);
+});
+
+test("un elemento en varias pistas reparte lo que le falta", () => {
+  assert.deepEqual(cells({ gridTemplateColumns: "auto auto" }, [at({}, { max: 10 }), at({}, { max: 40 }), at({ gridColumn: "span 2" }, { min: 90, max: 90 })]).cells, ["0 0 30 20", "30 0 60 20", "0 20 90 20"]);
+  assert.deepEqual(cells({ gridTemplateColumns: "50px auto" }, [at({ gridColumn: "1 / 3" }, { min: 90, max: 90 })]).size, [90, 20]);
+  assert.deepEqual(cells({ gridAutoRows: "auto", gridTemplateColumns: "1fr 1fr" }, [at({ gridRow: "span 2" }, { tall: 100 }), at({}), at({})], { width: 100 }).cells, ["0 0 50 100", "50 0 50 50", "50 50 50 50"]);
+});
+
+test("sin ancho, el de su contenido", () => {
+  assert.deepEqual(cells({ gridTemplateColumns: "auto auto", gap: 10 }, n(2)).size, [70, 20]);
+  assert.deepEqual(cells({ gridTemplateColumns: "1fr 3fr" }, n(2)).size, [120, 20], "el fr que pide el que más");
+  assert.deepEqual(cells({ gridTemplateColumns: "auto auto", gap: 10 }, n(2), { tight: true }).size, [30, 20]);
+});
+
+test("repeat, auto-fill y auto-fit", () => {
+  const widths = (gridTemplateColumns, count, width) => cells({ gridTemplateColumns, gap: 10 }, n(count), { width }).cells.map((v) => v.split(" ").slice(0, 2).join(" "));
+  assert.deepEqual(widths("repeat(2, 20px 40px)", 4, 400), ["0 0", "30 0", "80 0", "110 0"]);
+  assert.deepEqual(widths("repeat(auto-fill, 90px)", 5, 400), ["0 0", "100 0", "200 0", "300 0", "0 30"]);
+  assert.deepEqual(widths("repeat(auto-fill, minmax(90px, 1fr))", 2, 410), ["0 0", "105 0"]);
+  assert.deepEqual(widths("repeat(auto-fit, minmax(90px, 1fr))", 2, 410), ["0 0", "210 0"], "las vacías desaparecen");
+  assert.deepEqual(widths("50px repeat(auto-fill, 90px)", 4, 260), ["0 0", "60 0", "160 0", "0 30"]);
+  assert.deepEqual(widths("repeat(auto-fill, 500px)", 2, 400), ["0 0", "0 30"], "al menos una");
+});
+
+test("líneas, spans, negativos y pistas implícitas", () => {
+  const grid = { gridTemplateColumns: "repeat(4, 10px)", gridAutoRows: "10px", gridAutoColumns: "7px" };
+  const where = (...styles) => cells(grid, styles.map((s) => at(s)), { width: 100 }).cells;
+  assert.deepEqual(where({ gridColumn: "2 / 4" }, { gridColumn: "1 / -1" }, { gridColumn: "-2" }), ["10 0 20 10", "0 10 40 10", "30 20 10 10"]);
+  assert.deepEqual(where({ gridColumn: "4 / 2", gridRow: "2 / span 2" }), ["10 10 20 20"], "del revés es lo mismo");
+  assert.deepEqual(where({ gridColumn: "span 2 / 4" }), ["10 0 20 10"]);
+  assert.deepEqual(where({ gridColumn: "4 / span 2" }, {}), ["30 0 17 10", "0 10 10 10"], "con una implícita al final");
+  assert.deepEqual(where({ gridColumn: "span 2 / 2" }, { gridArea: "1 / 2 / 2 / 3" }), ["0 0 17 10", "17 0 10 10"], "y al principio");
+  assert.deepEqual(where({ gridRowStart: 2, gridColumnStart: 3, gridColumnEnd: "span 2" }), ["20 10 20 10"]);
+});
+
+test("áreas y líneas con nombre", () => {
+  const style = { gridTemplateAreas: '"head head" "side main" ". main"', gridTemplateColumns: "10px 20px", gridAutoRows: "5px" };
+  assert.deepEqual(cells(style, ["main", "side", "head", "2 / main-start / 3 / main-end"].map((gridArea) => at({ gridArea }))).cells, ["10 5 20 10", "0 5 10 5", "0 0 30 5", "10 5 20 5"]);
+  const lines = { gridTemplateColumns: "[full-start] 5px [main-start] 10px 10px [main-end] 5px [full-end]", gridAutoRows: "5px" };
+  assert.deepEqual(cells(lines, ["full", "main", "main-end / full-end", "main-start / span 1"].map((gridColumn) => at({ gridColumn }))).cells, ["0 0 30 5", "5 5 20 5", "25 5 5 5", "5 10 10 5"]);
+  const bad = cells({ gridTemplateAreas: '"a b" "b a"' }, [at({})]);
+  assert.match(bad.warnings[0], /gridTemplateAreas: "a" is not a rectangle/);
+});
+
+test("colocación automática: en filas, en columnas y densa", () => {
+  const grid = { gridTemplateColumns: "repeat(3, 10px)", gridTemplateRows: "10px 10px", gridAutoRows: "10px", gridAutoColumns: "10px" };
+  const items = [at({ gridColumn: "span 2" }), at({ gridColumn: "span 2" }), at({}), at({})];
+  const xy = (style) => cells({ ...grid, ...style }, items).cells.map((v) => v.split(" ").slice(0, 2).join(" "));
+  assert.deepEqual(xy({}), ["0 0", "0 10", "20 10", "0 20"]);
+  assert.deepEqual(xy({ gridAutoFlow: "dense" }), ["0 0", "0 10", "20 0", "20 10"]);
+  assert.deepEqual(xy({ gridAutoFlow: "column" }), ["0 0", "0 10", "20 0", "20 10"]);
+  assert.deepEqual(cells(grid, [at({ gridRow: 1 }), at({}), at({ gridRow: 1, gridColumn: 1 })]).cells, ["10 0 10 10", "20 0 10 10", "0 0 10 10"], "los que dicen su sitio van antes");
+});
+
+test("justify-content y align-content", () => {
+  const place = (justify, align) => cells({ gridTemplateColumns: "20px 20px", gridTemplateRows: "10px", gap: 10 }, n(2), { width: 110, height: 50 }, { justify, align }).cells.map((v) => v.split(" ").slice(0, 2).join(" "));
+  assert.deepEqual(place("center", "end"), ["30 40", "60 40"]);
+  assert.deepEqual(place("space-between", "start"), ["0 0", "90 0"]);
+  assert.deepEqual(place("space-evenly", "center"), ["20 20", "70 20"]);
+  assert.deepEqual(place("space-around", "space-between"), ["15 0", "75 0"]);
+  assert.deepEqual(cells({ gridTemplateColumns: "auto auto" }, n(2), { width: 100 }, { justify: "start" }).cells, ["0 0 30 20", "30 0 30 20"], "solo stretch las estira");
+});
+
+test("lo que no se entiende se avisa y no cuenta", () => {
+  const bad = cells({ gridTemplateColumns: "calc(1px + 2px) 1fr", gridAutoRows: "10px" }, [at({ gridRow: "1.5" })], { width: 50 });
+  assert.deepEqual(bad.cells, ["0 0 50 10"]);
+  assert.deepEqual(bad.warnings.map((w) => w.split(":")[0]), ["gridTemplateColumns", "gridRow"]);
+});
+
+// ---------- Con Yoga y textos: del estilo a los rectángulos ----------
+
+const measure = async (specs) =>
+  specs.map((s) => {
+    // Letras de medio em: las palabras que no caben pasan a la línea siguiente, y una que no cabe sola se parte.
+    const text = s.text ?? s.spans.map((p) => p.text).join("");
+    const w = (t) => t.length * s.fontSize * 0.5;
+    let [lines, now, width] = [1, 0, 0];
+    for (const word of text.split(" ")) {
+      const next = now ? now + w(` ${word}`) : w(word);
+      if (s.maxWidth && next > s.maxWidth) [lines, now] = [lines + (now ? 1 : 0) + Math.ceil(w(word) / s.maxWidth) - 1, w(word)];
+      else now = next;
+      width = Math.max(width, now);
+    }
+    return { width: Math.min(width, s.maxWidth ?? Infinity), lines, normalLineHeight: s.fontSize, height: lines * s.fontSize, baseline: (lines - 1) * s.fontSize + s.fontSize * 0.8 };
+  });
+
+/** Rectángulos "x y ancho alto" de los fondos que se pintan, en orden. */
+async function rects(el, warnings = []) {
+  const nodes = await layoutFrame(renderFrame(el, CONFIG), { ...CONFIG, measure, warn: (m) => warnings.push(m) });
+  const out = [];
+  const walk = (list, x, y) => {
+    for (const n of list) {
+      if (n.type === "group") walk(n.children, x + n.x, y + n.y);
+      else if (n.type === "rect") out.push([x, y, n.width, n.height].map((v) => Math.round(v * 10) / 10).join(" "));
+    }
+  };
+  walk(nodes, 0, 0);
+  return out;
+}
+const CONFIG = { id: "T", width: 1000, height: 500, fps: 30, durationInFrames: 30, frame: 0 };
+const grid = (style, ...kids) => h("div", { style: { display: "grid", position: "absolute", left: 100, top: 50, width: 200, ...style } }, ...kids);
+const cell = (style, ...kids) => h("div", { style: { background: "#ff0000", fontSize: 20, ...style } }, ...kids);
+
+test("los textos se parten al ancho de su columna y estiran la fila", async () => {
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "1fr 1fr" }, cell({}, "uno dos tres"), cell({}, "a"), cell({}, "b"))), ["100 50 100 40", "200 50 100 40", "100 90 100 20"]);
+  // min-content: la palabra más larga, entera.
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "min-content 1fr" }, cell({}, "una palabra"), cell({}, "x"))), ["100 50 70 40", "170 50 130 40"]);
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "1fr 1fr" }, cell({}, "larguisimas"), cell({}, "x"))), ["100 50 110 20", "210 50 90 20"], "un fr no parte una palabra");
+});
+
+test("place-items, justify-self, align-self y márgenes automáticos", async () => {
+  const box = { height: 100, gridTemplateColumns: "100px 100px" };
+  assert.deepEqual(await rects(grid({ ...box, placeItems: "center" }, cell({}, "abc"), cell({ justifySelf: "end", alignSelf: "start" }, "abc"))), ["135 90 30 20", "270 50 30 20"]);
+  assert.deepEqual(await rects(grid(box, cell({ margin: "auto" }, "abc"), cell({ marginLeft: "auto" }, "abc"))), ["135 90 30 20", "270 50 30 100"]);
+  assert.deepEqual(await rects(grid(box, cell({ margin: 5 }), cell({ width: "50%", height: "50%" }))), ["105 55 90 90", "200 50 50 50"]);
+  assert.deepEqual(await rects(grid({ ...box, height: undefined, alignItems: "baseline" }, cell({}, "a"), cell({ fontSize: 40 }, "b"))), ["100 66 100 20", "200 50 100 40"]);
+});
+
+test("rejillas dentro de otras, de un flex y de una línea; padding, borde y lo absoluto", async () => {
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "1fr 1fr", height: 100, padding: 10, gap: 20 }, cell({}), h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr" } }, cell({}), cell({})))), ["110 60 80 80", "210 60 40 80", "250 60 40 80"]);
+  const flex = h("div", { style: { display: "flex", flexDirection: "column", width: 200, height: 100 } }, cell({ height: 20 }), h("div", { style: { display: "grid", flex: 1, gridTemplateColumns: "1fr 1fr" } }, cell({}), cell({})));
+  assert.deepEqual(await rects(flex), ["0 0 200 20", "0 20 100 80", "100 20 100 80"]);
+  assert.deepEqual(await rects(h("div", { style: { display: "inline-grid", position: "absolute", gridTemplateColumns: "auto auto", gap: 5, background: "#00ff00" } }, cell({}, "ab"), cell({}, "abcd"))), ["0 0 65 20", "0 0 20 20", "25 0 40 20"], "tan ancha como su contenido");
+  const over = grid({ height: 100, padding: 10, border: "5px solid #000000" }, cell({ position: "absolute", right: 0, bottom: 0, width: 30, height: 20 }), cell({}));
+  assert.deepEqual((await rects(over)).slice(1), ["265 125 30 20", "115 65 170 70"], "lo absoluto no ocupa celda");
+});
+
+test("display: grid centra un texto suelto", async () => {
+  const nodes = await layoutFrame(renderFrame(h("div", { style: { display: "grid", placeItems: "center", width: 200, height: 100, fontSize: 20 } }, "Hola"), CONFIG), { ...CONFIG, measure });
+  const find = (list, x, y) => list.flatMap((n) => (n.type === "group" ? find(n.children, x + n.x, y + n.y) : [[n.type, x + n.x, y + n.y]]));
+  assert.deepEqual(find(nodes, 0, 0), [["text", 100, 50]]);
+});

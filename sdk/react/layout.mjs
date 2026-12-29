@@ -6,7 +6,9 @@ import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, 
 import * as css from "./css.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
+import { Cells } from "./cells.mjs";
 import { EFFECT_PROPS, looks, placement, TRANSFORMS, viewOf } from "./effects.mjs";
+import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
 
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
@@ -36,7 +38,7 @@ const LAYOUT_PROPS = new Set([
   "margin", "marginTop", "marginRight", "marginBottom", "marginLeft", "marginInline", "marginBlock",
   "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "paddingInline", "paddingBlock",
   "flex", "flexGrow", "flexShrink", "flexBasis", "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignSelf", "alignContent",
-  "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign",
+  "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign", ...GRID_PROPS,
 ]);
 const DECORATION = ["textDecoration", "textDecorationLine", "textDecorationColor", "textDecorationStyle", "textDecorationThickness"];
 const PAINT_PROPS = new Set([
@@ -115,6 +117,7 @@ function normalize(style = {}, tag) {
     if (v == null) continue;
     if (k === "font") Object.assign(out, css.font(v));
     else if (k === "inset") Object.assign(out, { top: v, right: v, bottom: v, left: v });
+    else if (expand(k, v)) Object.assign(out, expand(k, v));
     else out[k] = v;
   }
   return out;
@@ -330,7 +333,7 @@ function box(n, parent, warn) {
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
   if (n.type === "img" || n.type === "video" || isSvg) return [b];
-  const flex = style.display === "flex" || style.display === "inline-flex";
+  const flex = style.display === "flex" || style.display === "inline-flex" || isGrid(style);
   if (!flex && n.children.length && n.children.every(isInlineText)) {
     Object.assign(b, inlineText(n.children, b.ts, warn));
     return [b];
@@ -552,10 +555,11 @@ function baselineOf(b, texts) {
     return inset(Edge.Top) + m.baseline;
   }
   const flow = b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
-  if (!/flex$/.test(b.style.display)) flow.reverse();
+  b.grid?.settle();
+  if (!/flex$|grid$/.test(b.style.display)) flow.reverse();
   for (const c of flow) {
     const y = baselineOf(c, texts);
-    if (y != null) return c.node.getComputedTop() + y;
+    if (y != null) return (c.cell?.[1] ?? 0) + c.node.getComputedTop() + y;
   }
   return null;
 }
@@ -580,6 +584,11 @@ function yogaTree(b, texts, warn) {
       const width = wMode === MeasureMode.Exactly ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
       return { width, height: m.height };
     });
+    return node;
+  }
+  if (isGrid(b.style)) {
+    b.grid = new Cells(b, texts, warn, { yogaTree, measureText, boxSides, nowrap });
+    node.setMeasureFunc((...given) => b.grid.measure(...given));
     return node;
   }
   const flex = b.style.display === "flex" || b.style.display === "inline-flex";
@@ -609,11 +618,13 @@ function radiusOf(style, w, h, warn) {
 /** Si todo lo que hay dentro de una caja que recorta la llena sin salirse, así que con heredar su radio basta. */
 function filled(b, { x, y, width, height, radius }) {
   if (b.text != null) return false;
+  b.grid?.settle();
   return b.children.every((c) => {
     if (c.kind === "audio") return true;
     if (c.kind === "text") return false;
     const [n, s] = [c.node, c.style];
-    const near = [[n.getComputedLeft(), x], [n.getComputedTop(), y], [n.getComputedWidth(), width], [n.getComputedHeight(), height]].every(([a, b]) => Math.abs(a - b) < 0.5);
+    const [cx, cy] = c.cell ?? [0, 0];
+    const near = [[cx + n.getComputedLeft(), x], [cy + n.getComputedTop(), y], [n.getComputedWidth(), width], [n.getComputedHeight(), height]].every(([a, b]) => Math.abs(a - b) < 0.5);
     const own = s.borderRadius == null || radiusOf(s, width, height, () => {}) >= radius;
     const still = ["transform", "rotate", "scale", "translate", "boxShadow", "filter", "backdropFilter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
     return near && own && still && filled(c, { x: 0, y: 0, width, height, radius });
@@ -648,7 +659,9 @@ function masked(group, s, W, H, ts, warn) {
 function emit(b, corners, texts, opts) {
   const { warn } = opts;
   const n = b.node;
-  const [L, T, W, H] = [n.getComputedLeft(), n.getComputedTop(), n.getComputedWidth(), n.getComputedHeight()];
+  const [cx, cy] = b.cell ?? [0, 0];
+  const [L, T, W, H] = [cx + n.getComputedLeft(), cy + n.getComputedTop(), n.getComputedWidth(), n.getComputedHeight()];
+  b.grid?.settle();
   if (b.kind === "audio") return audioNode(b, opts);
   // Dónde está en el lienzo (o en el último ancestro con transform): los <svg> se ajustan ahí al píxel.
   const at = b.at ?? [0, 0];
