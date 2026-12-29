@@ -172,6 +172,7 @@ test("recarga al guardar, enseña los errores con su línea y se recupera", posi
   write("label.ts", 'export const L = "x";');
   const entry = write("vivo.tsx", TITLE("{L}", 'import { L } from "./label";'));
   const s = await studio(t, entry);
+  assert.equal(s.project.entry, entry, "fuera de la carpeta de trabajo, su ruta entera");
   let next = s.next((m) => m.t === "project");
   write("label.ts", 'export const L = "y";');
   assert.equal((await next).rev, 2);

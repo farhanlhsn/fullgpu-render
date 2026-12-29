@@ -196,12 +196,13 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     watchAll();
   }
 
+  /** Desde la carpeta de trabajo, o entera si está fuera. */
+  const short = (f) => (f && !relative(process.cwd(), f).startsWith("..") ? relative(process.cwd(), f) || f : f);
   const detail = (e) => {
     const d = e.detail ?? { message: e.message, excerpt: [], stack: [], more: 0 };
-    const short = (f) => (f && !relative(process.cwd(), f).startsWith("..") ? relative(process.cwd(), f) : f);
     return { ...d, file: short(d.file), stack: d.stack.map((s) => ({ ...s, file: short(s.file) })) };
   };
-  const state = () => ({ t: "project", rev, name: basename(file), entry: relative(process.cwd(), file) || basename(file), root, comps: project?.comps ?? [], props: props ?? null, sound: SOUND });
+  const state = () => ({ t: "project", rev, name: basename(file), entry: short(file), root, comps: project?.comps ?? [], props: props ?? null, sound: SOUND });
   const live = () => {
     if (project) return project.compiler;
     throw broken ?? new Error("the project is still loading");
@@ -234,7 +235,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     else if (range) options.push("--frames", range.join("-"));
     if (own && Object.keys(own).length) options.push("--props", JSON.stringify(own));
     mkdirSync(dirname(target), { recursive: true });
-    const job = { id: renders.length + 1, comp, out: relative(process.cwd(), target) || target, file: target, state: "running", done: 0, total: 0, left: null };
+    const job = { id: renders.length + 1, comp, out: short(target), file: target, state: "running", done: 0, total: 0, left: null };
     renders.push(job);
     const args = [cli, still ? "still" : "render", file, ...(project?.comps.length > 1 ? [comp] : []), target, "--json", "--progress", "--public-dir", root, ...options];
     const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, FULLGPU_BIN: exe } });
