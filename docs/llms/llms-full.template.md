@@ -400,12 +400,13 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
 - Stylesheets, Tailwind and fonts look the same as in the render. Font files of the project are copied to `assets/`; Google Fonts and other fonts from
   the web are downloaded by each visitor. Files that the code or a stylesheet imports go to `assets/imported/`, with a hash in the name.
 - `useEffect`, `delayRender()`, `fetch()` and `measureText()` work as in a render. `getStaticFiles()` is empty and warns.
-- The page looks like the video: 3D transforms, filters, blend modes, backdrops, gradients, borders, shadows, text strokes, grid, everything that a render draws.
+- The page looks like the video: 3D transforms, filters, blend modes, backdrops, gradients, borders, shadows, text strokes, grid, shader transitions, everything that
+  a render draws.
   The layout is the one of the video, whatever the size of the player.
 - **Canvases** use the 2D, WebGL and WebGPU of the browser: `<canvas>`, `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `effects` and `bitmap()`. They do
   not need the npm packages `webgpu` and `@napi-rs/canvas`, and only Skia paints on the CPU. Three.js uses its WebGL renderer, so a page also shows the GLSL
   materials that a render skips: check them with `fullgpu still`. While a composition has canvases, no frame is prepared ahead.
-- **Videos** are decoded by the browser, with their rotation and transparency. A file that it cannot decode (ProRes, MPEG-4 Part 2, MJPEG, HEVC in some browsers) is not
+- **Videos** are decoded by the browser, with their rotation and transparency, also when their speed changes or they go backwards, and so are their sounds. A file that it cannot decode (ProRes, MPEG-4 Part 2, MJPEG, HEVC in some browsers) is not
   shown, and an `error` event gives its name: H.264, VP9 and AV1 are safe. HDR and BT.2020 videos are shown with the colors of the browser, and a warning says that
   they are not the ones of the render.
 - Media and fonts from other sites need CORS. If the props choose the media, bundle with `--all-assets`. In browsers without `ImageDecoder` a GIF shows its first
@@ -431,8 +432,8 @@ export default { resolve: { alias: Object.entries(ours).map(([name, own]) => ({
 - Fonts that the page loads work, also with `@remotion/google-fonts` and `@remotion/fonts`.
 - React contexts outside the `Player` do not reach the composition: pass `inputProps`.
 - `staticFile()` gives a full URL from `base` inside a component. Outside, before the first `Player` opens, it only gives the relative path.
-- `<canvas>` works, but `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects`, `@remotion/lottie` and `@remotion/media-utils` only work in a page
-  made with `fullgpu bundle`.
+- `<canvas>` works, but `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects`, `@remotion/lottie`, `@remotion/media-utils`, `@remotion/gsap`,
+  `@remotion/rough-notation` and `@remotion/light-leaks` only work in a page made with `fullgpu bundle`.
 
 ## On other machines
 
