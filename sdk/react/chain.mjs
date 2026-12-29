@@ -1,9 +1,11 @@
-// La cadena de `effects` de Remotion fuera del navegador (ver effect-chain.mjs): cada efecto trae su propio código para WebGPU o para
-// un lienzo 2D, y aquí se encadenan sobre Dawn. La imagen de partida sube a la GPU una vez y de un efecto a otro no sale de ella; el
-// resultado sí se lee y va al motor como un mapa de bits.
+// La cadena de `effects` de Remotion fuera del navegador (ver effect-chain.mjs): cada efecto trae su propio código para WebGPU, para
+// WebGL2 o para un lienzo 2D, y aquí se encadenan sobre Dawn y ANGLE. La imagen de partida sube a la GPU una vez y de un efecto a otro
+// del mismo tipo no sale de ella; el resultado sí se lee y va al motor como un mapa de bits.
 import { currentAuthor, orWarn, warn } from "./env.mjs";
+import { glMissing, hasGl, INSTALL } from "./gl.mjs";
 import { GpuCanvas, openGpu } from "./gpu.mjs";
 import { canvasFrom, createCanvas, openCanvas, pixelsOfImage } from "./image.mjs";
+import { findPackage } from "./optional.mjs";
 
 const implementationsOf = (definition) => definition.implementations ?? { [definition.backend]: definition };
 
@@ -33,19 +35,23 @@ export class Chain {
       if (from !== image || to.width !== width || to.height !== height || this.sized.fit !== fit) this.sized = { from: image, fit, to: resized(image, width, height, fit) };
       image = this.sized.to;
     }
-    const gpu = effects.some((e) => implementationsOf(e.definition).webgpu) ? await orWarn(openGpu("the effects prop"), who, UNTIL) : null;
+    const all = effects.map((e) => implementationsOf(e.definition));
+    const gl = all.some((own) => own.webgl2) && hasGl() && !glMissing();
+    // Los que están en los dos sitios van en WebGPU, y sin su paquete, en WebGL.
+    const gpu = all.some((own) => own.webgpu && !(gl && own.webgl2 && !findPackage("webgpu"))) ? await orWarn(openGpu("the effects prop"), who, UNTIL) : null;
     let n = 0;
     for (const { definition, params } of effects) {
       const own = implementationsOf(definition);
-      const backend = own.webgpu && gpu ? "webgpu" : own["2d"] ? "2d" : null;
+      const backend = own.webgpu && gpu ? "webgpu" : own["2d"] ? "2d" : own.webgl2 && gl ? "webgl2" : null;
       if (!backend) {
-        if (!own.webgpu) warn(`the effect ${definition.label ?? definition.type} is not drawn: it only has a WebGL version`, who);
+        if (!own.webgpu) warn(`the effect ${definition.label ?? definition.type} is not drawn: it needs WebGL, ${hasGl() ? `and WebGL ${glMissing()}` : `from the npm package "@kmamal/gl": ${INSTALL}`}`, who);
         continue;
       }
       const { target, state } = this.stage(n++, own[backend], backend, width, height);
       const paint = (from) => own[backend].apply({ source: from, target, state, params, width, height, outputWidth, outputHeight, contentRect: { x: 0, y: 0, width, height }, gpuDevice: gpu?.device ?? null, flipSourceY: true });
       const onCpu = async () => (image instanceof GpuCanvas ? canvasFrom(await image.read()) : image.getContext ? image : canvasFrom(pixelsOfImage(image)));
-      if (backend === "2d" || reads2D.has(own[backend])) paint(await onCpu());
+      if (backend === "webgl2") paint(image instanceof GpuCanvas ? canvasFrom(await image.read()) : image); // gl.mjs hace textura de cualquiera
+      else if (backend === "2d" || reads2D.has(own[backend])) paint(await onCpu());
       else {
         try {
           paint(image instanceof GpuCanvas ? image : this.upload(image, gpu.device, width, height));
@@ -57,7 +63,7 @@ export class Chain {
       }
       image = target;
     }
-    return image instanceof GpuCanvas ? image.read() : pixelsOfImage(image);
+    return image instanceof GpuCanvas ? image.read() : (image.gpu?.show?.() ?? pixelsOfImage(image));
   }
 
   /** La imagen en una textura; la misma en fotogramas seguidos no se vuelve a subir. */
@@ -77,13 +83,13 @@ export class Chain {
     const last = this.stages[n];
     if (last?.implementation === implementation && last.target.width === width && last.target.height === height) return last;
     this.close(last);
-    const target = backend === "webgpu" ? new GpuCanvas(width, height) : createCanvas(width, height);
+    const target = backend === "webgpu" ? new GpuCanvas(width, height) : Object.assign(createCanvas(width, height), { owned: true });
     return (this.stages[n] = { implementation, target, state: implementation.setup(target) });
   }
   close(stage) {
     if (!stage) return;
     stage.implementation.cleanup?.(stage.state);
-    stage.target.dispose?.();
+    (stage.target.gpu ?? stage.target).dispose?.();
   }
   dispose() {
     this.turn = this.turn.then(() => {

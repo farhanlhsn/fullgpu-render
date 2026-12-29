@@ -378,6 +378,52 @@ test("los efectos de @react-three/postprocessing y postprocessing pintan sobre l
   near(frames[2][0].at(30, 10), [0, 255, 255, 255]);
 });
 
+// Dos efectos de WebGL2: uno le suma rojo a lo que le llega y otro pone a la derecha lo de la izquierda; y uno en 2D, que cambia el verde por el azul.
+const EFFECTS = `import { createEffect, Solid, Img } from "remotion";
+const glsl = (name, body) => createEffect({ type: "test/" + name, label: name + "()", backend: "webgl2", calculateKey: () => name, schema: {}, validateParams() {},
+  setup(target) {
+    const gl = target.getContext("webgl2", { premultipliedAlpha: true, preserveDrawingBuffer: true });
+    const p = program(gl, "#version 300 es\\nprecision highp float; in vec2 uv; out vec4 c; uniform sampler2D t; uniform float k; void main() { " + body + " }", "#version 300 es\\nin vec2 p; out vec2 uv; void main() { uv = p * .5 + .5; gl_Position = vec4(p, 0., 1.); }");
+    const texture = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, texture);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    (globalThis.glLog ??= []).push("setup");
+    return { gl, p, k: gl.getUniformLocation(p, "k") };
+  },
+  apply({ source, state: { gl, p, k }, params, width, height, flipSourceY }) {
+    gl.viewport(0, 0, width, height);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipSourceY); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.uniform1f(k, params.k ?? 0);
+    quad(gl, p);
+  },
+  cleanup: () => globalThis.glLog.push("cleanup") });
+const redder = glsl("redder", "c = texture(t, uv); c.r += k * c.a;");
+const mirrored = glsl("mirrored", "c = texture(t, vec2(1. - uv.x, uv.y));");
+const swapped = createEffect({ type: "test/swapped", label: "swapped()", backend: "2d", calculateKey: () => "", schema: {}, validateParams() {}, setup: () => ({}), cleanup() {},
+  apply({ source, target, width, height }) {
+    const ctx = target.getContext("2d"); ctx.clearRect(0, 0, width, height); ctx.drawImage(source, 0, 0);
+    const px = ctx.getImageData(0, 0, width, height); for (let i = 0; i < px.data.length; i += 4) [px.data[i + 1], px.data[i + 2]] = [px.data[i + 2], px.data[i + 1]]; ctx.putImageData(px, 0, 0);
+  } });`;
+
+test("los efectos que solo tienen versión de WebGL se pintan, también entre otros de 2D", needs(), async () => {
+  globalThis.glLog = [];
+  // La mitad de arriba a la izquierda, verde; lo demás, transparente.
+  const picture = `const ref = useRef(null); const [src, setSrc] = useState(null);
+    useLayoutEffect(() => { const c = document.createElement("canvas"); c.width = 40; c.height = 20; const x = c.getContext("2d"); x.fillStyle = "rgb(0,200,0)"; x.fillRect(0, 0, 20, 10); setSrc(c.toDataURL()); }, []);`;
+  const { frames, told } = await project(`${picture} return src && <><Img src={src} style={{ width: 40, height: 20 }} effects={[redder({ k: frame / 4 }), mirrored()]} /><Img src={src} style={{ width: 40, height: 20 }} effects={[mirrored(), swapped(), redder({ k: 1 })]} /></>;`, { imports: EFFECTS });
+  assert.deepEqual(told, []);
+  for (const [f, red] of [[0, 0], [1, 64], [2, 128]]) near(frames[f][0].at(30, 5), [red, 200, 0, 255]);
+  near(frames[2][1].at(30, 5), [255, 0, 200, 255]);
+  for (const [x, y] of [[10, 5], [30, 15]]) assert.equal(frames[2][0].at(x, y)[3], 0, "del derecho, y transparente donde lo era");
+  assert.equal(globalThis.glLog.filter((e) => e === "setup").length, 4, "se preparan una vez");
+});
+
+test("los efectos de WebGL se encadenan con los de @remotion/effects, que van en WebGPU", needs("@remotion/effects", "webgpu"), async () => {
+  const { frames, told } = await project(`return <Solid width={40} height={20} color="rgb(0, 200, 40)" effects={[redder({ k: 0.5 }), invert(), redder({ k: 1 })]} />;`, { imports: `${EFFECTS} import { invert } from "@remotion/effects/invert";` });
+  assert.deepEqual(told, []);
+  near(frames[1][0].at(20, 10), [255, 55, 215, 255]);
+});
+
 test("las texturas de vídeo en un shader tienen los valores del vídeo, y en `map`, sus colores", needs(...THREE), async () => {
   const file = join(mkdtempSync(join(tmpdir(), "fullgpu-test-")), "v.mkv");
   execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=16x8:r=30:d=0.3,format=gray,geq=lum='N*40+if(lt(Y,4),40,0)'", "-c:v", "ffv1", file]);

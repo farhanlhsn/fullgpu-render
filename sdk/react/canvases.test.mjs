@@ -471,9 +471,9 @@ test("createEffect(): un efecto 2D pinta sobre <Solid>, se prepara una vez, y ap
   await assert.rejects(project(entry(`return <Solid width={4} height={4} effects={[swap({ amount: -1 })]} />;`, SWAP)), /amount must not be negative/);
 });
 
-test("un efecto que solo tiene versión de WebGL avisa, y la imagen sale sin él", needs("@napi-rs/canvas"), async () => {
+test("un efecto que solo tiene versión de WebGL avisa de lo que falta, y la imagen sale sin él", hasGl() ? { skip: "con @kmamal/gl sí se pinta: gl.test.mjs" } : needs("@napi-rs/canvas"), async () => {
   const { frames, warnings } = await project(entry(`return <Solid width={40} height={20} color="red" effects={[gl()]} />;`, `import { createEffect, Solid } from "remotion"; const gl = createEffect({ type: "test/gl", label: "gl()", backend: "webgl2", calculateKey: () => "", validateParams() {}, setup() {}, apply() {}, cleanup() {}, schema: {} });`));
-  assert.deepEqual(warnings, ["the effect gl() is not drawn: it only has a WebGL version"]);
+  assert.deepEqual(warnings, ['the effect gl() is not drawn: it needs WebGL, from the npm package "@kmamal/gl": npm install @kmamal/gl@next']);
   near(frames[0][0].at(20, 10), [255, 0, 0, 255]);
 });
 
