@@ -110,15 +110,17 @@ export class FontBook {
   #seen = 0;
   #picks = new Map();
   #told = new Set();
+  #copy = null;
+  #drawn = new Map();
   #key = null;
 
   /** `signal` deja a medias las descargas; con `off` no hace falta ninguna fuente (solo se quiere el sonido). */
   constructor({ mediaRoot = ".", cache = fontCache(), warn = () => {}, timeout = TIMEOUT, signal, off = false } = {}) {
     Object.assign(this, { mediaRoot: resolve(mediaRoot), cache, timeout, signal, off });
-    this.warn = (m) => {
+    this.warn = (m, component) => {
       if (this.#told.has(m)) return;
       this.#told.add(m);
-      warn(m);
+      warn(m, component);
     };
   }
 
@@ -149,8 +151,28 @@ export class FontBook {
     if (old >= 0) this.#faces.splice(old, 1); // con la misma descripción manda la última
     this.#faces.push({ ...face, ranges: ranges(face.unicodeRange) });
     this.#picks.clear();
+    this.#copy = null;
     this.#key = null;
     return this;
+  }
+
+  /** Las caras tal como las quiere add(), para otro FontBook; null si no hay. Sin cambios es la misma lista. */
+  faces() {
+    if (this.off || !this.#size) return null;
+    return (this.#copy ??= this.#faces.map(({ family, src, weight, italic, unicodeRange, ...f }) => ({ family, src, weight, style: italic ? "italic" : "normal", unicodeRange, ...Object.fromEntries(OVERRIDES.map((k) => [k, f[k]])) })));
+  }
+
+  /** Como need(), para un <canvas>: con la ruta absoluta de cada archivo y solo las que tienen uno. Avisa de lo que allí no se puede. */
+  async files(specs) {
+    const found = await this.need(specs);
+    const asked = new Set(specs.flatMap(runs).map((r) => families(r.font)[0]?.toLowerCase())); // las demás son por si falta
+    for (const f of found) {
+      if (!asked.has(f.family.toLowerCase())) continue;
+      const ignored = OVERRIDES.filter((k) => f[k] != null).map((k) => k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`));
+      if (f.local) this.warn(`the font "${f.family}" is local("${f.local}"), which does not work in a <canvas>: its texts there are drawn with another font. Load its file instead`);
+      else if (ignored.length) this.warn(`the font "${f.family}" has ${ignored.join(", ")}, which a <canvas> ignores: its texts there have the size and the metrics of the file`);
+    }
+    return found.filter((f) => f.file).map((f) => ({ ...f, file: resolve(this.mediaRoot, f.file) })).filter((f) => existsSync(f.file));
   }
 
   /** Un @font-face, con sus descriptores en minúsculas. */
@@ -300,15 +322,24 @@ export class FontBook {
     };
   }
 
+  /** Apunta un texto que ha pintado el propio proyecto en un <canvas> de `component`, para report(). */
+  note(spec, component) {
+    if (!this.#drawn.has(spec.font)) this.#drawn.set(spec.font, { spec, component });
+  }
+
   /** Avisa de las familias que piden unos textos y que nadie tiene. `measure` pregunta al motor, que es quien ve las instaladas. */
   async report(specs, measure) {
     if (this.off) return;
-    await this.need(specs);
+    const drawn = [...this.#drawn.values()].map((d) => d.spec);
+    await this.need([...specs, ...drawn]);
     // De una que solo es local() y no está instalada no se ha avisado todavía.
     const own = (n) => this.#faces.some((f) => f.family.toLowerCase() === n.toLowerCase() && (f.found || f.src.some((s) => !s.local)));
-    const lists = [...new Set(specs.flatMap(runs).map((r) => r.font ?? ""))].filter((l) => families(l).length && !COMMON.test(families(l)[0]) && !families(l).some(own));
-    if (!lists.length || !measure) return;
-    const [{ families: used } = {}] = await measure([{ families: lists }]);
-    lists.forEach((l, i) => used?.[i] && this.warn(`font "${families(l)[0]}" is not installed and the project does not load it: its texts are drawn with ${used[i]}`));
+    const lists = (from) => [...new Set(from.flatMap(runs).map((r) => r.font ?? ""))].filter((l) => families(l).length && !COMMON.test(families(l)[0]) && !families(l).some(own));
+    const [texts, canvases] = [lists(specs), lists(drawn)];
+    if (!(texts.length || canvases.length) || !measure) return;
+    const [{ families: used } = {}] = await measure([{ families: [...texts, ...canvases] }]);
+    const absent = (l) => `font "${families(l)[0]}" is not installed and the project does not load it`;
+    texts.forEach((l, i) => used?.[i] && this.warn(`${absent(l)}: its texts are drawn with ${used[i]}`));
+    canvases.forEach((l, i) => used?.[texts.length + i] && this.warn(`${absent(l)}: its texts in a <canvas> are drawn with another font`, this.#drawn.get(l)?.component));
   }
 }

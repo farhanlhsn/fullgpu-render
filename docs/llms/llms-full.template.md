@@ -100,6 +100,7 @@ Tailwind config, fonts, images and videos. A font installed in the system while 
 - Compositions and folders, play, step, seek, loop, speed (0.25x to 4x), volume, in and out points, zoom, transparency grid, and a timeline with the
   nested sequences, videos and sounds.
 - A form for the props (from the zod `schema`, or guessed from `defaultProps`) and the same props as JSON.
+- Canvases (Three.js, Skia, Rive, 2D, effects) look as in the final video. The Studio keeps up to 512 MB of their pixels in memory while it is open.
 - Warnings and errors with file and line, or the component they come from (also of damaged or slow video files, until the file is fixed), a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
 - Keys: Space plays; Enter stops and goes back to where playback started; arrows step (with Shift, one second); A and E (or Home and End) go to
   the first and last frame; G goes to a frame; J, K and L; I and O mark the range and X clears it; Page Up and Page Down change the composition,
@@ -195,8 +196,10 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
     filter string.
   - `blend`: `"multiply"`, `"screen"`, `"overlay"`... (the CSS blend modes and `"plus-lighter"`), and `isolate: true` so that the children only blend with each
     other. An `opacity` below 1 multiplies into the children; add `isolate: true` to fade them together as one layer.
-- `bitmap({ data, pixelWidth, pixelHeight, x, y, width, height, radius, opacity })`: RGBA pixels made in JavaScript, 4 bytes per pixel. `data` is a `Uint8Array`, or a function
-  or promise that gives it.
+- `bitmap({ data, pixelWidth, pixelHeight, x, y, width, height, radius, opacity, key })`: RGBA pixels made in JavaScript, 4 bytes per pixel, in rows of
+  `pixelWidth` (by default `width` x `height`). `data` is a `Uint8Array`, or a function, async or not, that returns it and is called only for the frames that are
+  drawn. Pixels that do not change are sent once; with the same `key` as in the frame before, `data` is not even called. `premultiplied: true` if the
+  colors are already multiplied by their alpha.
 - `sequence({ from, durationInFrames, name }, render)`: `render(localFrame)` runs only inside its span. `name` is for the Studio's timeline.
 - `compile(comp, { mediaRoot, range, measure })`: turns a composition into the engine's layout JSON (used by the CLI).
   `measure` is only needed for text pieces that move on their own; the CLI passes it.
@@ -255,10 +258,7 @@ DOM. Any other package (d3, lucide-react, react-icons, zod...) bundles normally 
 | `@remotion/media`, `media-utils`, `preload`, `gif`, `layout-utils`, `motion-blur`, `fonts`, `google-fonts`, `noise`, `paths`, `shapes`, `captions`, `animation-utils`, `rounded-text-box`, `zod-types`, `openai-whisper`, `elevenlabs`, `starburst` | Work as they are |
 | `@remotion/transitions` | `TransitionSeries`, timings and presentations. A shader presentation that is not supported cross-fades, with a warning |
 | `@remotion/lottie` | Needs `lottie-web` in the project |
-| `@remotion/three` | Needs `three`, `@react-three/fiber` and `webgpu` in the project. Drawn with three's WebGPU renderer: materials and helpers written in GLSL (`ShaderMaterial`, `@react-three/postprocessing`) are skipped with a warning |
-| `@remotion/skia` | Needs `@shopify/react-native-skia` and `canvaskit-wasm`. Drawn on the CPU, the slowest of these |
-| `@remotion/rive` | Needs `@rive-app/canvas-advanced` and `@napi-rs/canvas` |
-| `@remotion/effects`, and the `effects` prop | Need `webgpu` and `@napi-rs/canvas`; without them the content is drawn without effects, with a warning |
+| `@remotion/three`, `skia`, `rive`, `effects` | Need more packages: see Canvases |
 | `@remotion/renderer`, `lambda`, `cloudrun`, `bundler`, `cli`... | They are for Node programs, not for compositions: the error names them |
 
 Exports of `remotion`: {{REMOTION_EXPORTS}}.
@@ -278,12 +278,30 @@ Semantics to keep in mind:
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
   keeps the pitch in `remotion`'s components and changes it in `@remotion/media`'s; set `preservePitch` to choose.
   A sound plays only on the frames where its component is mounted. Mono files play at full level on both channels.
-- `src` of images, videos, sounds, GIFs and Lottie files can be an `https://` or `data:` URL. Downloads are kept for 14 days in the user's cache folder
+- `src` of images, videos, sounds, GIFs and Lottie files, and `url()` in a `background`, can be an `https://` or `data:` URL. Downloads are kept for 14 days in the user's cache folder
   (`FULLGPU_MEDIA_CACHE` changes it).
-- `<canvas ref>` works with `getContext("2d")` (needs `@napi-rs/canvas`) and `getContext("webgpu")` (needs `webgpu`), drawn from an effect that depends on the frame.
-  There is no WebGL. Each canvas is copied through the CPU on every frame, so prefer CSS and `<svg>` for what they can draw.
 - `<Sequence>` wraps children in an `AbsoluteFill` unless `layout="none"`, like Remotion, and `useCurrentFrame()`
   inside it starts at 0 at the sequence's `from`. `useVideoConfig().durationInFrames` is the sequence's duration.
+
+### Canvases
+
+What the project paints by itself needs packages that fullgpu-render does not install:
+
+| To use | Install in the project | Notes |
+|---|---|---|
+| `<canvas ref>` with `getContext("2d")` | `npm install @napi-rs/canvas` | Paint in an effect that depends on the frame |
+| `<canvas ref>` with `getContext("webgpu")` | `npm install webgpu` | The same. There is no WebGL |
+| `@remotion/three` | `npm install @remotion/three three @react-three/fiber webgpu` | `three` 0.167 or later, drawn with its WebGPU renderer. What is written in GLSL (`ShaderMaterial`, `onBeforeCompile`, `@react-three/postprocessing`) is skipped with a warning: use node materials (TSL) |
+| `@remotion/skia` | `npm install @remotion/skia @shopify/react-native-skia` | Drawn on the CPU, the slowest of these. Give the size with `width` and `height`: there is no `onSize` |
+| `@remotion/rive` | `npm install @remotion/rive @napi-rs/canvas` | Images deformed by a mesh are not drawn |
+| `@remotion/effects`, and `effects` on `<Img>`, `<CanvasImage>`, `<Video>` and `<Solid>` | `npm install @remotion/effects webgpu @napi-rs/canvas` | Without them the content is drawn without effects, with a warning. Your own `createEffect()` can use `2d` or `webgpu`, not WebGL |
+
+- Each canvas is copied through the CPU on every frame: use CSS and `<svg>` for what they can draw.
+- `window.devicePixelRatio` is the `--scale` of the render, and 1 in the Studio. Three.js and Skia use it by themselves; for a sharp 2D canvas, multiply its
+  `width` and `height` by it and keep the size in `style`.
+- The fonts of the project (see Fonts) also work in the texts of 2D and Skia canvases. `local()` fonts, `size-adjust` and `ascent-override`, `descent-override` and
+  `line-gap-override` do not, and give a warning. `matchFont()` of Skia draws a variable font with its default weight.
+- `<HtmlInCanvas>` draws its children as normal HTML, without its `effects` or `onPaint`, and gives a warning.
 
 ### CSS
 

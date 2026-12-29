@@ -34,6 +34,16 @@ test("de un archivo se lee el principio, no un vídeo entero", () => {
   assert.deepEqual(asked, ["largo.mp4"]);
 });
 
+test("PNG: de lado si lo dice su EXIF, vaya delante o detrás de los datos", () => {
+  const chunk = (kind, data) => [0, 0, 0, data.length, ...Buffer.from(kind), ...data, 0, 0, 0, 0];
+  const head = [0x89, ...Buffer.from("PNG\r\n\x1a\n"), ...chunk("IHDR", [0, 0, 0, 200, 0, 0, 0, 100, 8, 2, 0, 0, 0])];
+  const exif = (o) => chunk("eXIf", [...Buffer.from("MM"), 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, o, 0, 0]);
+  assert.deepEqual(sizeOfBytes(pad(head, exif(6))), { w: 100, h: 200 });
+  assert.deepEqual(sizeOfBytes(pad(head, chunk("IDAT", [1, 2]), exif(8))), { w: 100, h: 200 });
+  assert.deepEqual(sizeOfBytes(pad(head, exif(3))), { w: 200, h: 100 });
+  assert.deepEqual(sizeOfBytes(pad(head, chunk("IDAT", [1, 2]))), { w: 200, h: 100 });
+});
+
 test("SVG: width y height, o la proporción del viewBox", () => {
   assert.deepEqual(sizeOfSvg('<svg width="20" height="10px">'), { w: 20, h: 10, ratio: 2 });
   assert.deepEqual(sizeOfSvg('<?xml version="1.0"?><svg viewBox="0 0 30 10" width="100%">'), { w: null, h: null, ratio: 3 });
@@ -48,5 +58,11 @@ test("sizeReader: archivos, data: y lo que no se puede leer", () => {
   assert.deepEqual(size("a.gif"), { w: 300, h: 200, ratio: 1.5 });
   assert.deepEqual(size("a.avif"), { w: 40, h: 10, ratio: 4 }, "con ffprobe");
   assert.equal(size("no.png"), null);
+  const idat = Buffer.alloc((1 << 20) + 12);
+  idat.writeUInt32BE(1 << 20);
+  idat.write("IDAT", 4);
+  const exif = Buffer.concat([Buffer.from([0, 0, 0, 26]), Buffer.from("eXIfMM"), Buffer.from([0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0]), Buffer.alloc(8)]);
+  writeFileSync(join(dir, "largo.png"), Buffer.concat([Buffer.from([0x89, ...Buffer.from("PNG\r\n\x1a\n"), 0, 0, 0, 13, ...Buffer.from("IHDR"), 0, 0, 0, 200, 0, 0, 0, 100, 8, 2, 0, 0, 0, 0, 0, 0, 0]), idat, exif]));
+  assert.deepEqual(size("largo.png"), { w: 100, h: 200, ratio: 0.5 }, "el EXIF va detrás de muchos datos");
   assert.deepEqual(size("data:image/svg+xml,%3Csvg width='4' height='2'%3E"), { w: 4, h: 2, ratio: 2 });
 });

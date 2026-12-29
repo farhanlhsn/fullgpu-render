@@ -58,7 +58,7 @@ fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<(u32, f64)>)
 }
 
 fn probed<'a>(root: &str, audio: &'a Audio) -> anyhow::Result<Vec<Source<'a>>> {
-    let at = |file: &str| format!("{root}/{file}");
+    let at = |file: &str| ffmpeg::media_path(root, file);
     ahead(audio.clips.iter().map(|c| at(c.file.as_deref().unwrap_or(&audio.file))).collect());
     sources(audio, |file| probe_channels(&at(file)))
 }
@@ -180,7 +180,7 @@ impl Source<'_> {
         if indexed {
             args.extend(["-ss".into(), self.seek.to_string()]);
         }
-        args.extend(["-i".into(), format!("{root}/{}", self.file)]);
+        args.extend(["-i".into(), crate::ffmpeg::media_path(root, &self.file)]);
         args.extend(strings(&["-map", "0:a:0", "-af", &f.join(","), "-f", "f32le", "-"]));
         args
     }

@@ -1,6 +1,7 @@
 //! Formato de entrada del motor (lo generan `scene/scene.mjs` y `timeline/compile.mjs`):
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
+use crate::matrix::Matrix;
 use crate::paint::Paint;
 use std::sync::Arc;
 use serde::Deserialize;
@@ -32,6 +33,28 @@ pub struct Layout {
 pub struct ImageSpec {
     pub id: String,
     pub file: String,
+    /// `file` son píxeles RGBA de 8 bits sin cabecera (los que calcula JS en cada fotograma), no un formato de imagen.
+    #[serde(default)]
+    pub raw: Option<RawSpec>,
+    /// El archivo es solo para el motor, que lo borra al leerlo: así quien lo escribe sabe que puede seguir. Solo vale
+    /// para fotogramas seguidos: la textura se suelta en cuanto uno no la usa.
+    #[serde(default)]
+    pub temp: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct RawSpec {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes de una fila, si lleva relleno al final.
+    #[serde(default)]
+    pub stride: Option<u32>,
+    /// Si el color ya va multiplicado por su alfa.
+    #[serde(default)]
+    pub premultiplied: bool,
+    /// Si sus colores son de Display P3 y no de sRGB.
+    #[serde(default)]
+    pub p3: bool,
 }
 
 /// SVG como marcado (`svg`) o como archivo, en una caja de `width` x `height` px.
@@ -304,6 +327,9 @@ pub struct Stream {
     /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
     #[serde(default = "every_frame")]
     pub step: usize,
+    /// Cuántas veces hay que partir la fuente por la mitad para llegar a `w` x `h`; 0: se escala de golpe.
+    #[serde(default)]
+    pub halve: u32,
     /// Si se pinta sin su transparencia, en caso de tenerla.
     #[serde(default)]
     pub opaque: bool,
@@ -317,7 +343,7 @@ pub struct Stream {
 
 impl Default for Stream {
     fn default() -> Self {
-        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, opaque: false, raw: false, source: Default::default() }
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, halve: 0, opaque: false, raw: false, source: Default::default() }
     }
 }
 
@@ -446,6 +472,10 @@ pub enum Draw {
         /// Ángulo horario en radianes y punto en torno al que giran, en las coordenadas sin girar de `draws`.
         #[serde(default)]
         rotate: Option<[f32; 3]>,
+        /// Transformación de `draws`, ya girados, a las coordenadas de fuera. Conviene que `draws` vaya más o menos al tamaño
+        /// con que se ve: de él depende el de los textos y los SVG.
+        #[serde(default)]
+        matrix: Option<Matrix>,
         /// Sigma del desenfoque, en px del lienzo.
         #[serde(default)]
         blur: f32,
@@ -458,9 +488,69 @@ pub enum Draw {
         /// Lo que se ve de cada punto (`mask-image`, `clip-path`), en las mismas coordenadas.
         #[serde(default)]
         mask: Option<Mask>,
+        /// Pasos de `filter`, en orden, después de `blur` y antes de recortar.
+        #[serde(default)]
+        filters: Vec<Filter>,
+        /// Lo que ya hay pintado detrás, filtrado, bajo los dibujos (`backdrop-filter`).
+        #[serde(default)]
+        backdrop: Option<Backdrop>,
+        /// Cómo se mezcla con lo que hay detrás en su capa (`mix-blend-mode`).
+        #[serde(default)]
+        blend: Blend,
+        /// Una capa aparte aunque nada más lo pida: lo de dentro no se mezcla con lo de detrás (`isolation: isolate`).
+        #[serde(default)]
+        isolate: bool,
     },
     /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
     Paint(Box<Paint>),
+}
+
+/// Un paso de `filter`. Las medidas, en las coordenadas de los dibujos del grupo.
+#[derive(Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Filter {
+    Blur { sigma: f32 },
+    /// Filas de r, g y b: tres factores del color sin premultiplicar y un término fijo. El resultado se limita a [0, 1].
+    Color { matrix: [[f32; 4]; 3] },
+    Opacity { amount: f32 },
+    /// Una sombra con la forma de lo pintado, debajo.
+    Shadow { offset: [f32; 2], sigma: f32, color: [f32; 4] },
+}
+
+/// Solo se ve dentro del rectángulo; el desenfoque refleja lo de dentro en sus bordes, como Chrome.
+#[derive(Deserialize)]
+pub struct Backdrop {
+    pub filters: Vec<Filter>,
+    pub rect: [f32; 4],
+    #[serde(default)]
+    pub radius: f32,
+    /// En vez de `radius`, uno [x, y] por esquina, como en `Mask::Box`.
+    #[serde(default)]
+    pub radii: Option<[[f32; 2]; 4]>,
+}
+
+/// Modos de `mix-blend-mode`. El orden es el de `blended` en effects.wgsl.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -606,6 +696,19 @@ mod tests {
         assert!(matches!(&d[4], Draw::Text { scale, .. } if *scale == 1.5));
         assert!(matches!(&d[5], Draw::Image { id, radius, .. } if id == "logo" && *radius == 2.0));
         assert!(Layout::parse(SAMPLE).unwrap().images.is_empty(), "images es opcional");
+    }
+
+    #[test]
+    fn una_imagen_puede_ser_de_pixeles_sin_cabecera() {
+        let all: Vec<ImageSpec> = serde_json::from_str(
+            r#"[ { "id": "a", "file": "a.png" }, { "id": "b", "file": "/t/b", "temp": true, "raw": { "width": 3, "height": 2 } },
+                 { "id": "c", "file": "/t/c", "raw": { "width": 3, "height": 2, "stride": 256, "premultiplied": true, "p3": true } } ]"#,
+        )
+        .unwrap();
+        assert!(all[0].raw.is_none() && !all[0].temp && all[1].temp && !all[2].temp);
+        let [b, c] = [1, 2].map(|i| all[i].raw.unwrap());
+        assert_eq!((b.width, b.height, b.stride, b.premultiplied, b.p3), (3, 2, None, false, false));
+        assert_eq!((c.stride, c.premultiplied, c.p3), (Some(256), true, true));
     }
 
     #[test]

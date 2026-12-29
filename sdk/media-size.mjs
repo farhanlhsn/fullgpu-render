@@ -1,7 +1,7 @@
 // Tamaño natural de una imagen leyendo solo su cabecera (PNG, JPEG, WebP, GIF, BMP) o el marcado de un SVG. Hace falta para
 // object-fit, background-size y las <Img> sin ancho o sin alto; lo demás no lee ningún archivo.
 import { closeSync, openSync, readFileSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { mediaPath } from "./media-cache.mjs";
 
 /** Tamaño de un JPEG: el de su marco (SOFn), girado si su EXIF dice que la foto está de lado. */
 function jpeg(b) {
@@ -30,6 +30,15 @@ function orientation(tiff) {
   return 1;
 }
 
+/** Tamaño de un PNG, girado si lo dice su EXIF. */
+function png(b) {
+  const [w, h] = [b.readUInt32BE(16), b.readUInt32BE(20)];
+  for (let i = 8; i + 8 <= b.length; i += 12 + b.readUInt32BE(i)) {
+    if (b.toString("latin1", i + 4, i + 8) === "eXIf" && orientation(b.subarray(i + 8)) >= 5) return { w: h, h: w };
+  }
+  return { w, h };
+}
+
 function webp(b) {
   const kind = b.toString("latin1", 12, 16);
   if (kind === "VP8X") return { w: 1 + b.readUIntLE(24, 3), h: 1 + b.readUIntLE(27, 3) };
@@ -40,7 +49,7 @@ function webp(b) {
 /** Tamaño de los bytes de una imagen, o null si no es de una clase conocida. */
 export function sizeOfBytes(b) {
   if (b.length < 26) return null;
-  if (b.readUInt32BE(0) === 0x89504e47) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
+  if (b.readUInt32BE(0) === 0x89504e47) return png(b);
   if (b.readUInt16BE(0) === 0xffd8) return jpeg(b);
   if (b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return webp(b);
   if (b.toString("latin1", 0, 3) === "GIF") return { w: b.readUInt16LE(6), h: b.readUInt16LE(8) };
@@ -91,9 +100,12 @@ export function sizeReader(mediaRoot, probe = () => null) {
       }
     }
     try {
-      const file = join(mediaRoot, src);
+      const file = mediaPath(mediaRoot, src);
       if (/\.svg$/i.test(src)) return sizeOfSvg(readFileSync(file, "utf8"));
-      const size = sizeOfBytes(headOf(file)) ?? probe(src);
+      const head = headOf(file);
+      let size = sizeOfBytes(head);
+      if (size && head.length === HEAD) size = sizeOfBytes(readFileSync(file)); // el EXIF de un PNG puede ir al final
+      size ??= probe(src);
       return size && { ...size, ratio: size.w / size.h };
     } catch {
       return null;

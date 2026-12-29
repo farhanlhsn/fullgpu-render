@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::export::Export;
+use crate::ffmpeg;
 use crate::fonts::{self, FontSpec};
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
 use crate::probe;
@@ -162,7 +163,7 @@ impl Outlets {
         if part.abort {
             return Err(Aborted.into());
         }
-        let at = |file: &str| format!("{}/{file}", self.root);
+        let at = |file: &str| ffmpeg::media_path(&self.root, file);
         probe::ahead(part.streams.iter().map(|s| at(&s.file)).collect());
         for mut s in std::mem::take(&mut part.streams) {
             let key = (s.file.clone(), s.opaque, s.raw);
@@ -315,12 +316,17 @@ pub struct Planner {
     rasters: Arc<Rasters>,
     count: Arc<AtomicUsize>,
     texts: HashMap<String, Arc<TextSpec>>,
-    images: HashMap<String, String>,
+    images: HashMap<String, ImageSpec>,
     svgs: HashMap<String, Arc<SvgSpec>>,
     next: usize,
 }
 
 impl Planner {
+    /// Los píxeles que escribe el SDK para el motor vienen con la ruta entera.
+    fn path(&self, file: &str) -> String {
+        if std::path::Path::new(file).is_absolute() { file.into() } else { ffmpeg::media_path(&self.root, file) }
+    }
+
     pub fn new(root: &str, scale: f32, rasters: Arc<Rasters>, count: Arc<AtomicUsize>) -> Self {
         Self { root: root.into(), scale, rasters, count, texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 }
     }
@@ -341,14 +347,17 @@ impl Planner {
         fonts::register(&part.fonts, &self.root)?;
         self.count.fetch_add(part.texts.len(), Ordering::Relaxed);
         self.texts.extend(part.texts.into_iter().map(|t| (t.id.clone(), Arc::new(t))));
-        self.images.extend(part.images.into_iter().map(|i| (i.id, format!("{}/{}", self.root, i.file))));
+        self.images.extend(part.images.into_iter().map(|i| (i.id.clone(), i)));
         self.svgs.extend(part.svgs.into_iter().map(|s| (s.id.clone(), Arc::new(s))));
         for frame in part.frames {
             let needs = needs(&frame.draws, self.scale);
             let job = |key: &Key| {
                 let found = match key {
                     Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step, self.scale)),
-                    Key::Image(id) => self.images.get(id).map(|p| Job::Image(p.clone())),
+                    Key::Image(id) => self.images.get(id).map(|i| match i.raw {
+                        Some(raw) => Job::Raw(self.path(&i.file), raw, i.temp),
+                        None => Job::Image(ffmpeg::media_path(&self.root, &i.file)),
+                    }),
                     Key::Svg(id, step) => self.svgs.get(id).map(|s| Job::Svg(s.clone(), *step, self.root.clone())),
                 };
                 found.ok_or_else(|| anyhow::anyhow!("frame {} uses {key:?}, which the layout does not have", self.next))
@@ -410,6 +419,23 @@ mod tests {
         let (keys, end) = drain(&mut feed);
         assert_eq!((keys, end.unwrap(), feed.texts()), (vec![Key::Text("a".into(), 1), Key::Text("b".into(), 1)], 3, 2));
         assert_eq!(audio().unwrap().file, "v.mp3");
+    }
+
+    #[test]
+    fn los_mapas_de_bits_llegan_por_archivos_que_se_borran_al_leerlos() {
+        let dir = std::env::temp_dir();
+        let paths = [0, 1].map(|i| dir.join(format!("fullgpu-feed-{}-{i}", std::process::id())));
+        paths.iter().for_each(|p| std::fs::write(p, [255u8; 16]).unwrap());
+        let part = |i: usize| {
+            format!(
+                r#"{{"images":[{{"id":"b{i}","file":{:?},"temp":true,"raw":{{"width":2,"height":2,"premultiplied":true}}}}],"frames":[{{"draws":[{{"kind":"image","id":"b{i}","quad":[0,0,2,2],"radius":0,"opacity":1}}]}}]}}"#,
+                paths[i]
+            )
+        };
+        let mut feed = open(&[&part(0), &part(1), r#"{"audio":null,"end":true}"#]);
+        let (keys, end) = drain(&mut feed);
+        assert_eq!((keys, end.unwrap()), (vec![Key::Image("b0".into()), Key::Image("b1".into())], 2));
+        assert!(paths.iter().all(|p| !p.exists()));
     }
 
     #[test]

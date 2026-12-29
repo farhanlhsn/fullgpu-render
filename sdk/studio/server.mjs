@@ -11,7 +11,9 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bitmapFolder } from "../bitmap.mjs";
 import { fontCache } from "../fonts.mjs";
+import { mediaCache, mediaPath } from "../media-cache.mjs";
 import { stampOf } from "../probe.mjs";
 import { startMeasurer } from "../react/measure.mjs";
 import { ProjectError, startCompiler } from "./compiler.mjs";
@@ -23,6 +25,7 @@ import { acceptSocket } from "./ws.mjs";
 const UI = fileURLToPath(new URL("./ui/", import.meta.url));
 const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".gif": "image/gif", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".mkv": "video/x-matroska", ".ts": "video/mp2t", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 const SOUND = 2; // segundos de cada trozo de sonido
+const PIXELS = 512 << 20; // bytes que se guardan de lo que pinta el proyecto en sus lienzos (Three.js, Skia...)
 
 /** Si una petición viene de la propia página (o de quien escribe la dirección en el navegador) y no de otra web. */
 export function allowed({ host, origin, "sec-fetch-site": site, "sec-fetch-mode": mode }, port, { page = false } = {}) {
@@ -100,17 +103,19 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
   // Lo que el motor va diciendo de los archivos. Solo lo dice una vez: cada carga del proyecto lo recibe todo, y se queda con lo que sigue valiendo.
   const notes = new Map();
   const warned = ({ about, warning }) => {
-    const note = { file: about, stamp: stampOf(join(root, about)), message: warning };
+    const note = { file: about, stamp: stampOf(mediaPath(root, about)), message: warning };
     notes.set(JSON.stringify(note), note);
     pass(project?.compiler);
   };
   const pass = (compiler) => compiler?.call("noted", { notes: [...notes.values()] }).catch(() => {});
-  let frames = startFrames(exe, root, { warned });
+  const pixels = bitmapFolder(PIXELS); // los de los lienzos: una carpeta dentro para cada carga del proyecto
+  let loads = 0;
+  let frames = startFrames(exe, root, { litter: pixels.path, warned });
   let faces = ""; // el juego de fuentes que conoce ese motor
   frames.warm();
   const renew = () => {
     frames.close(); // acaba antes lo que tenía a medias
-    frames = startFrames(exe, root, { warned });
+    frames = startFrames(exe, root, { litter: pixels.path, warned });
   };
   /** El motor que pinta con estas fuentes. Tampoco las olvida ni las relee: si ya tiene otras, se estrena uno. */
   const painter = (fonts) => {
@@ -144,14 +149,14 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     const own = [];
     const roots = { sdk: mediaRoot("sdk"), react: mediaRoot("react") };
     const compiler = (mine.compiler = startCompiler({
-      entry: file, mediaRoot: roots, props, measure, ...(patience && { patience }),
+      entry: file, mediaRoot: roots, props, measure, exe, bitmaps: { dir: join(pixels.path, String(loads++)), bytes: PIXELS }, ...(patience && { patience }),
       on(e) {
         if (e.event === "inputs") {
           own.push(...e.files);
           if (loading === mine) (inputs = [...new Set([...inputs, ...e.files])]), watchAll(); // si falla, los de antes también cuentan
         } else if (e.event === "media") {
           const before = media.size;
-          for (const f of e.files) if (!f.startsWith(fontCache())) media.add(f);
+          for (const f of e.files) if (![fontCache(), mediaCache()].some((dir) => f.startsWith(dir))) media.add(f);
           if (project?.compiler === compiler && media.size > before) watchAll();
         } else if (project?.compiler !== compiler) return;
         else if (e.event === "gone") {
@@ -277,7 +282,8 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
       },
       /** { id, sel, frame, divide, live, scrub, pace } → binario { t: "frame", id, frame, width, height } + RGBA */
       async frame(m) {
-        const { json, ahead, fonts } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace });
+        const compiler = live();
+        const { json, ahead, fonts } = await compiler.call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace });
         if (m.id < self.stale || !ws.open) return;
         const options = `"divide":${Math.max(1, Math.round(m.divide) || 1)},"live":${!!m.live},"scrub":${!!m.scrub},"ahead":${JSON.stringify(ahead)}`;
         let out = null;
@@ -290,7 +296,8 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
           data: (b) => out.write(b),
           end() {},
           // A medio mandar no hay forma de arreglarlo: la página vuelve a conectarse.
-          fail: (e, halfway) => (halfway ? ws.close() : e && fail(m, e)),
+          // Si el proyecto se ha recargado mientras, puede haber fallado porque ya no están los píxeles de sus lienzos.
+          fail: (e, halfway) => (halfway ? ws.close() : e && fail(m, compiler === project?.compiler ? e : new ProjectError({ message: "the project was reloaded", stale: true, excerpt: [], stack: [], more: 0 }))),
         });
       },
       /** { id, sel, index } → binario { t: "sound", id, index } + f32 estéreo, vacío si es silencio */
@@ -394,6 +401,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
         for (const r of jobs) r.child.kill("SIGINT");
         const quick = (p) => Promise.race([p, new Promise((r) => setTimeout(r, 2000))]);
         await Promise.all([loading?.compiler?.close(), project?.compiler.close(), frames.close(), ...[...rulers.values()].map((r) => r.measurer && quick(r.measurer.close())), ...jobs.map((r) => quick(new Promise((ok) => r.child?.once("close", ok) ?? ok())))]);
+        pixels.remove();
       })()),
   };
 }

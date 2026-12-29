@@ -1,6 +1,7 @@
 //! ffmpeg como E/S de vídeo por hardware: NVDEC (+ scale_cuda) para leer y NVENC para escribir.
 //! Los fotogramas cruzan por tuberías en NV12 crudo; la composición la hace wgpu.
 
+use crate::picture;
 use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -43,6 +44,14 @@ pub fn stored_size(s: &Stream) -> (u32, u32) {
     if s.source.sideways() { (s.h, s.w) } else { (s.w, s.h) }
 }
 
+/// Ruta de un medio: `file` va desde `root`. En Windows, lo que está en otro disco solo se puede decir con su ruta absoluta.
+pub fn media_path(root: &str, file: &str) -> String {
+    match file.as_bytes() {
+        [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic() => file.to_string(),
+        _ => format!("{root}/{file}"),
+    }
+}
+
 /// Bytes de cada fotograma decodificado.
 pub fn frame_bytes(s: &Stream) -> usize {
     if s.source.rgba() { (s.w * s.h * 4) as usize } else { nv12_size(s.w, s.h) }
@@ -78,21 +87,32 @@ fn timing(s: &Stream) -> String {
     format!("settb={n}/{},setpts=(PTS-{slack}{lead})/{}", d * fine, s.rate)
 }
 
+/// Filtro que deja la fuente en `w` x `h`, en la GPU. Con `halve`, partiéndola por la mitad ese número de veces, cada píxel la media de
+/// cuatro, como los mipmaps de una imagen: de golpe, por debajo de la mitad se saltaría píxeles.
+fn scaling(w: u32, h: u32, halve: u32) -> String {
+    if halve == 0 {
+        return format!("scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12");
+    }
+    let half = "scale_cuda=w=ceil(iw/4)*2:h=ceil(ih/4)*2:interp_algo=bilinear,".repeat(halve as usize - 1);
+    format!("{half}scale_cuda=w={w}:h={h}:interp_algo=bilinear:format=nv12")
+}
+
 /// Filtros que sacan los fotogramas de un plano: a su velocidad, a los fps de la composición y a su tamaño, en la GPU con
 /// scale_cuda (`gpu`) o en la CPU.
 pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     let (src, (w, h)) = (&s.source, stored_size(s));
     let timed = format!("{},{}", timing(s), sampling(fps, s.step));
     if gpu {
-        return format!("{timed},scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12");
+        return format!("{timed},{}", scaling(w, h, s.halve));
     }
+    let how = if s.halve > 0 { "area" } else { "bicubic" };
     let (matrix, range) = (src.matrix.name(), if src.full_range { "full" } else { "limited" });
     let read = format!("in_color_matrix={matrix}:in_range={range}");
     match (src.rgba(), src.alpha) {
-        (false, _) => format!("{timed},scale=w={w}:h={h}:flags=bicubic:{read}:out_color_matrix={matrix}:out_range={range},format=nv12"),
+        (false, _) => format!("{timed},scale=w={w}:h={h}:flags={how}:{read}:out_color_matrix={matrix}:out_range={range},format=nv12"),
         // Premultiplicado antes de escalar: si no, asoma en los bordes el color de lo que no se ve.
-        (true, true) => format!("{timed},scale={read}:out_range=full:flags=accurate_rnd+full_chroma_int,format=gbrap,premultiply=inplace=1,scale=w={w}:h={h}:flags=bicubic,format=rgba"),
-        (true, false) => format!("{timed},scale=w={w}:h={h}:{read}:out_range=full:flags=bicubic+accurate_rnd+full_chroma_int,format=gbrp,format=rgba"),
+        (true, true) => format!("{timed},scale={read}:out_range=full:flags=accurate_rnd+full_chroma_int,format=gbrap,premultiply=inplace=1,scale=w={w}:h={h}:flags={how},format=rgba"),
+        (true, false) => format!("{timed},scale=w={w}:h={h}:{read}:out_range=full:flags={how}+accurate_rnd+full_chroma_int,format=gbrp,format=rgba"),
     }
 }
 
@@ -143,24 +163,51 @@ pub fn run(args: &[String], cancel: &Cancel) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Carga una imagen (PNG, JPEG, WebP...) con ffmpeg como RGBA premultiplicado.
+/// PNG de 8 bits por canal, sin abrir ffmpeg: da los mismos píxeles y es lo que hay por cada fotograma de una imagen animada.
+fn load_png(data: &[u8]) -> Option<crate::text::TextImage> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.get(24) != Some(&8) {
+        return None;
+    }
+    let p = resvg::tiny_skia::Pixmap::decode_png(data).ok()?;
+    Some(crate::text::TextImage { w: p.width(), h: p.height(), rgba: p.take(), bleed: [0, 0] })
+}
+
+/// Carga una imagen (PNG, JPEG, WebP...) como RGBA premultiplicado, derecha y con sus versiones reducidas detrás (ver picture.rs).
 pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
+    let file = std::fs::read(path).unwrap_or_default();
+    let image = match load_png(&file) {
+        Some(image) => image,
+        None => decode_image(path)?,
+    };
+    // Girarla según su EXIF es cosa nuestra: no todos los ffmpeg lo hacen, y ffprobe da el tamaño sin girar.
+    Ok(picture::with_levels(picture::upright(image, picture::orientation(&file))))
+}
+
+fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path])
         .output()?;
     let dims = String::from_utf8_lossy(&probe.stdout);
     let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("could not read the size of {path}"))?;
     let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
-    let out = Command::new("ffmpeg").args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
+    let out = Command::new("ffmpeg").args(["-v", "error", "-noautorotate", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
     anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
-    for p in rgba.chunks_mut(4) {
+    premultiply(&mut rgba);
+    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
+}
+
+/// Multiplica el color de cada píxel RGBA por su alfa.
+pub fn premultiply(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
         let a = p[3] as u32;
+        if a == 255 {
+            continue;
+        }
         for c in &mut p[..3] {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
 }
 
 /// Segundos que dura un archivo.
@@ -403,6 +450,31 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_png_leido_aqui_es_igual_que_con_ffmpeg() {
+        let dir = std::env::temp_dir().join(format!("fullgpu-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in ["rgba", "rgb24", "gray", "ya8", "pal8", "rgba64be"] {
+            let path = dir.join(format!("{format}.png")).to_str().unwrap().to_string();
+            let source = "testsrc2=s=97x61,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)'";
+            run(&strings(&["-v", "error", "-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", format, &path]), &crate::feed::Cancel::default()).unwrap();
+            let own = load_png(&std::fs::read(&path).unwrap());
+            assert_eq!(own.is_some(), format != "rgba64be", "{format}");
+            let Some(own) = own else { continue };
+            let reference = decode_image(&path).unwrap();
+            assert_eq!((own.w, own.h), (reference.w, reference.h), "{format}");
+            assert!(own.rgba == reference.rgba, "{format}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ruta_de_un_medio() {
+        assert_eq!(media_path("/a/public", "../b.png"), "/a/public/../b.png");
+        assert_eq!(media_path("C:/a", "D:/cache/b.png"), "D:/cache/b.png");
+    }
+
+    #[test]
     fn tamanos_nv12_y_relleno_de_fila() {
         assert_eq!(nv12_size(1920, 1080), 3_110_400);
         assert_eq!(padded_row(1920), 2048);
@@ -430,6 +502,9 @@ mod tests {
         assert!(a.contains("settb=1/90000000,setpts=(PTS-600)/1.5,fps=30/1:start_time=0:round=up,scale_cuda=w=360:h=796:interp_algo=bicubic"), "{a}");
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
         assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1:start_time=0:round=up,framestep=7");
+        // Muy pequeño se parte por la mitad varias veces, también en la GPU.
+        assert_eq!(scaling(480, 270, 1), "scale_cuda=w=480:h=270:interp_algo=bilinear:format=nv12");
+        assert_eq!(scaling(240, 136, 3).matches("scale_cuda=w=ceil(iw/4)*2").count(), 2);
         // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
         assert!(decode_args("in.mp4", &stream(0.0, 1.0, 60, 360, 796, Source::default()), 60.0, true).join(" ").contains(",fps=60/1:"));
     }
@@ -608,6 +683,23 @@ mod tests {
 
     #[test]
     #[ignore = "necesita ffmpeg"]
+    fn carga_derecha_una_foto_guardada_de_lado() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-exif.jpg");
+        // Roja a la izquierda y azul a la derecha, y luego un EXIF que dice que hay que girarla 90 grados.
+        let args = ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=16x16[a];color=c=blue:s=16x16[b];[a][b]hstack", "-frames:v", "1", "-q:v", "1", path];
+        assert!(Command::new("ffmpeg").args(args).status().unwrap().success());
+        let mut bytes = std::fs::read(path).unwrap();
+        let exif = b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        bytes.splice(2..2, exif.iter().copied());
+        std::fs::write(path, bytes).unwrap();
+        let img = load_image(path).unwrap();
+        assert_eq!((img.w, img.h), (16, 32));
+        let at = |y: usize| &img.rgba[(y * 16 + 8) * 4..][..3];
+        assert!(at(4)[0] > 200 && at(4)[2] < 60 && at(28)[2] > 200 && at(28)[0] < 60, "{:?} {:?}", at(4), at(28));
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
     fn carga_una_imagen_como_rgba_premultiplicado() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-half-red.png");
         let ok = Command::new("ffmpeg")
@@ -616,7 +708,7 @@ mod tests {
             .unwrap();
         assert!(ok.success());
         let img = load_image(path).unwrap();
-        assert_eq!((img.w, img.h, img.rgba.len()), (4, 2, 32));
+        assert_eq!((img.w, img.h, img.rgba.len()), (4, 2, 32 + 8)); // y la mitad, 2 x 1
         let p = &img.rgba[..4];
         assert!((p[3] as i32 - 128).abs() <= 1, "alfa {}", p[3]);
         assert!((p[0] as i32 - p[3] as i32).abs() <= 1, "rojo premultiplicado {}", p[0]);

@@ -30,11 +30,11 @@ export function splitReplies(on) {
 }
 
 /**
- * Motor abierto para los medios de `root`. `warned({ about, warning })` recibe lo que diga de un archivo. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
+ * Motor abierto para los medios de `root`. `litter`: carpeta temporal que tiene que borrar él si este proceso muere de golpe. `warned({ about, warning })` recibe lo que diga de un archivo. Si se cierra solo, lo pedido falla y se vuelve a abrir con lo siguiente que se pida.
  *   render(json, sink) — `json`: los campos de la petición sin el id; `sink`: { head(h), data(b), end(), fail(error) }
  *   bytes(json) — lo mismo, pero junta la respuesta: Promise<{ head, data }>. No le afecta cancel(): se vuelve a pedir
  */
-export function startFrames(exe, root, { warned = () => {} } = {}) {
+export function startFrames(exe, root, { litter = null, warned = () => {} } = {}) {
   const waiting = new Map();
   let child = null;
   let ids = 0;
@@ -42,6 +42,7 @@ export function startFrames(exe, root, { warned = () => {} } = {}) {
 
   function open() {
     const own = spawn(exe, ["--serve", root], { stdio: ["pipe", "pipe", "pipe"] });
+    if (litter) own.stdin.write(`${JSON.stringify({ litter })}\n`);
     let said = "";
     own.stderr.setEncoding("utf8").on("data", (d) => {
       said = (said + d).slice(-2000);
@@ -103,7 +104,7 @@ export function startFrames(exe, root, { warned = () => {} } = {}) {
       closed = true;
       const own = child;
       if (!own) return;
-      own.stdin.end();
+      own.stdin.end(litter ? '{"litter":""}\n' : undefined);
       const timer = setTimeout(() => own.kill("SIGKILL"), 1500);
       await own.gone;
       clearTimeout(timer);

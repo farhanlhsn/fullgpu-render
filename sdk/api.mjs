@@ -1,11 +1,13 @@
 // API para renderizar desde JavaScript (`import { render, still, getCompositions } from "fullgpu-render"`); la CLI está hecha
 // con ella. No escribe en stdout ni cierra el proceso: devuelve el resultado o lanza el error.
-import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, realpathSync } from "node:fs";
 import { resolve, dirname, join, basename, extname } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
+import { bitmapStore } from "./bitmap.mjs";
 import { startEngine } from "./engine.mjs";
+import { mediaPath } from "./media-cache.mjs";
 import { describeFields, reviveDates } from "./studio/fields.mjs";
 import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 
@@ -64,6 +66,12 @@ export function defaultMediaRoot({ mediaRoot, react, cwd, exists }) {
   return resolve(cwd);
 }
 
+// Con enlaces simbólicos, "../" desde la carpeta de los medios no llegaría a la caché: se usa su ruta real.
+export function mediaRootFor(mediaRoot, react) {
+  const dir = defaultMediaRoot({ mediaRoot, react, cwd: process.cwd(), exists: existsSync });
+  return existsSync(dir) ? realpathSync(dir) : dir;
+}
+
 /** La composición pedida, o la única si no se indica id. */
 export function pickComposition(comps, id) {
   const ids = comps.map((c) => c.id).join(", ") || "none";
@@ -79,8 +87,8 @@ export function pickComposition(comps, id) {
 /** Una composición del SDK, con la misma forma que las de un proyecto React. */
 export const sdkEntry = (c, id) => ({ kind: "sdk", comps: [{ id, width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] });
 
-/** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. `mediaRoot`: la indicada. */
-export async function loadEntry(entry, mediaRoot) {
+/** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. `mediaRoot` y `props`: los indicados. */
+export async function loadEntry(entry, { mediaRoot, props } = {}) {
   const file = resolve(entry);
   if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
   if (/\.m?js$/.test(file)) {
@@ -93,7 +101,7 @@ export async function loadEntry(entry, mediaRoot) {
     if (mod?.default?.render) return sdkEntry(mod.default, basename(file, extname(file)));
   }
   const { loadProject } = await import("./react/project.mjs");
-  return { kind: "react", comps: await loadProject(file, { mediaRoot: defaultMediaRoot({ mediaRoot, react: true, cwd: process.cwd(), exists: existsSync }) }) };
+  return { kind: "react", comps: await loadProject(file, { mediaRoot: mediaRootFor(mediaRoot, true), inputProps: props }) };
 }
 
 /**
@@ -116,7 +124,7 @@ export async function getCompositions(entry) {
   return comps.map(({ id, width, height, fps, durationInFrames }) => ({ id, width, height, fps, durationInFrames }));
 }
 
-const estimateText = async (specs) => specs.map((s) => s.text == null ? {} : ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+const estimateText = (specs) => specs.map((s) => s.text == null ? {} : ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
 export async function textMeasurer({ download, warnings }) {
@@ -126,7 +134,7 @@ export async function textMeasurer({ download, warnings }) {
   } catch (e) {
     if (download) throw e;
     warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
-    return { measure: estimateText, close: async () => {} };
+    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, fontsNow: () => [], close: async () => {} };
   }
   const { startMeasurer } = await import("./react/measure.mjs");
   return startMeasurer(exe);
@@ -157,9 +165,9 @@ function override(info, args) {
  * con los textos estimados en lugar de fallar. `loadFonts: false`: sin las fuentes del proyecto, para sacar solo el sonido.
  */
 export async function prepare(args, { download, loadFonts = true }) {
-  const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args.mediaRoot);
+  const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args);
   const picked = pickComposition(comps, args.compositionId);
-  const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  const mediaRoot = mediaRootFor(args.mediaRoot, kind === "react");
   const warnings = new Set();
   if (kind === "sdk") {
     const info = { ...picked };
@@ -171,22 +179,36 @@ export async function prepare(args, { download, loadFonts = true }) {
     return { info, comp: { ...info.comp, width, height, fps, durationInFrames }, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
   }
 
-  const { info, props } = await withMetadata(picked, args.props, args.signal);
-  override(info, args);
-  const { reactComposition } = await import("./react/project.mjs");
+  const { projectFonts, reactComposition } = await import("./react/project.mjs");
+  const { setMeasurer } = await import("./react/env.mjs");
   const { probeDuration, probeSize } = await import("./compose.mjs");
   const { probeAhead } = await import("./probe.mjs");
   const { sizeReader } = await import("./media-size.mjs");
-  const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(join(mediaRoot, src))), sourceAhead: (list) => probeAhead(list.map((src) => join(mediaRoot, src))), signal: args.signal, loadFonts });
-  return { info, comp, mediaRoot, warnings, done, react: true };
+  const warn = (msg) => warnings.add(msg);
+  const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
+  try {
+    const fonts = await projectFonts(picked, { warn, signal: args.signal, loadFonts });
+    // calculateMetadata también puede medir textos.
+    setMeasurer((specs) => measureNow(specs, fonts), { faces: () => fonts.faces(), files: (specs) => fontsNow(specs, fonts), note: (...drawn) => fonts.note(...drawn) });
+    const { info, props } = await withMetadata(picked, args.props, args.signal);
+    override(info, args);
+    const comp = reactComposition(info, { props, measure, warn, sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), sourceAhead: (list) => probeAhead(list.map((src) => mediaPath(mediaRoot, src))), fonts });
+    const done = async () => {
+      comp.close();
+      await close();
+    };
+    return { info, comp, mediaRoot, warnings, done, react: true };
+  } catch (e) {
+    await close();
+    throw e;
+  }
 }
 
 /** Compila lo que devuelve prepare(). `tolerant`: un vídeo que falta o no se puede leer no lo para (`check` dice luego cuáles son). */
 export async function compileWith(p, { tolerant, keepOpen, ...opts } = {}) {
   const { compile, probeSizeLater } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: (src) => probeSizeLater(join(p.mediaRoot, src)).catch(() => ({ w: 1920, h: 1080 })) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: (src) => probeSizeLater(mediaPath(p.mediaRoot, src)).catch(() => ({ w: 1920, h: 1080 })) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
   } finally {
     if (!keepOpen) await p.done();
   }
@@ -232,6 +254,7 @@ async function run(options, plan, out, choose) {
   const soundOnly = plan.kind === "audio";
   // El motor se abre ya: prepara la GPU mientras se carga el proyecto y pinta mientras se calcula el resto.
   const engine = startEngine(await findBinary(), { mode: soundOnly ? "--audio" : "--stream", attended: true, onLog, onFrames: told.at });
+  const bitmaps = soundOnly ? null : bitmapStore();
   const abort = () => void engine.abort();
   signal?.addEventListener("abort", abort, { once: true });
   let release = () => {};
@@ -274,7 +297,7 @@ async function run(options, plan, out, choose) {
       return part.end && engine.write({ audio: part.audio, end: true });
     };
     const whole = !options.frames && every === 1 && spans.length === 1 && !config.partial && spans[0][0] === 0 && spans[0][1] === p.comp.durationInFrames - 1;
-    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(!whole && { frames: spans }) });
+    await compileWith(p, { sink, bitmaps, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(!whole && { frames: spans }) });
     release();
     const compileMs = performance.now() - t0;
     const stats = await engine.finish();
@@ -287,6 +310,7 @@ async function run(options, plan, out, choose) {
     throw e;
   } finally {
     release();
+    bitmaps?.dispose();
     signal?.removeEventListener("abort", abort);
   }
 }

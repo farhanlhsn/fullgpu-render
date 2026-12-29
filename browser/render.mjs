@@ -10,8 +10,8 @@ const OUT = q.get("out") ?? "a.mp4";
 const W = SCENE.width;
 const H = SCENE.height;
 const N = SCENE.fps * SCENE.durationSec;
-const SLOT = 512; // múltiplo de 256, la alineación mínima de offsets de uniform buffer, en el que cabe Draw
-const DRAW_SIZE = 432; // struct Draw de compose.wgsl
+const SLOT = 768; // múltiplo de 256, la alineación mínima de offsets de uniform buffer, en el que cabe Draw
+const DRAW_SIZE = 528; // struct Draw de compose.wgsl
 
 const statusEl = document.getElementById("status");
 const log = (m) => {

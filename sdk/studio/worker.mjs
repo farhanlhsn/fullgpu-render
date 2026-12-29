@@ -10,23 +10,27 @@ import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import { parseColor } from "../animation.mjs";
 import { pickComposition, sdkEntry, withMetadata } from "../api.mjs";
+import { bitmapStore } from "../bitmap.mjs";
 import { compile, drawCount, probeDuration, probeSize, probeSizeLater } from "../compose.mjs";
 import { FontBook } from "../fonts.mjs";
 import { sizeReader } from "../media-size.mjs";
 import { checkMedia, probeAhead, stampOf } from "../probe.mjs";
+import { forgetFailure, setMeasurer, setWarn } from "../react/env.mjs";
+import { syncMeasurer } from "../react/measure.mjs";
 import { describeError } from "./errors.mjs";
 import { describeFields } from "./fields.mjs";
 import { packFrame, soundWindow, streamId } from "./frame.mjs";
 import { sdkTracks, tracks } from "./timeline.mjs";
 
 process.setSourceMapsEnabled(true);
-const { entry, mediaRoot: roots } = workerData;
+const { entry, props: inputProps, mediaRoot: roots, exe, bitmaps: keep, patience } = workerData;
 const MAX_DRAWS = 512; // gpu.rs
 const KEEP = 600; // fotogramas calculados que se guardan por composición
 const AHEAD = 45; // los que se calculan por delante mientras se reproduce
 const DOWNLOAD = 10_000; // ms para cada fuente de la web: varias seguidas no pueden parecer un bucle sin fin (compiler.mjs)
 
 const post = (m) => parentPort.postMessage(m);
+setInterval(post, patience / 5, { event: "alive" }).unref(); // esperar a algo (delayRender, una descarga) no es un bucle sin fin
 const tick = () => new Promise((r) => setImmediate(r));
 
 // ---------- Textos: los mide el servidor, que recuerda lo ya medido entre recargas ----------
@@ -49,6 +53,14 @@ function ruler(book) {
     let i = 0;
     return specs.map((s) => (s.fonts ? {} : results[i++]));
   };
+}
+
+// measureText() y los textos que pinta el proyecto en un lienzo no pueden esperar: los mide otro motor, con este hilo parado.
+const measurer = exe ? syncMeasurer(exe) : null;
+/** Desde ahora, el proyecto mide con las fuentes de `book` y sus avisos van a `warn`. */
+function listen(book, warn) {
+  setWarn(warn);
+  if (measurer) setMeasurer((specs) => measurer.ask({ specs }, book), { faces: () => book.faces(), files: (specs) => measurer.ask({ need: specs }, book), note: (...drawn) => book.note(...drawn) });
 }
 
 // ---------- Archivos ----------
@@ -111,7 +123,7 @@ async function load() {
     inputs(list);
   };
   try {
-    comps = await loadProject(file, { mediaRoot, sourcemap: true, onBuild });
+    comps = await loadProject(file, { mediaRoot, inputProps, sourcemap: true, onBuild });
   } finally {
     for (const f of bundle) rmSync(f, { force: true });
   }
@@ -133,10 +145,7 @@ async function select({ comp: id, props }) {
   const key = JSON.stringify([id, props ?? null]);
   const found = prepared.get(key);
   if (found) return enter(found);
-  const { info, props: own } = await withMetadata(pickComposition(comps, id), props);
-  for (const k of ["width", "height", "fps", "durationInFrames"]) {
-    if (!(Number.isFinite(info[k]) && info[k] > 0)) throw new Error(`${id} has no valid ${k} (got ${info[k]}): set it on <Composition> or return it from calculateMetadata`);
-  }
+  const picked = pickComposition(comps, id);
   const warnings = new Map(); // aviso -> componentes que lo dan
   const warn = (m, component) => {
     if (!warnings.has(m)) warnings.set(m, new Set());
@@ -147,13 +156,17 @@ async function select({ comp: id, props }) {
     for (const [src, who] of by) authors.set(src, who);
     return probeAhead(srcs.map(pathOf));
   };
+  const { projectFonts, reactComposition } = kind === "react" ? await import("../react/project.mjs") : {};
+  const book = kind === "react" ? await projectFonts(picked, { warn, timeout: DOWNLOAD }) : new FontBook({ mediaRoot, timeout: DOWNLOAD, warn });
+  if (kind === "react") listen(book, warn); // calculateMetadata también puede medir textos
+  const { info, props: own } = await withMetadata(picked, props);
+  for (const k of ["width", "height", "fps", "durationInFrames"]) {
+    if (!(Number.isFinite(info[k]) && info[k] > 0)) throw new Error(`${id} has no valid ${k} (got ${info[k]}): set it on <Composition> or return it from calculateMetadata`);
+  }
   const list = tracks(info.durationInFrames);
-  const book = new FontBook({ mediaRoot, timeout: DOWNLOAD, warn });
   const measure = ruler(book);
   // Dos copias: los componentes pueden guardar estado de un fotograma al siguiente, y el repaso va por su cuenta.
-  const { reactComposition } = kind === "react" ? await import("../react/project.mjs") : {};
-  if (kind === "react") book.follow((await import("../react/fonts.mjs")).declaredFonts);
-  else for (const f of info.comp.fonts ?? []) book.add(f);
+  if (kind !== "react") for (const f of info.comp.fonts ?? []) book.add(f);
   const make = (track) => {
     if (kind === "react") return inTurn(reactComposition(info, { props: own, measure, warn, sourceDuration, sourceSize: sizeOf, sourceAhead, track, fonts: book }));
     const c = { ...info.comp, fonts: book, measure: book.wrap(measure) };
@@ -167,8 +180,8 @@ async function select({ comp: id, props }) {
   };
   const comp = make();
   const p = {
-    key, warnings, list, comp, book, authors,
-    warn: (m, file) => warn(m, authors.get(file)),
+    key, warnings, warn, list, comp, book, authors,
+    warnOf: (m, file) => warn(m, authors.get(file)),
     fonts: null, // con qué fuentes están calculados los de `frames`
     full: make(list.root),
     frames: new Map(),
@@ -188,11 +201,17 @@ async function select({ comp: id, props }) {
   return enter(p);
 }
 
-/** La misma composición, pero sin empezar un fotograma antes de acabar el anterior: comparten los componentes. */
+let tail = Promise.resolve();
+/**
+ * La misma composición, pero sin empezar un fotograma antes de acabar el anterior, tampoco los de las demás: comparten los componentes, y
+ * todas lo que espera el proyecto (delayRender) y sus errores (cancelRender), que se olvidan con el fotograma en que salen.
+ */
 function inTurn(c) {
-  let tail = Promise.resolve();
   const render = (ctx) => {
-    const mine = tail.then(() => c.render(ctx));
+    const mine = tail.then(() => c.render(ctx)).catch((e) => {
+      forgetFailure();
+      throw e;
+    });
     tail = mine.catch(() => {});
     return mine;
   };
@@ -202,6 +221,7 @@ function inTurn(c) {
 let current = null;
 function enter(p) {
   current = p;
+  if (kind === "react") listen(p.book, p.warn);
   p.pass ??= review(p);
   setImmediate(tell, p, true); // detrás de la respuesta
   return p.info;
@@ -227,18 +247,35 @@ function fontsOf(p) {
   return (p.fonts = now);
 }
 
+// Lo que pinta el proyecto en sus lienzos va en archivos de píxeles. Los borra quien los hace, cuando ya no caben: los fotogramas
+// guardados siguen valiendo mientras estén los suyos.
+const pixels = keep ? bitmapStore({ keep }) : null;
+let painted = null; // de qué composición es el último fotograma pintado
+const bytesOf = (packed) => packed?.bitmaps?.reduce((n, b) => n + b.bytes, 0) ?? 0;
+
 async function frame(p, f) {
   fontsOf(p);
   const known = p.frames.get(f);
-  if (known) {
-    p.frames.delete(f); // al final: es el usado más recientemente
+  p.frames.delete(f); // al final: es el usado más recientemente
+  if (known && (!known.bitmaps || pixels.reuse(known.bitmaps))) {
     p.frames.set(f, known);
     return known;
   }
-  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, probe, sizeOf });
+  // Solo vale lo pintado para el fotograma anterior de la misma composición.
+  if (painted !== p) pixels?.begin(NaN);
+  painted = p;
+  const bitmaps = pixels && { ...pixels, begin: () => pixels.begin(f) };
+  const told = p.warnings.size;
+  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, probe, sizeOf, bitmaps, warn: p.warnOf }).catch((e) => {
+    forgetFailure(); // también los hay al pintar un lienzo, cuando ya ha pasado su turno
+    throw e;
+  });
+  if (p.warnings.size > told) tell(p, true); // los de un lienzo solo salen al pintarlo
   const draws = drawCount(layout.frames[0].draws);
   if (draws > MAX_DRAWS) throw new Error(`${draws} draws in frame ${f}: the engine draws at most ${MAX_DRAWS} per frame`);
   const packed = packFrame(layout, { frame: f, stamp });
+  const own = pixels?.used() ?? [];
+  if (own.length) packed.bitmaps = own;
   const [lost] = missing(packed.files);
   if (lost) throw new Error(lost);
   for (const s of packed.streams) grow(p, s.id, s);
@@ -248,8 +285,11 @@ async function frame(p, f) {
   return packed;
 }
 
-const grow = (p, id, { w, h }) => {
-  if (w > (p.sizes.get(id)?.w ?? 0)) p.sizes.set(id, { w, h });
+// Por debajo de la mitad (`shrink`) se decodifica a más tamaño del que se ve: manda cuánto encoge.
+const rank = ({ w, shrink }) => (shrink ? -shrink : w);
+const grow = (p, id, { w, h, halve, shrink }) => {
+  const now = p.sizes.get(id);
+  if (!now || rank({ w, shrink }) > rank(now)) p.sizes.set(id, { w, h, halve, shrink });
 };
 // Suelto, un vídeo se decodifica al tamaño de ese fotograma, como en `still`; seguido, al mayor que va a tener, como en `render`.
 const sized = (p, s, live) => (live ? { ...s, ...p.sizes.get(s.id) } : s);
@@ -271,7 +311,7 @@ function upcoming(p, f, streams) {
 async function frameJob({ sel, frame: f, live, pace = 1 }) {
   const p = of(sel);
   const { json, streams } = await frame(p, f);
-  if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace };
+  if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace, bytes: 0 };
   return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [], fonts: fontsOf(p) };
 }
 
@@ -318,9 +358,9 @@ async function review(p) {
     };
     const comp = { ...p.full, render: async (ctx) => ((p.done = ctx.frame + 1), look(ctx.frame)) };
     // Un vídeo que no se puede leer no impide revisar lo demás.
-    await compile(comp, { mediaRoot, probe: (src) => probe(src).catch(() => ({ w: 1920, h: 1080 })), sizeOf, sink, warn: p.warn });
+    await compile(comp, { mediaRoot, probe: (src) => probe(src).catch(() => ({ w: 1920, h: 1080 })), sizeOf, sink, bitmaps: null, warn: p.warnOf }); // sin pintar los lienzos: eso, al verlos
     const media = await checkMedia({ scene: { fps }, streams, audio: p.audio }, { mediaRoot });
-    for (const [m, file] of media.about) p.warn(m, file);
+    for (const [m, file] of media.about) p.warnOf(m, file);
     for (const m of media.errors) p.errors.set(m, null);
     for (const c of p.audio?.clips ?? []) files.add(c.file ?? p.audio.file);
     for (const m of missing([...files])) p.errors.set(m, null);
@@ -374,8 +414,9 @@ async function sound({ sel, from, seconds }) {
   if (p.audio !== undefined) return soundWindow(p.audio, from, from + seconds);
   const { fps, durationInFrames } = p.info;
   const first = Math.floor(from * fps);
-  const comp = { ...p.comp, render: async (ctx) => (await breathe(), p.comp.render(ctx)) };
-  const { audio } = await compile(comp, { mediaRoot, probe, sizeOf, range: [first, Math.min(durationInFrames, Math.ceil((from + seconds) * fps))] });
+  // La copia del repaso: con la otra, un lienzo podría pintarse con lo de estos fotogramas.
+  const comp = { ...p.full, render: async (ctx) => (await breathe(), p.full.render(ctx)) };
+  const { audio } = await compile(comp, { mediaRoot, probe, sizeOf, bitmaps: null, range: [first, Math.min(durationInFrames, Math.ceil((from + seconds) * fps))] });
   if (!audio) return null;
   return soundWindow({ ...audio, clips: audio.clips.map((c) => ({ ...c, fromSec: c.fromSec + first / fps })) }, from, from + seconds);
 }
@@ -396,10 +437,11 @@ function pump() {
       }
       const job = queue.shift();
       if (job) await answer(job);
-      else if (wanted && wanted.next <= wanted.last && wanted.next < wanted.p.info.durationInFrames && !wanted.p.gone) {
+      else if (wanted && wanted.next <= wanted.last && wanted.next < wanted.p.info.durationInFrames && !wanted.p.gone && (!pixels || wanted.bytes < keep.bytes / 2)) {
         const { p, next, pace } = wanted;
         wanted.next += pace;
-        await frame(p, next).catch(() => {}); // si falla, ya fallará cuando se pida
+        const mine = wanted;
+        await frame(p, next).then((x) => (mine.bytes += bytesOf(x)), () => {}); // si falla, ya fallará cuando se pida
       } else break;
     }
     running = null;

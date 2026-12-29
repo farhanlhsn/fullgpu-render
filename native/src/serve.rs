@@ -9,6 +9,8 @@
 //!   que saldrán pronto, para abrirlos ya.
 //! - { id, audio, start, samples }: tramo del sonido ya mezclado, en muestras de 48 kHz.
 //! - { cancel: id }: lo pedido antes de `id` que no haya empezado ya no hace falta.
+//! - { litter: carpeta }: la de los píxeles de los lienzos, que es de quien pide. Si stdin se cierra sin que antes haya dicho ""
+//!   es que ha muerto de golpe, y se borra aquí.
 //!
 //! Por stdout, en el orden en que se acaban, una línea JSON { id, bytes, ... } seguida de esos bytes: RGBA sin premultiplicar (o
 //! PNG), el mismo que guarda `still`, o f32 estéreo entrelazado. Un fallo es { id, bytes: 0, error }; lo cancelado, { id, bytes: 0, cancelled: true }.
@@ -61,6 +63,7 @@ struct Ask {
     start: usize,
     samples: usize,
     cancel: Option<u64>,
+    litter: Option<String>,
 }
 
 /// Un fotograma pedido, con sus texturas ya en camino.
@@ -140,8 +143,22 @@ fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
     e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "unknown error".into())
 }
 
+/// Carpeta que se borra al soltarla, si es de las que hace sdk/bitmap.mjs.
+#[derive(Default)]
+struct Litter(String);
+
+impl Drop for Litter {
+    fn drop(&mut self) {
+        let dir = std::path::Path::new(&self.0);
+        if dir.is_absolute() && dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("fullgpu-bitmaps-")) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Lee peticiones hasta que se cierra stdin. Las texturas se piden aquí, así que varias peticiones seguidas se preparan a la vez.
 fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &AtomicU64, shots: &Sender<Shot>, replies: &Sender<Reply>) {
+    let mut litter = Litter::default();
     let mut planner = Planner::new(root, 1.0, rasters, Arc::new(AtomicUsize::new(0)));
     let mut known: HashMap<(String, Option<SystemTime>, bool, bool), Arc<crate::source::Source>> = HashMap::new();
     for line in input.lines() {
@@ -157,6 +174,10 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
         };
         if let Some(id) = ask.cancel {
             cancelled.fetch_max(id, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(dir) = ask.litter {
+            litter.0 = dir;
             continue;
         }
         if let Some(audio) = ask.audio.take() {
@@ -176,7 +197,7 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
             anyhow::ensure!(scene.width > 1 && scene.height > 1 && scene.width % 2 == 0 && scene.height % 2 == 0, "the size must be even, got {}x{}", scene.width, scene.height);
             let mut streams = part.take_streams();
             let key = |s: &Stream| {
-                let path = format!("{root}/{}", s.file);
+                let path = ffmpeg::media_path(root, &s.file);
                 let changed = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                 (path, changed, s.opaque, s.raw)
             };
@@ -359,6 +380,7 @@ impl Painter {
         let Shot { ask, scene, streams, step, n } = shot;
         let (w, h) = (scene.width, scene.height);
         if self.size.as_ref().is_none_or(|(a, b, bg, _)| (*a, *b, bg) != (w, h, &scene.background)) {
+            self.size = None; // si no cabe, que el siguiente no crea que sigue como estaba
             comp.resize(w, h, &scene.background);
             let whole = comp.device().create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -458,6 +480,7 @@ impl Source {
 struct Tape {
     w: u32,
     h: u32,
+    halve: u32,
     /// Segundos de fuente entre fotogramas.
     step: f64,
     source: Source,
@@ -516,7 +539,7 @@ impl Videos {
             }
             if last.is_none() && tape.shown.is_none() {
                 // Un vídeo que ya ha terminado: su último fotograma, que es lo que se ve en el render.
-                last = ffmpeg::ending(&format!("{}/{}", self.root, s.file), s, fps, s.source.cpu_only().is_none()).map(Picture::Bytes);
+                last = ffmpeg::ending(&ffmpeg::media_path(&self.root, &s.file), s, fps, s.source.cpu_only().is_none()).map(Picture::Bytes);
             }
             let tape = self.tapes.get_mut(&s.id).expect("sigue abierto");
             (tape.next, tape.shown) = (at + tape.step, Some(at));
@@ -559,12 +582,12 @@ impl Videos {
         let source = self.source(comp, s, scrub, fps)?;
         let exact = !(scrub && matches!(source, Source::Pipe(_)));
         comp.add_source(&s.id, s.w, s.h, &s.source);
-        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
+        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, halve: s.halve, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
         Ok(())
     }
 
     fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, scrub: bool, fps: f64) -> anyhow::Result<Source> {
-        let path = format!("{}/{}", self.root, s.file);
+        let path = ffmpeg::media_path(&self.root, &s.file);
         #[cfg(feature = "zerocopy")]
         if let Some(cuda) = self.cuda.as_ref().filter(|_| s.source.cpu_only().is_none()) {
             match zerocopy::Decoder::open(cuda, &path, s, fps) {
@@ -607,7 +630,7 @@ impl Tape {
     /// Si este vídeo puede dar el fotograma de `s` sin volver a abrirse.
     fn reaches(&self, s: &Stream, ask: &Ask, fps: f64) -> bool {
         // En reproducción vale otro tamaño parecido: un vídeo que crece poco a poco no se abre en cada fotograma.
-        let size = (self.w, self.h) == (s.w, s.h) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
+        let size = (self.w, self.h, self.halve) == (s.w, s.h, s.halve) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
         if !size || (self.step - s.rate / fps).abs() > 1e-9 || !(self.exact || ask.scrub) {
             return false;
         }
@@ -687,15 +710,21 @@ mod tests {
         let lost = json!({ "kind": "image", "id": "no", "quad": [0, 0, 8, 8], "radius": 0, "opacity": 1 });
         let mut broken = layout(json!([lost]), json!([]));
         broken["images"] = json!([{ "id": "no", "file": "no-existe.png" }]);
-        let many: Vec<Value> = (0..600).map(|_| red.clone()).collect();
+        // Un vídeo que no está entre los del fotograma, a medio pintar una capa; y un lienzo que no cabe en una textura.
+        let stray = json!({ "kind": "video", "source": "no", "quad": [0, 0, 8, 8], "rect": [0, 0, 8, 8], "radius": 0, "softness": 1, "opacity": 1 });
+        let half_way = json!({ "kind": "group", "opacity": 0.5, "draws": [red, stray] });
+        let mut huge = layout(json!([red]), json!([]));
+        huge["scene"]["width"] = json!(1 << 20);
         let r = ask("/tmp", &[
             json!({ "id": 1, "layout": layout(json!([red]), json!([])) }),
             json!({ "id": 2, "layout": layout(json!([red]), json!([])), "divide": 2 }),
             json!({ "id": 3, "layout": broken }),
-            json!({ "id": 4, "layout": layout(json!(many), json!([])) }),
+            json!({ "id": 4, "layout": layout(json!([half_way]), json!([])) }),
             json!({ "id": 5, "nada": true }),
             json!({ "id": 6, "layout": 7 }),
             json!({ "id": 7, "layout": layout(json!([red]), json!([])), "png": true }),
+            json!({ "id": 8, "layout": huge }),
+            json!({ "id": 9, "layout": layout(json!([red]), json!([])) }),
         ]);
         let (head, data) = &r[&1];
         assert_eq!((head["width"].as_u64(), head["height"].as_u64(), data.len()), (Some(64), Some(32), 64 * 32 * 4));
@@ -705,12 +734,51 @@ mod tests {
         assert_eq!((pixel(half, 32, 2, 2), pixel(half, 32, 20, 10)), ([255, 0, 0, 255], [16, 32, 48, 255]));
         let error = |id: u64| r[&id].0["error"].as_str().unwrap().to_string();
         assert!(error(3).contains("no-existe.png"), "{}", error(3));
-        assert!(error(4).contains("the engine failed on this frame"), "{}", error(4));
+        assert!([4, 8].iter().all(|&id| error(id).contains("the engine failed on this frame")), "{} {}", error(4), error(8));
         assert!(error(5).contains("nothing to do") && error(6).contains("invalid request"));
         let mut png = png::Decoder::new(std::io::Cursor::new(&r[&7].1)).read_info().unwrap();
         let mut rgb = vec![0; png.output_buffer_size().unwrap()];
         png.next_frame(&mut rgb).unwrap();
         assert!(rgb.chunks(3).zip(data.chunks(4)).all(|(a, b)| a == &b[..3]));
+        assert!(&r[&9].1 == data, "tras un lienzo imposible");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn los_pixeles_de_un_lienzo_se_quedan_en_su_archivo_y_valen_para_otra_vez() {
+        let dir = std::env::temp_dir().join(format!("fullgpu-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shown = |id: &str, file: &str| {
+            let mut l = layout(json!([{ "kind": "image", "id": id, "quad": [0, 0, 16, 16], "radius": 0, "opacity": 1 }]), json!([]));
+            l["images"] = json!([{ "id": id, "file": dir.join(file), "raw": { "width": 1, "height": 1, "premultiplied": true } }]);
+            l
+        };
+        std::fs::write(dir.join("a"), [0, 255, 0, 255]).unwrap();
+        std::fs::write(dir.join("b"), [0, 0, 255, 255]).unwrap();
+        let r = ask("/tmp", &[("a", "a"), ("b", "b"), ("a", "a"), ("c", "ya-no"), ("d", "a")].iter().enumerate().map(|(i, (id, f))| json!({ "id": i + 1, "layout": shown(id, f) })).collect::<Vec<_>>());
+        let color = |id: u64| pixel(&r[&id].1, 64, 4, 4);
+        assert_eq!([color(1), color(2), color(3), color(5)], [[0, 255, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255], [0, 255, 0, 255]]);
+        assert!(r[&4].0["error"].as_str().unwrap().contains("ya-no"));
+        assert!(dir.join("a").exists() && dir.join("b").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn si_quien_pide_muere_de_golpe_se_borran_sus_pixeles() {
+        let left = |name: &str, last: Option<&str>| {
+            let dir = std::env::temp_dir().join(format!("{name}{}-x", std::process::id()));
+            std::fs::create_dir_all(dir.join("0")).unwrap();
+            std::fs::write(dir.join("0/bmp0"), [0]).unwrap();
+            let lines = [Some(json!({ "litter": dir }).to_string()), last.map(String::from)];
+            let input = lines.into_iter().flatten().map(|l| l + "\n").collect::<String>();
+            read(std::io::Cursor::new(input), "/tmp", Rasters::new(8192, BUDGET), &AtomicU64::new(0), &channel().0, &channel().0);
+            let there = dir.exists();
+            let _ = std::fs::remove_dir_all(dir);
+            there
+        };
+        assert!(!left("fullgpu-bitmaps-", None));
+        assert!(left("fullgpu-bitmaps-", Some(r#"{"litter":""}"#)), "se ha despedido: la borra él");
+        assert!(left("otra-cosa-", None), "solo las de los lienzos");
     }
 
     #[test]

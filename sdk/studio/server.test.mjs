@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { request } from "node:http";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { allowed, blobHead, parseRange, startStudio } from "./server.mjs";
@@ -26,7 +26,7 @@ lines.on("line", (l) => {
   if (m.fonts) return console.log("{}");
   if (m.families) return console.log(JSON.stringify({ families: m.families.map(() => "Suplente") }));
   if (process.argv[2] === "--measure") return console.log(JSON.stringify({ width: m.text.length * 10, lines: 1, normalLineHeight: 20, height: 20, baseline: 15 }));
-  if (m.cancel) return;
+  if (m.cancel || m.litter != null) return;
   if (m.audio) { const data = Buffer.alloc(m.samples * 8, 1); process.stdout.write(JSON.stringify({ id: m.id, bytes: data.length }) + "\\n"); return process.stdout.write(data); }
   const { width, height, texts } = m.layout.scene;
   if (texts.some((t) => t.text === "avisa") && !global.told) process.stdout.write(JSON.stringify({ about: "a.gif", warning: "a.gif is damaged, so some of its pictures may be wrong: x", bytes: (global.told = 0) }) + "\\n"), (global.told = true);
@@ -260,12 +260,16 @@ test("lo que el motor dice de un archivo se sigue viendo al recargar, hasta que 
   assert.deepEqual(await damage(), [], "arreglado");
 });
 
-test("al cerrar no queda ningún motor", posix, async (t) => {
+test("al cerrar no queda ningún motor ni ninguna carpeta", posix, async (t) => {
   writeFileSync(join(dir, "engines"), "");
+  const shm = () => ["/dev/shm", tmpdir()].flatMap((d) => (existsSync(d) ? readdirSync(d) : [])).filter((n) => n.startsWith(`fullgpu-bitmaps-${process.pid}-`));
+  const others = shm().length;
   const s = await studio(t, write("index.tsx", TITLE("a")));
   const { info } = await s.ask({ t: "select", comp: "A" });
   await s.ask({ t: "frame", sel: info.sel, frame: 0 });
+  assert.equal(shm().length, others + 1, "la de los píxeles de los lienzos");
   await s.close();
+  assert.equal(shm().length, others);
   const pids = readFileSync(join(dir, "engines"), "utf8").trim().split("\n").map((l) => Number(l.split(" ")[0]));
   assert.ok(pids.length >= 2, "el de medir y el de pintar");
   for (const pid of pids) assert.throws(() => process.kill(pid, 0), /ESRCH/);

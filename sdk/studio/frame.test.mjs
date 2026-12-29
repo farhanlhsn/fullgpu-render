@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile, composition, group, image, text, video } from "../compose.mjs";
+import { bitmap, compile, composition, group, image, text, video } from "../compose.mjs";
 import { packFrame, streamId, soundWindow } from "./frame.mjs";
 import { describeError } from "./errors.mjs";
 
 const probe = async () => ({ w: 1920, h: 1080 });
 const comp = composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => [
-  video({ src: "a.mp4", x: 0, y: 0, width: 320 + frame, height: 180, startFrom: 2, playbackRate: 1.5 }),
+  video({ src: "a.mp4", x: 0, y: 0, width: 960 + frame, height: 540, startFrom: 2, playbackRate: 1.5 }),
   frame > 10 && text({ text: "uno", x: 10, y: 10 }),
   group({ blur: 3 }, [text({ text: "dos", x: 10, y: 10 }), image({ src: "logo.png", x: 0, y: 0, width: 10, height: 10 })]),
 ]);
@@ -42,6 +42,21 @@ test("un archivo que cambia en el disco tiene otro id", async () => {
   assert.deepEqual(a.files.sort(), ["a.mp4", "logo.png"]);
 });
 
+test("los píxeles de un lienzo se conocen por su archivo, que no es de los que hay que vigilar ni buscar", async () => {
+  let made = 0;
+  const bitmaps = { begin() {}, find: () => undefined, put: async () => ({ id: "bmp0", file: `/dev/shm/x/${made++}` }), spec: ({ id, file }) => ({ id, file, raw: { width: 1, height: 1 } }) };
+  const one = composition({ width: 64, height: 36, fps: 30, durationInFrames: 9 }, () => [bitmap({ x: 0, y: 0, width: 9, height: 9, data: new Uint8Array(4) }), image({ src: "a.png", x: 0, y: 0, width: 9, height: 9 })]);
+  const pack = async (frame) => {
+    const { json, files } = packFrame(await compile(one, { probe, range: [frame, frame + 1], bitmaps }), { frame, stamp: (f) => (assert.equal(f, "a.png"), "1") });
+    assert.deepEqual(files, ["a.png"]);
+    return JSON.parse(`{${json}}`);
+  };
+  const [a, b] = [await pack(0), await pack(1)];
+  const pixels = (l) => l.images.find((i) => i.raw);
+  assert.deepEqual(pixels(a), { id: a.frames[0].draws[0].id, file: "/dev/shm/x/0", raw: { width: 1, height: 1 } });
+  assert.notEqual(pixels(a).id, pixels(b).id);
+});
+
 test("streamId distingue el mismo vídeo sin su transparencia o con sus colores tal cual", () => {
   const id = (more) => streamId({ file: "v.webm", rate: 1, srcStartSec: 0, ...more }, { frame: 0, fps: 30, stamp: () => "1" });
   assert.equal(new Set([id({}), id({ opaque: true }), id({ raw: true }), id({ opaque: true, raw: true })]).size, 4);
@@ -51,7 +66,7 @@ test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", a
   const whole = await compile(comp, { probe });
   const [s] = whole.streams;
   assert.equal(streamId(s, { frame: s.from, fps: 30, stamp: () => "1" }), (await packed(33)).streams[0].id);
-  assert.equal(s.w, 410, "en el layout entero ya se sabe el tamaño mayor");
+  assert.equal(s.w, 1050, "en el layout entero ya se sabe el tamaño mayor");
 });
 
 test("soundWindow deja los tramos que suenan entre dos instantes, empezando cerca", () => {

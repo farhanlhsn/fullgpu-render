@@ -3,7 +3,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { mediaPath } from "./media-cache.mjs";
 
 const INFO = ["-v", "error", "-show_streams", "-show_format", "-of", "json"];
 const MANY = Math.min(16, availableParallelism()); // ffprobe a la vez: casi todo lo que tarda uno es arrancar
@@ -153,7 +153,7 @@ export function videoProblems(file, info, uses, { fps = 30, last = null } = {}) 
  * archivo es cada aviso. De los que no están no dice nada. Un fallo a mitad de un archivo solo se ve al renderizar.
  */
 export async function checkMedia({ scene, streams, audio }, { mediaRoot }) {
-  const at = (f) => (isAbsolute(f) ? f : join(mediaRoot, f));
+  const at = (f) => mediaPath(mediaRoot, f);
   const videos = Map.groupBy(streams, (s) => s.file);
   const sounds = audio ? [audio.file, ...(audio.clips ?? []).flatMap((c) => c.file ?? [])] : [];
   const errors = [];
