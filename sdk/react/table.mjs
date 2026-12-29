@@ -442,24 +442,41 @@ function spanOf(c, [x, y], rest, inner) {
   return { x: left, y: top, width, height };
 }
 
+/** Lo que se ve en una celda de los fondos que tiene detrás: la recortan también sus esquinas redondas. */
+function spotOf(c, at, rest, inner) {
+  const [{ style, ts, node: n }, span] = [c.box, spanOf(c, at, rest, inner)];
+  let radius = 0;
+  try {
+    radius = look.radiusOf(style, n.getComputedWidth(), n.getComputedHeight(), ts);
+  } catch {
+    // Ya avisa la celda.
+  }
+  if (!look.isRound(radius)) return { ...span, radius: 0 };
+  const whole = inner ? spanOf(c, at, rest, false) : span;
+  return { ...whole, radius: typeof radius === "number" ? Math.min(radius, whole.width / 2, whole.height / 2) : radius, ...(inner && { cut: span }) };
+}
+
 /** El fondo de una fila, un grupo o una columna de w x h: se ve solo en sus celdas (`spots`), pero cuenta desde la caja entera. */
 function behindCells(b, w, h, spots, { warn, sizeOf }) {
   const bg = look.backgroundOf(b.style);
   if (!bg) return [];
   const fills = look.backgroundNodes(bg, { w, h, radius: 0, border: [0, 0, 0, 0], padding: [0, 0, 0, 0], ts: b.ts, sizeOf, warn });
-  return fills.flatMap(({ node }) => spots.map((r) => {
-    if (!node.gradient && !node.src) return { ...node, ...r };
-    const tile = node.tile ?? { x: 0, y: 0, width: w, height: h, stepX: w, stepY: h };
-    return { ...node, ...r, tile: { ...tile, x: tile.x + node.x - r.x, y: tile.y + node.y - r.y } };
+  return fills.flatMap(({ node }) => spots.map(({ cut, ...r }) => {
+    const out = { ...node, ...r };
+    if (node.gradient || node.src) {
+      const tile = node.tile ?? { x: 0, y: 0, width: w, height: h, stepX: w, stepY: h };
+      out.tile = { ...tile, x: tile.x + node.x - r.x, y: tile.y + node.y - r.y };
+    }
+    return cut ? { type: "group", clip: cut, children: [out] } : out;
   }));
 }
 
-/** Unas celdas seguidas y sin huecos son un solo sitio. */
+/** Unas celdas seguidas, sin huecos ni esquinas redondas, son un solo sitio. */
 function merged(spots) {
   const out = [];
   for (const s of spots) {
     const last = out.at(-1);
-    if (last && last.y === s.y && last.height === s.height && Math.abs(last.x + last.width - s.x) < 1e-6) last.width += s.width;
+    if (last && !look.isRound(last.radius) && !look.isRound(s.radius) && last.y === s.y && last.height === s.height && Math.abs(last.x + last.width - s.x) < 1e-6) last.width += s.width;
     else out.push({ ...s });
   }
   return out;
@@ -483,7 +500,7 @@ function dress(t, b, warn) {
         const [cx, cy] = offset(c.box);
         const own = box === c.row.box ? [0, 0] : offset(c.row.box);
         // Lo que se mueve por su cuenta no se pinta encima de los bordes fundidos.
-        return spanOf(c, [cx + own[0], cy + own[1]], rest, t.joined && isLayer(c));
+        return spotOf(c, [cx + own[0], cy + own[1]], rest, t.joined && isLayer(c));
       });
       return { ...opts.paint(withStyle(x, style), w, h, radius, opts), behind: [...drawn(outer), ...behindCells(box, w, h, merged(spots), opts), ...drawn(inner)] };
     };
@@ -512,7 +529,7 @@ function dress(t, b, warn) {
       const [left, right, top, bottom] = [place.cols[first].x, place.cols[last].x + place.cols[last].width, place.top, place.bottom];
       const spots = t.cells.filter((c) => mine.includes(c.at) && !hollow(c)).map((c) => {
         const at = [c.box, c.row.box, c.row.group.box].map(offset);
-        return spanOf(c, [at.reduce((v, p) => v + p[0], -left), at.reduce((v, p) => v + p[1], -top)], [rest[0] + left - css.toPixel(rest[0] + left), rest[1] + top - css.toPixel(rest[1] + top)], false);
+        return spotOf(c, [at.reduce((v, p) => v + p[0], -left), at.reduce((v, p) => v + p[1], -top)], [rest[0] + left - css.toPixel(rest[0] + left), rest[1] + top - css.toPixel(rest[1] + top)], false);
       });
       return [{ type: "group", x: css.toPixel(rest[0] + left), y: css.toPixel(rest[1] + top), children: behindCells(x, right - left, bottom - top, spots, opts) }];
     });

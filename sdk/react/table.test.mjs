@@ -109,6 +109,16 @@ test("el degradado de una fila va de punta a punta de la fila, y sin huecos es u
   assert.deepEqual([one.x, one.width, rest.length], [0, 40, 0]);
 });
 
+test("las esquinas redondas de una celda recortan también lo que hay detrás: filas, grupos y columnas", async () => {
+  const row = (style, collapse) => h("table", { style: { borderCollapse: collapse, borderSpacing: 0 } }, h("colgroup", null, h("col", { style: { background: "gold" } }), h("col")), h("tbody", null, h("tr", { style: { background: "red" } }, td({ ...bare, borderRadius: "8px 0 0 8px" }, box(20, 20)), td(bare, box(20, 20)), td({ ...bare, ...style }, box(20, 20)))));
+  const seen = async (...a) => (await draw(row(...a))).filter((n) => /^(red|gold)$/.test(n.color)).map((n) => [n.color, n.x, n.width, n.radius]);
+  const left = [[8, 8], [0, 0], [0, 0], [8, 8]];
+  for (const collapse of ["separate", "collapse"]) {
+    assert.deepEqual(await seen({}, collapse), [["gold", 0, 20, left], ["red", 0, 20, left], ["red", 20, 40, 0]]);
+    assert.deepEqual((await seen({ borderRadius: 30 }, collapse)).slice(-2), [["red", 20, 20, 0], ["red", 40, 20, 10]]);
+  }
+});
+
 test("una fila con opacity y transform se lleva su fondo y sus celdas, y deja en su sitio a las demás", async () => {
   const row = (style, a, b) => h("tr", { style: { background: a, ...style } }, td({ ...bare, background: b }, box(20, 20)), td(bare, box(20, 20)));
   const nodes = await layoutFrame(renderFrame(h("table", { style: { borderSpacing: 0 } }, h("tbody", null, row({}, "red", "tan"), row({ opacity: 0.5, transform: "translateX(30px)" }, "blue", "navy"))), { ...CONFIG, frame: 0 }), { ...CONFIG, measure });
