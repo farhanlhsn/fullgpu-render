@@ -7,14 +7,15 @@
 
 use std::collections::HashMap;
 use std::io::BufRead;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::export::Export;
 use crate::ffmpeg;
 use crate::fonts::{self, FontSpec};
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
@@ -32,6 +33,15 @@ pub struct Header {
     /// Carpeta de los medios.
     pub root: String,
     pub out: String,
+    #[serde(default)]
+    pub output: Export,
+    /// Quien lo lanza no cierra stdin hasta que acaba el render: si se cierra antes, es que ya no está. Mientras tanto
+    /// puede cancelarlo con { abort: true }, también después de la última parte.
+    #[serde(default)]
+    pub attended: bool,
+    /// Escribe en stdout, mientras pinta, líneas { "progress": { "frames": n } }.
+    #[serde(default)]
+    pub progress: bool,
 }
 
 /// Un trozo del layout.
@@ -60,6 +70,63 @@ impl std::fmt::Display for Aborted {
 }
 
 impl std::error::Error for Aborted {}
+
+/// Aviso de que el render se ha cancelado, para todos los hilos.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Tras la última parte: cancela si llega un { abort: true } o, con `attended`, si se cierra stdin.
+    fn watch(self, mut input: impl BufRead + Send + 'static, attended: bool) {
+        thread::spawn(move || loop {
+            let mut line = String::new();
+            match input.read_line(&mut line) {
+                Ok(n) if n > 0 && !line.contains("\"abort\"") => {}
+                Ok(n) if n > 0 || attended => return self.set(),
+                _ => return,
+            }
+        });
+    }
+}
+
+/// Las líneas de stdin hasta la última parte, y después `watch`.
+fn read_parts(mut input: impl BufRead + Send + 'static, attended: bool, cancel: &Cancel, mut deal: impl FnMut(Part) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    loop {
+        let mut line = String::new();
+        anyhow::ensure!(input.read_line(&mut line)? > 0, "the layout ended before its last part");
+        let part: Part = serde_json::from_str(&line).map_err(|e| anyhow::anyhow!("invalid layout line: {e}"))?;
+        let (end, abort) = (part.end, part.abort);
+        if abort {
+            cancel.set();
+        }
+        deal(part)?;
+        if end {
+            cancel.clone().watch(input, attended);
+            return Ok(());
+        }
+    }
+}
+
+/// Lo único que hace falta de un layout para sacar solo su sonido.
+pub fn read_audio(input: impl BufRead + Send + 'static, attended: bool, cancel: &Cancel) -> anyhow::Result<Option<Audio>> {
+    let mut audio = None;
+    read_parts(input, attended, cancel, |part| {
+        if part.abort {
+            return Err(Aborted.into());
+        }
+        audio = part.audio.or(audio.take());
+        Ok(())
+    })?;
+    Ok(audio)
+}
 
 /// Un fotograma y las texturas que usa, ya pedidas.
 pub struct Step {
@@ -117,6 +184,9 @@ pub struct Feed {
     pub shots: usize,
     /// Tiempo esperando a que lleguen fotogramas con sus texturas.
     pub wait: Duration,
+    pub cancel: Cancel,
+    /// Cuándo se contó por última vez cómo va (Header::progress).
+    told: Option<Instant>,
 }
 
 impl Feed {
@@ -124,26 +194,19 @@ impl Feed {
     pub fn whole(mut layout: Layout, root: &str, max_side: u32, budget: u64) -> Self {
         let texts = std::mem::take(&mut layout.scene.texts);
         let part = Part { fonts: layout.fonts, texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false };
-        Self::start(layout.scene, root, max_side, budget, move |to| to.deal(part))
+        Self::start(layout.scene, root, max_side, budget, Cancel::default(), move |to| to.deal(part))
     }
 
     /// Lo que queda de stdin detrás de la primera línea.
     pub fn lines(input: impl BufRead + Send + 'static, header: Header, max_side: u32, budget: u64) -> Self {
-        Self::start(header.scene, &header.root, max_side, budget, move |to| {
-            for line in input.lines() {
-                let line = line?;
-                let part: Part = serde_json::from_str(&line).map_err(|e| anyhow::anyhow!("invalid layout line: {e}"))?;
-                let end = part.end;
-                to.deal(part)?;
-                if end {
-                    return Ok(());
-                }
-            }
-            anyhow::bail!("the layout ended before its last part")
-        })
+        let cancel = Cancel::default();
+        let (seen, attended) = (cancel.clone(), header.attended);
+        let mut feed = Self::start(header.scene, &header.root, max_side, budget, cancel, move |to| read_parts(input, attended, &seen, |part| to.deal(part)));
+        feed.told = header.progress.then(Instant::now);
+        feed
     }
 
-    fn start(scene: Scene, root: &str, max_side: u32, budget: u64, read: impl FnOnce(&mut Outlets) -> anyhow::Result<()> + Send + 'static) -> Self {
+    fn start(scene: Scene, root: &str, max_side: u32, budget: u64, cancel: Cancel, read: impl FnOnce(&mut Outlets) -> anyhow::Result<()> + Send + 'static) -> Self {
         let (parts, part_rx) = channel();
         let (stream_tx, streams) = channel();
         let (audio_tx, audio) = channel();
@@ -156,7 +219,7 @@ impl Feed {
         let (step_tx, steps) = sync_channel(WINDOW);
         let rasters = Rasters::new(max_side, budget);
         let texts = Arc::new(AtomicUsize::new(0));
-        let mut planner = Planner { root: root.into(), rasters: rasters.clone(), count: texts.clone(), texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 };
+        let mut planner = Planner { root: root.into(), scale: scene.scale, rasters: rasters.clone(), count: texts.clone(), texts: HashMap::new(), images: HashMap::new(), svgs: HashMap::new(), next: 0 };
         thread::spawn(move || {
             for part in part_rx {
                 let sent = part.and_then(|p| planner.plan(p, |step| step_tx.send(Ok(step)).is_ok()));
@@ -170,12 +233,19 @@ impl Feed {
                 }
             }
         });
-        Self { root: root.into(), scene, steps, streams, waiting: vec![], audio: Some(audio), rasters, texts, frames: 0, shots: 0, wait: Duration::ZERO }
+        Self { root: root.into(), scene, steps, streams, waiting: vec![], audio: Some(audio), rasters, texts, frames: 0, shots: 0, wait: Duration::ZERO, cancel, told: None }
     }
 
     /// El siguiente fotograma. El anterior tiene que estar ya enviado a pintar.
     pub fn next(&mut self) -> anyhow::Result<Option<Step>> {
         let t = Instant::now();
+        if self.cancel.is_set() {
+            return Err(Aborted.into());
+        }
+        if self.told.is_some_and(|last| last.elapsed() > Duration::from_millis(100)) {
+            println!("{}", serde_json::json!({ "progress": { "frames": self.frames } }));
+            self.told = Some(t);
+        }
         self.rasters.painted(self.frames);
         let Ok(step) = self.steps.recv() else { return Ok(None) };
         self.wait += t.elapsed();
@@ -201,10 +271,16 @@ impl Feed {
         now
     }
 
-    /// El sonido, que se sabe al final: da None si no hay o si el layout no llega a terminar.
+    /// El sonido, que se sabe al final: da None si no hay, si el layout no llega a terminar o si se cancela.
     pub fn take_audio(&mut self) -> impl FnOnce() -> Option<Audio> + Send + 'static {
-        let rx = self.audio.take();
-        move || rx.and_then(|rx| rx.recv().ok()).flatten()
+        let (rx, cancel) = (self.audio.take(), self.cancel.clone());
+        move || loop {
+            match rx.as_ref()?.recv_timeout(Duration::from_millis(20)) {
+                Ok(audio) => return audio,
+                Err(RecvTimeoutError::Timeout) if !cancel.is_set() => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     pub fn texts(&self) -> usize {
@@ -221,6 +297,8 @@ impl Drop for Feed {
 /// Convierte partes en fotogramas con las texturas ya pedidas.
 struct Planner {
     root: String,
+    /// Ampliación de la salida.
+    scale: f32,
     rasters: Arc<Rasters>,
     count: Arc<AtomicUsize>,
     texts: HashMap<String, Arc<TextSpec>>,
@@ -237,10 +315,10 @@ impl Planner {
         self.images.extend(part.images.into_iter().map(|i| (i.id, format!("{}/{}", self.root, i.file))));
         self.svgs.extend(part.svgs.into_iter().map(|s| (s.id.clone(), Arc::new(s))));
         for frame in part.frames {
-            let needs = needs(&frame.draws);
+            let needs = needs(&frame.draws, self.scale);
             let job = |key: &Key| {
                 let found = match key {
-                    Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step)),
+                    Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step, self.scale)),
                     Key::Image(id) => self.images.get(id).map(|p| Job::Image(p.clone())),
                     Key::Svg(id, step) => self.svgs.get(id).map(|s| Job::Svg(s.clone(), *step, self.root.clone())),
                 };
@@ -330,6 +408,27 @@ mod tests {
         let audio = feed.take_audio();
         assert_eq!(drain(&mut feed).1.unwrap(), 2);
         assert!(audio().is_none());
+    }
+
+    #[test]
+    fn se_puede_cancelar_despues_de_la_ultima_parte() {
+        let wait = |cancel: &Cancel, want: bool| {
+            let t = Instant::now();
+            while cancel.is_set() != want && t.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            cancel.is_set()
+        };
+        let header = |attended: bool| serde_json::from_str::<Header>(&HEADER.replace("\"out\"", &format!("\"attended\":{attended},\"out\""))).unwrap();
+        let open = |text: &'static str, attended| Feed::lines(std::io::Cursor::new(text), header(attended), 8192, BUDGET);
+        let mut feed = open("{\"frames\":[{\"draws\":[]}],\"end\":true}\n{\"abort\":true}\n", false);
+        assert!(wait(&feed.cancel, true));
+        assert!(feed.next().err().unwrap().is::<Aborted>());
+        let end = "{\"frames\":[{\"draws\":[]}],\"end\":true}\n";
+        assert!(wait(&open(end, true).cancel, true), "quien lo lanzó ya no está");
+        let mut old = open(end, false);
+        thread::sleep(Duration::from_millis(30));
+        assert!(old.next().unwrap().is_some(), "sin attended, cerrar stdin al final es lo normal");
     }
 
     #[test]

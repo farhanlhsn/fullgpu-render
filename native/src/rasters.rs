@@ -24,16 +24,16 @@ pub enum Key {
     Svg(String, i32),
 }
 
-/// Texturas que usa una lista de dibujo, sin repetir.
-pub fn needs(draws: &[Draw]) -> Vec<Key> {
-    fn walk(draws: &[Draw], out: &mut Vec<Key>) {
+/// Texturas que usa una lista de dibujo, sin repetir, en una salida ampliada `base` veces.
+pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
+    fn walk(draws: &[Draw], base: f32, out: &mut Vec<Key>) {
         for d in draws {
             let key = match d {
-                Draw::Text { id, scale, .. } => Key::Text(id.clone(), sharp::step(*scale)),
+                Draw::Text { id, scale, .. } => Key::Text(id.clone(), sharp::step(*scale / base)),
                 Draw::Image { id, .. } => Key::Image(id.clone()),
                 Draw::Svg { id, scale, .. } => Key::Svg(id.clone(), svg::step(*scale)),
                 Draw::Group { draws, .. } => {
-                    walk(draws, out);
+                    walk(draws, base, out);
                     continue;
                 }
                 Draw::Shape { .. } | Draw::Video { .. } => continue,
@@ -44,7 +44,7 @@ pub fn needs(draws: &[Draw]) -> Vec<Key> {
         }
     }
     let mut out = vec![];
-    walk(draws, &mut out);
+    walk(draws, base, &mut out);
     out
 }
 
@@ -67,7 +67,8 @@ impl From<TextImage> for Raster {
 
 /// De qué sale un raster.
 pub enum Job {
-    Text(Arc<TextSpec>, u32),
+    /// Con su ampliación y la de toda la salida.
+    Text(Arc<TextSpec>, u32, f32),
     Image(String),
     /// Con su escalón y la carpeta de los medios.
     Svg(Arc<SvgSpec>, i32, String),
@@ -76,10 +77,10 @@ pub enum Job {
 impl Job {
     fn run(self, fonts: &mut Option<TextRasterizer>, max_side: u32) -> anyhow::Result<Raster> {
         match self {
-            Self::Text(spec, step) => {
+            Self::Text(spec, step, base) => {
                 let fonts = fonts.get_or_insert_with(TextRasterizer::new);
                 let normal = fonts.raster_at(&spec, 1.0);
-                let (size, k) = ([normal.w, normal.h], sharp::enlarge(step, [normal.w, normal.h], max_side));
+                let (size, k) = ([normal.w, normal.h], sharp::enlarge(step, base, [normal.w, normal.h], max_side));
                 Ok(Raster { image: if k == 1.0 { normal } else { fonts.raster_at(&spec, k) }, size, k, at: [0.0; 2] })
             }
             Self::Svg(spec, step, root) => svg::raster(&spec, step, &root, fonts.get_or_insert_with(TextRasterizer::new), max_side),
@@ -267,7 +268,7 @@ mod tests {
 
     fn job(key: &Key) -> anyhow::Result<Job> {
         match key {
-            Key::Text(id, step) => Ok(Job::Text(Arc::new(TextSpec { text: id.clone(), font_size: 40.0, ..Default::default() }), *step)),
+            Key::Text(id, step) => Ok(Job::Text(Arc::new(TextSpec { text: id.clone(), font_size: 40.0, ..Default::default() }), *step, 1.0)),
             Key::Image(path) => Ok(Job::Image(path.clone())),
             Key::Svg(..) => unreachable!(),
         }
@@ -315,13 +316,13 @@ mod tests {
                  { "kind": "group", "rotate": [1, 0, 0], "draws": [ { "kind": "group", "blur": 2, "draws": [ { "kind": "text", "id": "a", "cx": 0, "cy": 0, "opacity": 1, "scale": 3 } ] } ] } ]"#,
         )
         .unwrap();
-        assert_eq!(needs(&draws), [text("a"), Key::Image("i".into()), Key::Svg("s".into(), 4), Key::Text("a".into(), 4)]);
+        assert_eq!(needs(&draws, 1.0), [text("a"), Key::Image("i".into()), Key::Svg("s".into(), 4), Key::Text("a".into(), 4)]);
     }
 
     #[test]
     fn un_texto_distinto_en_cada_fotograma_no_acumula_texturas() {
         let title = text("Título");
-        let one = Job::Text(Arc::new(TextSpec { text: "100".into(), font_size: 40.0, ..Default::default() }), 1).run(&mut None, 8192).unwrap().image.rgba.len() as u64;
+        let one = Job::Text(Arc::new(TextSpec { text: "100".into(), font_size: 40.0, ..Default::default() }), 1, 1.0).run(&mut None, 8192).unwrap().image.rgba.len() as u64;
         let budget = 20 * one;
         let (gpu, painted) = run((0..300).map(|f| vec![title.clone(), text(&format!("{}", 100 + f))]).collect(), budget);
         painted.unwrap();

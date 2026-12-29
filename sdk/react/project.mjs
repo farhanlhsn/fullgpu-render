@@ -70,9 +70,9 @@ export async function loadProject(entry, { mediaRoot } = {}) {
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`.
+ * da los segundos de un archivo, o null; hace falta para `loop`. Con `loadFonts: false` no se cargan las fuentes del proyecto.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, signal, loadFonts = true }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -80,10 +80,11 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     if (!known.has(src)) known.set(src, sourceDuration(src));
     return known.get(src);
   };
-  const fonts = new FontBook({ mediaRoot: info.mediaRoot, warn }).follow(declaredFonts);
+  const fonts = new FontBook({ mediaRoot: info.mediaRoot, warn, signal, off: !loadFonts }).follow(declaredFonts);
   if (measure) measure = fonts.wrap(measure);
   const styled = frameStyles({ css: info.css, width, height, warn, fonts });
-  return composition({ width, height, fps, durationInFrames, background: "#000000", fonts, measure }, async ({ frame }) => {
+  // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
+  return composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame }) => {
     const tree = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
     const { host, text } = await styled(tree);
     return layoutFrame(host, { width, height, fps, measure, warn, text });

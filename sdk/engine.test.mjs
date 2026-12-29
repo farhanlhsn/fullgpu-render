@@ -50,3 +50,28 @@ test("un motor que no se puede lanzar es un error, no un fallo del proceso", asy
   await assert.rejects(e.finish(), /ENOENT/);
   await e.abort();
 });
+
+test("attended: las líneas de progreso no son las métricas, y stdin sigue abierto hasta que acaba", posix, async () => {
+  const seen = [];
+  const e = startEngine(fake("progress.cjs", `
+    process.stdin.on("end", () => process.exit(9)); // si se cerrara antes de tiempo
+    process.stdin.once("data", () => {
+      console.log('{"progress":{"frames":3}}\\n{"progress":{"frames":9}}');
+      setTimeout(() => { console.log('{"fps":\\n 12}'); process.exit(0); }, 50);
+    });`), { attended: true, onFrames: (n) => seen.push(n) });
+  await e.write({ end: true });
+  assert.deepEqual(await e.finish(), { fps: 12 });
+  assert.deepEqual(seen, [3, 9]);
+});
+
+test("onLog recibe lo que dice el motor, y el error lleva sus últimas líneas", posix, async () => {
+  const said = [];
+  const e = startEngine(fake("log.cjs", `console.error("wgpu adapter: X\\nError: no hay sitio"); process.exit(1);`), { onLog: (l) => said.push(l) });
+  await assert.rejects(e.finish(), /^Error: The engine exited with code 1: no hay sitio$/);
+  assert.deepEqual(said, ["wgpu adapter: X", "Error: no hay sitio"]);
+});
+
+test("mode elige lo que hace el motor", posix, async () => {
+  const e = startEngine(fake("mode.cjs", "console.log(JSON.stringify(process.argv.slice(2)))"), { mode: "--audio" });
+  assert.deepEqual(await e.finish(), ["--audio"]);
+});

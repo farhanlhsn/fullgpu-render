@@ -91,8 +91,9 @@ export class FontBook {
   #picks = new Map();
   #told = new Set();
 
-  constructor({ mediaRoot = ".", cache = fontCache(), warn = () => {}, timeout = TIMEOUT } = {}) {
-    Object.assign(this, { mediaRoot: resolve(mediaRoot), cache, timeout });
+  /** `signal` deja a medias las descargas; con `off` no hace falta ninguna fuente (solo se quiere el sonido). */
+  constructor({ mediaRoot = ".", cache = fontCache(), warn = () => {}, timeout = TIMEOUT, signal, off = false } = {}) {
+    Object.assign(this, { mediaRoot: resolve(mediaRoot), cache, timeout, signal, off });
     this.warn = (m) => {
       if (this.#told.has(m)) return;
       this.#told.add(m);
@@ -136,6 +137,7 @@ export class FontBook {
 
   /** El texto de una hoja de estilos de la web, de la caché si ya se ha pedido; null (y un aviso) si no se puede tener. */
   async stylesheet(url) {
+    if (this.off) return null;
     const href = url.replace(/^\/\//, "https://");
     if (!/^https?:/i.test(href)) return this.warn(`the stylesheet ${url} is ignored: it is not part of the project`), null;
     try {
@@ -165,7 +167,7 @@ export class FontBook {
 
   /** Fuentes del motor ({ family, file, weight, style, unicodeRange }) que hacen falta para unos textos y SVG. */
   async need(specs) {
-    if (!this.#size) return [];
+    if (this.off || !this.#size) return [];
     const wanted = new Set();
     for (const run of specs.flatMap(runs)) {
       const points = [32, ...[...run.text].map((c) => c.codePointAt(0))]; // el espacio da las medidas de la línea
@@ -226,7 +228,7 @@ export class FontBook {
     if (existsSync(path)) return path;
     let bytes;
     try {
-      const res = await fetch(url, { headers: { "user-agent": AGENT }, signal: AbortSignal.timeout(this.timeout) });
+      const res = await fetch(url, { headers: { "user-agent": AGENT }, signal: AbortSignal.any([AbortSignal.timeout(this.timeout), ...(this.signal ? [this.signal] : [])]) });
       if (!res.ok) throw new Error(`the server answered ${res.status}`);
       bytes = new Uint8Array(await res.arrayBuffer());
     } catch (e) {
@@ -249,6 +251,7 @@ export class FontBook {
 
   /** Avisa de las familias que piden unos textos y que nadie tiene. `measure` pregunta al motor, que es quien ve las instaladas. */
   async report(specs, measure) {
+    if (this.off) return;
     this.#size;
     const own = (n) => this.#faces.some((f) => f.family.toLowerCase() === n.toLowerCase());
     const lists = [...new Set(specs.flatMap(runs).map((r) => r.font ?? ""))].filter((l) => families(l).length && !COMMON.test(families(l)[0]) && !families(l).some(own));

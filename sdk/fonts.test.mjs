@@ -174,3 +174,21 @@ test("avisa una vez de cada familia que no está, y no de las genéricas ni de l
   assert.match(w, /font "No Está" is not installed .*Liberation Sans/);
   assert.deepEqual(rest, []);
 });
+
+test("para sacar solo el sonido no se carga ninguna fuente ni se avisa de ellas", async (t) => {
+  const s = await server(t, (req, res) => res.end(WOFF2));
+  const comp = composition({ width: 10, height: 10, durationInFrames: 1, fonts: [{ family: "Web", src: `${s.url}/f` }] }, () => [text({ text: "a", font: "Web" }), text({ text: "b", font: "Nadie" })]);
+  const layout = await compile(comp, { loadFonts: false, warn: assert.fail, measure: assert.fail });
+  assert.ok(!("fonts" in layout));
+  assert.equal(s.hits.length, 0);
+});
+
+test("cancelar el render deja a medias una descarga", async (t) => {
+  const s = await server(t, () => {});
+  const ctl = new AbortController();
+  const comp = composition({ width: 10, height: 10, durationInFrames: 2, fonts: [{ family: "Web", src: `${s.url}/f` }] }, () => text({ text: "a", font: "Web" }));
+  setTimeout(() => ctl.abort(), 50);
+  const t0 = Date.now();
+  await assert.rejects(compile(comp, { signal: ctl.signal, sink: () => {} }), { name: "AbortError" });
+  assert.ok(Date.now() - t0 < 3000);
+});
