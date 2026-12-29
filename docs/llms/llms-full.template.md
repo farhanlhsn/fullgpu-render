@@ -332,7 +332,8 @@ uses and an example `index.html`. It needs no GPU. The page draws the compositio
 - In a React app, `import { Player, Thumbnail } from "fullgpu-render/player"` takes the props and `ref` methods of `@remotion/player`
   (`component`, `inputProps`, `durationInFrames`, `fps`, `compositionWidth`, `compositionHeight`, `controls`...). The app's bundler must resolve `remotion` to
   `fullgpu-render/remotion` and `@remotion/media` to `fullgpu-render/media`. React contexts outside the `Player` do not reach the composition: pass `inputProps`.
-- It needs WebGPU (Chrome, Edge, Safari 26, Firefox on Windows); elsewhere it shows the element's own children. Serve the page over HTTP, not `file://`.
+- It needs WebGPU: Chrome and Edge, Safari 26, and Firefox on Windows and Apple silicon; on Linux, only recent Chrome with some GPUs. Elsewhere it shows the
+  element's own children. Serve the page over HTTP, not `file://`.
   `<Video>` needs a width and a height, and media from other sites needs CORS. If the props choose the media, bundle with `--all-assets`.
 
 ## On other machines
@@ -354,6 +355,7 @@ await renderOnServer({
   code runs on the server, so give the token only to people you trust.
 - It listens on this computer unless you pass `--host`, which then needs a token (`FULLGPU_TOKEN`). It speaks plain HTTP: put HTTPS or a VPN in front.
 - It does not download media from URLs that come in the props, unless started with `--allow-remote-media`.
+- `renderOnServer` takes the output options of `render` (`codec`, `crf`, `scale`, `frames`, `muted`...), and `stillOnServer` renders images. Only h264, h265 and av1 can be split.
 - [`examples/cloud`](https://github.com/WassimAarab08/fullgpu-render/tree/main/examples/cloud) has a Dockerfile and a worker for Runpod serverless, not tested yet on a real cloud.
 
 ## Limits and pitfalls
