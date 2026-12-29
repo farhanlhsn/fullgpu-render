@@ -167,6 +167,8 @@ test("un contexto de apilamiento solo es una capa aparte si dentro algo se mezcl
   // Translúcido, la opacidad es de la capa entera y no de cada dibujo.
   const [g] = await draws(at({ opacity: 0.5 }, child({ mixBlendMode: "screen" })));
   assert.deepEqual([g.opacity, g.draws[0].opacity, g.draws[1].blend], [0.5, 1, "screen"]);
+  const [one] = await draws(at({ opacity: 0.5, isolation: "isolate" }, child({})));
+  assert.deepEqual([one.isolate, one.opacity, one.draws[1].opacity], [true, 0.5, 1], "se puede pedir");
   // Lo que se filtra detrás de una caja de cristal no ve el cristal de fuera.
   const [glass] = await draws(at({ backdropFilter: "blur(1px)" }, child({ backdropFilter: "blur(1px)" })));
   assert.equal(glass.draws[0].isolate, true);

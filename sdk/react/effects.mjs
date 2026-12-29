@@ -124,6 +124,7 @@ export function looks(s, W, H, radius, opts, warn) {
     if (BLEND_MODES.includes(s.mixBlendMode)) out.blend = s.mixBlendMode;
     else warn(`mixBlendMode "${s.mixBlendMode}" is not supported`);
   }
-  if (stacks(s)) out.isolate = "auto";
+  // Con isolation: isolate, una caja translúcida es siempre una capa: lo que se solapa dentro no se transparenta entre sí.
+  if (stacks(s)) out.isolate = s.isolation === "isolate" && Number(s.opacity ?? 1) < 1 ? true : "auto";
   return out;
 }

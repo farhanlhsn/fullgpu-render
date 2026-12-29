@@ -415,20 +415,36 @@ export function probeDuration(file) {
   }
 }
 
+/** Pasadas de unos filtros: un desenfoque, una por cada reducción a la mitad (hasta que sigma <= 6, como en gpu.rs) y dos más. */
+const passes = (filters) => {
+  const blurred = (sigma) => (sigma > 0.05 ? 2 + Math.max(0, Math.ceil(Math.log2(sigma / 6))) : 0);
+  // Hasta cinco colores seguidos van en una.
+  let colors = 0;
+  return filters.reduce((n, f) => {
+    if (f.kind === "color") return n + (colors++ % 5 === 0 ? 1 : 0);
+    colors = 0;
+    return n + (f.kind === "blur" ? blurred(f.sigma) : f.kind === "shadow" ? blurred(f.sigma) + 1 : 0);
+  }, 0);
+};
+
 /**
- * Dibujos que gasta el motor en una lista (su límite es por fotograma). Un group difuminado añade sus pasadas: una por cada
- * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla. Una opacidad, una máscara o
- * un clip que no se puede juntar con el de fuera (`outer`) son una capa: un dibujo más.
+ * Dibujos que gasta el motor en una lista, como medida de lo que cuesta un fotograma. Una capa (un group con filtros, opacidad,
+ * máscara o mezcla, o con un clip que no se puede juntar con el de fuera, `outer`) añade sus pasadas y la de mezclarla; lo de
+ * detrás de un group, las suyas, una copia y pintarlo.
  */
 export const drawCount = (draws, outer = null) =>
   draws.reduce((n, d) => {
     if (d.kind === "text") return n + (d.bg ? 2 : 1);
     if (d.kind !== "group") return n + 1;
-    const blend = d.blur ? 3 + Math.max(0, Math.ceil(Math.log2(d.blur / 6))) : (d.opacity ?? 1) < 1 || d.mask ? 1 : 0;
-    const clip = d.clip ? { ...d.clip, turned: d.rotate != null } : outer && { ...outer, turned: outer.turned || d.rotate != null };
-    const apart = d.clip && outer && !oneClip({ ...outer, turned: outer.turned || d.rotate != null }, d.clip) ? 1 : 0;
+    const steps = [...(d.blur ? [{ kind: "blur", sigma: d.blur }] : []), ...(d.filters ?? [])];
+    const layer = steps.length || (d.opacity ?? 1) < 1 || d.mask || d.blend || d.isolate;
+    const blend = layer ? passes(steps) + 1 + (d.blend && !["screen", "plus-lighter"].includes(d.blend) ? 1 : 0) : 0;
+    const behind = d.backdrop ? passes(d.backdrop.filters) + 2 : 0;
+    const turned = d.rotate != null || d.matrix != null;
+    const clip = d.clip ? { ...d.clip, turned } : outer && { ...outer, turned: outer.turned || turned };
+    const apart = d.clip && outer && !oneClip({ ...outer, turned: outer.turned || turned }, d.clip) ? 1 : 0;
     // Dentro de una capa se empieza sin recorte.
-    return n + drawCount(d.draws, blend ? null : clip) + blend + apart;
+    return n + drawCount(d.draws, layer ? null : clip) + blend + behind + apart;
   }, 0);
 
 /** Si el motor puede hacer dos recortes con uno solo (Clip::and en gpu.rs). */

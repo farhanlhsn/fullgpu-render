@@ -605,3 +605,16 @@ test("filter, backdrop y blend: en un group o en un nodo suelto, a la escala con
   await assert.rejects(one(rect({ ...box, filter: "glow(3px)" })), /filter glow\(3px\): it is not supported/);
   assert.deepEqual(await one(rect({ ...box, blend: "normal", filter: "none" })), await one(rect(box)), "lo que no hace nada no cambia nada");
 });
+
+test("drawCount: filtros, mezclas y lo de detrás", () => {
+  const d = { kind: "shape" };
+  const g = (more) => drawCount([{ kind: "group", draws: [d], ...more }]);
+  const color = { kind: "color", matrix: [] };
+  assert.equal(g({ filters: [color] }), 3, "una pasada y la mezcla");
+  assert.equal(g({ filters: Array(6).fill(color) }), 4, "cinco colores por pasada");
+  assert.equal(g({ filters: [{ kind: "shadow", sigma: 4 }, { kind: "opacity", amount: 0.5 }] }), 5);
+  assert.equal(g({ blend: "multiply" }), 3, "con su copia de lo de detrás");
+  assert.equal(g({ blend: "plus-lighter" }), 2);
+  assert.equal(g({ isolate: true }), 2);
+  assert.equal(g({ backdrop: { filters: [{ kind: "blur", sigma: 13 }] } }), 7);
+});

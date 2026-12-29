@@ -98,7 +98,7 @@ test("pickComposition: por id, la única si no se da id, y error con las disponi
   assert.throws(() => pickComposition(comps, "C"), /No composition "C".*A, B/);
 });
 
-test("checkLayout: medios que faltan y fotogramas con demasiadas primitivas", () => {
+test("checkLayout: medios que faltan y dibujos del fotograma que más lleva, sin límite", () => {
   const layout = {
     streams: [{ file: "clip.mp4" }],
     images: [{ file: "logo.png" }],
@@ -110,8 +110,7 @@ test("checkLayout: medios que faltan y fotogramas con demasiadas primitivas", ()
   assert.equal(r.maxDraws, 600);
   const nested = { ...layout, frames: [{ draws: [{ kind: "group", blur: 2, opacity: 1, draws: Array(10).fill({ kind: "shape" }) }] }] };
   assert.equal(checkLayout(nested, { exists: () => true, mediaRoot: "m" }).maxDraws, 13, "cuenta lo de dentro de los grupos");
-  assert.equal(r.errors.length, 4);
-  assert.match(r.errors.at(-1), /600 draws in frame 1.*512/);
+  assert.equal(r.errors.length, 3, "muchos dibujos no son un error");
   assert.deepEqual(checkLayout({ streams: [], images: [], audio: null, frames: [{ draws: [] }] }, { exists: () => true, mediaRoot: "/m" }).errors, []);
 });
 
