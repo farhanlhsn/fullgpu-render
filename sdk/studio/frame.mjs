@@ -44,7 +44,7 @@ export function packFrame(layout, { frame, stamp }) {
     if (Array.isArray(v)) {
       if (typeof v[0] === "object") v.forEach(rename);
     } else if (v && typeof v === "object") {
-      for (const k of ["id", "source"]) if (ids.has(v[k])) v[k] = ids.get(v[k]);
+      for (const k of ["id", "source", "image"]) if (ids.has(v[k])) v[k] = ids.get(v[k]);
       for (const x of Object.values(v)) if (typeof x === "object") rename(x);
     }
   };

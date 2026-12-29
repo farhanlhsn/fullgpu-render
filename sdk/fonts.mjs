@@ -67,8 +67,9 @@ function runs(spec) {
   if (spec.svg != null) return svgRuns(spec.svg);
   if (spec.text == null) return [];
   const base = { font: spec.font, weight: spec.weight ?? 600, italic: !!spec.italic };
-  if (!spec.spans) return [{ ...base, text: spec.text }];
-  return [{ ...base, text: "" }, ...spec.spans.map((s) => ({ font: s.font ?? base.font, weight: s.weight ?? base.weight, italic: s.italic ?? base.italic, text: s.text }))];
+  const dots = spec.ellipsis || spec.maxLines ? "\u2026" : ""; // los pone el motor si no cabe
+  if (!spec.spans) return [{ ...base, text: spec.text + dots }];
+  return [{ ...base, text: dots }, ...spec.spans.map((s) => ({ font: s.font ?? base.font, weight: s.weight ?? base.weight, italic: s.italic ?? base.italic, text: s.text }))];
 }
 
 const known = new Map(); // los de cada SVG, que se repite en muchos fotogramas

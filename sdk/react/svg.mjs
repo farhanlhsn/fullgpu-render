@@ -1,5 +1,7 @@
 // <svg> de React: su marcado, tal como lo lee el motor (resvg), y el tamaño de su caja.
+import { toColor } from "../color.mjs";
 import * as css from "./css.mjs";
+import { resolveValue } from "./values.mjs";
 
 // Atributos de React con otro nombre en SVG (strokeWidth -> stroke-width); los demás (viewBox, gradientUnits...) van igual.
 const HYPHENED = new Set(
@@ -20,6 +22,10 @@ const NO_EFFECT = new Set(["display", "cursor", "pointerEvents", "userSelect", "
 const COLORS = new Set(["fill", "stroke", "color", "stopColor", "floodColor", "lightingColor"]);
 const ODD_COLOR = /^(oklch|oklab|lch|lab|color|color-mix|light-dark|var)\(/i;
 
+// Largos en los que resvg no entiende cuentas ni unidades de la página (rem, vw...).
+const LENGTHS = new Set([...GEOMETRY, "x1", "y1", "x2", "y2", "fx", "fy", "dx", "dy", "strokeWidth", "strokeDasharray", "strokeDashoffset", "fontSize", "letterSpacing", "wordSpacing", "baselineShift"]);
+LENGTHS.delete("d");
+
 const SILENT = new Set(["title", "desc", "metadata", "script"]);
 const TAGS = new Set(
   `a circle clipPath defs ellipse g image line linearGradient marker mask path pattern polygon polyline radialGradient rect stop style
@@ -31,13 +37,20 @@ const TAGS = new Set(
 const escape = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const quote = (s) => escape(s).replace(/"/g, "&quot;");
 
+/** Un color que resvg no entiende, en rgba(); los demás, tal cual, y null si no hay manera. */
+function plainColor(v, current) {
+  if (!ODD_COLOR.test(v)) return v;
+  const c = toColor(v, current);
+  return c && `rgba(${c.join(", ")})`;
+}
+
 /** Marcado de un <svg> en una caja de `width` x `height` px. `ts`: el estilo de texto que hereda (color, letra...). */
 export function svgMarkup(host, { ts, width, height, warn }) {
   const { props } = host;
   const style = props.style ?? {};
   const [, , vw = width, vh = height] = viewBox(props) ?? [];
   let ids = 0;
-  const ctx = { warn, box: [vw, vh], id: () => `fullgpu-${++ids}` };
+  const ctx = { warn, color: ts.color, fontSize: ts.fontSize, box: [vw, vh], id: () => `fullgpu-${++ids}` };
   const inside = content(host, ctx);
 
   const { width: w, height: h, x, y, style: s, ...rest } = props;
@@ -46,7 +59,7 @@ export function svgMarkup(host, { ts, width, height, warn }) {
   // Lo que hereda de fuera, si algo lo usa: así el mismo dibujo no cambia porque cambie el color de alrededor.
   const all = inside + at.join(" ");
   const inherited = {};
-  if (/currentcolor/i.test(all)) inherited.color = ts.color;
+  if (/currentcolor/i.test(all)) inherited.color = plainColor(ts.color);
   if (/<text[ >]/.test(inside)) {
     Object.assign(inherited, { fontFamily: ts.fontFamily, fontSize: ts.fontSize, fontWeight: ts.fontWeight });
     if (ts.fontStyle !== "normal") inherited.fontStyle = ts.fontStyle;
@@ -90,21 +103,28 @@ function attributes(tag, props, ctx) {
   const { style = {}, transform, transformOrigin, "transform-origin": origin = transformOrigin, ...rest } = props;
   const where = `on <${tag}> inside <svg>`;
   const checked = (k, v) => {
-    if (COLORS.has(k) && ODD_COLOR.test(v)) return void ctx.warn(`the color ${v} ${where} is not supported yet`);
-    return v;
+    if (LENGTHS.has(k)) return typeof v === "string" ? resolveValue(v, ctx) : v;
+    if (!COLORS.has(k) || !ODD_COLOR.test(v)) return v;
+    const c = plainColor(v, ctx.color);
+    if (c == null) ctx.warn(`the color ${v} ${where} is not supported yet`);
+    return c;
   };
   for (const [k, v] of Object.entries(rest)) {
     if (v == null || typeof v === "function" || typeof v === "object" || /^(on[A-Z]|data-|aria-|xmlns)|^(key|ref|className|class|children|role|tabIndex|suppress\w+)$/.test(k)) continue;
     const name = k === "xlinkHref" || k === "xlink:href" ? "href" : k === "xmlSpace" ? "xml:space" : HYPHENED.has(k) ? hyphened(k) : k;
-    if (checked(k, v) != null) out.set(name, v);
+    const value = checked(k, v);
+    if (value != null) out.set(name, value);
   }
 
   const look = [];
   for (const [k, v] of Object.entries(style)) {
     if (v == null || TRANSFORMS.has(k) || NO_EFFECT.has(k)) continue;
-    if (GEOMETRY.has(k)) out.set(k, k === "d" ? String(v).replace(/^path\(\s*(["'])(.*)\1\s*\)$/s, "$2") : v);
+    if (GEOMETRY.has(k)) out.set(k, k === "d" ? String(v).replace(/^path\(\s*(["'])(.*)\1\s*\)$/s, "$2") : checked(k, v));
     else if (!SVG_STYLE.has(k)) ctx.warn(`style.${k} ${where} is not supported yet`);
-    else if (checked(k, v) != null) look.push(`${hyphened(k)}:${v}`);
+    else {
+      const value = checked(k, v);
+      if (value != null) look.push(`${hyphened(k)}:${value}`);
+    }
   }
 
   // transform de style sustituye al atributo; translate, rotate y scale van por fuera de los dos.
@@ -112,7 +132,7 @@ function attributes(tag, props, ctx) {
     ...["translate", "rotate", "scale"].filter((k) => style[k] != null && style[k] !== "none").map((k) => `${k}(${String(style[k]).trim().split(/\s+/).join(", ")})`),
     style.transform,
   ].filter((v) => v != null && v !== "none");
-  let turn = turns.length ? toSvg(turns.join(" "), style.transformBox === "fill-box" ? null : ctx.box, ctx.warn, where) : "";
+  let turn = turns.length ? toSvg(resolveValue(turns.join(" "), ctx), style.transformBox === "fill-box" ? null : ctx.box, ctx.warn, where) : "";
   if (style.transform == null && transform != null) turn = `${turn} ${transform}`.trim();
   if (turn) out.set("transform", turn);
 
@@ -140,9 +160,9 @@ function toSvg(value, box, warn, where) {
       if (name === "translate" || name === "translate3d") out.push(`translate(${px(args[0], 0)} ${px(args[1], 1)})`);
       else if (name === "translateX") out.push(`translate(${px(args[0], 0)} 0)`);
       else if (name === "translateY") out.push(`translate(0 ${px(args[0], 1)})`);
-      else if (name === "scale" || name === "scale3d") out.push(`scale(${args.slice(0, 2).map(factor).join(" ")})`);
-      else if (name === "scaleX") out.push(`scale(${factor(args[0])} 1)`);
-      else if (name === "scaleY") out.push(`scale(1 ${factor(args[0])})`);
+      else if (name === "scale" || name === "scale3d") out.push(`scale(${args.slice(0, 2).map(css.factor).join(" ")})`);
+      else if (name === "scaleX") out.push(`scale(${css.factor(args[0])} 1)`);
+      else if (name === "scaleY") out.push(`scale(1 ${css.factor(args[0])})`);
       else if (name === "rotate" || name === "rotateZ") out.push(`rotate(${deg(args[0])})`);
       else if (name === "skewX" || name === "skewY") out.push(`${name}(${deg(args[0])})`);
       else if (name === "skew") {
@@ -158,7 +178,6 @@ function toSvg(value, box, warn, where) {
 }
 
 const round = (v) => Math.round(v * 1e4) / 1e4;
-const factor = (v) => (/%$/.test(v) ? parseFloat(v) / 100 : Number(v));
 
 const KEYWORDS = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
 

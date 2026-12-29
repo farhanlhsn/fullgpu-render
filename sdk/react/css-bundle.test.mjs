@@ -55,6 +55,19 @@ test("la página da su letra, su color y su fondo a la composición", async () =
   assert.equal(scene.texts[0].font, "Georgia");
 });
 
+test("::marker cambia la letra y el color de las marcas, y no el resto", async () => {
+  const page = '<div><ul style={{ margin: 0 }}><li>a</li></ul><ol className="in" style={{ margin: 0 }}><li>b</li></ol><ol style={{ margin: 0 }}><li>c</li></ol></div>';
+  const { scene, draws, warnings } = await render({ "a.css": ".in{list-style-position:inside} li::marker, div::marker{color:#ff0000;font-weight:700;font-size:2em}" }, page, { head: 'import "./a.css";' });
+  assert.deepEqual(draws[0].color, [1, 0, 0, 1]);
+  const looks = scene.texts.map((t) => [t.text, t.color.slice(0, 7), t.weight, t.fontSize]);
+  assert.deepEqual([looks[0], ...looks.slice(2)], [["a", "#000000", 400, 16], ["1. ", "#ff0000", 700, 32], ["c", "#000000", 400, 16]]);
+  const { text, spans: [mark] } = scene.texts[1];
+  assert.deepEqual([text, mark.text, mark.color.slice(0, 7), mark.weight, mark.fontSize], ["1. b", "1. ", "#ff0000", 700, 32]);
+  assert.deepEqual(warnings, []);
+  const odd = await render({ "a.css": "li::marker{content:'-';background:red}" }, "<ul><li>a</li></ul>", { head: 'import "./a.css";' });
+  assert.equal(odd.warnings.length, 2, odd.warnings.join("; "));
+});
+
 test("los archivos de una hoja se ven desde la carpeta de los medios", async () => {
   const { css } = await render({ "s/a.css": ".a{background:url(./img/x.png)} .b{background:url('/public/y.png')} .c{background:url(data:image/png;base64,AA==)}", "s/img/x.png": "" }, "<div />", { head: 'import "./s/a.css";' });
   assert.match(css, /url\("s\/img\/x\.png"\)/);
