@@ -17,7 +17,11 @@ export const composition = (config, render) => ({ fps: 30, background: "#000000"
 export const rect = (props) => ({ type: "rect", ...props });
 /**
  * Texto centrado en (x, y): { text, x, y, size, weight, color, font, align: "center" | "left", maxWidth, anchor: "center" | "bottom",
- * background, scale, opacity, lineHeight (px), textAlign (líneas partidas: "left" | "center" | "right") }
+ * background, scale, opacity, lineHeight (px, o "normal": la de la fuente), textAlign (líneas partidas: "left" | "center" | "right"),
+ * italic, letterSpacing (px) }. `text` también puede ser una lista de trozos, cada uno un string o { text, ...estilo propio }
+ * con size, weight, color, font, italic, letterSpacing, lineHeight y opacity: ["Uno ", { text: "dos", color: "#f00" }].
+ * Un trozo con x, y (desplazamiento), scale, rotate o blur se dibuja aparte, en su sitio de la línea y en torno a su centro:
+ * animarlo no mueve a los demás ni crea textos nuevos. No se parte entre líneas, y compile() necesita `measure`.
  */
 export const text = (props) => ({ type: "text", ...props });
 /** Imagen: { src, x, y, width, height, radius, opacity } */
@@ -26,7 +30,11 @@ export const image = (props) => ({ type: "image", ...props });
 export const video = (props) => ({ type: "video", ...props });
 /** Audio: { src, from, startFrom (s), durationInSeconds }. Por ahora todos los clips deben salir del mismo archivo. */
 export const audio = (props) => ({ type: "audio", ...props });
-/** Grupo: desplaza ({ x, y }), escala desde su origen ({ scale }) y multiplica la opacidad de sus hijos. */
+/**
+ * Grupo: desplaza ({ x, y }), escala y gira desde su origen ({ scale, rotate: grados en sentido horario }) y multiplica la
+ * opacidad de sus hijos. blur (px, como `filter: blur()` de CSS) los difumina juntos, como una sola capa.
+ * rect, text, image y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
+ */
 export const group = (props, children) => ({ type: "group", ...props, children });
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
 export const sequence = ({ from = 0, durationInFrames = Infinity }, render) => ({ type: "sequence", from, durationInFrames, render });
@@ -36,6 +44,93 @@ const rgba = (css) => {
   return [r / 255, g / 255, b / 255, a];
 };
 const hex = (css) => "#" + parseColor(css).slice(0, 3).map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+
+/** Carácter que ocupa el sitio de una caja en una línea de texto; permite partir la línea antes y después, como CSS. */
+export const HOLE = "\uFFFC";
+
+/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. */
+function textSpan(piece) {
+  if (typeof piece !== "object") return { text: String(piece) };
+  const span = { text: String(piece.text ?? "") };
+  if (piece.size != null) span.fontSize = piece.size;
+  const alpha = (piece.color == null ? 1 : parseColor(piece.color)[3]) * (piece.opacity ?? 1);
+  if (piece.color != null) span.color = hex(piece.color);
+  if (alpha !== 1) span.opacity = alpha;
+  for (const k of ["weight", "font", "italic", "letterSpacing"]) if (piece[k] != null) span[k] = piece[k];
+  if (piece.lineHeight != null && piece.lineHeight !== "normal") span.lineHeight = piece.lineHeight;
+  if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
+  return span;
+}
+
+/** Texto del SDK -> TextSpec del motor. Los campos opcionales solo se escriben si se usan. */
+export function textSpec(node) {
+  // En una lista, como React: null, false, true y "" no pintan nada.
+  const pieces = Array.isArray(node.text) ? node.text.filter((p) => p != null && typeof p !== "boolean" && p !== "") : [String(node.text)];
+  const spans = pieces.map(textSpan);
+  const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hex(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
+  if (node.maxWidth) spec.maxWidth = node.maxWidth;
+  if (node.font) spec.font = node.font;
+  if (node.lineHeight && node.lineHeight !== "normal") spec.lineHeight = node.lineHeight;
+  if (node.textAlign) spec.textAlign = node.textAlign;
+  if (node.italic) spec.italic = true;
+  if (node.letterSpacing) spec.letterSpacing = node.letterSpacing;
+  // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
+  const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
+  if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
+  if (spans.some((s) => Object.keys(s).length > 1) || pieces.some((p) => p?.lineHeight === "normal")) {
+    // Con normalLineHeight el motor no hereda la altura del texto: los trozos que no la cambian la llevan escrita.
+    if (back && spec.lineHeight) spans.forEach((s, i) => pieces[i].lineHeight == null && !s.box && (s.lineHeight = spec.lineHeight));
+    spec.spans = spans;
+  }
+  return spec;
+}
+
+/** TextSpec para medir: la de pintar sin colores, que no cambian el tamaño. */
+export function measureSpec(node) {
+  const { color, ...spec } = textSpec(node);
+  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, ...s }) => s);
+  return spec;
+}
+
+const APART = ["x", "y", "scale", "rotate", "blur"];
+const isApart = (p) => p != null && typeof p === "object" && APART.some((k) => p[k] != null);
+const RASTER_PAD = 8; // PAD en text.rs: lo que deja el motor a la izquierda de un texto
+
+/**
+ * Texto con trozos que se mueven solos -> un grupo con el texto, que lleva un hueco por cada uno, y cada trozo dibujado
+ * encima de su hueco. `measure(spec)` da el tamaño de un texto y dónde quedan sus huecos.
+ */
+async function splitText(node, measure) {
+  const { x = 0, y = 0, scale, opacity, text: pieces, ...base } = node;
+  const words = new Map();
+  for (const p of pieces.filter(isApart)) {
+    const { x: dx, y: dy, scale: s, rotate, blur, opacity: o, ...own } = p;
+    const size = own.size ?? base.size ?? 48;
+    const lineHeight = own.lineHeight ?? base.lineHeight ?? Math.ceil(size * (base.maxWidth ? 1.3 : 1.6)); // la de por defecto del motor
+    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing"].map((k) => [k, own[k] ?? base[k]]));
+    const word = { type: "text", ...style, text: String(own.text ?? ""), lineHeight, exact: true, x: 0, y: 0 };
+    const m = await measure(measureSpec(word));
+    words.set(p, { word, m, move: { x: dx ?? 0, y: dy ?? 0, scale: s, rotate, blur, opacity: o } });
+  }
+  const line = { ...base, text: pieces.map((p) => (words.has(p) ? { text: HOLE, box: [words.get(p).m.width, words.get(p).m.height, words.get(p).m.baseline] } : p)) };
+  const { maxWidth, ...natural } = measureSpec(line);
+  // Con maxWidth la altura de línea por defecto es otra, así que se mide con uno que no parte nada.
+  let m = await measure(maxWidth ? { ...natural, maxWidth: 1e6 } : natural);
+  let width = m.width;
+  if (maxWidth && width > maxWidth) {
+    m = await measure({ ...natural, maxWidth });
+    width = maxWidth;
+  }
+  // El motor redondea hacia arriba la caja de cada texto y la centra en su punto.
+  const [w, h] = [Math.ceil(width), Math.ceil(m.height)];
+  const left = base.align === "left" ? RASTER_PAD : -w / 2;
+  const top = base.anchor === "bottom" ? -(base.background?.padY ?? 0) - h : -h / 2;
+  const drawn = [...words.values()].map(({ word, m: size, move }, i) => {
+    const [bx, by] = m.boxes?.[i] ?? [0, 0];
+    return group({ ...move, x: left + bx + Math.ceil(size.width) / 2 + move.x, y: top + by + Math.ceil(size.height) / 2 + move.y }, word);
+  });
+  return group({ x, y, scale, opacity }, [{ ...line, x: 0, y: 0 }, ...drawn]);
+}
 const even = (v) => Math.max(2, Math.ceil(v / 2) * 2);
 
 export function probeSize(file) {
@@ -45,11 +140,23 @@ export function probeSize(file) {
 }
 
 /**
+ * Dibujos que gasta el motor en una lista (su límite es por fotograma). Un group difuminado añade sus pasadas: una por cada
+ * reducción a la mitad (hasta que sigma <= 6, como en gpu.rs), la horizontal, la vertical y la mezcla.
+ */
+export const drawCount = (draws) =>
+  draws.reduce((n, d) => {
+    if (d.kind === "text") return n + (d.bg ? 2 : 1);
+    if (d.kind !== "group") return n + 1;
+    return n + drawCount(d.draws) + (d.blur ? 3 + Math.max(0, Math.ceil(Math.log2(d.blur / 6))) : 0);
+  }, 0);
+
+/**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
  * de un vídeo (por defecto ffprobe). `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
- * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida.
+ * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
+ * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
@@ -73,6 +180,14 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       images.push({ id: `img${images.length}`, file: src });
     }
     return imageIds.get(src);
+  };
+
+  const measured = new Map();
+  const measureOne = (spec) => {
+    if (!measure) throw new Error("moving single words of a text needs to measure it: pass `measure` to compile() (the CLI does)");
+    const key = JSON.stringify(spec);
+    if (!measured.has(key)) measured.set(key, measure([spec]).then(([m]) => m));
+    return measured.get(key);
   };
 
   const frames = [];
@@ -100,7 +215,19 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     switch (node.type) {
       case "group": {
         const [tx, ty] = pt(node.x ?? 0, node.y ?? 0);
-        await walk(node.children, { ...ctx, tx, ty, s: ctx.s * (node.scale ?? 1), o: opacity }, draws);
+        const s = ctx.s * (node.scale ?? 1);
+        const angle = (((node.rotate ?? 0) % 360) * Math.PI) / 180;
+        const blur = opacity > 0 ? (node.blur ?? 0) * s : 0;
+        if (!angle && !(blur > 0)) return walk(node.children, { ...ctx, tx, ty, s, o: opacity }, draws);
+        // Los hijos se describen sin girar; el motor gira el grupo entero en torno a (tx, ty). Difuminado, la opacidad se
+        // aplica a la capa ya compuesta y no a cada hijo.
+        const inner = [];
+        await walk(node.children, { ...ctx, tx, ty, s, o: blur > 0 ? 1 : opacity }, inner);
+        if (!inner.length) return;
+        const g = { kind: "group", draws: inner };
+        if (angle) g.rotate = [angle, tx, ty];
+        if (blur > 0) Object.assign(g, { blur, opacity });
+        draws.push(g);
         return;
       }
       case "sequence": {
@@ -113,6 +240,11 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
     }
     if (opacity <= 0) return;
+    if (node.rotate || node.blur) {
+      const { rotate, blur, opacity: o, x = 0, y = 0, ...leaf } = node;
+      const [dx, dy] = [(node.width ?? 0) / 2, (node.height ?? 0) / 2];
+      return walk(group({ x: x + dx, y: y + dy, rotate, blur, opacity: o }, { ...leaf, x: -dx, y: -dy }), ctx, draws);
+    }
 
     switch (node.type) {
       case "rect": {
@@ -144,13 +276,9 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         return;
       }
       case "text": {
-        const spec = { text: String(node.text), fontSize: node.size ?? 48, color: hex(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
-        if (node.maxWidth) spec.maxWidth = node.maxWidth;
-        if (node.font) spec.font = node.font;
-        if (node.lineHeight) spec.lineHeight = node.lineHeight;
-        if (node.textAlign) spec.textAlign = node.textAlign;
+        if (Array.isArray(node.text) && node.text.some(isApart)) return walk(await splitText(node, measureOne), ctx, draws);
         const [cx, cy] = pt(node.x ?? 0, node.y ?? 0);
-        const d = { kind: "text", id: textId(spec), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
+        const d = { kind: "text", id: textId(textSpec(node)), cx, cy, opacity, scale: (node.scale ?? 1) * ctx.s };
         if (node.anchor === "bottom") d.anchorBottom = true;
         if (node.align === "left") d.align = "left";
         if (node.background) {

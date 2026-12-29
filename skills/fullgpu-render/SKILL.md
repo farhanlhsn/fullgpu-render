@@ -37,7 +37,7 @@ Never render the whole video blind. Work in this order and read every JSON resul
 1. `npx fullgpu compositions <entry> --json`: ids, size, fps, duration.
 2. `npx fullgpu check <entry> [id] --json`: compiles every frame without rendering.
    - `errors` (missing media, too many draws in a frame) must be fixed: `ok` is false and it would not render.
-   - `warnings` name features that will be skipped (rotation, filters, SVG, per-span text styles...). If the effect
+   - `warnings` name features that will be skipped (3D transforms, SVG, `textShadow`...). If the effect
      matters, rebuild it with supported features instead of leaving it out silently.
 3. `npx fullgpu still <entry> [id] shots/frame.png --frame 0,30,75,140 --json`, then **open the PNGs and look at them**.
    Pick frames where something happens: the first frame, mid-entrance, the busiest moment, the last frame. Check
@@ -98,10 +98,13 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   a family renders in Times New Roman, as in a browser.
 - Give `<Video>` and `<Img>` a size. `<Video>` defaults to `objectFit: "contain"`; use `cover` for screens.
 - Audio: one source file per video. A `<Video>`'s own sound is not mixed: add an `<Audio>` with the same file.
-- No rotation, SVG, blur/filters, masks or per-span text styles yet. Use `scale`, `translate`, opacity, gradients,
-  rounded boxes, borders and shadows instead.
+- No 3D transforms, SVG, filters other than `blur()`, masks or text shadows yet. Use `scale`, `translate`,
+  `rotate`, `filter: blur()`, opacity, gradients, rounded boxes, borders and shadows instead.
 - At most 512 draws per frame; `check` reports `maxDraws`.
-- Keep paragraphs as one text run; style a different word by making it a separate element.
+- Style single words inside a paragraph with inline children (`<span style={{ color, fontWeight, fontStyle }}>`), or in
+  the SDK with `text: ["one ", { text: "word", color: "#F472B6" }]`. To move, scale, rotate or blur words one by one, add
+  `display: "inline-block"` to the span (a plain inline span ignores `transform`, as in a browser) and keep the spaces
+  between the spans; in the SDK, give the piece `x`, `y`, `scale`, `rotate` or `blur`.
 
 ## 6. When something fails
 

@@ -104,19 +104,42 @@ const num = (s, size) => {
   return parseFloat(t);
 };
 
+const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
+
+/** Ángulo CSS -> grados. */
+export function angle(v) {
+  const m = String(v).trim().match(/^([-+]?[\d.]+(?:e[-+]?\d+)?)(deg|rad|turn|grad)?$/i);
+  if (!m || (!m[2] && Number(m[1]) !== 0)) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
+  return Number(m[1]) * (m[2] ? TURN[m[2].toLowerCase()] : 1);
+}
+
+/** filter -> { blur: sigma en px, unsupported: nombres de las demás funciones }. */
+export function filter(v) {
+  const out = { blur: 0, unsupported: [] };
+  if (v == null || String(v).trim() === "none") return out;
+  for (const fn of splitTop(String(v).trim(), " ")) {
+    const [, name, arg] = fn.match(/^([\w-]+)\((.*)\)$/s) ?? [null, fn, ""];
+    if (name === "blur") out.blur = Math.hypot(out.blur, length(arg.trim() || 0)); // dos seguidos suman varianzas
+    else out.unsupported.push(name);
+  }
+  return out;
+}
+
 /**
- * transform -> { tx, ty, scale }: p' = t + scale * p (alrededor del transform-origin, que aplica el layout).
- * Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los porcentajes.
+ * transform -> { tx, ty, scale, rotate }: p' = t + scale * R(rotate) * p (alrededor del transform-origin, que aplica el
+ * layout), con rotate en grados. Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los
+ * porcentajes.
  */
 export function transform(v, w, h) {
-  const out = { tx: 0, ty: 0, scale: 1 };
+  const out = { tx: 0, ty: 0, scale: 1, rotate: 0 };
   if (v == null || String(v).trim() === "none") return out;
   for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(([^)]*)\)/g)) {
     const [, name, raw] = fn;
     const args = raw.split(",").map((a) => a.trim());
     const translate = (x, y) => {
-      out.tx += out.scale * x;
-      out.ty += out.scale * y;
+      const a = (out.rotate * Math.PI) / 180;
+      out.tx += out.scale * (Math.cos(a) * x - Math.sin(a) * y);
+      out.ty += out.scale * (Math.sin(a) * x + Math.cos(a) * y);
     };
     switch (name) {
       case "translate":
@@ -139,7 +162,7 @@ export function transform(v, w, h) {
       }
       case "rotate":
       case "rotateZ":
-        if (parseFloat(args[0]) !== 0) throw new Error(`transform rotate(${raw}) is not supported yet`);
+        out.rotate += angle(args[0]);
         break;
       default:
         throw new Error(`transform ${name}() is not supported`);

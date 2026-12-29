@@ -8,9 +8,25 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Added
 - Opt-in `zerocopy` engine feature (Linux + NVIDIA): NVDEC → Vulkan → NVENC without copying frames through the CPU, with
   automatic fallback to the ffmpeg pipes.
+- Rotation: `rotate` (degrees) on SDK groups and nodes, and CSS `transform: rotate()` / `rotateZ()` and the `rotate`
+  property in React components, around `transformOrigin`.
+- Blur: `blur` (px) on SDK groups and nodes, and CSS `filter: blur()`. The element and its children are blurred on the
+  GPU as one layer.
+- Text styles: `italic` and `letterSpacing` on SDK texts, and `text` also takes a list of pieces, each with its own size,
+  weight, color, font, slant, spacing, line height and opacity. In React components, inline children (`<span>`,
+  `<strong>`, `<em>`...) keep their own styles, and `fontStyle` and `letterSpacing` work. Lines are measured like in
+  Chrome when a paragraph mixes sizes or fonts.
+- Words that move on their own inside a paragraph. In React components, `display: "inline-block"` and `"inline-flex"`
+  children are boxes in the line of text, placed like in Chrome, with their own `transform`, `filter`, `opacity`, margins,
+  padding, background and border. In the SDK, a piece of a text takes `x`, `y`, `scale`, `rotate` and `blur`.
 - Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
   `letterSpacing`, `normalLineHeight` and `spans` (a span with `box` reserves room for something drawn apart; `--measure`
   returns where it ends up). Existing layouts render the same.
+
+### Changed
+- React components: styles on inline children, which used to be ignored with a warning, are now drawn (`<strong>` is
+  bold, `<em>` is italic). An inline child with `display: block` or `flex`, or positioned absolutely, is its own box, and `display: none` hides it.
+- React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
 - Text enlarged with `scale` (above 1.25x) is drawn at that size instead of stretching its normal raster, so it is as

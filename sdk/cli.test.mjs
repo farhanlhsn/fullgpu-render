@@ -103,11 +103,13 @@ test("checkLayout: medios que faltan y fotogramas con demasiadas primitivas", ()
     streams: [{ file: "clip.mp4" }],
     images: [{ file: "logo.png" }],
     audio: { file: "voz.mp3" },
-    frames: [{ draws: new Array(3) }, { draws: new Array(600) }],
+    frames: [{ draws: Array(3).fill({ kind: "shape" }) }, { draws: Array(600).fill({ kind: "shape" }) }],
   };
   const r = checkLayout(layout, { exists: (f) => f.endsWith("clip.mp4"), mediaRoot: "/m" });
   assert.deepEqual(r.missing, ["logo.png", "voz.mp3"]);
   assert.equal(r.maxDraws, 600);
+  const nested = { ...layout, frames: [{ draws: [{ kind: "group", blur: 2, opacity: 1, draws: Array(10).fill({ kind: "shape" }) }] }] };
+  assert.equal(checkLayout(nested, { exists: () => true, mediaRoot: "m" }).maxDraws, 13, "cuenta lo de dentro de los grupos");
   assert.equal(r.errors.length, 3);
   assert.match(r.errors.at(-1), /600 draws in frame 1.*512/);
   assert.deepEqual(checkLayout({ streams: [], images: [], audio: null, frames: [{ draws: [] }] }, { exists: () => true, mediaRoot: "/m" }).errors, []);

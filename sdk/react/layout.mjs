@@ -4,8 +4,9 @@
 // Lo que el motor no sabe pintar se avisa una vez por `warn` y se omite.
 import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, MeasureMode, PositionType, Wrap } from "yoga-layout";
 import * as css from "./css.mjs";
+import { measureSpec, HOLE } from "../compose.mjs";
 
-const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontWeight: 400, lineHeight: "normal", textAlign: "left", textTransform: "none", whiteSpace: "normal" };
+const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textTransform: "none", whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
 // Hoja de estilos del navegador para las etiquetas que más se usan en vídeos.
 const UA = {
@@ -15,8 +16,14 @@ const UA = {
   p: { marginTop: "1em", marginBottom: "1em" },
   strong: { fontWeight: 700 },
   b: { fontWeight: 700 },
+  em: { fontStyle: "italic" },
+  i: { fontStyle: "italic" },
+  small: { fontSize: `${1 / 1.2}em` },
+  code: { fontFamily: "monospace" },
 };
 const INLINE = new Set(["span", "strong", "b", "em", "i", "a", "small", "code", "u", "mark", "sup", "sub", "label", "br"]);
+// Etiquetas en línea cuyo aspecto por defecto (subrayado, fondo, posición) no se sabe pintar.
+const INLINE_LOOK = new Set(["u", "mark", "sup", "sub"]);
 const LAYOUT_PROPS = new Set([
   "display", "position", "top", "left", "right", "bottom", "inset", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
   "margin", "marginTop", "marginRight", "marginBottom", "marginLeft", "marginInline", "marginBlock",
@@ -26,43 +33,55 @@ const LAYOUT_PROPS = new Set([
 ]);
 const PAINT_PROPS = new Set([
   "background", "backgroundColor", "backgroundImage", "borderRadius", "boxShadow", "border", "borderWidth", "borderColor", "borderStyle",
-  "opacity", "transform", "transformOrigin", "objectFit", "font", "fontStyle", "zIndex", "pointerEvents", "userSelect", "willChange", ...INHERITED,
+  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "font", "zIndex", "pointerEvents", "userSelect", "willChange", ...INHERITED,
 ]);
+
+// Lo que se aplica a un trozo dentro de una línea de texto, y lo que ahí no cambia nada.
+const INLINE_PROPS = new Set(["font", "opacity", "display", "position", "textAlign", "zIndex", "pointerEvents", "userSelect", "willChange", ...INHERITED]);
+
+const TRANSFORMS = new Set(["transform", "transformOrigin", "rotate"]);
 
 /** Propiedades de `style` que el layout lee; el resto se avisa como no soportado. */
 export const SUPPORTED_STYLE = [...LAYOUT_PROPS, ...PAINT_PROPS];
 
 const caches = new WeakMap();
+const ROUNDS = 20;
 
 /**
  * Calcula el layout de un fotograma y devuelve nodos del SDK.
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight }]> para specs { text, fontSize, weight, font, maxWidth? }.
+ * Con cursiva, espaciado o trozos, la spec es la de `textSpec` (sin colores) y la respuesta trae además `height`,
+ * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco).
  */
 export async function layoutFrame(host, { width, height, fps, measure, warn = () => {} }) {
   if (!caches.has(measure)) caches.set(measure, new Map());
-  const texts = new TextCache(measure, caches.get(measure));
+  const texts = new TextCache(measure, caches.get(measure), warn);
   const root = { kind: "element", tag: "#root", style: { width, height }, ts: { ...ROOT_TEXT }, children: [] };
   root.children = host.flatMap((n) => box(n, root, warn));
-  for (let round = 0; round < 6; round++) {
+  // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
+  for (let round = 0; round < ROUNDS; round++) {
+    texts.round++;
     const node = yogaTree(root, texts, warn);
     node.calculateLayout(width, height, Direction.LTR);
     const out = root.children.flatMap((b) => emit(b, null, texts, { fps, warn }));
-    node.freeRecursive();
+    for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
     if (!(await texts.flush())) return out;
   }
-  throw new Error("text layout did not settle after 6 measuring rounds");
+  throw new Error(`text layout did not settle after ${ROUNDS} measuring rounds`);
 }
 
 class TextCache {
-  constructor(measure, cache) {
-    Object.assign(this, { measure, cache, pending: new Map() });
+  constructor(measure, cache, warn) {
+    // inline: árboles de Yoga de las cajas en línea de esta ronda, para liberarlos.
+    Object.assign(this, { measure, cache, warn, pending: new Map(), round: 0, inline: [] });
   }
-  static key = (s) => JSON.stringify([s.text, s.fontSize, s.weight, s.font, s.maxWidth ?? null]);
+  static guess = (spec) => ({ width: spec.text.length * spec.fontSize * 0.55, lines: 1, normalLineHeight: spec.fontSize * 1.2 });
+  static key = (s) => JSON.stringify(s);
   get(spec) {
     const k = TextCache.key(spec);
     if (this.cache.has(k)) return this.cache.get(k);
     this.pending.set(k, spec);
-    return { width: spec.text.length * spec.fontSize * 0.55, lines: 1, normalLineHeight: spec.fontSize * 1.2 };
+    return TextCache.guess(spec);
   }
   async flush() {
     if (!this.pending.size) return false;
@@ -99,39 +118,119 @@ function inherit(parentTs, style, warn) {
       const v = css.length(style.fontSize, { fontSize: parentTs.fontSize });
       ts.fontSize = typeof v === "object" ? (parentTs.fontSize * v.percent) / 100 : v;
     } else if (k === "fontWeight") ts.fontWeight = css.fontWeight(style.fontWeight);
+    else if (k === "fontStyle") ts.fontStyle = /^(italic|oblique)\b/.test(style.fontStyle) ? "italic" : "normal";
+    else if (k === "letterSpacing") {
+      try {
+        const v = style.letterSpacing === "normal" ? 0 : css.length(style.letterSpacing, { fontSize: ts.fontSize });
+        ts.letterSpacing = typeof v === "object" ? (ts.fontSize * v.percent) / 100 : v;
+      } catch (e) {
+        warn(`letterSpacing: ${e.message}`);
+      }
+    } else if (k === "lineHeight" && /(em|%)$/.test(style.lineHeight)) ts.lineHeight = `${lineHeightPx({ ...ts, lineHeight: style.lineHeight })}px`; // se hereda ya calculada
     else ts[k] = style[k];
   }
   if (style.zIndex != null) warn("zIndex is ignored: elements paint in tree order");
-  if (style.fontStyle === "italic") warn("fontStyle italic is not supported yet: text is drawn upright");
   return ts;
 }
 
-const isInlineText = (n) => n.type === "#text" || (INLINE.has(n.type) && n.children.every(isInlineText));
-
-function collectText(n, out = []) {
-  if (n.type === "#text") out.push(n.text);
-  else if (n.type === "br") out.push(BR);
-  else n.children.forEach((c) => collectText(c, out));
-  return out;
-}
+// Como en CSS: inline-block (o inline-flex) es una caja dentro de la línea; display: block, flex... o fuera del flujo, una
+// caja aparte; y lo demás, un trozo del texto.
+const isInlineBox = (style) => /^inline-/.test(style?.display) && !isOut(style);
+const isOut = (style) => /^(absolute|fixed)$/.test(style?.position);
+const isBlock = (style) => isOut(style) || (style?.display != null && !/^(inline|none)/.test(style.display));
+const isInlineText = (n) => n.type === "#text" || isInlineBox(n.props?.style) || (INLINE.has(n.type) && !isBlock(n.props?.style) && n.children.every(isInlineText));
 
 // <br> se marca aparte: con white-space normal los saltos del texto son espacios, pero un <br> siempre parte la línea.
 const BR = " ";
 
-function textOf(nodes, ts) {
-  let s = nodes.flatMap((n) => collectText(n)).join("");
-  if (ts.whiteSpace !== "pre" && ts.whiteSpace !== "pre-wrap") s = s.split(BR).map((l) => l.replace(/\s+/g, " ").trim()).join("\n").trim();
-  else s = s.split(BR).join("\n");
-  if (ts.textTransform === "uppercase") s = s.toUpperCase();
-  else if (ts.textTransform === "lowercase") s = s.toLowerCase();
-  else if (ts.textTransform === "capitalize") s = s.replace(/\b\p{L}/gu, (c) => c.toUpperCase());
-  return s;
+/** Trozos { text, ts, opacity, box? } de unos nodos en línea, en orden y sin tocar los espacios. `box`: caja en línea. */
+function collectRuns(nodes, ts, opacity, warn, out = []) {
+  for (const n of nodes) {
+    if (n.type === "#text" || n.type === "br") {
+      out.push({ text: n.type === "br" ? BR : n.text, ts, opacity });
+      continue;
+    }
+    let style = {};
+    try {
+      style = normalize(n.props?.style, n.type);
+    } catch (e) {
+      warn(e.message);
+    }
+    if (style.display === "none") continue;
+    if (isInlineBox(style)) {
+      const [b] = box(n, { ts, exact: true }, warn);
+      out.push({ text: HOLE, ts, opacity, box: b });
+      continue;
+    }
+    if (INLINE_LOOK.has(n.type)) warn(`<${n.type}> inside a line of text is drawn without its default look`);
+    for (const k of Object.keys(style)) {
+      if (TRANSFORMS.has(k)) warn(`style.${k} has no effect on an inline <${n.type}>, as in a browser: add display: "inline-block"`);
+      else if (!INLINE_PROPS.has(k) || (k === "whiteSpace" && style[k] !== ts.whiteSpace)) {
+        const hint = LAYOUT_PROPS.has(k) || PAINT_PROPS.has(k) ? ': add display: "inline-block"' : "";
+        warn(`style.${k} on <${n.type}> inside a line of text is not supported yet${hint}`);
+      }
+    }
+    collectRuns(n.children, { ...inherit(ts, style, warn), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1), warn, out);
+  }
+  return out;
+}
+
+const lookOf = ({ ts, opacity }) => JSON.stringify([ts.color, ts.fontFamily, ts.fontSize, ts.fontWeight, ts.fontStyle, ts.letterSpacing, ts.lineHeight, opacity]);
+
+/** Junta los trozos seguidos con el mismo estilo y quita los vacíos. */
+function mergeRuns(runs, key) {
+  const out = [];
+  for (const r of runs) {
+    if (!r.text) continue;
+    const last = out.at(-1);
+    if (last && !last.box && !r.box && key(last) === key(r)) last.text += r.text;
+    else out.push({ ...r });
+  }
+  return out;
+}
+
+/** white-space normal: los espacios seguidos, aunque estén en trozos distintos, son uno (del primero); al borde de una línea, ninguno. */
+function collapse(runs) {
+  const out = runs.map(() => "");
+  let gap = null;
+  let ink = false;
+  runs.forEach((r, i) => {
+    for (const part of r.text.match(/\s+|\S+/g) ?? []) {
+      if (/\S/.test(part)) {
+        if (gap && ink) out[gap.at] += "\n".repeat(gap.breaks) || " ";
+        gap = null;
+        ink = true;
+        out[i] += part;
+      } else {
+        gap ??= { at: i, breaks: 0 };
+        gap.breaks += part.split(BR).length - 1;
+      }
+    }
+  });
+  return runs.map((r, i) => ({ ...r, text: out[i] }));
+}
+
+function caseOf(text, transform) {
+  if (transform === "uppercase") return text.toUpperCase();
+  if (transform === "lowercase") return text.toLowerCase();
+  if (transform === "capitalize") return text.replace(/\b\p{L}/gu, (c) => c.toUpperCase());
+  return text;
+}
+
+/** Texto de unos nodos en línea: `text` entero y, si algún trozo no es como la caja, `runs` con el estilo de cada uno. */
+function inlineText(nodes, ts, warn) {
+  let runs = mergeRuns(collectRuns(nodes, ts, 1, warn), (r) => lookOf(r) + r.ts.textTransform);
+  if (ts.whiteSpace === "pre" || ts.whiteSpace === "pre-wrap") runs = runs.map((r) => ({ ...r, text: r.text.split(BR).join("\n") }));
+  else runs = collapse(runs);
+  runs = mergeRuns(runs.map((r) => ({ ...r, text: caseOf(r.text, r.ts.textTransform) })), lookOf);
+  const plain = runs.every((r) => !r.box && lookOf(r) === lookOf({ ts, opacity: 1 }));
+  return { text: runs.map((r) => r.text).join(""), runs: plain ? null : runs };
 }
 
 function box(n, parent, warn) {
   if (n.type === "#text") {
-    const text = textOf([n], parent.ts);
-    return text ? [{ kind: "text", text, ts: parent.ts, style: {}, children: [] }] : [];
+    const { text } = inlineText([n], parent.ts, warn);
+    return text ? [{ kind: "text", text, ts: parent.ts, exact: parent.exact, style: {}, children: [] }] : [];
   }
   let style;
   try {
@@ -143,14 +242,11 @@ function box(n, parent, warn) {
   if (style.display === "none") return [];
   if (n.type === "audio") return [{ kind: "audio", host: n, style, children: [] }];
   for (const k of Object.keys(style)) if (!LAYOUT_PROPS.has(k) && !PAINT_PROPS.has(k)) warn(`style.${k} is not supported yet`);
-  const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), children: [] };
+  const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
   if (n.type === "img" || n.type === "video") return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
   if (!flex && n.children.length && n.children.every(isInlineText)) {
-    if (n.children.some((c) => c.type !== "#text" && c.props?.style && Object.keys(c.props.style).length)) {
-      warn("styles on inline elements inside a text run are not applied separately");
-    }
-    b.text = textOf(n.children, b.ts);
+    Object.assign(b, inlineText(n.children, b.ts, warn));
     return [b];
   }
   b.children = n.children.flatMap((c) => box(c, b, warn));
@@ -259,17 +355,87 @@ function lineHeightPx(ts, normal) {
 }
 
 const round2 = (v) => Math.round(v * 100) / 100;
-const textSpec = (b) => ({ text: b.text, fontSize: b.ts.fontSize, weight: b.ts.fontWeight, font: b.ts.fontFamily });
+
+/** Altura de línea para el SDK: px, o "normal" (la calcula el motor con las fuentes que use cada línea). */
+const lineHeightOf = (ts) => (ts.lineHeight == null || ts.lineHeight === "normal" ? "normal" : lineHeightPx(ts));
+
+/** Propiedades de un nodo text del SDK que deciden su tamaño. Las del texto con estilos incluyen la altura de línea. */
+function textProps(b) {
+  const { ts, runs } = b;
+  const node = { text: b.text, size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily };
+  if (b.exact) node.exact = true; // dentro de una caja en línea hace falta su línea base
+  if (ts.fontStyle === "italic") node.italic = true;
+  if (ts.letterSpacing) node.letterSpacing = ts.letterSpacing;
+  if (!runs && !node.italic && !node.letterSpacing && !b.exact) return node;
+  const lineHeight = lineHeightOf(ts);
+  if (runs) {
+    node.text = runs.map((r) => {
+      const p = { text: r.text };
+      if (r.box) return { ...p, box: r.hole };
+      if (r.ts.fontSize !== ts.fontSize) p.size = r.ts.fontSize;
+      if (r.ts.fontWeight !== ts.fontWeight) p.weight = r.ts.fontWeight;
+      if (r.ts.fontFamily !== ts.fontFamily) p.font = r.ts.fontFamily;
+      if (r.ts.fontStyle !== ts.fontStyle) p.italic = r.ts.fontStyle === "italic";
+      if (r.ts.letterSpacing !== ts.letterSpacing) p.letterSpacing = r.ts.letterSpacing;
+      if (lineHeightOf(r.ts) !== lineHeight) p.lineHeight = lineHeightOf(r.ts);
+      return p;
+    });
+  }
+  return { ...node, lineHeight };
+}
+
 const nowrap = (ts) => ts.whiteSpace === "nowrap" || ts.whiteSpace === "pre";
 
-/** Medida de un texto dado el ancho disponible (o sin límite). */
+const alignOf = (ts) => (ts.textAlign === "start" ? "left" : ts.textAlign === "end" ? "right" : ts.textAlign);
+
+/** Medida de un texto dado el ancho disponible (o sin límite). `boxes`: dónde queda cada caja en línea. */
 function measureText(b, texts, maxWidth) {
-  const base = textSpec(b);
-  const natural = texts.get(base);
+  const inline = b.runs?.filter((r) => r.box) ?? [];
+  for (const r of inline) r.hole = layInline(r.box, maxWidth, texts);
+  // La alineación solo cambia dónde quedan las cajas, así que sin ellas no se pide (y no se mide dos veces lo mismo).
+  const base = inline.length ? { ...measureSpec(textProps(b)), textAlign: alignOf(b.ts) } : (b.spec ??= measureSpec(textProps(b)));
+  // Con algo por medir, las cajas pueden no tener aún su tamaño: el texto que las lleva espera a la ronda siguiente.
+  const get = (spec) => (inline.length && texts.pending.size ? TextCache.guess(spec) : texts.get(spec));
+  const natural = get(base);
   const lh = lineHeightPx(b.ts, natural.normalLineHeight);
   const wraps = maxWidth != null && !nowrap(b.ts) && natural.width > maxWidth + 0.01;
-  const res = wraps ? texts.get({ ...base, maxWidth: round2(maxWidth) }) : natural;
-  return { width: res.width, lines: res.lines, lh, wraps };
+  const res = wraps ? get({ ...base, maxWidth: round2(maxWidth) }) : natural;
+  const styled = base.normalLineHeight || base.lineHeight;
+  return { styled, width: res.width, lines: res.lines, lh, height: (styled && res.height) || res.lines * lh, wraps, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [] };
+}
+
+/** Coloca una caja en línea: tan ancha como su contenido, sin pasar del ancho de la línea. -> [ancho, alto, línea base], con márgenes. */
+function layInline(b, avail, texts) {
+  if (b.round !== texts.round) {
+    b.round = texts.round;
+    texts.inline.push(yogaTree(b, texts, texts.warn));
+  }
+  const n = b.node;
+  const outer = () => n.getComputedWidth() + n.getComputedMargin(Edge.Left) + n.getComputedMargin(Edge.Right);
+  n.calculateLayout(undefined, undefined, Direction.LTR);
+  if (avail != null && (outer() > avail + 0.01 || /%$/.test(b.style.width))) n.calculateLayout(avail, undefined, Direction.LTR);
+  const top = n.getComputedMargin(Edge.Top);
+  const h = top + n.getComputedHeight() + n.getComputedMargin(Edge.Bottom);
+  const base = baselineOf(b, texts);
+  return [outer(), h, base == null ? h : top + base].map(round2);
+}
+
+/** Línea base de una caja desde su borde superior: la de su última línea de texto (en flex, la del primer hijo), o null si no tiene. */
+function baselineOf(b, texts) {
+  const n = b.node;
+  if (b.style.overflow != null && b.style.overflow !== "visible") return null;
+  const inset = (e) => (b.kind === "text" ? 0 : n.getComputedPadding(e) + n.getComputedBorder(e));
+  if (b.text) {
+    const m = measureText(b, texts, nowrap(b.ts) ? null : n.getComputedWidth() - inset(Edge.Left) - inset(Edge.Right));
+    return inset(Edge.Top) + m.baseline;
+  }
+  const flow = b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
+  if (!/flex$/.test(b.style.display)) flow.reverse();
+  for (const c of flow) {
+    const y = baselineOf(c, texts);
+    if (y != null) return c.node.getComputedTop() + y;
+  }
+  return null;
 }
 
 function yogaTree(b, texts, warn) {
@@ -290,7 +456,7 @@ function yogaTree(b, texts, warn) {
     node.setMeasureFunc((w, wMode) => {
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);
       const width = wMode === MeasureMode.Exactly ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
-      return { width, height: m.lines * m.lh };
+      return { width, height: m.height };
     });
     return node;
   }
@@ -332,17 +498,29 @@ function emit(b, clip, texts, opts) {
   const n = b.node;
   const [L, T, W, H] = [n.getComputedLeft(), n.getComputedTop(), n.getComputedWidth(), n.getComputedHeight()];
   if (b.kind === "audio") return audioNode(b, opts);
-  if (b.kind === "text") return textNode(b, 0, 0, W, H, texts, { L, T });
+  if (b.kind === "text") return textNode(b, 0, 0, W, H, texts, opts, { L, T });
 
   const s = b.style;
-  let t = { tx: 0, ty: 0, scale: 1 };
+  let t = { tx: 0, ty: 0, scale: 1, rotate: 0 };
+  let blur = 0;
   try {
-    t = css.transform(s.transform, W, H);
+    // La propiedad rotate se aplica por fuera de transform.
+    t = css.transform(s.rotate == null || s.rotate === "none" ? s.transform : `rotate(${s.rotate}) ${s.transform ?? ""}`, W, H);
   } catch (e) {
     warn(e.message);
   }
+  try {
+    const f = css.filter(s.filter);
+    blur = f.blur;
+    for (const name of f.unsupported) warn(`filter ${name}() is not supported yet`);
+  } catch (e) {
+    warn(`filter: ${e.message}`);
+  }
+  // El grupo gira en torno a su propio origen, la esquina de la caja: se desplaza para que lo fijo sea el transform-origin.
   const [ox, oy] = origin(s.transformOrigin, W, H);
-  const group = { type: "group", x: L + ox + t.tx - t.scale * ox, y: T + oy + t.ty - t.scale * oy, scale: t.scale, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
+  const a = (t.rotate * Math.PI) / 180;
+  const [fx, fy] = [Math.cos(a) * ox - Math.sin(a) * oy, Math.sin(a) * ox + Math.cos(a) * oy];
+  const group = { type: "group", x: L + ox + t.tx - t.scale * fx, y: T + oy + t.ty - t.scale * fy, scale: t.scale, rotate: t.rotate, blur, opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
   // overflow: hidden con radio: los hijos que ocupan toda la caja (una pantalla con su vídeo) heredan las esquinas.
   const fills = clip && Math.abs(L - clip.x) < 0.5 && Math.abs(T - clip.y) < 0.5 && Math.abs(W - clip.w) < 0.5 && Math.abs(H - clip.h) < 0.5;
@@ -358,7 +536,7 @@ function emit(b, clip, texts, opts) {
     return [group];
   }
   group.children.push(...paint(b, W, H, radius, warn));
-  if (b.text != null) group.children.push(...textNode(b, ...content, texts));
+  if (b.text != null) group.children.push(...textNode(b, ...content, texts, opts));
   const ownClip = s.overflow === "hidden" && radius > 0 ? { x: bw[0] - n.getComputedPadding(Edge.Left), y: bw[1] - n.getComputedPadding(Edge.Top), w: W - (bw[0] - n.getComputedPadding(Edge.Left)) * 2, h: H - (bw[1] - n.getComputedPadding(Edge.Top)) * 2, radius } : null;
   const passClip = ownClip ?? (fills ? { x: 0, y: 0, w: W, h: H, radius: clip.radius } : null);
   for (const c of b.children) group.children.push(...emit(c, passClip, texts, opts));
@@ -398,17 +576,40 @@ function paint(b, W, H, radius, warn) {
   return out;
 }
 
-function textNode(b, x, y, W, H, texts, at = { L: 0, T: 0 }) {
+function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
   if (!b.text) return [];
   const m = measureText(b, texts, nowrap(b.ts) ? null : W);
   const [r, g, bl, a] = css.color(b.ts.color);
-  const align = b.ts.textAlign === "start" ? "left" : b.ts.textAlign === "end" ? "right" : b.ts.textAlign;
+  const align = alignOf(b.ts);
   const left = at.L + x;
   const cx = m.wraps ? left + W / 2 : align === "center" ? left + W / 2 : align === "right" ? left + W - m.width / 2 : left + m.width / 2;
-  const node = { type: "text", text: b.text, x: cx, y: at.T + y + (m.lines * m.lh) / 2, size: b.ts.fontSize, weight: b.ts.fontWeight, color: hex([r, g, bl]), font: b.ts.fontFamily, lineHeight: m.lh, opacity: a };
+  // Esquina de la caja del texto. El motor redondea su tamaño hacia arriba y la centra en (x, y): con eso en cuenta, un texto
+  // con estilos cae en píxeles enteros y no se emborrona (los demás se colocan como siempre).
+  const [x0, y0] = [m.wraps ? left : cx - m.width / 2, at.T + y];
+  const center = m.styled ? { x: x0 + Math.ceil(m.wraps ? round2(W) : m.width) / 2, y: y0 + Math.ceil(m.height) / 2 } : { x: cx, y: y0 + m.height / 2 };
+  const node = { type: "text", ...center, color: hex([r, g, bl]), lineHeight: m.lh, opacity: a, ...textProps(b) };
+  if (b.runs) {
+    // Cada trozo lleva su color con su alfa; la opacidad del nodo es de todos.
+    node.opacity = 1;
+    node.text = node.text.map((p, i) => {
+      const run = b.runs[i];
+      if (run.box) return p;
+      const c = css.color(run.ts.color);
+      if (run.ts.color !== b.ts.color || c[3] < 1) p.color = `rgba(${c.join(", ")})`;
+      if (run.opacity !== 1) p.opacity = run.opacity;
+      return Object.keys(p).length > 1 ? p : p.text;
+    });
+  }
+  const boxes = [];
+  for (const r of b.runs ?? []) {
+    if (!r.box) continue;
+    const [bx, by] = m.boxes[boxes.length] ?? [0, 0];
+    boxes.push({ type: "group", x: x0 + bx, y: Math.round(y0 + by), opacity: r.opacity, children: emit(r.box, null, texts, opts) });
+  }
+  if (boxes.length && !b.runs.some((r) => !r.box && r.text.trim())) return boxes;
   if (m.wraps) Object.assign(node, { maxWidth: round2(W), textAlign: align });
   else if (b.text.includes("\n")) node.textAlign = align; // líneas por saltos explícitos: se alinean entre sí
-  return [node];
+  return [node, ...boxes];
 }
 
 function videoNode(b, [x, y, w, h], radius, { warn }) {

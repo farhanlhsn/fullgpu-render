@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync, 
 import { resolve, dirname, join, basename, extname } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
+import { drawCount } from "./compose.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
@@ -149,7 +150,8 @@ export function checkLayout(layout, { exists, mediaRoot }) {
   let maxDraws = 0;
   let worst = 0;
   layout.frames.forEach((f, i) => {
-    if (f.draws.length > maxDraws) [maxDraws, worst] = [f.draws.length, i];
+    const n = drawCount(f.draws);
+    if (n > maxDraws) [maxDraws, worst] = [n, i];
   });
   if (maxDraws > MAX_DRAWS) errors.push(`${maxDraws} draws in frame ${worst}: the engine draws at most ${MAX_DRAWS} per frame`);
   return { missing, maxDraws, errors };
@@ -193,7 +195,21 @@ async function loadEntry(entry) {
   return { kind: "react", comps: await loadProject(file) };
 }
 
-const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2 }));
+const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+
+/** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
+async function textMeasurer({ download, warnings }) {
+  let exe = null;
+  try {
+    exe = await findBinary({ download: true });
+  } catch (e) {
+    if (download) throw e;
+    warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
+    return { measure: estimateText, close: async () => {} };
+  }
+  const { startMeasurer } = await import("./react/measure.mjs");
+  return startMeasurer(exe);
+}
 
 /**
  * Prepara la composición a compilar. Si falta el motor se descarga; si no se puede, `download: false` (check) sigue
@@ -204,7 +220,12 @@ async function prepare(args, { download }) {
   const info = pickComposition(comps, args.compositionId);
   const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
   const warnings = new Set();
-  if (kind === "sdk") return { info, comp: info.comp, mediaRoot, warnings, done: async () => {} };
+  if (kind === "sdk") {
+    // Las composiciones del SDK casi nunca miden textos: el medidor solo arranca si hace falta.
+    let m = null;
+    const measure = async (specs) => (await (m ??= textMeasurer({ download, warnings }))).measure(specs);
+    return { info, comp: info.comp, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
+  }
 
   let props = args.props;
   if (info.calculateMetadata) {
@@ -213,22 +234,7 @@ async function prepare(args, { download }) {
     if (meta?.props) props = meta.props;
   }
   const { reactComposition } = await import("./react/project.mjs");
-  let exe = null;
-  let missing = "";
-  try {
-    exe = await findBinary({ download: true });
-  } catch (e) {
-    if (download) throw e;
-    missing = e.message;
-  }
-  let measure = estimateText;
-  let done = async () => {};
-  if (exe) {
-    const { startMeasurer } = await import("./react/measure.mjs");
-    const m = startMeasurer(exe);
-    measure = m.measure;
-    done = m.close;
-  } else warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${missing})`);
+  const { measure, close: done } = await textMeasurer({ download, warnings });
   const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg) });
   return { info, comp, mediaRoot, warnings, done };
 }
@@ -236,7 +242,7 @@ async function prepare(args, { download }) {
 async function compileWith(p, opts = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
   } finally {
     if (!opts.keepOpen) await p.done();
   }

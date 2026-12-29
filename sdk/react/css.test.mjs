@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, color, background, boxShadow, transform, font, fontWeight, border } from "./css.mjs";
+import { length, color, background, boxShadow, transform, angle, filter, font, fontWeight, border } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -40,15 +40,31 @@ test("boxShadow: desplazamiento, desenfoque y color (la primera sombra si hay va
   assert.throws(() => boxShadow("inset 0 0 4px red"), /inset/);
 });
 
-test("transform: compone translate (px y %) y scale en orden, y rechaza rotaciones", () => {
-  assert.deepEqual(transform("translateY(-50%)", 200, 100), { tx: 0, ty: -50, scale: 1 });
-  assert.deepEqual(transform("translate(10px, 20px) scale(2)", 0, 0), { tx: 10, ty: 20, scale: 2 });
-  assert.deepEqual(transform("scale(2) translateX(10px)", 0, 0), { tx: 20, ty: 0, scale: 2 });
-  assert.deepEqual(transform("scale(0.5, 0.5) translate3d(4px, 0, 0)", 0, 0), { tx: 2, ty: 0, scale: 0.5 });
-  assert.deepEqual(transform("rotate(0deg)", 0, 0), { tx: 0, ty: 0, scale: 1 });
-  assert.throws(() => transform("rotate(10deg)", 0, 0), /rotate/);
+test("transform: compone translate (px y %), scale y rotate en orden", () => {
+  assert.deepEqual(transform("translateY(-50%)", 200, 100), { tx: 0, ty: -50, scale: 1, rotate: 0 });
+  assert.deepEqual(transform("translate(10px, 20px) scale(2)", 0, 0), { tx: 10, ty: 20, scale: 2, rotate: 0 });
+  assert.deepEqual(transform("scale(2) translateX(10px)", 0, 0), { tx: 20, ty: 0, scale: 2, rotate: 0 });
+  assert.deepEqual(transform("scale(0.5, 0.5) translate3d(4px, 0, 0)", 0, 0), { tx: 2, ty: 0, scale: 0.5, rotate: 0 });
   assert.throws(() => transform("scale(1, 2)", 0, 0), /scale/);
-  assert.deepEqual(transform(undefined, 0, 0), { tx: 0, ty: 0, scale: 1 });
+  assert.deepEqual(transform(undefined, 0, 0), { tx: 0, ty: 0, scale: 1, rotate: 0 });
+  assert.equal(transform("rotate(10deg) rotateZ(-30deg)", 0, 0).rotate, -20);
+  // Tras girar 90°, el eje x del elemento apunta hacia abajo.
+  const t = transform("translateX(5px) rotate(90deg) scale(2) translateX(10px)", 0, 0);
+  assert.deepEqual([t.tx, t.ty, t.scale, t.rotate].map((v) => Math.round(v * 1e6) / 1e6), [5, 20, 2, 90]);
+  assert.throws(() => transform("rotateX(10deg)", 0, 0), /rotateX/);
+});
+
+test("angle: deg, rad, turn y grad -> grados", () => {
+  assert.deepEqual(["45deg", "-0.25turn", "100grad", "0"].map(angle), [45, -90, 90, 0]);
+  assert.ok(Math.abs(angle(`${Math.PI}rad`) - 180) < 1e-9);
+  assert.throws(() => angle("10px"), /angle/);
+});
+
+test("filter: suma los blur() en px y devuelve aparte lo que no se soporta", () => {
+  assert.deepEqual(filter("blur(8px)"), { blur: 8, unsupported: [] });
+  assert.deepEqual(filter("brightness(1.2) blur(4px) drop-shadow(0 0 2px rgba(0,0,0,.5))"), { blur: 4, unsupported: ["brightness", "drop-shadow"] });
+  assert.equal(filter("blur(3px) blur(4px)").blur, 5, "dos gaussianas seguidas suman varianzas");
+  for (const none of [undefined, "none", "blur()", "blur(0)"]) assert.deepEqual(filter(none), { blur: 0, unsupported: [] });
 });
 
 test("font: el atajo CSS se reparte en peso, tamaño, altura de línea y familia", () => {

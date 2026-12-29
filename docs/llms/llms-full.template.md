@@ -84,13 +84,19 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   Promise of them. Falsy children (`null`, `false`, `""`, `0`) are ignored. Must be pure: same frame, same output.
 - `rect({ x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { x, y, blur, color, clip }, border: { width, color }, opacity })`.
   `x, y` is the top-left corner. Colors are CSS strings (hex, `rgb()`, `rgba()`, basic names). Angles are CSS angles
-  (`90` = left to right). The radius is clamped to half the shorter side. `shadow.clip: true` hides the shadow under the
-  box like CSS; without it the shadow also shows under a translucent box (handy for glows). With `border` and no
+  (`90` = left to right). The radius is clamped to half the shorter side. `shadow.blur` is a CSS `box-shadow` blur radius.
+  `shadow.clip: true` hides the shadow under the box like CSS; without it the shadow also shows under a translucent box (handy for glows). With `border` and no
   `color`/`gradient` only the border is drawn.
-- `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, anchor, background, scale, opacity })`.
+- `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, italic, letterSpacing, anchor, background, scale, opacity })`.
   `(x, y)` is the **center** of the text box, or the left edge with `align: "left"`. `font` is a family or a CSS family
-  list (default Segoe UI); the font must be installed on the machine. `maxWidth` wraps lines; `textAlign`
-  (`"left" | "center" | "right"`) aligns wrapped lines; `lineHeight` is in px. `anchor: "bottom"` makes `y` the bottom
+  list (default Segoe UI, or the system sans-serif where it is missing); the font must be installed on the machine. On
+  Linux, generic families and Arial, Times New Roman and Courier New use the same substitutes as Chrome (Liberation). `maxWidth` wraps lines; `textAlign`
+  (`"left" | "center" | "right"`) aligns wrapped lines; `lineHeight` is in px, or `"normal"` for the font's own. `letterSpacing` is in px. To style single
+  words, pass `text` as a list of strings and `{ text, size, weight, color, font, italic, letterSpacing, lineHeight,
+  opacity }`: `text: ["Save ", { text: "40%", color: "#34D399", size: 120 }]`; what a piece leaves out comes from the
+  text, and pieces wrap together as one paragraph (put the spaces in the strings). A piece with `x`, `y` (offset in px),
+  `scale`, `rotate` or `blur` moves on its own around its center without shifting the other words:
+  `{ text: "40%", scale: spring({ frame, fps }) }`. Such a piece never breaks across lines; `opacity` alone does not need it. `anchor: "bottom"` makes `y` the bottom
   edge. `background: { color, padX, padY, radius }` draws a pill behind it. Bidi, Arabic and CJK work.
 - `image({ src, x, y, width, height, radius, opacity })`: PNG, JPEG or WebP, stretched to the box.
 - `video({ src, x, y, width, height, radius, from, durationInFrames, startFrom, playbackRate, fit, opacity })`:
@@ -98,9 +104,13 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. The
   clip's own audio is not mixed.
 - `audio({ src, from, startFrom, durationInSeconds })`: `startFrom` in seconds. All clips must come from **one file**.
-- `group({ x, y, scale, opacity }, children)`: translates, scales (from the group origin) and fades a subtree.
+- `group({ x, y, scale, rotate, opacity, blur }, children)`: translates, scales, rotates (degrees, clockwise; both from
+  the group origin) and fades a subtree. `blur` is the radius in px of CSS `filter: blur()`: the children are blurred
+  together as one layer. `rect`, `image`, `video` and `text` also take `rotate` (around their center; `text` around its
+  `(x, y)`) and `blur`.
 - `sequence({ from, durationInFrames }, render)`: `render(localFrame)` runs only inside its span.
-- `compile(comp, { mediaRoot, range })`: turns a composition into the engine's layout JSON (used by the CLI).
+- `compile(comp, { mediaRoot, range, measure })`: turns a composition into the engine's layout JSON (used by the CLI).
+  `measure` is only needed for text pieces that move on their own; the CLI passes it.
 - Animation helpers with Remotion's signatures, checked value by value against Remotion: `interpolate(input,
   inputRange, outputRange, { easing, extrapolateLeft, extrapolateRight })`, `spring({ frame, fps, config: { damping,
   mass, stiffness, overshootClamping }, from, to, durationInFrames, delay, reverse })`, `measureSpring({ fps, config })`,
@@ -142,26 +152,40 @@ Style properties the layout reads: {{CSS_PROPS}}.
   flex` defaults to `flexDirection: "row"` like the web. `position: absolute` is relative to the parent box;
   `left` + `right` (or `top` + `bottom`) without a size stretch the box between them, as in CSS.
 - Browser defaults that apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`;
-  `h1`, `h2`, `h3`, `p`, `strong`, `b` have their usual sizes, weights and margins. Set `fontFamily` explicitly.
-- Text: a paragraph is one run. Children like `<span>` or `<strong>` are merged into it and their own styles are not
-  applied separately. `textTransform`, `textAlign`, `whiteSpace: "nowrap" | "pre"`, `lineHeight` (number, px or %).
+  `h1`, `h2`, `h3`, `p`, `strong`, `b`, `em`, `i`, `small`, `code` have their usual sizes, weights and margins. Set `fontFamily` explicitly.
+- Text: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
+  keeps its own `color`, `opacity`, `fontSize`, `fontWeight`, `fontStyle`, `fontFamily`, `letterSpacing`, `lineHeight`
+  and `textTransform`. Other properties on an inline child (`padding`, `margin`, `background`, `textDecoration`) are
+  skipped with a warning, and `transform` has no effect on it, as in a browser.
+- Words that move on their own: give the child `display: "inline-block"` (or `"inline-flex"`). It is then a box that
+  takes its place in the line, wraps with the text and sits on its baseline, and `transform`, `filter: blur()`,
+  `opacity`, `margin`, `padding`, `background`, `border`, `borderRadius` and `width`/`height` work on it. Animating
+  `transform` never moves the other words. Spaces go between the boxes, not inside them:
+  `{words.map((w, i) => <Fragment key={i}><span style={{ display: "inline-block", transform }}>{w}</span>{" "}</Fragment>)}`.
+  `verticalAlign` is not supported.
+- Text enlarged with `scale` stays sharp: the engine also draws it at 2x, 4x, 8x... when a draw needs it, using up to
+  512 MB of GPU memory. Past that it prints a warning and the texts shown in the fewest frames look softer; it takes
+  hundreds of different enlarged texts, such as one per frame.
+- Also for text: `textTransform`, `textAlign`, `whiteSpace: "nowrap" | "pre"`, `lineHeight` (number, px or %).
   Line breaks follow CSS: a `
 ` in the text is a space unless `whiteSpace: "pre"`; `<br>` always breaks. Lines
   (wrapped or broken) are aligned with each other by `textAlign`.
 - Paint: `background` / `backgroundColor` / `backgroundImage` with a color or a `linear-gradient(...)` (first and last
   stop), `border` (one width and color for all sides), `borderRadius` (one value, px or %), `boxShadow` (first shadow;
-  no `inset`, no spread), `opacity`, `transform` with `translate`, `translateX/Y`, `translate3d` and uniform `scale`
-  (rotation is not supported), `transformOrigin`, `overflow: "hidden"` (rounds children that fill the box; does not
-  clip other content).
+  no `inset`, no spread), `opacity`, `transform` with `translate`, `translateX/Y`, `translate3d`, uniform `scale`
+  and `rotate` / `rotateZ` (also the `rotate` property), `transformOrigin`, `filter: blur()`, `overflow: "hidden"`
+  (rounds children that fill the box; does not clip other content).
 - Colors: hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, basic names, `transparent`.
 
-Not supported yet (reported as warnings by `check` and skipped): SVG, `<canvas>`, rotation, `filter`/blur, masks,
-`clipPath`, `mixBlendMode`, `letterSpacing`, `textShadow`, italic, per-span styles inside a paragraph, `zIndex`
+Not supported yet (reported as warnings by `check` and skipped): SVG, `<canvas>`, 3D transforms (`rotateX/Y`,
+`perspective`), `skew`, filters other than `blur()`, `backdropFilter`, masks,
+`clipPath`, `mixBlendMode`, `textShadow`, `textDecoration`, boxes inside a line of text, `zIndex`
 ordering (paint order is tree order), the audio of `<Video>`, audio volume, more than one audio file.
 
 ## Limits and pitfalls
 
-- At most 512 draws per frame (a box with background, border and shadow is up to 3). `check` reports the maximum.
+- At most 512 draws per frame (a box with background, border and shadow is up to 3; a blurred layer adds
+  3 to 8). `check` reports the maximum.
 - Fonts come from the system. Use families that exist on the render machine, and give a fallback list.
 - Output is H.264 (NVENC) MP4 at the composition's size and fps, with the mixed audio if there is any.
 - Renders are deterministic: the same code, props and media give the same frames.

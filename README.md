@@ -79,7 +79,7 @@ them value by value against Remotion's own output. The implementation is written
 | `text` | Shaped text (bidi, Arabic, CJK, fallback fonts), weight, wrapping, pill background, scale |
 | `image` | PNG/JPEG/WebP with rounded corners |
 | `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC |
-| `group` | Translate, scale and fade a subtree |
+| `group` | Translate, scale, rotate, fade and blur a subtree |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 
 ## Bring your Remotion components
@@ -115,12 +115,13 @@ family in the list (Microsoft YaHei) while the engine uses its own fallback.
 `interpolate`, `spring`, `Easing`, `interpolateColors`, `random`; React hooks, context, `memo`, `forwardRef`.
 CSS: block and flex layout (direction, wrap, justify, align, gap, grow/shrink/basis), absolute positioning, margin,
 padding, width/height in px, %, em and rem, colors (hex, rgb, hsl, names), `linear-gradient`, `borderRadius`,
-`border`, `boxShadow`, `opacity`, `transform` with `translate` and `scale`, fonts (`font` shorthand, family lists,
-weight, size, line height, `textAlign`, `textTransform`, `whiteSpace`) and `overflow: hidden` rounding children that
+`border`, `boxShadow`, `opacity`, `transform` with `translate`, `scale` and `rotate`, `filter: blur()`, fonts (`font` shorthand, family lists,
+weight, size, italic, `letterSpacing`, line height, `textAlign`, `textTransform`, `whiteSpace`), inline children with their own text styles
+(`<span style>`, `<strong>`, `<em>`), `inline-block` / `inline-flex` boxes inside a line of text (words that scale, move, rotate or have a background on their own) and `overflow: hidden` rounding children that
 fill the box.
 
-**Not yet:** SVG, `<canvas>`, rotation, `filter`/blur, masks, per-span text styles inside one paragraph, italic,
-`letterSpacing`, the audio track of a `<Video>`, `volume`, more than one audio file, and other `@remotion/*` packages.
+**Not yet:** SVG, `<canvas>`, 3D transforms, filters other than `blur()`, `backdropFilter`, masks, `textShadow`, underlines, `padding` or
+`background` on a plain inline `<span>` (use `display: "inline-block"`), `verticalAlign`, the audio track of a `<Video>`, `volume`, more than one audio file, and other `@remotion/*` packages.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes.
 
 ## What it improves
@@ -266,8 +267,11 @@ sequences, from the SDK or from Remotion components. It does not run arbitrary H
 - [x] Native engine with NVDEC/NVENC, gradients, `object-fit: cover`, voice-over mixing
 - [x] Remotion components rendered as they are (`<AbsoluteFill>`, `<Sequence>`, `useCurrentFrame()`...)
 - [x] Flexbox layout (Yoga), CSS borders, text alignment and line height
-- [ ] SVG, per-span text styles, the audio track of `<Video>`
-- [ ] Rotation, masks, blur and blend modes
+- [x] Rotation and blur
+- [x] Italic, letter spacing and per-word text styles
+- [x] Words that move on their own inside a paragraph
+- [ ] SVG, the audio track of `<Video>`
+- [ ] Masks and blend modes
 - [ ] Streaming draw lists from Node to Rust and parallel segment rendering
 - [ ] Zero-copy decode/encode (CUDA/D3D12↔Vulkan external memory)
 - [ ] Live preview in the browser with a timeline
