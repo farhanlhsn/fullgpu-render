@@ -12,7 +12,7 @@ import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
 import { Cells } from "./cells.mjs";
-import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, viewOf } from "./effects.mjs";
+import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } from "./effects.mjs";
 import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
 
 /** Estilo de texto inicial, y con él las propiedades que se heredan. */
@@ -361,7 +361,7 @@ function decorate(parentTs, ts, style, warn) {
 // Como en CSS: inline-block (o inline-flex) es una caja dentro de la línea; display: block, flex... o fuera del flujo, una
 // caja aparte; y lo demás, un trozo del texto.
 const isInlineBox = (style) => /^inline-/.test(style?.display) && !isOut(style);
-const isOut = (style) => /^(absolute|fixed)$/.test(style?.position);
+const isOut = (style) => style?.position === "absolute" || style?.position === "fixed";
 const isBlock = (style) => isOut(style) || (style?.display != null && !/^(inline|none)/.test(style.display));
 // Un <svg> es como una letra grande: va en la línea salvo que su display diga otra cosa.
 const isInlineSvg = (n) => n.type === "svg" && !isBlock(n.props.style);
@@ -725,7 +725,7 @@ function hang(c, b, texts, warn, i = b.node.getChildCount()) {
   const by = c.kind === "element" && isOut(c.style) ? holder(c) : b;
   const over = b.tag === "#over";
   let to = b;
-  Object.assign(c, { from: null, mark: null });
+  c.from = c.mark = null;
   if (by !== b && by.turns !== b.turns) to = by.grid ? by.grid.over : by;
   if (to !== b) {
     c.from = by;
@@ -1008,7 +1008,11 @@ const marginsOf = (b, i) => {
   return (sizeAt(m[SIDES[i][0]], b.ts) ?? 0) + (sizeAt(m[SIDES[i][1]], b.ts) ?? 0);
 };
 const SIDES = [["Left", "Right"], ["Top", "Bottom"]];
-const insetOf = ({ node }, i) => SIDES[i].reduce((v, k) => v + node.getComputedPadding(EDGES[k]) + node.getComputedBorder(EDGES[k]), 0);
+const insetOf = ({ node }, i) => {
+  // Cada lectura cruza a WebAssembly, y casi ninguna caja tiene los dos.
+  const { padded = true, border = true } = node.box ?? {};
+  return SIDES[i].reduce((v, k) => v + (padded ? node.getComputedPadding(EDGES[k]) : 0) + (border ? node.getComputedBorder(EDGES[k]) : 0), 0);
+};
 const inFlow = (b) => b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
 const isColumn = (s) => /^column/.test(s.flexDirection);
 
@@ -1821,11 +1825,10 @@ function layerOf(s, parent, warn) {
   return own || placed ? { z: z ?? 0, own } : null;
 }
 
-const PAINTS = /^(background|border|boxShadow|outline)/;
+const PAINTS = /^(background|WebkitBackground|border|boxShadow|outline)/;
 function paints(b) {
   if (b.text != null || b.marker != null || MEDIA.has(b.tag)) return true;
-  for (const k in b.style) if (PAINTS.test(k)) return true;
-  return false;
+  return Boolean(familiesOf(b.style) & PAINTED);
 }
 
 /** Si lo que hay en un contexto de apilado no se pinta en el orden del árbol. Lo normal es que sí, y entonces no se mueve nada. */
@@ -1871,6 +1874,22 @@ function emit(b, corners, texts, opts, stack) {
   return emitBox(b, corners, texts, opts, stack);
 }
 
+// Familias de propiedades: si un estilo no tiene ninguna de una, no hace falta mirar lo que harían.
+const PAINTED = 1;
+const MOVED = 2;
+const SEEN = 4; // cómo se ve la caja entera, con lo que lleva dentro
+const families = new Map();
+const familyOf = (k) => (PAINTS.test(k) ? PAINTED : 0) | (TRANSFORMS.has(k) || k === "WebkitBackfaceVisibility" ? MOVED : 0) | (/^(filter|clipPath|mixBlendMode|(Webkit)?(Mask|mask|[bB]ackdropFilter))/.test(k) ? SEEN : 0);
+function familiesOf(style) {
+  let all = 0;
+  for (const k in style) {
+    let own = families.get(k);
+    if (own === undefined) families.set(k, (own = familyOf(k)));
+    all |= own;
+  }
+  return all;
+}
+
 function emitBox(b, corners, texts, opts, stack) {
   const { warn } = opts;
   const n = b.node;
@@ -1888,13 +1907,14 @@ function emitBox(b, corners, texts, opts, stack) {
 
   const s = b.style;
   const radius = radiusOf(b, W, H, warn) || corners;
-  const { moved, place, page } = placement(s, { L, T, W, H, from: b.page }, b.view, b.ts, warn);
-  const group = { type: "group", ...place, ...looks(s, W, H, radius, b.ts, warn, b.layer?.own), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
+  const has = familiesOf(s);
+  const { moved, place, page } = has & MOVED || b.view ? placement(s, { L, T, W, H, from: b.page }, b.view, b.ts, warn) : unmoved(L, T, W, H, b.page);
+  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, W, H, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
 
   b.here = moved ? [0, 0] : [at[0] + L, at[1] + T];
   b.page = page;
 
-  const kids = masked(group, s, W, H, b.ts, warn);
+  const kids = has & SEEN ? masked(group, s, W, H, b.ts, warn) : group.children;
 
   const edges = edgesOf(b);
   const bw = paddingOf(b).map((v, i) => v + edges[i]);
@@ -1902,7 +1922,7 @@ function emitBox(b, corners, texts, opts, stack) {
   // Una caja oculta no pinta lo suyo, pero guarda su sitio y se ven los hijos que digan `visible`.
   const hidden = b.ts.visibility !== "visible";
   if (hidden) delete group.backdrop;
-  const { behind, front, through } = hidden ? { behind: [], front: [], through: [] } : paint(b, W, H, radius, opts);
+  const { behind, front, through } = hidden || !(has & PAINTED) ? { behind: [], front: [], through: [] } : paint(b, W, H, radius, opts);
   kids.push(...behind);
 
   if (b.tag === "video" || b.tag === "img" || b.tag === "svg") {
@@ -1921,7 +1941,11 @@ function emitBox(b, corners, texts, opts, stack) {
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
   b.looks = viewOf(s, W, H, b.ts, warn);
-  for (const c of b.children) Object.assign(c, { at: b.here, pageAt: b.page, view: b.looks });
+  for (const c of b.children) {
+    c.at = b.here;
+    c.pageAt = b.page;
+    c.view = b.looks;
+  }
   const own = stack === undefined || b.layer?.own;
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
