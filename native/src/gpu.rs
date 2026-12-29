@@ -10,7 +10,7 @@ use crate::pixels::{Color, Part, Pixels, Plane};
 use crate::rasters::{Gpu, Key, Raster};
 use crate::picture;
 use crate::sharp;
-use crate::source::Source;
+use crate::source::{Packing, Source};
 use crate::svg;
 use crate::text::TextImage;
 use std::cell::{OnceCell, RefCell};
@@ -383,7 +383,7 @@ struct SourceTex {
     /// Tamaño al que se decodifica.
     w: u32,
     h: u32,
-    /// Qué hay en `y` y cómo lo lee fs_video: 0, NV12 de rango limitado; 1, de rango completo; 2, RGBA.
+    /// Qué lee fs_video: 0, NV12 de rango limitado; 1, de rango completo; 2, RGBA.
     kind: f32,
     y: wgpu::Texture,
     uv: wgpu::Texture,
@@ -533,9 +533,14 @@ fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, u
 
 /// Textura con `levels` niveles, cada uno la mitad del anterior.
 fn layered(device: &wgpu::Device, w: u32, h: u32, levels: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    stack(device, [w, h, 1], levels, format, usage)
+}
+
+/// Textura de varias capas: ancho, alto y cuántas.
+fn stack(device: &wgpu::Device, [w, h, layers]: [u32; 3], levels: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
         mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -681,8 +686,12 @@ impl Compositor {
         let size = (w, h);
         let (w, h) = if source.sideways() { (h, w) } else { (w, h) };
         let rgba = source.rgba();
-        let y = texture(&self.device, w, h, if rgba { F::Rgba8Unorm } else { F::R8Unorm }, usage);
-        let uv = if rgba { texture(&self.device, 1, 1, F::Rg8Unorm, usage) } else { texture(&self.device, w / 2, h / 2, F::Rg8Unorm, usage) };
+        let (y, uv) = match source.packing() {
+            Packing::Nv12 => (texture(&self.device, w, h, F::R8Unorm, usage), [w / 2, h / 2]),
+            Packing::Rgba => (texture(&self.device, w, h, F::Rgba8Unorm, usage), [1, 1]),
+            Packing::Planes { deep } => (stack(&self.device, [w, h, 3], 1, if deep { F::Rg8Unorm } else { F::R8Unorm }, usage), [1, 1]),
+        };
+        let uv = texture(&self.device, uv[0], uv[1], F::Rg8Unorm, usage);
         let print = (!source.plain()).then(|| {
             let developer = self.developer.get_or_insert_with(|| Developer::new(&self.device));
             developer.print(&self.device, source, size, &y, &uv)
@@ -756,9 +765,14 @@ impl Compositor {
         );
     }
 
-    /// Sube un fotograma de una fuente: NV12 (plano Y y plano UV entrelazado) o RGBA.
+    /// Sube un fotograma de una fuente, tal como sale del decodificador (Source::packing).
     pub fn upload(&self, name: &str, nv12: &[u8]) {
         let s = &self.sources[name];
+        if s.y.depth_or_array_layers() == 3 {
+            let row = nv12.len() as u32 / s.h / 3;
+            let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(s.h) };
+            return self.queue.write_texture(s.y.as_image_copy(), nv12, rows, s.y.size());
+        }
         if s.y.format() == wgpu::TextureFormat::Rgba8Unorm {
             return self.write(&s.y, nv12, s.w * 4, s.w, s.h);
         }
@@ -1767,6 +1781,20 @@ mod tests {
         // El blanco de referencia de PQ (203 nits) se queda donde lo pone Chrome.
         let gray = |y: u8| [vec![y; 128], vec![128; 64]].concat();
         near(developed(&Source { light: Light::Pq, wide: true, matrix: Matrix::Bt2020, ..Default::default() }, &gray(143))(8), [186, 186, 186], "PQ");
+        // Con más color que 4:2:0, en tres planos, de 8 y de 16 bits: también girado, en HDR y de rango completo.
+        let planes = |yuv: [u16; 3], deep: bool| yuv.iter().flat_map(|v| (0..128).flat_map(move |_| if deep { v.to_le_bytes().to_vec() } else { vec![*v as u8] })).collect::<Vec<_>>();
+        let film = Source { rich: true, deep: true, ..Default::default() };
+        near(developed(&film, &planes([63 << 8, 102 << 8, 240 << 8], true))(8), [255, 0, 0], "rojo de 16 bits");
+        near(developed(&Source { deep: false, ..film.clone() }, &planes([63, 102, 240], false))(8), [255, 0, 0], "rojo de 8 bits");
+        near(developed(&Source { light: Light::Pq, wide: true, matrix: Matrix::Bt2020, ..film.clone() }, &planes([143 << 8, 128 << 8, 128 << 8], true))(8), [186, 186, 186], "PQ de 16 bits");
+        let full = Source { full_range: true, ..film.clone() };
+        near(developed(&full, &planes([1023 << 6, 512 << 6, 512 << 6], true))(8), [255, 255, 255], "blanco de rango completo");
+        near(developed(&full, &planes([512 << 6, 512 << 6, 512 << 6], true))(8), [128, 128, 128], "gris de rango completo");
+        let mut upright = planes([16, 128, 128], false);
+        upright[..64].fill(235);
+        let px = developed(&Source { turn: [0, 1, -1, 0], deep: false, ..film }, &upright);
+        near(px(2), [0, 0, 0], "izquierda, en planos");
+        near(px(13), [255, 255, 255], "derecha, en planos");
         // Con transparencia llega en RGBA premultiplicado.
         near(developed(&Source { alpha: true, ..Default::default() }, &[128, 0, 0, 128].repeat(128))(8), [255, 127, 127], "rojo a la mitad sobre blanco");
     }

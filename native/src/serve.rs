@@ -589,7 +589,7 @@ impl Videos {
     fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, scrub: bool, fps: f64) -> anyhow::Result<Source> {
         let path = ffmpeg::media_path(&self.root, &s.file);
         #[cfg(feature = "zerocopy")]
-        if let Some(cuda) = self.cuda.as_ref().filter(|_| s.source.cpu_only().is_none()) {
+        if let Some(cuda) = self.cuda.as_ref().filter(|_| !s.source.piped()) {
             match zerocopy::Decoder::open(cuda, &path, s, fps) {
                 Ok(dec) => {
                     let (w, h) = ffmpeg::stored_size(s);

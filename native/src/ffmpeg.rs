@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::feed::{Aborted, Cancel};
 use crate::layout::{rational, Stream};
 use crate::probe::probe;
-use crate::source::{complaints, reason, Source};
+use crate::source::{complaints, reason, Packing, Source};
 use crate::warn::warn;
 
 pub fn nv12_size(w: u32, h: u32) -> usize {
@@ -54,7 +54,11 @@ pub fn media_path(root: &str, file: &str) -> String {
 
 /// Bytes de cada fotograma decodificado.
 pub fn frame_bytes(s: &Stream) -> usize {
-    if s.source.rgba() { (s.w * s.h * 4) as usize } else { nv12_size(s.w, s.h) }
+    match s.source.packing() {
+        Packing::Nv12 => nv12_size(s.w, s.h),
+        Packing::Rgba => (s.w * s.h * 4) as usize,
+        Packing::Planes { deep } => (s.w * s.h * if deep { 6 } else { 3 }) as usize,
+    }
 }
 
 /// En qué segundo de la fuente se empieza a leer un plano, y cuánto falta desde ahí hasta su principio.
@@ -89,12 +93,21 @@ fn timing(s: &Stream) -> String {
 
 /// Filtro que deja la fuente en `w` x `h`, en la GPU. Con `halve`, partiéndola por la mitad ese número de veces, cada píxel la media de
 /// cuatro, como los mipmaps de una imagen: de golpe, por debajo de la mitad se saltaría píxeles.
-fn scaling(w: u32, h: u32, halve: u32) -> String {
+fn scaling(w: u32, h: u32, halve: u32, format: &str) -> String {
     if halve == 0 {
-        return format!("scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12");
+        return format!("scale_cuda=w={w}:h={h}:interp_algo=bicubic:format={format}");
     }
     let half = "scale_cuda=w=ceil(iw/4)*2:h=ceil(ih/4)*2:interp_algo=bilinear,".repeat(halve as usize - 1);
-    format!("{half}scale_cuda=w={w}:h={h}:interp_algo=bilinear:format=nv12")
+    format!("{half}scale_cuda=w={w}:h={h}:interp_algo=bilinear:format={format}")
+}
+
+/// Formato de los fotogramas de un vídeo sin transparencia ni RGB.
+fn yuv(source: &Source) -> &'static str {
+    match source.packing() {
+        Packing::Planes { deep: false } => "yuv444p",
+        Packing::Planes { deep: true } => "yuv444p16le",
+        _ => "nv12",
+    }
 }
 
 /// Filtros que sacan los fotogramas de un plano: a su velocidad, a los fps de la composición y a su tamaño, en la GPU con
@@ -102,13 +115,17 @@ fn scaling(w: u32, h: u32, halve: u32) -> String {
 pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     let (src, (w, h)) = (&s.source, stored_size(s));
     let timed = format!("{},{}", timing(s), sampling(fps, s.step));
+    let rich = matches!(src.packing(), Packing::Planes { .. });
     if gpu {
-        return format!("{timed},{}", scaling(w, h, s.halve));
+        // Primero, un color para cada píxel: el que guarda para él, sin mezclar, como Chrome con los 4:2:2.
+        let full = if rich { format!("scale_cuda=interp_algo=nearest:format={},", yuv(src)) } else { String::new() };
+        return format!("{timed},{full}{}", scaling(w, h, s.halve, yuv(src)));
     }
     let how = if s.halve > 0 { "area" } else { "bicubic" };
     let (matrix, range) = (src.matrix.name(), if src.full_range { "full" } else { "limited" });
     let read = format!("in_color_matrix={matrix}:in_range={range}");
     match (src.rgba(), src.alpha) {
+        (false, _) if rich => format!("{timed},scale=flags=neighbor:in_h_chr_pos=128:in_v_chr_pos=128:{read}:out_color_matrix={matrix}:out_range={range},format={},scale=w={w}:h={h}:flags={how}", yuv(src)),
         (false, _) => format!("{timed},scale=w={w}:h={h}:flags={how}:{read}:out_color_matrix={matrix}:out_range={range},format=nv12"),
         // Premultiplicado antes de escalar: si no, asoma en los bordes el color de lo que no se ve.
         (true, true) => format!("{timed},scale={read}:out_range=full:flags=accurate_rnd+full_chroma_int,format=gbrap,premultiply=inplace=1,scale=w={w}:h={h}:flags={how},format=rgba"),
@@ -116,7 +133,7 @@ pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     }
 }
 
-/// Decodifica un plano con NVDEC (`gpu`) o con la CPU y lo saca crudo por stdout: en NV12, o en RGBA (Source::rgba).
+/// Decodifica un plano con NVDEC (`gpu`) o con la CPU y lo saca crudo por stdout, como diga Source::packing.
 pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
     let src = &s.source;
     let mut args = strings(&["-v", "error"]);
@@ -131,7 +148,7 @@ pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
     if src.back.is_finite() {
         args.extend(strings(&["-noaccurate_seek", "-ss", &seek(s).0.to_string()]));
     }
-    let download = if gpu { ",hwdownload,format=nv12" } else { "" };
+    let download = if gpu { format!(",hwdownload,format={}", yuv(src)) } else { String::new() };
     let vf = format!("{}{download}", filters(s, fps, gpu));
     args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string(), "-f", "rawvideo", "-"]));
     args
@@ -503,8 +520,8 @@ mod tests {
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
         assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1:start_time=0:round=up,framestep=7");
         // Muy pequeño se parte por la mitad varias veces, también en la GPU.
-        assert_eq!(scaling(480, 270, 1), "scale_cuda=w=480:h=270:interp_algo=bilinear:format=nv12");
-        assert_eq!(scaling(240, 136, 3).matches("scale_cuda=w=ceil(iw/4)*2").count(), 2);
+        assert_eq!(scaling(480, 270, 1, "nv12"), "scale_cuda=w=480:h=270:interp_algo=bilinear:format=nv12");
+        assert_eq!(scaling(240, 136, 3, "nv12").matches("scale_cuda=w=ceil(iw/4)*2").count(), 2);
         // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
         assert!(decode_args("in.mp4", &stream(0.0, 1.0, 60, 360, 796, Source::default()), 60.0, true).join(" ").contains(",fps=60/1:"));
     }
@@ -549,8 +566,48 @@ mod tests {
         let got = frames(&path, 0.0, 10, 160, 120);
         assert_eq!(got.len(), 10);
         let frame = got[0].as_ref().unwrap();
-        assert_eq!((frame.len(), frame[9000]), (nv12_size(160, 120), 126));
+        assert_eq!((frame.len(), frame[2 * 9000 + 1]), (160 * 120 * 6, 126));
         assert!(said("test-prores.mov").contains("(prores yuv422p10le) is decoded on the CPU"), "{}", said("test-prores.mov"));
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg y una GPU NVIDIA"]
+    fn cada_pixel_conserva_su_color_si_el_archivo_lo_tiene() {
+        const W: usize = 256;
+        const H: usize = 160;
+        // Una columna azul y otra roja, y lo mismo en las filas: en NV12 todo saldría morado. En 4:2:2, de dos en dos columnas.
+        let film = |pixels: &str| format!("nullsrc=s={W}x{H}:r=30:d=0.3,format={pixels},geq=lum=100*{0}:cb='if(mod(X,2),60,200)*{0}':cr='if(mod(Y,2),70,190)*{0}'", if pixels.ends_with("10le") { 4 } else { 1 });
+        let mut on_gpu = 0;
+        // NVDEC puede con el HEVC 4:4:4 y, según la GPU, con los 4:2:2.
+        for (name, pixels, args) in [
+            ("test-444.mp4", "yuv444p", &["-c:v", "libx264", "-qp", "0"][..]),
+            ("test-444.mkv", "yuv444p10le", &["-c:v", "ffv1"]),
+            ("test-444-hevc.mp4", "yuv444p", &["-c:v", "libx265", "-x265-params", "lossless=1:log-level=error"]),
+            ("test-422.mp4", "yuv422p", &["-c:v", "libx264", "-qp", "0", "-bsf:v", "h264_metadata=chroma_sample_loc_type=0"]),
+            ("test-422.mkv", "yuv422p10le", &["-c:v", "ffv1"]),
+            ("test-422-hevc.mp4", "yuv422p10le", &["-c:v", "libx265", "-x265-params", "lossless=1:log-level=error"]),
+        ] {
+            let path = make(name, &[&[film(pixels).as_str(), "-pix_fmt", pixels][..], args].concat());
+            let s = stream(0.0, 1.0, 5, W as u32, H as u32, Source::probe(&path).unwrap());
+            let size = if s.source.deep { 2 } else { 1 };
+            assert_eq!(frame_bytes(&s), W * H * 3 * size, "{name}");
+            for gpu in [true, false] {
+                let mut dec = Decoder::spawn(&decode_args(&path, &s, 30.0, gpu), frame_bytes(&s)).unwrap();
+                let Some(frame) = dec.next_frame().unwrap() else {
+                    assert!(gpu, "{name}");
+                    continue;
+                };
+                on_gpu += gpu as usize;
+                let wide = if pixels.starts_with("yuv422") { 2 } else { 1 };
+                for (x, y) in [(20, 10), (21, 10), (22, 11), (23, 12), (24, 13), (201, 100)] {
+                    let got = [0, 1, 2].map(|k| frame[((k * H + y) * W + x) * size + size - 1] as i32);
+                    let want = [100, if x / wide % 2 == 1 { 60 } else { 200 }, if y % 2 == 1 { 70 } else { 190 }];
+                    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1), "{name}, en la GPU {gpu}, ({x}, {y}): {got:?}, no {want:?}");
+                }
+            }
+            assert_eq!(frames(&path, 0.0, 5, W as u32, H as u32).len(), 5, "{name}");
+        }
+        assert!(on_gpu > 0);
     }
 
     #[test]

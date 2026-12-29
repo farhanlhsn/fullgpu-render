@@ -239,9 +239,7 @@ unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn open(cuda: &Cuda, path: &str, s: &Stream, fps: f64) -> anyhow::Result<Self> {
-        if let Some(why) = s.source.cpu_only() {
-            bail!("{why}");
-        }
+        ensure!(!s.source.piped(), "{}", s.source.cpu_only().unwrap_or("its colors do not fit in NV12"));
         let (path, filters, (w, h)) = (CString::new(path)?, CString::new(ffmpeg::filters(s, fps, true))?, ffmpeg::stored_size(s));
         let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), s.source.track as c_int, ffmpeg::seek(s).0, filters.as_ptr(), w as c_int, h as c_int, e, n) });
         ensure!(!p.is_null(), "{err}");
@@ -382,7 +380,7 @@ impl Session {
                 for s in feed.starting(f) {
                     comp.add_source(&s.id, s.w, s.h, &s.source);
                     let (w, h) = ffmpeg::stored_size(&s);
-                    let slots = if s.source.cpu_only().is_some() { 0 } else { DEC_SLOTS };
+                    let slots = if s.source.piped() { 0 } else { DEC_SLOTS };
                     let bufs = buffers(comp.device(), &cuda, Pixels::Nv12, w, h, slots)?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());

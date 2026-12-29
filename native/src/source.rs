@@ -48,6 +48,16 @@ pub enum Light {
     Hlg,
 }
 
+/// Cómo llegan sus fotogramas del decodificador.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Packing {
+    Nv12,
+    /// Premultiplicado.
+    Rgba,
+    /// Y, U y V enteros, uno detrás de otro (yuv444p, y yuv444p16le con más de 8 bits).
+    Planes { deep: bool },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     /// Índice de la pista en el archivo.
@@ -65,6 +75,10 @@ pub struct Source {
     pub alpha: bool,
     /// Si no guarda YUV sino RGB.
     pub rgb: bool,
+    /// Si guarda más color que un píxel de cada cuatro (4:2:2, 4:4:4...).
+    pub rich: bool,
+    /// Si tiene más de 8 bits por canal.
+    pub deep: bool,
     /// Decodificador de la CPU, si no vale el que elige ffmpeg.
     pub decoder: Option<&'static str>,
     /// Segundo del archivo en el que dice acabar la pista.
@@ -94,6 +108,8 @@ impl Default for Source {
             turn: UPRIGHT,
             alpha: false,
             rgb: false,
+            rich: false,
+            deep: false,
             decoder: None,
             end: None,
             tick: (1, 90_000),
@@ -164,6 +180,8 @@ impl Source {
             turn: side("displaymatrix").and_then(|m| turn(m.as_str()?)).unwrap_or(UPRIGHT),
             alpha,
             rgb,
+            rich: ["422", "444", "440", "411", "nv16", "nv20", "nv24", "nv42", "p21", "p41", "y21", "v30", "xv", "vuy", "ayuv"].iter().any(|f| pixels.contains(f)),
+            deep: pixels.ends_with("le") || pixels.ends_with("be"),
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
             end: number(&track["duration"]).map(|d| start + d).or(last),
             tick: text("time_base").split_once('/').and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?))).unwrap_or((1, 90_000)),
@@ -207,9 +225,22 @@ impl Source {
         }
     }
 
-    /// Si sus fotogramas llegan en RGBA premultiplicado y no en NV12.
+    /// Si sus fotogramas llegan en RGBA premultiplicado.
     pub fn rgba(&self) -> bool {
         self.alpha || self.rgb
+    }
+
+    pub fn packing(&self) -> Packing {
+        match self {
+            s if s.rgba() => Packing::Rgba,
+            Self { rich: true, deep, .. } => Packing::Planes { deep: *deep },
+            _ => Packing::Nv12,
+        }
+    }
+
+    /// Si sus fotogramas pasan por una tubería aunque los decodifique NVDEC: sin copias solo va el NV12.
+    pub fn piped(&self) -> bool {
+        self.cpu_only().is_some() || self.packing() != Packing::Nv12
     }
 
     pub fn tick(&self) -> f64 {
@@ -223,7 +254,12 @@ impl Source {
 
     /// Si la composición la puede leer tal como sale del decodificador.
     pub fn plain(&self) -> bool {
-        self.turn == UPRIGHT && (self.rgba() || (self.matrix == Matrix::Bt709 && self.light == Light::Sdr && !self.wide))
+        let known = match self.packing() {
+            Packing::Nv12 => self.matrix == Matrix::Bt709 && self.light == Light::Sdr && !self.wide,
+            Packing::Rgba => true,
+            Packing::Planes { .. } => false,
+        };
+        self.turn == UPRIGHT && known
     }
 }
 
@@ -345,6 +381,28 @@ mod tests {
         assert!(gif.alpha && gif.clone().opaque().rgba(), "sin transparencia sigue siendo RGB");
         assert!(!parse(json!({ "pix_fmt": "gbrp" })).alpha);
         assert!(!parse(json!({ "pix_fmt": "yuv444p" })).rgba());
+    }
+
+    #[test]
+    fn conserva_el_color_de_los_que_guardan_mas_de_un_cuarto() {
+        let of = |pixels: &str| parse(json!({ "pix_fmt": pixels })).packing();
+        for usual in ["yuv420p", "yuvj420p", "yuv420p10le", "yuv420p12le", "p010le", "gray", "yuv410p"] {
+            assert_eq!(of(usual), Packing::Nv12, "{usual}");
+        }
+        for eight in ["yuv422p", "yuvj422p", "yuv444p", "yuv411p", "yuv440p", "uyvy422", "nv16", "vuyx"] {
+            assert_eq!(of(eight), Packing::Planes { deep: false }, "{eight}");
+        }
+        for ten in ["yuv422p10le", "yuv444p12le", "yuv444p10be", "p210le", "y210le", "xv30le"] {
+            assert_eq!(of(ten), Packing::Planes { deep: true }, "{ten}");
+        }
+        for clear in ["yuva444p12le", "gbrp10le", "rgb444le", "bgra"] {
+            assert_eq!(of(clear), Packing::Rgba, "{clear}");
+        }
+        assert_eq!(parse(json!({ "pix_fmt": "yuva444p12le" })).opaque().packing(), Packing::Planes { deep: true });
+        assert_eq!(parse(json!({ "pix_fmt": "yuva420p" })).opaque().packing(), Packing::Nv12);
+        let film = parse(json!({ "pix_fmt": "yuv422p10le" }));
+        assert!(film.piped() && !film.plain() && film.cpu_only().is_none(), "NVDEC puede con algunos");
+        assert!(!Source::default().piped());
     }
 
     #[test]
