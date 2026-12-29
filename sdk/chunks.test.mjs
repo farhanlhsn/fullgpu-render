@@ -2,10 +2,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { confine, ffmpeg, gopSize, joinParts, renderPart, splitFrames } from "./chunks.mjs";
+import { confine, ffmpeg, gopSize, joinParts, splitFrames, splitSpans } from "./chunks.mjs";
+import { frameList } from "./output.mjs";
 
 const NO_FFMPEG = spawnSync("ffmpeg", ["-version"]).status !== 0 && "necesita ffmpeg";
 
@@ -22,8 +23,15 @@ test("los cortes caen en los fotogramas clave que tendría el vídeo entero", ()
   }
 });
 
-test("un tramo fuera de la composición se rechaza antes de abrir el motor", async () => {
-  await assert.rejects(renderPart({ durationInFrames: 10 }, { exe: "/no/existe", out: "x.mp4", range: [5, 11] }), /frames 5-10 are outside the composition \(0-9\)/);
+test("reparte tramos sueltos y uno de cada n fotogramas", () => {
+  assert.deepEqual(splitSpans([[0, 299]], 1, 2, 60), [{ count: 180, frames: [[0, 179]] }, { count: 120, frames: [[180, 299]] }]);
+  // Salen 0, 2, ... 98 (50) y 200, 202, ... 398 (100): cortes en múltiplos de 60 de la salida.
+  assert.deepEqual(splitSpans([[0, 99], [200, 399]], 2, 3, 60), [{ count: 60, frames: [[0, 98], [200, 218]] }, { count: 60, frames: [[220, 338]] }, { count: 30, frames: [[340, 398]] }]);
+  for (const [spans, every] of [[[[3, 700]], 1], [[[0, 9], [20, 500], [600, 600]], 3], [[[5, 5]], 7]]) {
+    const parts = splitSpans(spans, every, 4, 25);
+    assert.deepEqual(parts.flatMap((p) => frameList(p.frames, every)), frameList(spans, every), "los mismos fotogramas, en orden");
+    assert.ok(parts.every((p) => frameList(p.frames, every).length === p.count));
+  }
 });
 
 test("lo que pide otro no puede leer archivos de fuera de la carpeta de medios", async () => {
@@ -35,27 +43,6 @@ test("lo que pide otro no puede leer archivos de fuera de la carpeta de medios",
   assert.throws(() => confine({ images: [{ file: "../cache2/a.png" }] }, "/m", ["/cache"]), /outside/);
   assert.throws(() => confine(svg('"&#47;etc/x.png"'), "/m"), /outside/);
   assert.throws(() => confine({ svgs: [{ svg: '<!DOCTYPE svg [<!ENTITY a "x">]><svg/>' }] }, "/m"), /entities/);
-  const comp = { width: 64, height: 36, fps: 30, durationInFrames: 2, background: "#000000", render: () => [{ type: "video", src: "../x.mp4", x: 0, y: 0, width: 64, height: 36 }] };
-  await assert.rejects(renderPart(comp, { exe: process.execPath, out: join(tmpdir(), "no.mp4"), part: "audio", confined: true }), /outside the media folder/);
-});
-
-test("cancelar cierra un motor que no hace caso y no deja archivos", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "fullgpu-chunks-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  // Un motor de mentira que empieza el vídeo y no acaba nunca.
-  const exe = join(dir, "motor.cjs");
-  writeFileSync(exe, `#!${process.execPath}
-    require("readline").createInterface({ input: process.stdin }).once("line", (l) => { const { out } = JSON.parse(l); for (const f of ["", ".video.mp4"]) require("fs").writeFileSync(out + f, "x"); });
-    setInterval(() => {}, 1000);`);
-  chmodSync(exe, 0o755);
-  const stop = new AbortController();
-  const comp = { width: 64, height: 36, fps: 30, durationInFrames: 5, background: "#000000", render: () => [] };
-  let frames = 0;
-  const work = renderPart(comp, { exe, out: join(dir, "v.mp4"), signal: stop.signal, onProgress: (n) => (frames = n) });
-  setTimeout(() => stop.abort(new Error("basta")), 300);
-  await assert.rejects(work, /basta/);
-  assert.equal(frames, 5);
-  assert.deepEqual(readdirSync(dir), ["motor.cjs"]);
 });
 
 test("une trozos sin recodificar y sin perder ni repetir fotogramas", { skip: NO_FFMPEG }, async (t) => {
@@ -71,7 +58,7 @@ test("une trozos sin recodificar y sin perder ni repetir fotogramas", { skip: NO
     return { file, frames: b - a };
   }));
   await ffmpeg(["-f", "lavfi", "-i", "sine=d=5", "-c:a", "aac", at("a.m4a")]);
-  await joinParts({ parts, fps: 30, audio: at("a.m4a"), out: at("out.mp4") });
+  await joinParts({ parts, fps: 30, audio: at("a.m4a"), out: at("out.mp4"), metadata: { title: "Uno; dos", propio: "a=b" } });
   const frames = (file, input) => execFileSync("ffmpeg", ["-v", "error", "-i", file, "-map", "0:v", "-f", "framemd5", "-"], { encoding: "utf8" }).split("\n").filter((l) => /^\d/.test(l)).map((l) => l.split(",").map((v) => v.trim())).map((v) => [v[2], v[5]]);
   const joined = frames(at("out.mp4"));
   assert.deepEqual(joined.map(([, md5]) => md5), parts.flatMap((p) => frames(p.file).map(([, md5]) => md5)), "los mismos fotogramas, en orden");
@@ -79,4 +66,6 @@ test("une trozos sin recodificar y sin perder ni repetir fotogramas", { skip: NO
   assert.ok(joined.every(([pts], i) => Number(pts) === i * step), "a intervalos iguales también en la unión");
   const streams = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", at("out.mp4")], { encoding: "utf8" });
   assert.deepEqual(streams.trim().split("\n"), ["mpeg4", "aac"]);
+  const tags = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format_tags", "-of", "json", at("out.mp4")], { encoding: "utf8" })).format.tags;
+  assert.deepEqual([tags.title, tags.propio], ["Uno; dos", "a=b"]);
 });

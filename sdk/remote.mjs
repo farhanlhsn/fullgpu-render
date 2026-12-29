@@ -7,13 +7,15 @@
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { gopSize, joinParts, splitFrames } from "./chunks.mjs";
+import { gopSize, joinParts, splitFrames, splitSpans } from "./chunks.mjs";
+import { save } from "./save.mjs";
+import { parseFrames, SPLITTABLE, stillOutput, videoOutput, withDefaults } from "./output.mjs";
 
 // Para repartir un vídeo con otro sistema (una cola propia, un servicio sin servidor...): ver examples/cloud.
-export { gopSize, joinParts, splitFrames };
+export { gopSize, joinParts, splitFrames, splitSpans };
 
 /** Fallo de un servidor. `status`: su código HTTP, si contestó. `retry`: si otro servidor (o el mismo luego) podría hacerlo. */
 export class ServerError extends Error {
@@ -80,8 +82,8 @@ export function connect({ url, token, signal, fetch = globalThis.fetch }) {
       mkdirSync(dirname(resolve(file)), { recursive: true });
       const tmp = `${file}.part`;
       try {
-        await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp), { signal });
-        const [got, want] = [statSync(tmp).size, Number(res.headers.get("content-length"))];
+        const got = await save(Readable.fromWeb(res.body), tmp, { signal });
+        const want = Number(res.headers.get("content-length"));
         if (want && got !== want) throw new ServerError(`${base}: the download stopped at ${got} of ${want} bytes`, { retry: true });
         renameSync(tmp, file);
       } catch (e) {
@@ -182,82 +184,137 @@ export async function shareOut(tasks, workers, run, { tries = 3, wait = 1000 } =
   return results;
 }
 
+/** Conexiones con los servidores de `url` para un encargo, que se cancelan juntas, y cómo se nombra el proyecto en cada uno. */
+function workersFor({ url, token, entry, bundle, out, signal, fetch }, name) {
+  if (!out) throw new Error(`${name} needs \`out\`, the file to write`);
+  if ((entry == null) === (bundle == null)) throw new Error(`${name} needs either \`entry\` or \`bundle\``);
+  signal?.throwIfAborted();
+  const stop = new AbortController();
+  const forward = () => stop.abort(signal.reason);
+  signal?.addEventListener("abort", forward, { once: true });
+  const servers = [url].flat().filter(Boolean).map((w) => ({ token, fetch, ...(typeof w === "object" && !(w instanceof URL) ? w : { url: w }) }));
+  if (!servers.length) throw new Error(`${name} needs the \`url\` of at least one server`);
+  const workers = servers.map((s) => connect({ ...s, signal: stop.signal }));
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-remote-"));
+  const active = new Set();
+  const made = bundle != null ? listBundle(bundle) : null;
+  made?.catch(() => {});
+  const sources = new Map();
+  /** El paquete se sube una vez a cada servidor, cuando le llega su primer trabajo. */
+  const source = (w) => {
+    if (!sources.has(w)) {
+      const job = bundle != null ? w.uploadBundle(bundle, made).then((id) => ({ bundle: id })) : Promise.resolve({ entry });
+      sources.set(w, job);
+      job.catch(() => sources.delete(w));
+    }
+    return sources.get(w);
+  };
+  return {
+    workers,
+    signal: stop.signal,
+    ask: async (request, w) => w.composition({ ...(await source(w)), ...request }),
+    /** Hace un render en `w` y lo deja en `dir`. */
+    async render(request, w, file, onStatus) {
+      const { id } = await w.submit({ ...(await source(w)), ...request });
+      const running = { w, id };
+      active.add(running);
+      const end = await w.wait(id, onStatus);
+      if (end.status !== "done") {
+        // Lo que falla por la composición fallará en todos; un proceso que se cae o un render que alguien quitó, puede que no.
+        throw new ServerError(`${w.url}: ${end.error ?? "the render was cancelled"}`, { retry: end.status === "canceled" || /unexpectedly|engine exited/i.test(end.error ?? "") });
+      }
+      const at = end.file ? join(dir, file) : null;
+      if (at) await w.download(id, at);
+      active.delete(running);
+      await w.remove(id).catch(() => {});
+      return { ...end.result, file: at, url: w.url };
+    },
+    /** Que nadie siga trabajando para nada. Con otra conexión: la de este encargo puede estar cancelada. */
+    abandon: () => Promise.allSettled([...active].map(({ w, id }) => connect({ ...servers[workers.indexOf(w)], signal: AbortSignal.timeout(5000) }).remove(id))),
+    close() {
+      signal?.removeEventListener("abort", forward);
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+const defined = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+const extension = (out) => extname(out).slice(1).toLowerCase();
+
 /**
  * Renderiza en uno o varios `fullgpu serve` y guarda el vídeo en `out`.
  *
  * `url`: la dirección de un servidor, o una lista. `token`: el suyo, si es el mismo para todos; si no, `url` puede ser una lista de
  * { url, token }. `entry`: id de un proyecto del servidor, o `bundle`: carpeta de `fullgpu bundle`, que se sube si hace falta.
- * `composition`, `props`. `frameRange`: [primero, último]. `parts`: en cuántos trozos se parte (por defecto uno por servidor; con más,
- * un servidor rápido hace más trozos). `onProgress({ progress, frames, total, parts })`; `signal`: un AbortSignal que lo cancela todo.
+ * `composition`, `props` y las opciones de salida de render() que admite el servidor (`codec`, `crf`, `scale`, `frames`, `muted`...).
+ * `parts`: en cuántos trozos se parte (por defecto uno por servidor; con más, un servidor rápido hace más trozos); solo con h264, h265
+ * y av1: lo demás lo hace entero un servidor. `onProgress({ progress, frames, total, parts })`; `signal`: un AbortSignal que lo cancela.
  */
-export async function renderOnServer({ url, token, entry, bundle, composition, props, frameRange, out, parts, onProgress = () => {}, signal, fetch }) {
-  if (!out) throw new Error("renderOnServer needs `out`, the video file to write");
-  if ((entry == null) === (bundle == null)) throw new Error("renderOnServer needs either `entry` or `bundle`");
-  const stop = new AbortController();
-  const forward = () => stop.abort(signal.reason);
-  signal?.throwIfAborted();
-  signal?.addEventListener("abort", forward, { once: true });
-  const servers = [url].flat().map((w) => ({ token, fetch, ...(typeof w === "object" && !(w instanceof URL) ? w : { url: w }) }));
-  const workers = servers.map((s) => connect({ ...s, signal: stop.signal }));
-  if (!workers.length) throw new Error("renderOnServer needs the `url` of at least one server");
-  const dir = mkdtempSync(join(tmpdir(), "fullgpu-remote-"));
-  const active = new Set();
+export async function renderOnServer({ url, token, entry, bundle, composition, props, out, parts, onProgress = () => {}, signal, fetch, ...output }) {
+  const options = defined(output);
+  let plan = out ? videoOutput(options, out) : null; // lo imposible se sabe sin preguntar a nadie
+  const farm = workersFor({ url, token, entry, bundle, out, signal, fetch }, "renderOnServer");
   try {
-    const made = bundle != null ? listBundle(bundle) : null;
-    const sources = new Map();
-    /** Lo que identifica el proyecto en un servidor: el paquete se sube una vez a cada uno, cuando le llega su primer trabajo. */
-    const source = (w) => {
-      if (!sources.has(w)) {
-        const job = bundle != null ? w.uploadBundle(bundle, made).then((id) => ({ bundle: id })) : Promise.resolve({ entry });
-        sources.set(w, job);
-        job.catch(() => sources.delete(w));
-      }
-      return sources.get(w);
-    };
-    const [info] = await shareOut([null], workers, async (_, w) => w.composition({ ...(await source(w)), composition, props }));
-    const range = frameRange ? [frameRange[0], frameRange[1] + 1] : [0, info.durationInFrames];
-    if (!(range[0] >= 0 && range[0] < range[1] && range[1] <= info.durationInFrames)) throw new Error(`frameRange ${JSON.stringify(frameRange)} is outside the composition (0-${info.durationInFrames - 1})`);
+    const { width, height, fps, duration } = options;
+    const [info] = await shareOut([null], farm.workers, (_, w) => farm.ask({ composition, props, width, height, fps, duration }, w));
+    if (plan.kind === "video") plan = withDefaults(plan, options, out, info, () => {}); // el servidor ya avisa
+    const { spans } = options.frames == null ? { spans: [[0, info.durationInFrames - 1]] } : parseFrames(options.frames, info.durationInFrames);
+    const every = Number(options.everyNthFrame ?? 1);
+    const splits = plan.kind === "video" && SPLITTABLE.includes(plan.codec);
+    if (parts > 1 && !splits) throw new Error(`${plan.codec} cannot be split into parts (these can: ${SPLITTABLE.join(", ")}): leave out \`parts\` to render it whole on one server`);
 
-    const chunks = splitFrames(range, parts ?? workers.length, gopSize(info.fps));
-    const total = range[1] - range[0];
-    const tasks = chunks.length === 1 ? [{ range, part: "all", name: "all.mp4" }] : [...chunks.map((r, i) => ({ range: r, part: "video", name: `${i}.mp4` })), { range, part: "audio", name: "audio.m4a" }];
+    const chunks = splitSpans(spans, every, splits ? (parts ?? farm.workers.length) : 1, Number(options.gop ?? gopSize(info.fps / every)));
+    const total = chunks.reduce((n, c) => n + c.count, 0);
+    const whole = chunks.length === 1;
+    const tasks = whole ? [{ name: "all" }] : [...chunks.map(({ frames }, i) => ({ frames, part: "video", name: String(i) })), ...(plan.sound ? [{ part: "audio", name: "audio" }] : [])];
     const seen = new Map();
     const report = (task, frames) => {
       if (task.part !== "audio") seen.set(task, frames);
       const frameCount = [...seen.values()].reduce((a, b) => a + b, 0);
       onProgress({ progress: Math.min(1, frameCount / total), frames: frameCount, total, parts: chunks.length });
     };
-
-    const done = await shareOut(tasks, workers, async (task, w) => {
-      const { id } = await w.submit({ ...(await source(w)), composition, props, part: task.part, frameRange: [task.range[0], task.range[1] - 1] });
-      const running = { w, id };
-      active.add(running);
-      const end = await w.wait(id, (s) => report(task, s.frames));
-      if (end.status !== "done") {
+    const done = await shareOut(tasks, farm.workers, async (task, w) => {
+      try {
+        return await farm.render({ composition, props, ...options, container: extension(out), ...(task.part && { part: task.part }), ...(task.frames && { frames: task.frames }) }, w, task.name, (s) => report(task, s.frames));
+      } catch (e) {
         report(task, 0);
-        // Lo que falla por la composición fallará en todos; un proceso que se cae o un render que alguien quitó, puede que no.
-        throw new ServerError(`${w.url}: ${end.error ?? "the render was cancelled"}`, { retry: end.status === "canceled" || /unexpectedly|engine exited/i.test(end.error ?? "") });
+        throw e;
       }
-      const file = end.file ? join(dir, task.name) : null;
-      if (file) await w.download(id, file);
-      active.delete(running);
-      await w.remove(id).catch(() => {});
-      return { ...end.result, file, url: w.url };
     });
 
     const target = resolve(out);
     mkdirSync(dirname(target), { recursive: true });
-    if (chunks.length === 1) await move(done[0].file, target);
-    else await joinParts({ parts: done.slice(0, -1).map((d) => ({ file: d.file, frames: d.frames })), fps: info.fps, audio: done.at(-1).file, out: target, signal: stop.signal });
-    const { width, height, fps } = done[0];
-    return { out, composition: info.composition, width, height, fps, frames: total, parts: done.map(({ url, frames, totalSeconds }) => ({ url, frames, totalSeconds })), warnings: [...new Set(done.flatMap((d) => d.warnings ?? []))] };
+    const videos = done.slice(0, chunks.length);
+    if (whole) await move(done[0].file, target);
+    else await joinParts({ parts: videos.map((d) => ({ file: d.file, frames: d.frames })), fps: info.fps / every, audio: done[chunks.length]?.file, out: target, codec: plan.codec, metadata: options.metadata, signal: farm.signal });
+    const { file, url: _, part, container, bytes, warnings, compileSeconds, renderFps, totalSeconds, ...result } = done[0];
+    return { ...result, out, frames: total, ...(result.durationSeconds != null && { durationSeconds: total / result.fps }), parts: done.map((d) => ({ url: d.url, frames: d.frames, totalSeconds: d.totalSeconds })), warnings: [...new Set(done.flatMap((d) => d.warnings ?? []))] };
   } catch (e) {
-    // Que nadie siga trabajando para nada. Con otra conexión: la de este render puede estar cancelada.
-    await Promise.allSettled([...active].map(({ w, id }) => connect({ ...servers[workers.indexOf(w)], signal: AbortSignal.timeout(5000) }).remove(id)));
+    await farm.abandon();
     throw e;
   } finally {
-    signal?.removeEventListener("abort", forward);
-    rmSync(dir, { recursive: true, force: true });
+    farm.close();
+  }
+}
+
+/**
+ * Un fotograma (`frame`; los negativos cuentan desde el final) como imagen: PNG, JPEG o WebP según la extensión de `out`. Lo demás, como en
+ * renderOnServer(), con las opciones de still(): `scale`, `jpegQuality`...
+ */
+export async function stillOnServer({ url, token, entry, bundle, composition, props, frame = 0, out, signal, fetch, ...output }) {
+  const options = defined(output);
+  const container = out ? extension(out) || stillOutput(options, out).container : null;
+  const farm = workersFor({ url, token, entry, bundle, out, signal, fetch }, "stillOnServer");
+  try {
+    const [{ width, height, warnings, composition: id, file, url: by }] = await shareOut([null], farm.workers, (_, w) => farm.render({ composition, props, ...options, frame, container }, w, "still"));
+    mkdirSync(dirname(resolve(out)), { recursive: true });
+    await move(file, resolve(out));
+    return { out, composition: id, frame, width, height, url: by, warnings };
+  } catch (e) {
+    await farm.abandon();
+    throw e;
+  } finally {
+    farm.close();
   }
 }
 

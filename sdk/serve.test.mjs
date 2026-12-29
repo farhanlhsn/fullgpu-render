@@ -6,7 +6,7 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundleId, createRenderServer, parseServeArgs, readRequest, safeJoin } from "./serve.mjs";
-import { connect, listBundle, readEvents, renderOnServer, ServerError, shareOut } from "./remote.mjs";
+import { connect, listBundle, readEvents, renderOnServer, ServerError, shareOut, stillOnServer } from "./remote.mjs";
 
 const TOKEN = "0123456789abcdef0123";
 const INFO = { composition: "Promo", width: 64, height: 36, fps: 30, durationInFrames: 100 };
@@ -25,8 +25,9 @@ function fakeRun({ hold, fail } = {}) {
       onProgress(10, 100);
       await hold;
       if (fail) throw new Error(fail);
-      writeFileSync(spec.out, `video ${JSON.stringify(spec.range ?? null)}`);
-      return { ...INFO, frames: spec.range ? spec.range[1] - spec.range[0] : 100, audio: true, warnings: ["w"] };
+      const [a, b] = [spec.options.frames ?? [0, 99]].flat(2);
+      writeFileSync(spec.out, `video ${JSON.stringify(spec.options.frames ?? null)}`);
+      return { ...INFO, durationInFrames: undefined, codec: "h264", frames: spec.task === "still" ? [spec.options.frame] : b - a + 1, warnings: ["w"] };
     };
     return { done: Promise.race([work(), stopped]), cancel };
   };
@@ -63,23 +64,40 @@ test("ninguna ruta se sale de su carpeta", () => {
   for (const bad of ["../x", "a/../../x", "/etc/passwd", "a//b", "a/./b", "", "a\\..\\b", "C:/x", "a\0b", "a/"]) assert.equal(safeJoin("/b", bad), null, bad);
 });
 
-test("una petición solo puede nombrar proyectos permitidos y campos conocidos", () => {
+test("una petición solo puede nombrar proyectos permitidos y opciones conocidas", () => {
   const known = { entries: { promo: "/p/index.tsx" }, bundleDir: (id) => `/b/${id}`, mediaRoot: "/m" };
-  assert.deepEqual(readRequest({ entry: "promo", composition: "A", props: { a: 1 }, frameRange: [10, 19], part: "video" }, known), { part: "video", entry: "/p/index.tsx", mediaRoot: "/m", range: [10, 20], composition: "A", props: { a: 1 } });
-  const bad = (body, why) => assert.throws(() => readRequest(body, known), why);
+  const base = { task: "render", entry: "/p/index.tsx", mediaRoot: "/m", composition: undefined, props: undefined, options: {}, container: "mp4", trusted: true };
+  assert.deepEqual(readRequest({ entry: "promo", composition: "A", props: { a: 1 }, frames: [10, 19], part: "video", codec: "h265", crf: 20 }, known), { ...base, composition: "A", props: { a: 1 }, options: { frames: [10, 19], codec: "h265", crf: 20 }, part: "video" });
+  assert.deepEqual(readRequest({ entry: "promo", frame: 5, container: "jpg", jpegQuality: 70 }, known), { ...base, task: "still", options: { frame: 5, jpegQuality: 70 }, container: "jpg" });
+  assert.deepEqual(readRequest({ entry: "promo", container: "webm", codec: "vp9", muted: true, metadata: { title: "x" } }, known).container, "webm");
+  const { mediaRoot, ...own } = base;
+  assert.deepEqual(readRequest({ bundle: "x" }, known), { ...own, entry: "/b/x", trusted: false }, "lo que sube un cliente no es de fiar");
+  const bad = (body, why) => assert.throws(() => readRequest(body, known), (e) => e.status >= 400 && e.status < 500 && why.test(e.message), JSON.stringify(body));
   bad({ entry: "/etc/passwd" }, /no entry/);
   bad({ entry: "constructor" }, /no entry/);
-  bad({ entry: "promo", out: "/tmp/x" }, /unknown field: out/);
+  for (const k of ["out", "separateAudioTo", "sequence", "imageSequencePattern", "publicDir", "mediaRoot", "overwrite", "trusted", "remote", "onLog"]) bad({ entry: "promo", [k]: "/tmp/x" }, new RegExp(`unknown field: ${k}`));
   bad({ entry: "promo", bundle: "x" }, /either/);
-  bad({ entry: "promo", frameRange: [5, 2] }, /frameRange/);
+  bad({ entry: "promo", frames: [5, 2] }, /ends before/);
+  bad({ entry: "promo", frames: "1,5,9" }, /use `frame`/);
   bad({ entry: "promo", part: "toString" }, /part/);
+  bad({ entry: "promo", container: "../x" }, /container/);
+  bad({ entry: "promo", container: "exe" }, /container/);
+  bad({ entry: "promo", codec: "libx264 -f null" }, /--codec must be one of/);
+  bad({ entry: "promo", codec: "vp8" }, /cannot go in a \.mp4/);
+  bad({ entry: "promo", crf: "20 -vf x" }, /--crf/);
+  bad({ entry: "promo", videoBitrate: "8M;x" }, /bitrate/);
+  bad({ entry: "promo", videoBitrate: ["8M"] }, /wrong type/);
+  bad({ entry: "promo", metadata: "a=b" }, /wrong type/);
+  bad({ entry: "promo", frame: 1, codec: "h264", container: "mp4" }, /image extension/);
+  bad({ entry: "promo", frame: 1.5 }, /one frame number/);
   bad([], /JSON object/);
 });
 
-test("un proyecto permitido también puede ser una carpeta de fullgpu bundle", (t) => {
+test("un proyecto permitido también puede ser una carpeta de fullgpu bundle, con sus propios medios", (t) => {
   const dir = folder(t);
   writeFileSync(join(dir, "player.js"), "");
-  assert.deepEqual(readRequest({ entry: "web" }, { entries: { web: dir }, mediaRoot: "/m" }), { part: "all", bundle: dir, composition: undefined, props: undefined });
+  const spec = readRequest({ entry: "web" }, { entries: { web: dir }, mediaRoot: "/m" });
+  assert.deepEqual([spec.entry, "mediaRoot" in spec, spec.trusted], [dir, false, true]);
 });
 
 test("un render de principio a fin: cola, progreso, descarga por rangos y borrado", async (t) => {
@@ -98,7 +116,7 @@ test("un render de principio a fin: cola, progreso, descarga por rangos y borrad
   go();
   const end = await wait;
   assert.deepEqual([states[0], states.at(-1), end.progress, end.result.warnings], ["queued", "done", 1, ["w"]]);
-  assert.deepEqual(seen.find((s) => s.props), { part: "all", entry: "/p/index.tsx", mediaRoot: undefined, composition: undefined, props: { x: 1 }, task: "render", confined: true, out: join(workDir, "renders", `${a.id}.mp4`) });
+  assert.deepEqual(seen.find((s) => s.props), { task: "render", entry: "/p/index.tsx", mediaRoot: undefined, composition: undefined, props: { x: 1 }, options: {}, out: join(workDir, "renders", `${a.id}.mp4`), remote: { trusted: true, allow: false, maxBytes: 1024e6 } });
 
   const part = await fetch(`${url}/renders/${a.id}/file`, { headers: { Range: "bytes=0-4" } });
   assert.deepEqual([part.status, part.headers.get("content-range"), await part.text()], [206, "bytes 0-4/10", "video"]);
@@ -182,7 +200,7 @@ test("los paquetes se suben una vez, enteros y sin salirse de su carpeta", async
   assert.equal(readFileSync(join(workDir, "bundles", id, "assets/a b/ñ#1.png"), "utf8"), "png");
   const { id: render } = await api.submit({ bundle: id });
   assert.equal((await api.wait(render)).status, "done");
-  assert.equal(seen[0].bundle, join(workDir, "bundles", id));
+  assert.deepEqual([seen[0].entry, seen[0].remote.trusted], [join(workDir, "bundles", id), false]);
   assert.equal(bundleId({ b: "1", a: "2" }), bundleId({ a: "2", b: "1" }));
 });
 
@@ -190,13 +208,34 @@ test("renderOnServer deja el vídeo, cuenta el progreso y no deja nada en el ser
   const { api, url } = await serving(t, { run: fakeRun().run });
   const out = join(folder(t), "sub/v.mp4");
   const progress = [];
-  const r = await renderOnServer({ url, entry: "promo", frameRange: [10, 19], out, onProgress: (p) => progress.push(p.frames) });
-  assert.equal(readFileSync(out, "utf8"), "video [10,20]");
+  const r = await renderOnServer({ url, entry: "promo", frames: [10, 19], out, onProgress: (p) => progress.push(p.frames) });
+  assert.equal(readFileSync(out, "utf8"), "video [10,19]");
   assert.deepEqual([r.frames, r.composition, r.warnings, progress.at(-1)], [10, "Promo", ["w"], 10]);
   assert.deepEqual((await api.status("x").catch((e) => e)).status, 404);
   assert.deepEqual((await (await fetch(`${url}/renders`)).json()).renders, []);
-  await assert.rejects(renderOnServer({ url, entry: "promo", frameRange: [10, 100], out }), /outside the composition \(0-99\)/);
+  await assert.rejects(renderOnServer({ url, entry: "promo", frames: [10, 100], out }), /outside the composition \(0-99\)/);
+  await assert.rejects(renderOnServer({ url, entry: "promo", out: join(folder(t), "x.webm"), parts: 2 }), /vp8 cannot be split into parts \(these can: h264, h265, av1\)/);
+  await assert.rejects(renderOnServer({ url: "http://127.0.0.1:1", entry: "promo", out: "x.mp4", crf: 90 }), /--crf for h264/, "sin preguntar a nadie");
+  await assert.rejects(renderOnServer({ url, entry: "promo", out, sequence: false }), /unknown field: sequence/);
   await assert.rejects(renderOnServer({ url, entry: "nope", out }), (e) => e instanceof ServerError && e.status === 404);
+});
+
+test("un fotograma suelto, con el formato de su extensión", async (t) => {
+  const { run, seen } = fakeRun();
+  const { url } = await serving(t, { run });
+  const out = join(folder(t), "a.webp");
+  const r = await stillOnServer({ url, entry: "promo", frame: 7, scale: 2, out });
+  assert.ok(existsSync(out));
+  assert.deepEqual([r.composition, r.frame, seen[0].task, seen[0].options], ["Promo", 7, "still", { scale: 2, frame: 7 }]);
+  await assert.rejects(stillOnServer({ url, entry: "promo", out: "x.mp4" }), /image extension/);
+});
+
+test("lo que no se puede cortar lo hace entero un solo servidor", async (t) => {
+  const { run, seen } = fakeRun();
+  const [a, b] = [await serving(t, { run }), await serving(t, { run })];
+  const r = await renderOnServer({ url: [a.url, b.url], entry: "promo", out: join(folder(t), "v.webm"), codec: "vp9" });
+  assert.equal(r.parts.length, 1);
+  assert.deepEqual(seen.filter((s) => s.task === "render").map((s) => [s.part, s.options]), [[undefined, { codec: "vp9" }]]);
 });
 
 test("cancelar renderOnServer para el render del servidor", async (t) => {

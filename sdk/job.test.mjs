@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startJob } from "./job.mjs";
+import { remoteMedia, startJob } from "./job.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fullgpu-job-"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -27,11 +27,27 @@ test("da los datos de una composición, que no ve el token del servidor", async 
 test("lo que falla o se cierra en una composición llega como un error", async () => {
   await assert.rejects(startJob({ task: "info", entry: entry("throws", 'throw new Error("falta algo");') }).done, /falta algo/);
   await assert.rejects(startJob({ task: "info", entry: entry("exits", 'console.error("adiós"); process.exit(7);') }).done, /ended unexpectedly \(code 7\): adiós/);
-  await assert.rejects(startJob({ task: "info", bundle: dir }).done, /no player\.js/);
 });
 
 test("cancelar cierra también una composición colgada", async () => {
   const job = startJob({ task: "info", entry: entry("hangs", "for (;;);") });
   setTimeout(() => job.cancel(), 300);
   await assert.rejects(job.done, { name: "AbortError" });
+});
+
+test("las URL de las props no se descargan sin permiso, y las del código sí", async () => {
+  const code = entry("code", 'const logo = "https://a.invalid/logo.png"; const b = `https://b.invalid/${x}`;');
+  const p = { mediaRoot: dir, code };
+  const denied = (how, props, url) => assert.rejects(async () => remoteMedia(how, { props, dir: join(dir, "m") })(url, p), /does not load remote media chosen in a request.*--allow-remote-media/);
+  // Lo que sí se permite se intenta descargar, y un nombre que no existe (.invalid) lo demuestra sin salir de aquí.
+  const tried = (how, props, url) => assert.rejects(async () => remoteMedia(how, { props, dir: join(dir, "m") })(url, p), /could not download/);
+  assert.equal(remoteMedia({}, { dir })("a/b.png", p), "a/b.png", "un archivo no cambia");
+  await tried({ trusted: true }, undefined, "https://b.invalid/1.png");
+  await tried({ trusted: true }, {}, "https://b.invalid/1.png");
+  await tried({ trusted: true }, { x: 1 }, "https://a.invalid/logo.png");
+  await denied({ trusted: true }, { x: 1 }, "https://b.invalid/1.png");
+  await denied({ trusted: true }, { x: 1 }, "https://a.invalid/logo.pn");
+  await denied({ trusted: false }, undefined, "https://a.invalid/logo.png");
+  await tried({ trusted: false, allow: true }, { x: 1 }, "https://b.invalid/1.png");
+  await assert.rejects(async () => remoteMedia({ trusted: true, allow: true }, { props: { x: 1 }, dir: join(dir, "m") })("http://127.0.0.1:9/a.png", p), /not a public address/);
 });

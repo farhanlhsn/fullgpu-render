@@ -2,7 +2,11 @@
 //! Los fotogramas cruzan por tuberías en NV12 crudo; la composición la hace wgpu.
 
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+use crate::feed::{Aborted, Cancel};
+use crate::layout::rational;
 
 pub fn nv12_size(w: u32, h: u32) -> usize {
     (w * h * 3 / 2) as usize
@@ -20,11 +24,18 @@ pub fn strip_rows(src: &[u8], row: usize, padded: usize, rows: usize, dst: &mut 
     }
 }
 
-/// Decodifica un plano: `frames` fotogramas a 30 fps desde `start` a velocidad `rate` (setpts + fps), escalado
-/// en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
-pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usize, w: u32, h: u32) -> Vec<String> {
+/// Filtro que muestrea una fuente a `fps`; con `step`, a `fps * step`, y se queda uno de cada `step` fotogramas.
+pub fn sampling(fps: f64, step: usize) -> String {
+    let (n, d) = rational(fps * step as f64);
+    if step > 1 { format!("fps={n}/{d},framestep={step}") } else { format!("fps={n}/{d}") }
+}
+
+/// Decodifica un plano: `frames` fotogramas a `fps` desde `start` a velocidad `rate` (setpts + fps), escalado
+/// (`fps` es el filtro de `sampling`) en la GPU con scale_cuda y bajado a NV12 crudo por stdout.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, fps: &str, frames: usize, w: u32, h: u32) -> Vec<String> {
     let vf = format!(
-        "setpts=(PTS-STARTPTS)/{rate},fps=30,scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
+        "setpts=(PTS-STARTPTS)/{rate},{fps},scale_cuda=w={w}:h={h}:interp_algo=bicubic:format=nv12,hwdownload,format=nv12"
     );
     [
         "-v", "error", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
@@ -40,30 +51,24 @@ pub fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// Codifica NV12 crudo de stdin con NVENC (solo vídeo; el audio lo mezcla audio.rs y se une con `mux_args`).
-pub fn encode_args(w: u32, h: u32, fps: u32, out: &str) -> Vec<String> {
-    let size = format!("{w}x{h}");
-    let gop = (2 * fps).to_string();
-    let fps = fps.to_string();
-    strings(&[
-        "-v", "error", "-y", "-f", "rawvideo",
-        // El shader ya entrega BT.709 limitado: sin decirlo en la entrada, ffmpeg lo reconvierte por CPU (auto_scale).
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-        "-pix_fmt", "nv12", "-s", &size, "-r", &fps, "-i", "-",
-        "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-b:v", "8M", "-g", &gop,
-        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-        out,
-    ])
-}
-
-/// Une vídeo y audio sin recodificar.
-pub fn mux_args(video: &str, audio: &str, out: &str) -> Vec<String> {
-    strings(&["-v", "error", "-y", "-i", video, "-i", audio, "-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart", out])
+/// Espera a que acabe un proceso; si entretanto se cancela el render, lo mata.
+fn wait(child: &mut Child, cancel: &Cancel) -> anyhow::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if cancel.is_set() {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(Aborted.into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Ejecuta ffmpeg hasta el final y falla si no termina bien.
-pub fn run(args: &[String]) -> anyhow::Result<()> {
-    let status = Command::new("ffmpeg").args(args).status()?;
+pub fn run(args: &[String], cancel: &Cancel) -> anyhow::Result<()> {
+    let status = wait(&mut Command::new("ffmpeg").args(args).stdin(Stdio::null()).spawn()?, cancel)?;
     anyhow::ensure!(status.success(), "ffmpeg terminó con {status}");
     Ok(())
 }
@@ -132,6 +137,7 @@ impl Drop for Decoder {
     }
 }
 
+/// Un ffmpeg que codifica lo que se le escribe. Si se suelta sin `finish`, se mata.
 pub struct Encoder {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -139,20 +145,27 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn spawn(args: &[String]) -> anyhow::Result<Self> {
-        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).spawn()?;
+        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
         let stdin = child.stdin.take();
         Ok(Self { child, stdin })
     }
 
-    pub fn write(&mut self, nv12: &[u8]) -> anyhow::Result<()> {
-        Ok(self.stdin.as_mut().unwrap().write_all(nv12)?)
+    pub fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        Ok(self.stdin.as_mut().unwrap().write_all(bytes)?)
     }
 
-    pub fn finish(mut self) -> anyhow::Result<()> {
+    pub fn finish(mut self, cancel: &Cancel) -> anyhow::Result<()> {
         drop(self.stdin.take());
-        let status = self.child.wait()?;
+        let status = wait(&mut self.child, cancel)?;
         anyhow::ensure!(status.success(), "ffmpeg terminó de codificar con {status}");
         Ok(())
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill(); // no hace nada si ya ha terminado
+        let _ = self.child.wait();
     }
 }
 
@@ -185,31 +198,13 @@ mod tests {
 
     #[test]
     fn decodifica_un_plano_a_su_velocidad_y_escala_en_la_gpu_nvidia() {
-        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, 162, 360, 796).join(" ");
+        let a = decode_args("in.mp4", 2.0, 7.55, 1.3888, &sampling(30.0, 1), 162, 360, 796).join(" ");
         assert!(a.contains("-hwaccel cuda -hwaccel_output_format cuda"));
         assert!(a.contains("-ss 2 -t 7.55 -i in.mp4"));
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
-        assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30,scale_cuda=w=360:h=796:interp_algo=bicubic"));
+        assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30/1,scale_cuda=w=360:h=796:interp_algo=bicubic"));
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
-    }
-
-    #[test]
-    fn codifica_nv12_con_nvenc() {
-        let a = encode_args(1920, 1080, 30, "out.mp4").join(" ");
-        assert!(a.contains("-pix_fmt nv12 -s 1920x1080 -r 30 -i -"));
-        assert!(a.contains("-c:v h264_nvenc"));
-        assert!(a.contains("-g 60"));
-        assert!(!a.contains("-map"));
-        assert!(a.ends_with("out.mp4"));
-    }
-
-    #[test]
-    fn etiqueta_el_color_de_la_entrada_cruda() {
-        // Sin etiquetas en la entrada, ffmpeg inserta un auto_scale por CPU (csp unknown -> bt709) que desvía el color.
-        let a = encode_args(1920, 1080, 30, "out.mp4").join(" ");
-        let (input, _) = a.split_once(" -i - ").unwrap();
-        assert!(input.contains("-colorspace bt709"), "{input}");
-        assert!(input.contains("-color_range tv"), "{input}");
+        assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1,framestep=7");
     }
 
     #[test]
@@ -220,11 +215,14 @@ mod tests {
         let mut frame = vec![yuv[0]; (w * h) as usize];
         frame.extend([yuv[1], yuv[2]].repeat((w * h / 4) as usize));
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-color.mp4");
-        let mut enc = Encoder::spawn(&encode_args(w, h, 30, path)).unwrap();
+        let (export, cancel) = (crate::export::Export::default(), Cancel::default());
+        let temps = crate::export::Temps::new(path, &export).unwrap();
+        let mut enc = Encoder::spawn(&export.encode_args(w, h, 30.0, &temps)).unwrap();
         for _ in 0..10 {
             enc.write(&frame).unwrap();
         }
-        enc.finish().unwrap();
+        enc.finish(&cancel).unwrap();
+        export.finish(&temps, path, false, &cancel).unwrap();
         let out = Command::new("ffmpeg")
             .args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"])
             .output()
@@ -232,13 +230,6 @@ mod tests {
         let center = (h / 2 * w + w / 2) as usize;
         let uv = (w * h + h / 4 * w + w / 2) as usize;
         assert_eq!([out.stdout[center], out.stdout[uv], out.stdout[uv + 1]], yuv);
-    }
-
-    #[test]
-    fn multiplexa_sin_recodificar() {
-        let a = mux_args("v.mp4", "voz.m4a", "out.mp4").join(" ");
-        assert!(a.contains("-i v.mp4 -i voz.m4a"));
-        assert!(a.ends_with("-map 0:v -map 1:a -c copy -movflags +faststart out.mp4"));
     }
 
     #[test]

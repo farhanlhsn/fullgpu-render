@@ -2,17 +2,21 @@
 import { reactComposition } from "../../sdk/react/composition.mjs";
 import { environment } from "../../sdk/react/runtime.mjs";
 
-// El player.js de un paquete también se puede renderizar en un servidor (sdk/job.mjs): ahí no hay página.
+// El player.js de un paquete también se puede renderizar en un servidor (api.mjs): ahí no hay página.
 if (globalThis.document) Object.assign(environment, { isRendering: false, isPlayer: true });
 
-/** Entrada para una composición como las que da getCompositions(): { id, component, width, height, fps, durationInFrames... }. */
+/**
+ * Entrada para una composición como las que da getCompositions(): { id, component, width, height, fps, durationInFrames... }.
+ * open() también admite `override(datos)`, que puede cambiar su tamaño, fps o duración, y deja en `info` los datos definitivos.
+ */
 export const reactEntry = (info) => ({
+  kind: "react",
   id: info.id,
   width: info.width,
   height: info.height,
   fps: info.fps,
   durationInFrames: info.durationInFrames,
-  async open({ props = {}, ...help }) {
+  async open({ props = {}, override, ...help }) {
     let own = { ...info };
     if (info.calculateMetadata) {
       const all = { ...info.defaultProps, ...props };
@@ -20,6 +24,7 @@ export const reactEntry = (info) => ({
       own = { ...own, ...Object.fromEntries(Object.entries(meta).filter(([k, v]) => v != null && k !== "props")) };
       props = meta.props ?? props;
     }
-    return reactComposition(own, { ...help, props });
+    override?.(own);
+    return { ...reactComposition(own, { ...help, props }), info: own };
   },
 });

@@ -1,6 +1,6 @@
 // Lo que el reproductor sabe poner. Una entrada es { id, width, height, fps, durationInFrames, open(ayudas) }, y open() da una
 // composición del SDK. Así el reproductor no sabe nada de React, y un paquete hecho con `fullgpu bundle` puede traer su propia
-// copia del SDK sin chocar con la de la página. Las de React están en react-composition.mjs, que arrastra Yoga.
+// copia del SDK sin chocar con la de la página (y api.mjs puede renderizar el paquete en un servidor). Las de React están en react-composition.mjs, que arrastra Yoga.
 
 // En globalThis y no en el módulo: en una página puede haber varios paquetes, cada uno con su copia de este archivo.
 const registry = (globalThis[Symbol.for("fullgpu.compositions")] ??= new Map());

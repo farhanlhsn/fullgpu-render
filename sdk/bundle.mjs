@@ -153,7 +153,7 @@ ${comps.map((c) => `<section>
 `;
 
 export async function bundle(args) {
-  const { loadEntry, defaultMediaRoot, estimateText } = await import("./cli.mjs");
+  const { loadEntry, defaultMediaRoot, estimateText } = await import("./api.mjs");
   const { kind, comps } = await loadEntry(args.entry);
   const missing = args.ids.filter((id) => !comps.some((c) => c.id === id));
   if (missing.length) throw new Error(`No composition "${missing[0]}" (found: ${comps.map((c) => c.id).join(", ") || "none"})`);

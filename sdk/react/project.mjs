@@ -39,7 +39,7 @@ export const reactShims = ({ external = true } = {}) => ({
   },
 });
 
-/** Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra. */
+/** Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra y, en `code`, el archivo con todo su código. */
 export async function loadProject(entry) {
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
@@ -57,5 +57,5 @@ export async function loadProject(entry) {
   });
   setRoot(null);
   await import(pathToFileURL(outfile).href);
-  return getCompositions();
+  return Object.assign([...getCompositions()], { code: outfile });
 }

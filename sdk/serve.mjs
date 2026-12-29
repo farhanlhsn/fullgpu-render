@@ -2,31 +2,47 @@
 //
 //   GET    /health                    sin token: { ok, version }
 //   GET    /entries                   ids de los proyectos permitidos y si admite paquetes
-//   POST   /compositions              { entry | bundle, composition?, props? } -> tamaño, fps y duración
-//   POST   /renders                   { entry | bundle, composition?, props?, frameRange?: [primero, último], part? } -> 202 { id, ... }
+//   POST   /compositions              { entry | bundle, composition?, props?, width?, height?, fps?, duration? } -> tamaño, fps y duración
+//   POST   /renders                   lo mismo y las opciones de salida (OUTPUT, más abajo) -> 202 { id, ... }. `container` es la extensión
+//                                     de la salida (mp4); con `frame`, una imagen (png) en vez de un vídeo; `part`, ver render()
 //   GET    /renders, /renders/:id     estado y progreso
 //   GET    /renders/:id/events        lo mismo como eventos (SSE): status, y done, error o canceled al final
-//   GET    /renders/:id/file          el vídeo (admite Range)
+//   GET    /renders/:id/file          el vídeo o la imagen (admite Range)
 //   DELETE /renders/:id               lo cancela o, si ya acabó, borra su archivo
 //   GET    /bundles/:id               si el paquete está entero
 //   PUT    /bundles/:id/<ruta>        sube un archivo de un paquete
 //   POST   /bundles/:id               { files: { ruta: sha256 } } -> comprueba el paquete y lo deja listo
 //
+// De la salida solo se admiten las opciones de una lista, revisadas aquí: ninguna es una ruta ni llega a ffmpeg tal cual.
+//
 // Solo ejecuta los proyectos que se le dan al arrancar. Con --allow-bundles también el código de los paquetes que suba quien tenga el
 // token: es dejarle ejecutar programas en esta máquina.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { parseRange } from "./range.mjs";
+import { save } from "./save.mjs";
+import { isBundle } from "./api.mjs";
 import { startJob } from "./job.mjs";
+import { parseFrames, stillOutput, videoOutput } from "./output.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
-const PARTS = { all: ["mp4", "video/mp4"], video: ["mp4", "video/mp4"], audio: ["m4a", "audio/mp4"] };
+const TYPES = {
+  mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", ts: "video/mp2t", webm: "video/webm", gif: "image/gif",
+  mp3: "audio/mpeg", aac: "audio/aac", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp",
+};
+/** Opciones de render() y still() que puede traer un encargo. Las que dicen dónde escribir o qué leer no están. */
+const OUTPUT = new Set([
+  "codec", "crf", "videoBitrate", "maxRate", "bufferSize", "preset", "x264Preset", "gop", "pixelFormat", "colorSpace", "proResProfile",
+  "audioCodec", "audioBitrate", "sampleRate", "muted", "enforceAudioTrack", "everyNthFrame", "numberOfGifLoops", "imageFormat",
+  "jpegQuality", "scale", "width", "height", "fps", "duration", "frames", "metadata",
+]);
 
 export const USAGE = `Usage: fullgpu serve --entry <id>=<path> [--entry <id>=<path> ...] [options]
 
@@ -44,7 +60,9 @@ Options:
                           users of the machine cannot see
   --concurrency <n>       renders at the same time (default 1: more does not help on one GPU)
   --max-queue <n>         renders waiting before new ones are refused (default 100)
-  --max-upload <MB>       largest file of an uploaded bundle (default 1024)
+  --allow-remote-media    load images, videos and sounds from URLs that come in the props of a request, from public
+                          internet addresses only. URLs written in the code of an --entry project always work
+  --max-upload <MB>       largest file of an uploaded bundle, and of remote media (default 1024)
   --keep <minutes>        how long finished videos can be downloaded (default 60)
   --timeout <minutes>     a render that takes longer is stopped (default 60)
   --work-dir <dir>        where videos and bundles are kept (default: a temporary folder, deleted on exit)`;
@@ -61,7 +79,7 @@ const refuse = (status, message) => {
 };
 
 export function parseServeArgs(argv, env = {}) {
-  const args = { entries: {}, port: 7788, host: "127.0.0.1", token: env.FULLGPU_TOKEN || null, concurrency: 1, maxQueue: 100, maxUpload: 1024, keep: 60, timeout: 60, allowBundles: false };
+  const args = { entries: {}, port: 7788, host: "127.0.0.1", token: env.FULLGPU_TOKEN || null, concurrency: 1, maxQueue: 100, maxUpload: 1024, keep: 60, timeout: 60, allowBundles: false, allowRemoteMedia: false };
   const count = (name, v, min) => {
     if (!(Number.isInteger(Number(v)) && v !== "" && Number(v) >= min)) throw new Error(`${name} takes a whole number of at least ${min} (got ${v})`);
     return Number(v);
@@ -69,8 +87,8 @@ export function parseServeArgs(argv, env = {}) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") return { help: true };
-    if (a === "--allow-bundles") {
-      args.allowBundles = true;
+    if (a === "--allow-bundles" || a === "--allow-remote-media") {
+      args[a === "--allow-bundles" ? "allowBundles" : "allowRemoteMedia"] = true;
       continue;
     }
     const v = argv[++i];
@@ -113,36 +131,41 @@ async function hashFile(file) {
   return hash.digest("hex");
 }
 
-const isBundle = (path) => existsSync(join(path, "player.js"));
-
 /** Lo que se pide a POST /renders o /compositions -> trabajo de job.mjs. Lo que no se conoce se rechaza: no se hace otra cosa en silencio. */
 export function readRequest(body, { entries, bundleDir, mediaRoot }) {
   if (typeof body !== "object" || body === null || Array.isArray(body)) refuse(400, "the body must be a JSON object");
-  const { entry, bundle, composition, props, frameRange, part = "all", ...rest } = body;
-  if (Object.keys(rest).length) refuse(400, `unknown field: ${Object.keys(rest)[0]}`);
+  const { entry, bundle, composition, props, frame, part, container = frame == null ? "mp4" : "png", ...options } = body;
+  const unknown = Object.keys(options).find((k) => !OUTPUT.has(k));
+  if (unknown) refuse(400, `unknown field: ${unknown}`);
   if ((entry == null) === (bundle == null)) refuse(400, "give either `entry` or `bundle`");
-  const spec = { part };
-  if (entry != null) {
-    if (typeof entry !== "string" || !Object.hasOwn(entries, entry)) refuse(404, `this server has no entry "${entry}" (it has: ${Object.keys(entries).join(", ") || "none"})`);
-    Object.assign(spec, isBundle(entries[entry]) ? { bundle: entries[entry] } : { entry: entries[entry], mediaRoot });
-  } else {
-    spec.bundle = bundleDir(bundle);
-  }
+  if (entry != null && (typeof entry !== "string" || !Object.hasOwn(entries, entry))) refuse(404, `this server has no entry "${entry}" (it has: ${Object.keys(entries).join(", ") || "none"})`);
   if (composition != null && typeof composition !== "string") refuse(400, "`composition` must be a string");
   if (props != null && (typeof props !== "object" || Array.isArray(props))) refuse(400, "`props` must be an object");
-  if (!Object.hasOwn(PARTS, part)) refuse(400, `\`part\` must be one of: ${Object.keys(PARTS).join(", ")}`);
-  if (frameRange != null) {
-    if (!Array.isArray(frameRange) || frameRange.length !== 2 || !frameRange.every((n) => Number.isInteger(n) && n >= 0) || frameRange[0] > frameRange[1]) refuse(400, "`frameRange` must be [first, last], both included");
-    spec.range = [frameRange[0], frameRange[1] + 1];
+  if (!Object.hasOwn(TYPES, container)) refuse(400, `\`container\` must be one of: ${Object.keys(TYPES).join(", ")}`);
+  for (const [k, v] of Object.entries(options)) {
+    const ok = k === "frames" ? ["string", "number"].includes(typeof v) || Array.isArray(v) : k === "metadata" ? v !== null && typeof v === "object" && !Array.isArray(v) : ["string", "number", "boolean"].includes(typeof v);
+    if (!ok) refuse(400, `\`${k}\` has the wrong type`);
   }
-  return { ...spec, composition, props };
+  if (frame != null && (!Number.isInteger(frame) || part != null || options.frames != null)) refuse(400, "`frame` is one frame number, without `frames` or `part`");
+  if (part != null && part !== "video" && part !== "audio") refuse(400, "`part` must be video or audio");
+  try {
+    const out = `out.${container}`;
+    if (frame != null) stillOutput(options, out);
+    else videoOutput(options, out);
+    if (options.frames != null && parseFrames(options.frames, Number.MAX_SAFE_INTEGER).images) throw new Error("`frames` is a range of a video; for single images use `frame`");
+  } catch (e) {
+    refuse(400, e.message);
+  }
+  // Un paquete subido usa los medios que trae; uno del servidor, también.
+  const path = entry != null ? entries[entry] : bundleDir(bundle);
+  return { task: frame != null ? "still" : "render", entry: path, ...(entry != null && !isBundle(path) && { mediaRoot }), composition, props, options: { ...options, ...(frame != null && { frame }) }, ...(part && { part }), container, trusted: entry != null };
 }
 
 /**
  * Crea el servidor sin abrir el puerto: { server, close() }. Las opciones son las de parseServeArgs; `run(trabajo, { onProgress })` hace
  * el render (startJob, o uno de mentira en los tests).
  */
-export function createRenderServer({ entries = {}, mediaRoot, token = null, concurrency = 1, maxQueue = 100, maxUpload = 1024, keep = 60, timeout = 60, allowBundles = false, workDir, run = startJob, log = () => {} }) {
+export function createRenderServer({ entries = {}, mediaRoot, token = null, concurrency = 1, maxQueue = 100, maxUpload = 1024, keep = 60, timeout = 60, allowBundles = false, allowRemoteMedia = false, workDir, run = startJob, log = () => {} }) {
   const work = workDir ?? mkdtempSync(join(tmpdir(), "fullgpu-serve-"));
   const dirs = { renders: join(work, "renders"), bundles: join(work, "bundles"), uploads: join(work, "uploads") };
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
@@ -173,19 +196,21 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
       const job = queue.shift();
       running++;
       Object.assign(job, { status: "rendering", startedAt: Date.now() });
-      job.task = run({ ...job.spec, task: "render", confined: true, out: job.out }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
+      const { trusted, container, ...spec } = job.spec;
+      job.task = run({ ...spec, out: job.out, remote: { trusted, allow: allowRemoteMedia, maxBytes: maxUpload * 1e6 } }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
       const late = setTimeout(() => {
         job.error = `the render took more than ${timeout} minutes`;
         job.task.cancel();
       }, timeout * 60000).unref();
       job.task.done.then(
-        (result) => Object.assign(job, { status: "done", frames: result.frames, total: result.frames, result: { ...result, bytes: statSync(job.out, { throwIfNoEntry: false })?.size ?? 0 } }),
+        (result) => Object.assign(job, { status: "done", ...((n) => ({ frames: n, total: n }))(Array.isArray(result.frames) ? result.frames.length : result.frames), container: result.container ?? container, result: { ...result, bytes: statSync(job.out, { throwIfNoEntry: false })?.size ?? 0 } }),
         (e) => Object.assign(job, e.name === "AbortError" && !job.error ? { status: "canceled" } : { status: "error", error: job.error ?? e.message }),
       ).then(() => {
         clearTimeout(late);
         running--;
         job.finishedAt = Date.now();
         if (job.status !== "done") rmSync(job.out, { force: true });
+        rmSync(`${job.out}.media`, { recursive: true, force: true }); // si se ha tenido que matar
         log(`${job.id} ${job.status}${job.error ? `: ${job.error}` : ` in ${((job.finishedAt - job.startedAt) / 1000).toFixed(1)} s`}`);
         tell(job);
         next();
@@ -198,7 +223,7 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
   function add(spec) {
     if (queue.length >= maxQueue) refuse(429, `the queue is full (${maxQueue} renders waiting)`);
     const id = randomBytes(12).toString("hex");
-    const job = { id, spec, status: "queued", frames: 0, total: spec.range ? spec.range[1] - spec.range[0] : 0, createdAt: Date.now(), listeners: new Set(), out: join(dirs.renders, `${id}.${PARTS[spec.part][0]}`) };
+    const job = { id, spec, status: "queued", frames: 0, total: 0, createdAt: Date.now(), listeners: new Set(), out: join(dirs.renders, `${id}.${spec.container}`) };
     jobs.set(id, job);
     queue.push(job);
     next();
@@ -239,19 +264,8 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
     if (Number(req.headers["content-length"] ?? 0) > limit) refuse(413, `files can have at most ${maxUpload} MB`);
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.${randomBytes(4).toString("hex")}.part`;
-    let size = 0;
-    try {
-      await pipeline(req, async function* (chunks) {
-        for await (const c of chunks) {
-          if ((size += c.length) > limit) refuse(413, `files can have at most ${maxUpload} MB`);
-          yield c;
-        }
-      }, createWriteStream(tmp, { flags: "wx" }));
-      renameSync(tmp, file);
-    } catch (e) {
-      rmSync(tmp, { force: true });
-      throw e;
-    }
+    await save(req, tmp, { flags: "wx", maxBytes: limit, tooBig: () => new Refusal(413, `files can have at most ${maxUpload} MB`) });
+    renameSync(tmp, file);
   }
 
   async function commit(id, { files } = {}) {
@@ -317,8 +331,7 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
     if (job.status !== "done") refuse(409, `the render is ${job.status}`);
     const size = statSync(job.out, { throwIfNoEntry: false })?.size;
     if (!size) refuse(404, "this render has no file");
-    const [ext, type] = PARTS[job.spec.part];
-    const headers = { "Content-Type": type, "Accept-Ranges": "bytes", "Content-Disposition": `attachment; filename="${job.id}.${ext}"` };
+    const headers = { "Content-Type": TYPES[job.container], "Accept-Ranges": "bytes", "Content-Disposition": `attachment; filename="${job.id}.${job.container}"` };
     const range = parseRange(req.headers.range, size);
     if (req.headers.range && !range) return res.writeHead(416, { "Content-Range": `bytes */${size}` }).end();
     if (range) res.writeHead(206, { ...headers, "Content-Range": `bytes ${range.start}-${range.end}/${size}`, "Content-Length": range.end - range.start + 1 });
@@ -344,7 +357,8 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
 
     if (what === "entries" && at.length === 1 && method === "GET") return json(200, { entries: Object.keys(entries), bundles: allowBundles });
     if (what === "compositions" && at.length === 1 && method === "POST") {
-      const { part, range, ...spec } = readRequest(await readJson(req), known);
+      const { entry, mediaRoot, composition, props, options: { width, height, fps, duration } } = readRequest(await readJson(req), known);
+      const spec = { entry, mediaRoot, composition, props, options: { width, height, fps, duration } };
       const key = JSON.stringify(spec);
       if (!infos.has(key)) {
         if (infos.size >= 100) infos.clear();
@@ -402,7 +416,7 @@ export async function main(argv) {
   try {
     args = parseServeArgs(argv, process.env);
     const gone = Object.entries(args.entries ?? {}).find(([, file]) => !existsSync(file));
-    if (gone) throw new Error(`--entry ${gone[0]}: file not found: ${gone[1]}`);
+    if (gone) throw new Error(`--entry ${gone[0]}: not found: ${gone[1]}`);
     const other = Object.entries(args.entries ?? {}).find(([, path]) => statSync(path).isDirectory() && !isBundle(path));
     if (other) throw new Error(`--entry ${other[0]}: ${other[1]} is a folder without a player.js: give an entry file or a folder made with \`fullgpu bundle\``);
   } catch (e) {

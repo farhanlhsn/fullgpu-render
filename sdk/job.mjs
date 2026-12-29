@@ -1,12 +1,15 @@
 // Un trabajo de render en su propio proceso: lo que falle o se cuelgue en una composición no afecta a quien lo pide, y cancelarlo es
 // cerrar el proceso. startJob() lo lanza; al ejecutar este archivo con fork() es el propio trabajo.
 //
-// Trabajo: { task: "info" | "render", entry | bundle, composition, props, mediaRoot, range, part, confined, out }. `entry` es un archivo como
-// los de `fullgpu render`; `bundle`, una carpeta hecha con `fullgpu bundle`.
+// Trabajo: { task: "info" | "render" | "still", entry, mediaRoot, composition, props, options, part, out, remote }. `entry` es lo mismo
+// que en `fullgpu render` y `options`, las opciones de salida de render() y still() (api.mjs), ya revisadas. Los medios solo se leen de
+// su carpeta, y de internet según `remote`: { trusted, allow, maxBytes }, ver remoteMedia().
 import { fork } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { confine, mediaFiles } from "./chunks.mjs";
+import { downloadMedia, fetchPublic, isRemote, isWritten } from "./remote-media.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -22,15 +25,14 @@ export function startJob(spec, { onProgress = () => {} } = {}) {
     else if (m.type === "done") result = m.result;
     else if (m.type === "error") failure = m.message;
   });
-  const tail = () => (log.trim() ? `: ${log.trim().slice(-1000)}` : "");
   const done = new Promise((ok, fail) => {
     child.on("error", fail);
     child.on("close", (code, signal) => {
       clearTimeout(killer);
       if (canceled) fail(Object.assign(new Error("the render was cancelled"), { name: "AbortError" }));
-      else if (failure != null) fail(new Error(/engine exited/.test(failure) ? failure + tail() : failure));
+      else if (failure != null) fail(new Error(failure));
       else if (result && code === 0) ok(result);
-      else fail(new Error(`the render process ended unexpectedly (${signal ?? `code ${code}`})${tail()}`));
+      else fail(new Error(`the render process ended unexpectedly (${signal ?? `code ${code}`})${log.trim() ? `: ${log.trim().slice(-1000)}` : ""}`));
     });
   });
   child.send(spec);
@@ -45,40 +47,57 @@ export function startJob(spec, { onProgress = () => {} } = {}) {
   };
 }
 
-/** Composición de una carpeta de `fullgpu bundle`: su player.js también se puede importar en Node, y trae las entradas ya hechas. */
-async function openBundle({ bundle, composition, props = {}, warn }) {
-  const file = join(resolve(bundle), "player.js");
-  if (!existsSync(file)) throw new Error(`${bundle} has no player.js: make it with \`fullgpu bundle\``);
-  const { compositions } = await import(pathToFileURL(file).href);
-  const { pickComposition, textMeasurer } = await import("./cli.mjs");
-  const { probeDuration } = await import("./compose.mjs");
-  const mediaRoot = join(resolve(bundle), "assets");
-  const entry = pickComposition(compositions, composition);
-  const { measure, close } = await textMeasurer({ download: true });
-  const comp = await entry.open({ props, measure, warn, sourceDuration: (src) => probeDuration(join(mediaRoot, src)) });
-  return { id: entry.id, comp, measure, mediaRoot, done: close };
+/**
+ * Descarga en `dir` los medios que son una URL. Las que ha escrito quien ha puesto el proyecto en el servidor (`trusted`) valen siempre:
+ * lo son todas si el encargo no trae props, y si las trae, las que están tal cual en el código. Las demás las ha podido elegir el
+ * cliente, así que hace falta `allow`, y aun así solo pueden llevar a internet.
+ */
+export function remoteMedia({ trusted = false, allow = false, maxBytes }, { props, dir, signal }) {
+  const chosen = props != null && Object.keys(props).length > 0;
+  const files = new Map();
+  const get = async (url, { mediaRoot, code }) => {
+    const own = trusted && (!chosen || (code != null && isWritten(url, readFileSync(code, "utf8"))));
+    if (!own && !allow) throw new Error(`this server does not load remote media chosen in a request: ${url} (its operator can allow it with --allow-remote-media)`);
+    mkdirSync(dir, { recursive: true });
+    const file = await downloadMedia(url, dir, { maxBytes, signal, ...(own && { get: (u, o) => fetchPublic(u, { ...o, isAllowed: () => true }) }) });
+    return relative(resolve(mediaRoot), file).replaceAll("\\", "/");
+  };
+  return (src, p) => {
+    if (!isRemote(src)) return src;
+    if (!files.has(src)) files.set(src, get(src, p));
+    return files.get(src);
+  };
 }
 
-async function open(spec, warnings) {
-  if (spec.bundle) return openBundle({ ...spec, warn: (m) => warnings.add(m) });
-  const { prepare } = await import("./cli.mjs");
-  const p = await prepare({ entry: spec.entry, compositionId: spec.composition, props: spec.props, mediaRoot: spec.mediaRoot }, { download: true });
-  return { id: p.info.id, comp: p.comp, measure: p.measure, mediaRoot: p.mediaRoot, done: p.done, get warnings() { return p.warnings; } };
-}
+/** Se niega a leer lo de fuera de la carpeta de medios (o de `dir`), y dice qué falta antes de que lo eche de menos el motor. */
+const inspector = (dir) => (part, mediaRoot) => {
+  confine(part, mediaRoot, [dir]);
+  const missing = mediaFiles(part).find((f) => !existsSync(join(mediaRoot, f)));
+  if (missing) throw new Error(`missing media: ${missing} (looked in ${mediaRoot})`);
+};
 
-async function run(spec, { onProgress, signal }) {
-  const warnings = new Set();
-  const p = await open(spec, warnings);
+/** Lo que calculateMetadata() dice de la salida, para quien vaya a unir los trozos (withDefaults en output.mjs). */
+const defaults = (info) => Object.fromEntries(Object.entries(info).filter(([k, v]) => /^default(Codec|PixelFormat|ProResProfile|VideoImageFormat|SampleRate)$/.test(k) && v != null));
+
+async function run({ task, entry, mediaRoot, composition, props, options, part, out, remote = {} }, { onProgress, signal }) {
+  const { prepare, render, still } = await import("./api.mjs");
+  if (task === "info") {
+    const { info, comp, done } = await prepare({ ...options, entry, mediaRoot, compositionId: composition, props, signal }, { download: true });
+    await done?.();
+    const { width, height, fps, durationInFrames } = comp;
+    return { composition: info.id, width, height, fps, durationInFrames, ...defaults(info) };
+  }
+  const dir = `${out}.media`;
   try {
-    const { width, height, fps, durationInFrames } = p.comp;
-    const info = { composition: p.id, width, height, fps, durationInFrames };
-    if (spec.task === "info") return info;
-    const { findBinary } = await import("./cli.mjs");
-    const { renderPart } = await import("./chunks.mjs");
-    const result = await renderPart(p.comp, { exe: await findBinary(), out: spec.out, mediaRoot: p.mediaRoot, measure: p.measure, range: spec.range, part: spec.part, confined: spec.confined, onProgress, signal });
-    return { ...info, ...result, warnings: [...warnings, ...(p.warnings ?? [])] };
+    const { files, out: file, ...result } = await (task === "still" ? still : render)({
+      ...options, entry, mediaRoot, compositionId: composition, props, part, out, signal, onLog: () => {},
+      inspect: inspector(dir),
+      media: remoteMedia(remote, { props, dir, signal }),
+      onProgress: ({ renderedFrames, totalFrames }) => onProgress(renderedFrames, totalFrames),
+    });
+    return result;
   } finally {
-    await p.done?.();
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -87,7 +106,7 @@ if (process.argv[1] === SELF && process.send) {
   process.on("disconnect", () => stop.abort(new Error("the parent process is gone")));
   process.on("message", async (spec) => {
     if (spec.cancel) return stop.abort(new Error("cancelled"));
-    let last = 0;
+    let last = -Infinity;
     const onProgress = (frames, total) => {
       const now = performance.now();
       if (now - last < 200 && frames < total) return;
