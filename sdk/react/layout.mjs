@@ -846,7 +846,8 @@ function videoNode(b, [x, y, w, h], radius, { warn }) {
   const fit = b.style.objectFit ?? "contain";
   if (!["cover", "fill", "contain"].includes(fit)) warn(`objectFit ${fit} is not supported`);
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, fit, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+  const look = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }) };
+  return { type: "video", src: props.src, x, y, width: w, height: h, radius, fit, ...look, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, warn) {

@@ -175,7 +175,7 @@ export async function prepare(args, { download }) {
 export async function compileWith(p, { tolerant, keepOpen, ...opts } = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, ...opts });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
   } finally {
     if (!keepOpen) await p.done();
   }
@@ -267,6 +267,7 @@ async function run(options, plan, out, choose) {
     release();
     const compileMs = performance.now() - t0;
     const stats = await engine.finish();
+    for (const w of stats.warnings ?? []) p.warnings.add(w);
     told.done();
     return { p, plan, config, compileMs, stats, totalMs: performance.now() - t0 };
   } catch (e) {
