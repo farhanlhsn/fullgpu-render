@@ -38,11 +38,10 @@ const seen = new WeakMap(); // cámara -> contenido -> ampliaciones
 export function zoomOf(pages, content, zoom, f) {
   if (!seen.has(pages)) seen.set(pages, new Map());
   const all = seen.get(pages);
-  let own = all.get(content);
-  if (!own) {
-    if (all.size >= 1000) all.delete(all.keys().next().value);
-    all.set(content, (own = { taken: new Set(), at: f, now: new Set(), before: null }));
-  }
+  const own = all.get(content) ?? { taken: new Set(), at: f, now: new Set(), before: null };
+  all.delete(content); // al final: el usado más recientemente
+  all.set(content, own);
+  if (all.size > 100) all.delete(all.keys().next().value);
   if (own.at !== f) Object.assign(own, { at: f, before: own.now, now: new Set() });
   own.now.add(zoom);
   const take = (z) => (own.taken.add(z), z);
