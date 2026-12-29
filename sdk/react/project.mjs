@@ -13,6 +13,7 @@ import { rejection, resetEnv, setWarn, warn as note, watchRejections } from "./e
 import { createElement, getCompositions, Root, rootRegistered, setRoot } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { setProjectDir } from "./optional.mjs";
+import "./stubs.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -30,12 +31,29 @@ const SHIMS = {
   "@remotion/gif": "gif.mjs",
   "@remotion/layout-utils": "layout-utils.mjs",
   "@remotion/motion-blur": "motion-blur.mjs",
+  "@remotion/preload": "preload.mjs",
   "@remotion/transitions": "transitions.mjs",
+  "@remotion/gsap": "stubs.mjs",
+  "@remotion/light-leaks": "stubs.mjs",
+  "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "effects", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animation-utils", "captions", "effects", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
+
+// Módulos hechos de uno propio y de un paquete del proyecto (`needs`): `make` da el código, con lo que hay que importar para
+// llegar a cada uno; `real` es null si el paquete no está instalado.
+const HYBRIDS = {
+  // Lo que calcula es el suyo; lo que lee archivos con el navegador, no.
+  "@remotion/media-utils": {
+    own: "media-utils.mjs",
+    needs: "@remotion/media-utils",
+    make: (own, real) => `export * from ${real}; export { getAudioData, useAudioData, useWindowedAudioData, getAudioDurationInSeconds, getAudioDuration, getVideoMetadata, getImageDimensions } from ${own};`,
+  },
+  // El dibujo lo calcula lottie-web, que tiene que estar instalado.
+  "@remotion/lottie": { own: "lottie.mjs", needs: "lottie-web", make: (own, real) => `${real ? `import * as player from ${real};` : "const player = null;"} import { usePlayer } from ${own}; usePlayer(player); export { Lottie, getLottieMetadata } from ${own};` },
+};
 
 const ASSETS = /\.(png|jpe?g|gif|webp|avif|bmp|apng|svg|mp4|webm|mov|mkv|mp3|wav|m4a|aac|ogg|opus|flac|woff2?|ttf|otf)$/i;
 
@@ -44,15 +62,35 @@ const ASSETS = /\.(png|jpe?g|gif|webp|avif|bmp|apng|svg|mp4|webm|mov|mkv|mp3|wav
 const shims = {
   name: "fullgpu-react",
   setup(b) {
-    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, (a) => {
+    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, async (a) => {
       const own = SHIMS[a.path] ?? SHIMS[a.path.match(/^@remotion\/transitions(?=\/)/)?.[0]];
       if (own) return { path: pathToFileURL(join(HERE, own)).href, external: true };
+      if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
-      if (!name || BUNDLED.has(name)) return null;
+      if (name === "@remotion/effects" && a.pluginData !== "real") {
+        const found = await b.resolve(a.path, { importer: a.importer, resolveDir: a.resolveDir, kind: a.kind, pluginData: "real" });
+        return found.errors.length ? { path: name, namespace: "fullgpu-effects" } : found;
+      }
+      if (!name || BUNDLED.has(name) || a.pluginData === "real") return null;
       if (SERVER.test(a.path)) return { errors: [{ text: `${name} is not supported by fullgpu-render: it runs on a server or in the terminal, not in a composition` }] };
       if (!a.importer.includes("node_modules")) note(`${name} is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else`);
       return null;
     });
+    // Sin el paquete instalado, los efectos que nombra el proyecto existen, pero no hacen nada (stubs.mjs).
+    b.onLoad({ filter: /./, namespace: "fullgpu-effects" }, () => ({ contents: `module.exports = Object.create(globalThis[Symbol.for("fullgpu.effects")]);`, loader: "js" }));
+    b.onResolve({ filter: /^file:/, namespace: "fullgpu" }, (a) => ({ path: a.path, external: true }));
+    b.onLoad({ filter: /./, namespace: "fullgpu" }, async ({ path, pluginData: { importer, resolveDir } }) => {
+      const { own, needs, make } = HYBRIDS[path];
+      const url = JSON.stringify(pathToFileURL(join(HERE, own)).href);
+      const found = await b.resolve(needs, { importer, resolveDir, kind: "import-statement", pluginData: "real" });
+      if (needs === path && found.errors.length) return { errors: [{ text: `${path} is not installed: npm install ${path}` }] };
+      return { contents: make(url, found.errors.length ? null : JSON.stringify(found.path)), resolveDir, loader: "js" };
+    });
+    // lottie-web busca el navegador al cargarse: aquí es el de dom.mjs.
+    b.onLoad({ filter: /[\\/]lottie-web[\\/]build[\\/]player[\\/].*\.js$/ }, (a) => ({
+      contents: `var { document, window, navigator } = globalThis[Symbol.for("fullgpu.dom")] ?? {};\n${readFileSync(a.path, "utf8")}`,
+      loader: "js",
+    }));
     // `import foto from "./foto.png"` da su ruta, como en Remotion.
     b.onLoad({ filter: ASSETS }, (a) => ({ contents: `export default ${JSON.stringify(pathToFileURL(a.path).href)};`, loader: "js" }));
   },

@@ -10,8 +10,12 @@ import { color as parse } from "./css.mjs";
 import { useLayoutEffect, useRef, useState } from "./hooks.mjs";
 import { createElement as h } from "./runtime.mjs";
 
-/** Los que no están apagados con `disabled`. */
-export const activeEffects = (effects) => (effects ?? []).filter((e) => e && !e.params?.disabled);
+/** Los que se pintan: ni apagados con `disabled`, ni sin código (los de stubs.mjs), que avisan. */
+export const activeEffects = (effects) =>
+  (effects ?? []).filter((e) => {
+    if (e && !e.definition) warn(`the effect ${e.effect ?? "?"}() ${e.needs ? `needs the npm package "${e.needs}": npm install ${e.needs} (until then, images are drawn without it)` : "is not supported yet: images are drawn without it"}`);
+    return e?.definition && !e.params?.disabled;
+  });
 
 const implementationsOf = (definition) => definition.implementations ?? { [definition.backend]: definition };
 

@@ -193,3 +193,36 @@ test("loadProject empaqueta @remotion/paths y @remotion/shapes del proyecto, con
   assert.deepEqual(svgs.map((s) => [s.svg.match(/<circle.*?>/)[0], s.overflow]), [['<circle r="5" stroke-dasharray="3">', true], ['<circle r="9">', true]]);
   assert.deepEqual([9, 10, 14, 15].map((f) => frames[f].draws.length), [1, 2, 2, 1]);
 });
+
+test("@remotion/lottie usa el lottie-web del proyecto, y sin él dice cómo instalarlo", async () => {
+  const index = root(`return <Lottie animationData={{ fr: 30, ip: 0, op: 3, w: 10, h: 10 }} style={{ width: 20, height: 20 }} />;`, `import { Lottie } from "@remotion/lottie";`);
+  const player = `
+    (typeof document !== "undefined") && (typeof navigator !== "undefined") && (module.exports = { loadAnimation: ({ container }) => {
+      const svg = document.createElementNS("", "svg");
+      return { addEventListener: (name, fn) => name === "DOMLoaded" && setTimeout(fn), setupAnimation: () => container.appendChild(svg), goToAndStop: (f) => (svg.textContent = "f" + f) };
+    } });`;
+  const web = { "node_modules/lottie-web/package.json": JSON.stringify({ name: "lottie-web", main: "build/player/lottie.js" }), "node_modules/lottie-web/build/player/lottie.js": player };
+  const { warnings, svgs } = await compiled(await project({ "index.jsx": index, ...web }));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(svgs.map((s) => s.svg.replace(/^<svg [^>]*>|<\/svg>$/g, "")), ["f0", "f1", "f2"]);
+  await assert.rejects(compiled(await project({ "index.jsx": index })), /needs the lottie-web package: npm install lottie-web \(in <Animation>/);
+});
+
+test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las lecturas propias", async () => {
+  const index = root(`return <p>{[visualizeAudio(), typeof getAudioData, getAudioData === fake].join(" ")}</p>;`, `import { visualizeAudio, getAudioData, fake } from "@remotion/media-utils"; import { preloadAudio } from "@remotion/preload"; preloadAudio("a.mp3")();`);
+  const p = await project({ "index.jsx": index, ...pkg("@remotion/media-utils", `export const visualizeAudio = () => "suyo"; export const getAudioData = () => {}; export const fake = getAudioData;`) });
+  const { scene, warnings } = await compiled(p);
+  assert.equal(scene.texts[0].text, "suyo function false");
+  assert.deepEqual(warnings, []);
+  await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
+});
+
+test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el proyecto: avisan de lo que falta", async () => {
+  const index = root(
+    `const ref = useGsapTimeline(() => {}); return <div ref={ref}><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
+    `import { useGsapTimeline } from "@remotion/gsap"; import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
+  );
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index }));
+  assert.equal(scene.texts[0].text, "hola");
+  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is not supported", "the effect blur() needs the ", "the effect starburst() needs", "useGsapTimeline() is not sup"]);
+});

@@ -647,3 +647,12 @@ test("la posición de un <svg> se ajusta al píxel, como en Chrome, salvo la que
   assert.deepEqual(await at(h("div", { style: { marginLeft: 10.3, marginTop: 0.4 } }, h("div", { style: { marginLeft: 0.3 } }, icon))), [11, 0]);
   assert.deepEqual((await at(h("div", { style: { transform: "translate(0.25px, 0.5px)" } }, icon))), [0.25, 0.5]);
 });
+
+test("un <svg> con el alto en % llena su caja si tiene alto; si no, sale de su proporción", async () => {
+  const svg = (style) => h("svg", { viewBox: "0 0 200 100", width: 200, height: 100, style: { width: "100%", height: "100%", ...style } });
+  const size = async (style, wrap = (x) => x) => (await draw(h(AbsoluteFill, null, wrap(h("div", { style }, svg()))))).filter((n) => n.type === "svg").map((n) => [n.width, n.height])[0];
+  assert.deepEqual(await size({ width: 300, height: 80 }), [300, 80]);
+  assert.deepEqual(await size({ width: 300 }), [300, 150]);
+  assert.deepEqual(await size({ position: "absolute", top: 0, bottom: 0, width: 50 }), [50, 1080]);
+  assert.deepEqual(await size({ flex: 1 }, (x) => h("div", { style: { display: "flex", width: 400, height: 90 } }, x)), [400, 90]);
+});
