@@ -481,7 +481,7 @@ function meter(c) {
   const kind = ["good", "fair", "poor"][far];
   const at = max > min ? (value - min) / (max - min) : 0;
   if (c.native) {
-    c.art = (w, h) => track(0, h / 4, w, h / 2, at, look[kind], look, { line: isDark(c.ts) ? look.line : FAINT, inset: 1 });
+    c.art = (w, h) => track(0, css.inPixels(h / 4, Math.floor), w, css.inPixels(h / 2, Math.floor), at, look[kind], look, { line: isDark(c.ts) ? look.line : FAINT, inset: 1 });
     return [];
   }
   const fill = c.part({ good: "-webkit-meter-optimum-value", fair: "-webkit-meter-suboptimum-value", poor: "-webkit-meter-even-less-good-value" }[kind]);
@@ -569,8 +569,12 @@ function summary(c) {
 const MAKE = {
   button, text, date, textarea, checkbox, radio, range, color, file, select, list: select, progress, meter, fieldset, details, summary,
   image(c) {
-    const { n } = c;
-    if (n.props.src) return Object.assign(c, { as: "img" }) && [];
+    const { n, style } = c;
+    if (n.props.src) {
+      c.as = "img";
+      for (const k of ["width", "height"]) if (n.props[k] != null && Number.isFinite(parseFloat(n.props[k]))) style[k] ??= /%$/.test(n.props[k]) ? n.props[k] : parseFloat(n.props[k]);
+      return [];
+    }
     return [say(String(n.props.alt ?? n.props.value ?? "Submit"))];
   },
 };

@@ -230,3 +230,9 @@ test("una casilla se estira como cualquier caja, y sin su aspecto mide lo que ll
   assert.deepEqual((await at({}, { padding: 9, border: "4px solid red", background: "red" })).length, 1, "el navegador no hace caso del fondo, el borde ni el padding");
   assert.deepEqual((await at({}, { appearance: "none", padding: 10, background: "red" }))[0], [4, 3, 20, 20]);
 });
+
+test("<input type=\"image\"> es una imagen, con su width; sin src, su alt", async () => {
+  const out = await draw(h("div", null, h("input", { type: "image", src: "/go.png", width: 60, height: "30" })));
+  assert.deepEqual(out.filter((n) => n.type === "image").map(spot), [[0, 0, 60, 30]]);
+  assert.deepEqual(words(await draw(h("input", { type: "image", alt: "Send" }))).map(text), ["Send"]);
+});
