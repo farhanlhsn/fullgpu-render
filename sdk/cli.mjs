@@ -11,6 +11,7 @@ import { tmpdir, homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { drawCount } from "./compose.mjs";
 import { startEngine } from "./engine.mjs";
+import { bitmapStore } from "./bitmap.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
@@ -145,7 +146,7 @@ export function pickComposition(comps, id) {
 
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).filter((i) => !i.raw).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
   const missing = [...new Set(files)].filter((f) => !exists(join(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   let maxDraws = 0;
@@ -244,7 +245,7 @@ async function prepare(args, { download }) {
 async function compileWith(p, opts = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { sink: opts.sink, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
+    return await compile(p.comp, { sink: opts.sink, bitmaps: opts.bitmaps, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
   } finally {
     if (!opts.keepOpen) await p.done();
   }
@@ -269,10 +270,11 @@ async function render(args) {
   if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
   // El motor se abre ya: prepara la GPU mientras se carga el proyecto y pinta mientras se calcula el resto.
   const engine = startEngine(await findBinary());
+  const bitmaps = bitmapStore();
   try {
     const p = await prepare(args, { download: true });
     const sink = (part) => engine.write(part.scene ? { ...part, root: p.mediaRoot, out: resolve(args.out) } : part);
-    const { scene, frameCount: frames } = await compileWith(p, { sink });
+    const { scene, frameCount: frames } = await compileWith(p, { sink, bitmaps });
     const compileMs = performance.now() - t0;
     const stats = await engine.finish();
     const { width, height, fps } = scene;
@@ -284,6 +286,8 @@ async function render(args) {
   } catch (e) {
     await engine.abort();
     throw e;
+  } finally {
+    bitmaps.dispose();
   }
 }
 
@@ -297,9 +301,10 @@ async function still(args) {
   }
   const files = [];
   const dir = join(tmpdir(), "fullgpu-render");
+  const bitmaps = bitmapStore();
   try {
     for (const f of args.frames) {
-      const layout = await compileWith(p, { range: [f, f + 1], keepOpen: true });
+      const layout = await compileWith(p, { range: [f, f + 1], keepOpen: true, bitmaps });
       layout.audio = null;
       const tmp = join(dir, `still-${process.pid}-${f}.mp4`);
       await runEngine(layout, p.mediaRoot, tmp, `${p.info.id}-still`);
@@ -310,6 +315,7 @@ async function still(args) {
       files.push(png);
     }
   } finally {
+    bitmaps.dispose();
     await p.done();
   }
   return { result: { composition: p.info.id, files, frames: args.frames, warnings: [...p.warnings] }, text: files.join("\n") };
@@ -323,7 +329,7 @@ async function compositions(args) {
 
 async function check(args) {
   const p = await prepare(args, { download: false });
-  const layout = await compileWith(p, { tolerant: true });
+  const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }) });
   const r = checkLayout(layout, { exists: existsSync, mediaRoot: p.mediaRoot });
   const warnings = [...p.warnings];
   const lines = [

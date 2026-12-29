@@ -7,6 +7,7 @@
 //   ]);
 import { execFileSync } from "node:child_process";
 import { parseColor } from "./animation.mjs";
+import { bitmapStore } from "./bitmap.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
@@ -33,6 +34,14 @@ export const image = (props) => ({ type: "image", ...props });
  * que se ve, así que es nítido a cualquier escala. overflow: true enseña también lo que se sale de su caja.
  */
 export const svg = (props) => ({ type: "svg", ...props });
+/**
+ * Mapa de bits calculado en JS para este fotograma: { data, x, y, width, height, radius, opacity }. `data` son sus píxeles RGBA de 8
+ * bits por filas, o una función que los da (puede ser asíncrona; solo se llama si se ve). Mide pixelWidth x pixelHeight (por
+ * defecto, width x height) y puede llevar `stride` (bytes por fila) y `premultiplied: true`; la función también puede devolver
+ * { data, width, height, stride, premultiplied, release }, y `release()` se llama cuando ya no hace falta `data`.
+ * El mismo contenido en fotogramas seguidos se manda una sola vez; con `key` igual a la del anterior, ni se pide.
+ */
+export const bitmap = (props) => ({ type: "bitmap", ...props });
 /**
  * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
  * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio.
@@ -344,6 +353,16 @@ function oneClip(a, b) {
   return holds(a, b) || holds(b, a);
 }
 
+/** Fotogramas cuyos mapas de bits pueden estar calculándose a la vez (en la GPU mientras JS prepara el siguiente). */
+const IN_FLIGHT = 3;
+
+/** Píxeles de un nodo bitmap: lo que da `data`, con el tamaño y el formato del nodo si no dice los suyos. */
+async function pixelsOf(node) {
+  const got = await (typeof node.data === "function" ? node.data() : node.data);
+  const own = got != null && !ArrayBuffer.isView(got) && !(got instanceof ArrayBuffer) ? got : { data: got };
+  return { width: node.pixelWidth ?? Math.round(node.width), height: node.pixelHeight ?? Math.round(node.height), stride: node.stride, premultiplied: node.premultiplied, ...own };
+}
+
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
  * de un vídeo (por defecto ffprobe). `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
@@ -351,8 +370,10 @@ function oneClip(a, b) {
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
+ * `bitmaps` (bitmapStore en bitmap.mjs) guarda los mapas de bits en archivos hasta que el motor los lee; quien lo pasa lo
+ * cierra con dispose() cuando el motor acaba. Sin él, los archivos duran lo que el proceso.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure, sink } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, measure, sink, bitmaps = bitmapStore() } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
@@ -411,6 +432,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const [first, last] = range ?? [0, durationInFrames];
   const scene = { width, height, fps, background: hex(background) };
   let used = new Set(); // planos del fotograma que se está compilando
+  let maps = []; // y sus mapas de bits
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
   const placed = ({ srcW, srcH, ...s }) => {
@@ -423,9 +445,16 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const frames = [];
   let frameCount = 0;
   const sent = { texts: 0, images: 0, svgs: 0, streams: new Set() };
-  /** Entrega lo que ya no va a cambiar después del fotograma `f`; un fotograma espera a que se sepan sus planos. */
-  const deliver = async (f) => {
+  /** Entrega lo que ya no va a cambiar después del fotograma `f`; un fotograma espera a que se sepan sus planos, salvo con `force`. */
+  const deliver = async (f, force = false) => {
     const part = {};
+    if (force) {
+      for (const s of streams.values()) {
+        if (sent.streams.has(s.id) || !frames.some((fr) => fr.used.has(s.id))) continue;
+        s.w = even(s.srcW);
+        s.h = even((s.w * s.srcH) / s.srcW);
+      }
+    }
     for (const [k, all] of [["texts", texts], ["images", images], ["svgs", svgs]]) {
       if (all.length > sent[k]) part[k] = all.slice(sent[k]);
       sent[k] = all.length;
@@ -440,16 +469,56 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (Object.keys(part).length) await sink(part);
   };
 
-  if (sink) await sink({ scene });
-  for (let f = Math.max(0, first); f < Math.min(last, durationInFrames); f++) {
-    const draws = [];
-    const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1 };
-    const tree = await render({ frame: f, fps, width, height, durationInFrames });
-    await walk(tree, ctx, draws);
-    frames.push(sink ? { draws, used } : { draws });
-    used = new Set();
-    frameCount++;
+  /** Termina el fotograma `f`: cuando están sus mapas de bits, les pone su id y lo entrega. */
+  const settle = async (f, frame, maps) => {
+    bitmaps.begin(f);
+    // Con demasiado por leer se espera al motor; para que pueda leerlo tiene que tener los fotogramas de antes. De vez en
+    // cuando se le escribe una parte vacía: si se ha cerrado, sink lo dice.
+    const idle = async (turn) => {
+      if (!sink) return false;
+      if (turn === 0) await deliver(f - 1, true);
+      else if (turn % 25 === 0) await sink({});
+      return true;
+    };
+    for (const { node, draw, pixels } of maps) {
+      let entry = bitmaps.find(node.key);
+      if (!entry) {
+        const { release, ...own } = await (pixels ?? pixelsOf(node));
+        try {
+          entry = await bitmaps.put({ ...own, key: node.key }, idle);
+        } finally {
+          release?.();
+        }
+      }
+      if (!placedBitmaps.has(entry)) images.push(bitmaps.spec(entry));
+      placedBitmaps.add(entry);
+      draw.id = entry.id;
+    }
+    frames.push(frame);
     if (sink) await deliver(f);
+  };
+
+  if (sink) await sink({ scene });
+  const placedBitmaps = new WeakSet();
+  const flight = [];
+  let tail = Promise.resolve();
+  try {
+    for (let f = Math.max(0, first); f < Math.min(last, durationInFrames); f++) {
+      const draws = [];
+      const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: 1, o: 1 };
+      const tree = await render({ frame: f, fps, width, height, durationInFrames });
+      await walk(tree, ctx, draws);
+      const [frame, own] = [sink ? { draws, used } : { draws }, maps];
+      [used, maps] = [new Set(), []];
+      frameCount++;
+      tail = tail.then(() => settle(f, frame, own));
+      tail.catch(() => {}); // el error sale en el await de abajo
+      flight.push(tail);
+      while (flight.length > (own.length ? IN_FLIGHT : 0)) await flight.shift();
+    }
+    await tail;
+  } finally {
+    await tail.catch(() => {}); // que nada se quede escribiendo si falla un fotograma
   }
 
   async function walk(node, ctx, draws) {
@@ -578,6 +647,17 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           return;
         }
         draws.push({ kind: "image", id: imageId(node.src), quad: q, radius: round(node, q), opacity });
+        return;
+      }
+      case "bitmap": {
+        const q = box(node);
+        if (!(q[2] > 0 && q[3] > 0)) return;
+        const draw = { kind: "image", id: null, quad: q, radius: round(node, q), opacity }; // el id lo pone settle()
+        // Con key puede que no haga falta; sin ella se empieza ya, que mientras tanto se prepara el fotograma siguiente.
+        const pixels = node.key == null ? pixelsOf(node) : null;
+        pixels?.catch(() => {});
+        maps.push({ node, draw, pixels });
+        draws.push(draw);
         return;
       }
       case "video": {

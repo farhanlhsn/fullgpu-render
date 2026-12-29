@@ -220,24 +220,32 @@ struct Planner {
     rasters: Arc<Rasters>,
     count: Arc<AtomicUsize>,
     texts: HashMap<String, Arc<TextSpec>>,
-    images: HashMap<String, String>,
+    images: HashMap<String, ImageSpec>,
     svgs: HashMap<String, Arc<SvgSpec>>,
     next: usize,
 }
 
 impl Planner {
+    /// Un archivo del layout: los que escribe el SDK para el motor vienen con la ruta entera.
+    fn path(&self, file: &str) -> String {
+        if std::path::Path::new(file).is_absolute() { file.into() } else { format!("{}/{file}", self.root) }
+    }
+
     /// false si quien pinta ya no está.
     fn plan(&mut self, part: Part, mut send: impl FnMut(Step) -> bool) -> anyhow::Result<bool> {
         self.count.fetch_add(part.texts.len(), Ordering::Relaxed);
         self.texts.extend(part.texts.into_iter().map(|t| (t.id.clone(), Arc::new(t))));
-        self.images.extend(part.images.into_iter().map(|i| (i.id, format!("{}/{}", self.root, i.file))));
+        self.images.extend(part.images.into_iter().map(|i| (i.id.clone(), i)));
         self.svgs.extend(part.svgs.into_iter().map(|s| (s.id.clone(), Arc::new(s))));
         for frame in part.frames {
             let needs = needs(&frame.draws);
             let job = |key: &Key| {
                 let found = match key {
                     Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step)),
-                    Key::Image(id) => self.images.get(id).map(|p| Job::Image(p.clone())),
+                    Key::Image(id) => self.images.get(id).map(|i| match i.raw {
+                        Some(raw) => Job::Raw(self.path(&i.file), raw, i.temp),
+                        None => Job::Image(self.path(&i.file)),
+                    }),
                     Key::Svg(id, step) => self.svgs.get(id).map(|s| Job::Svg(s.clone(), *step, self.root.clone())),
                 };
                 found.ok_or_else(|| anyhow::anyhow!("frame {} uses {key:?}, which the layout does not have", self.next))
@@ -299,6 +307,23 @@ mod tests {
         let (keys, end) = drain(&mut feed);
         assert_eq!((keys, end.unwrap(), feed.texts()), (vec![Key::Text("a".into(), 1), Key::Text("b".into(), 1)], 3, 2));
         assert_eq!(audio().unwrap().file, "v.mp3");
+    }
+
+    #[test]
+    fn los_mapas_de_bits_llegan_por_archivos_que_se_borran_al_leerlos() {
+        let dir = std::env::temp_dir();
+        let paths = [0, 1].map(|i| dir.join(format!("fullgpu-feed-{}-{i}", std::process::id())));
+        paths.iter().for_each(|p| std::fs::write(p, [255u8; 16]).unwrap());
+        let part = |i: usize| {
+            format!(
+                r#"{{"images":[{{"id":"b{i}","file":{:?},"temp":true,"raw":{{"width":2,"height":2,"premultiplied":true}}}}],"frames":[{{"draws":[{{"kind":"image","id":"b{i}","quad":[0,0,2,2],"radius":0,"opacity":1}}]}}]}}"#,
+                paths[i]
+            )
+        };
+        let mut feed = open(&[&part(0), &part(1), r#"{"audio":null,"end":true}"#]);
+        let (keys, end) = drain(&mut feed);
+        assert_eq!((keys, end.unwrap()), (vec![Key::Image("b0".into()), Key::Image("b1".into())], 2));
+        assert!(paths.iter().all(|p| !p.exists()));
     }
 
     #[test]

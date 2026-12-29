@@ -79,13 +79,21 @@ pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let out = Command::new("ffmpeg").args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
     anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
-    for p in rgba.chunks_mut(4) {
+    premultiply(&mut rgba);
+    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
+}
+
+/// Multiplica el color de cada píxel RGBA por su alfa.
+pub fn premultiply(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
         let a = p[3] as u32;
+        if a == 255 {
+            continue;
+        }
         for c in &mut p[..3] {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
 }
 
 /// true si la fuente es de rango completo (color_range=pc, p. ej. yuvj420p).
