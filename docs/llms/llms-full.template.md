@@ -93,14 +93,16 @@ await still({ entry: "src/index.tsx", id: "Promo", out: "out/cover.png", frame: 
 ## Studio
 
 `npx fullgpu studio src/index.tsx` (alias `preview`) opens a live preview in the browser. The frames are drawn by the same native engine as the
-final video, so what you see is what `render` writes. It listens only on this computer, and reloads when a file of the project is saved.
+final video, so what you see is what `render` writes. It listens only on this computer, and reloads when a file of the project is saved: code, CSS, Sass, the
+Tailwind config, fonts, images and videos. A font installed in the system while it runs needs a restart.
 
 - Compositions and folders, play, step, seek, loop, speed (0.25x to 4x), volume, in and out points, zoom, transparency grid, and a timeline with the
   nested sequences, videos and sounds.
 - A form for the props (from the zod `schema`, or guessed from `defaultProps`) and the same props as JSON.
-- Warnings and errors with file and line, a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
-- Keys: Space plays; arrows step (with Shift, one second); Home and End; J, K and L; I and O mark the range and X clears it; G is the grid;
-  + and - zoom and 0 fits; ? shows the rest.
+- Warnings and errors with file and line, or the component they come from, a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.
+- Keys: Space plays; Enter stops and goes back to where playback started; arrows step (with Shift, one second); A and E (or Home and End) go to
+  the first and last frame; G goes to a frame; J, K and L; I and O mark the range and X clears it; Page Up and Page Down change the composition,
+  Ctrl+K finds one; T shows the transparency grid; F is full screen; M mutes; R renders; + and - zoom and 0 fits; ? shows the list.
 - For agents: the Studio is for people. To look at frames yourself use `still`.
 
 ## Workflow for agents
@@ -240,6 +242,7 @@ Exports of `react`: {{REACT_EXPORTS}}.
 Semantics to keep in mind:
 
 - Animate from `useCurrentFrame()`, as Remotion recommends anyway: frames may be rendered in any order. State and refs live as long as the component is mounted.
+- Dates in `--props` are ISO strings: they arrive as a `Date` when the default value or the zod schema has a date.
 - Data can be loaded in `calculateMetadata`, or with `useEffect` + `delayRender` / `continueRender`: the frame waits, and the load runs once per composition.
 - `<Video>`/`<OffthreadVideo>`/`@remotion/media` `<Video>`: `trimBefore`/`trimAfter` (or `startFrom`/`endAt`) in
   frames, `playbackRate`, `objectFit` (`cover`, `contain` (the default), `fill`), `muted`. Give it a size, for example
