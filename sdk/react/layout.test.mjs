@@ -448,7 +448,7 @@ test("h1 lleva los márgenes del navegador, pero margin: 0 del autor los anula",
   const col = (h1Style) => h("div", { style: { position: "absolute", left: 0, top: 0, width: 500 } }, h("h1", { style: { fontSize: 40, lineHeight: "50px", ...h1Style } }, "T"), h("div", { style: { height: 10, background: "red" } }));
   const [t1, r1] = await draw(col({}));
   near(t1.y, Math.round(40 * 0.67) + 25, "h1 con margen por defecto");
-  near(r1.y, 40 * 0.67 * 2 + 50, "el bloque siguiente baja");
+  near(r1.y, Math.round(40 * 0.67 * 2 + 50), "el bloque siguiente baja");
   const [t2, r2] = await draw(col({ margin: 0 }));
   near(t2.y, 25, "sin margen");
   near(r2.y, 50, "pegado al h1");
@@ -964,6 +964,80 @@ test("la línea base de un texto cae en un píxel entero de la página, esté do
   assert.deepEqual(await at({ top: 10.75, lineHeight: "25.5px" }, "a\nb"), [10, 0.5]);
   assert.deepEqual(await at({ top: 10.9, lineHeight: "25.5px" }, "a\nb"), [10, 0.5], "el mismo dibujo mientras no salte ninguna línea");
   assert.deepEqual(await at({ top: 10.9, lineHeight: "25px" }, "a\nb"), [11, undefined]);
+});
+
+/** Los bordes [izquierda, arriba, derecha, abajo] de lo que pinta un elemento de una página de Chrome, en px de la salida. */
+async function edges(el, { scale = 1, type = "rect", warnings = [] } = {}) {
+  const host = renderFrame(h(AbsoluteFill, null, el), { ...CONFIG, frame: 0 });
+  const out = resolve(await layoutFrame(host, { ...CONFIG, scale, measure: fakeMeasure, warn: (m) => warnings.push(m), sizeOf: () => ({ w: 120, h: 80, ratio: 1.5 }) }));
+  return out.filter((n) => n.type === type).map((n) => [n.x, n.y, n.x + n.width, n.y + n.height].map((v) => Math.round(v * scale * 1e4) / 1e4));
+}
+const placed = (f, style, ...inside) => h("div", { style: { position: "absolute", left: 20 + f, top: 16 + f, width: 60.5, height: 40.3, background: "red", ...style } }, ...inside);
+
+test("los bordes de una caja caen en píxeles enteros de la salida, como en Chrome", async () => {
+  // Leídos de sus fotogramas, con devicePixelRatio 1 y 2.
+  const all = async (scale, f = [0, 0.25, 0.5, 0.75]) => (await Promise.all(f.map((v) => edges(placed(v), { scale })))).flat();
+  assert.deepEqual(await all(1), [[20, 16, 81, 56], [20, 16, 81, 57], [21, 17, 81, 57], [21, 17, 81, 57]]);
+  assert.deepEqual(await all(2), [[40, 32, 161, 113], [41, 33, 162, 113], [41, 33, 162, 114], [42, 34, 163, 114]]);
+  // Un hijo cuenta desde donde está de verdad su padre, no desde donde se pinta.
+  const inner = h("div", { style: { position: "absolute", left: 7.4, top: 5.4, width: "50%", height: "50%", background: "blue" } });
+  assert.deepEqual((await edges(placed(0, {}, inner)))[1], [27, 21, 58, 42]);
+  assert.deepEqual((await edges(placed(0.25, {}, inner)))[1], [28, 22, 58, 42]);
+  assert.deepEqual((await edges(placed(0.5, {}, inner)))[1], [28, 22, 58, 42]);
+});
+
+test("los tercios de una rejilla acaban en los píxeles de Chrome, que cuenta en 1/64", async () => {
+  const cell = (c) => h("div", { key: c, style: { background: c } });
+  const row = (f) => edges(placed(f, { width: 100, background: "none", display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 1.5 }, ...["red", "green", "blue"].map(cell)));
+  assert.deepEqual((await row(0.5)).map(([a, , b]) => [a, b]), [[21, 53], [54, 87], [88, 120]]);
+  assert.deepEqual((await row(0.75)).map(([a, , b]) => [a, b]), [[21, 53], [55, 87], [88, 121]]);
+});
+
+test("una caja muy fina ocupa un píxel, y una de menos de 1/16, ninguno", async () => {
+  const tall = async (height, f, scale = 1) => (await edges(placed(0, { top: 10 + f, height }), { scale })).map(([, a, , b]) => [a, b])[0];
+  assert.deepEqual([await tall(0.2, 0), await tall(0.5, 0.5), await tall(1.5, 0), await tall(1.5, 0.5)], [[10, 11], [11, 12], [10, 12], [11, 12]]);
+  assert.deepEqual([await tall(0.05, 0), await tall(0.05, 0, 2)], [[10, 10], [20, 21]]);
+});
+
+test("lo que se mueve con translate guarda su fracción; girado o a escala, sale de un píxel entero", async () => {
+  const at = async (f, style, ...inside) => (await edges(placed(f, style, ...inside)))[0];
+  // La caja mide lo que en su sitio, y el movimiento no salta de píxel en píxel.
+  assert.deepEqual(await at(0, { transform: "translate(0.25px, 0.5px)" }), [20.25, 16.5, 81.25, 56.5]);
+  assert.deepEqual(await at(0, { left: 55.25, top: 40.25, width: 61, height: 41, transform: "translate(-50%, -50%)" }), [24.5, 19.5, 85.5, 60.5]);
+  const inner = h("div", { style: { position: "absolute", left: 10.4, top: 8.4, width: 20.5, height: 10.5, background: "blue" } });
+  const [outer, child] = await edges(placed(0.5, { transform: "scale(2)", transformOrigin: "0 0" }, inner));
+  assert.deepEqual([outer, child], [[21, 17, 143, 97], [41, 33, 83, 55]]);
+});
+
+test("imágenes, recortes, sombras y fondos siguen los bordes de su caja", async () => {
+  assert.deepEqual(await edges(h("img", { src: "a.png", style: { position: "absolute", left: 20.5, top: 16.5, width: 60.5, height: 40.3 } }), { type: "image" }), [[21, 17, 81, 57]]);
+  // Con relleno: la imagen redondea los suyos, contados desde la caja de verdad.
+  assert.deepEqual(await edges(h("img", { src: "a.png", style: { position: "absolute", left: 20.25, top: 16.25, width: 60.5, height: 40.3, padding: 3.3, border: "2px solid black", boxSizing: "border-box" } }), { type: "image" }), [[26, 22, 75, 51]]);
+  const host = renderFrame(h(AbsoluteFill, null, placed(0.25, { overflow: "hidden", border: "1.5px solid blue", boxShadow: "0 0 4px red" }, h("div", { style: { width: 200, height: 100, background: "blue" } }))), { ...CONFIG, frame: 0 });
+  const [page] = await layoutFrame(host, { ...CONFIG, measure: fakeMeasure });
+  const box = page.children[0];
+  const clip = box.children.find((n) => n.clip).clip;
+  assert.deepEqual([box.x, box.y, clip.x, clip.y, clip.width, clip.height], [20, 16, 1, 1, 59, 39]);
+});
+
+test("con la salida ampliada, los bordes de CSS se redondean en sus píxeles", async () => {
+  const width = async (v, scale) => {
+    const host = renderFrame(h("div", { style: { width: 50, height: 50, border: `${v}px solid red` } }), { ...CONFIG, frame: 0 });
+    return resolve(await layoutFrame(host, { ...CONFIG, scale, measure: fakeMeasure }))[0].border.width;
+  };
+  assert.deepEqual([await width(2.6, 1), await width(2.6, 2), await width(0.3, 2), await width(1.5, 2)], [2, 2.5, 0.5, 1.5]);
+});
+
+test("con la salida ampliada, los textos se miden y se colocan en sus píxeles", async () => {
+  const asked = [];
+  const measure = async (specs) => (asked.push(...specs), specs.map(() => ({ width: 80, lines: 1, normalLineHeight: 20, height: 20 })));
+  const at = async (scale) => {
+    const host = renderFrame(h("div", { style: { position: "absolute", top: 10.3, width: 100 } }, "a"), { ...CONFIG, frame: 0 });
+    return resolve(await layoutFrame(host, { ...CONFIG, scale, measure }))[0];
+  };
+  assert.deepEqual([(await at(1)).y - 10, (await at(2)).y - 10], [10, 10.5]);
+  assert.deepEqual([asked[0].density, asked.at(-1).density], [undefined, 2]);
+  assert.equal((await at(2)).density, 2);
 });
 
 test("dos renders de tamaños distintos a la vez no se cambian los vw", async () => {

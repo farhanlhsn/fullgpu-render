@@ -227,7 +227,7 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   const root = new Root();
   const element = createElement(info.component, all);
   // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
-  const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure }, async ({ frame, scale }) => {
+  const comp = composition({ width, height, fps, durationInFrames, background: "transparent", fonts, measure, softEdges: true }, async ({ frame, scale }) => {
     setOutputScale(scale);
     const tree = await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }).catch((e) => Promise.reject(explain(e)));
     const { host, text } = await styled(tree);

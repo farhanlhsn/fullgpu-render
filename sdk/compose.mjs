@@ -183,6 +183,7 @@ export function textSpec(node) {
   for (const k of ["wordSpacing", "indent", "maxLines", "ellipsis", "balance"]) if (node[k]) spec[k] = node[k];
   if (node.wrap) spec.wrap = node.wrap;
   if (node.snap != null) spec.snap = node.snap; // interno: ver onPixel en react/layout.mjs
+  if (node.density) spec.density = node.density; // interno: ver dense en react/layout.mjs
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
@@ -487,6 +488,12 @@ export function probeDuration(file) {
   } catch {
     return null;
   }
+}
+
+/** Los píxeles que toca una caja del lienzo, aunque solo sea en parte. */
+function touched([x, y, w, h]) {
+  const [left, top] = [Math.floor(x + 1e-3), Math.floor(y + 1e-3)];
+  return [left, top, Math.ceil(x + w - 1e-3) - left, Math.ceil(y + h - 1e-3) - top];
 }
 
 /** Dibujos de un rect en la caja `r` del lienzo: sus sombras, su relleno, las sombras interiores y su borde, de atrás adelante. */
@@ -867,7 +874,10 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "rect": {
-        draws.push(...rectDraws(node, box(node), ctx.s, opacity));
+        const parts = rectDraws(node, box(node), ctx.s, opacity);
+        // softEdges (interno, en React): los bordes que caen entre dos píxeles se funden también por la derecha y por abajo, como en Chrome.
+        if (comp.softEdges) for (const d of parts) if (d.kind === "shape" && d.quad.some((v) => Math.abs(v - Math.round(v)) > 1e-3)) d.quad = touched(d.quad);
+        draws.push(...parts);
         return;
       }
       case "text": {
