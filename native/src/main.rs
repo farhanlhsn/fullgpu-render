@@ -17,6 +17,7 @@ mod fontconfig;
 mod fonts;
 mod gpu;
 mod layout;
+mod matrix;
 mod p3;
 mod paint;
 mod pixels;

@@ -2,14 +2,14 @@
 //! lado, sombras interiores y fondos vistos a través de un texto. Se pintan con shaders/paint.wgsl, que solo se compila
 //! cuando aparece la primera.
 
-use crate::gpu::{pipeline, COMPOSE, MAX_DRAWS};
+use crate::gpu::{pipeline, Mix, COMPOSE};
 use crate::layout::Draw;
 use serde::Deserialize;
 
 const PAINT: &str = include_str!("../../shaders/paint.wgsl");
 /// Con más paradas de color, sobran las últimas.
 const MAX_STOPS: usize = 32;
-const SLOT: u64 = 1024;
+pub const SLOT: u64 = 1024;
 
 fn one() -> f32 {
     1.0
@@ -266,51 +266,19 @@ impl PaintUniform {
     }
 }
 
-/// Un pipeline por clase de relleno, con y sin texto, y los uniformes de los dibujos de un fotograma.
-pub struct Pipelines {
-    pipes: [wgpu::RenderPipeline; 4],
-    buf: wgpu::Buffer,
-}
+/// Un pipeline por clase de relleno, con y sin texto.
+pub struct Pipelines([wgpu::RenderPipeline; 4]);
 
 impl Pipelines {
     /// `canvas`: el formato de la textura en la que se pinta.
     pub fn new(device: &wgpu::Device, canvas: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("paint"), source: wgpu::ShaderSource::Wgsl(format!("{COMPOSE}\n{PAINT}").into()) });
-        let pipe = |fs: &str| pipeline(device, &module, "vs", fs, canvas, true);
-        Self {
-            pipes: ["fs_paint", "fs_paint_image", "fs_paint_text", "fs_paint_image_text"].map(pipe),
-            buf: device.create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: SLOT * MAX_DRAWS,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-        }
+        let pipe = |fs: &str| pipeline(device, &module, "vs", fs, canvas, Mix::Over);
+        Self(["fs_paint", "fs_paint_image", "fs_paint_text", "fs_paint_image_text"].map(pipe))
     }
 
     pub fn pick(&self, image: bool, text: bool) -> &wgpu::RenderPipeline {
-        &self.pipes[image as usize + 2 * text as usize]
-    }
-
-    /// Uniformes del dibujo `slot`, para el binding 6.
-    pub fn uniform(&self, slot: u64) -> wgpu::BindingResource<'_> {
-        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-            buffer: &self.buf,
-            // Los que no caben acaban en el error de demasiadas primitivas de `submit`.
-            offset: slot.min(MAX_DRAWS - 1) * SLOT,
-            size: wgpu::BufferSize::new(std::mem::size_of::<PaintUniform>() as u64),
-        })
-    }
-
-    pub fn write(&self, queue: &wgpu::Queue, paints: &[PaintUniform]) {
-        let mut padded = vec![0u8; paints.len() * SLOT as usize];
-        for (u, slot) in paints.iter().zip(padded.chunks_mut(SLOT as usize)) {
-            let b = bytemuck::bytes_of(u);
-            slot[..b.len()].copy_from_slice(b);
-        }
-        if !padded.is_empty() {
-            queue.write_buffer(&self.buf, 0, &padded);
-        }
+        &self.0[image as usize + 2 * text as usize]
     }
 }
 
@@ -394,6 +362,17 @@ mod tests {
 
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
+    fn borde_doble_que_sigue_la_curva_de_las_esquinas() {
+        let border = |radius: f32| paint(serde_json::json!([{ "kind": "paint", "rect": [0, 0, 32, 32], "radii": vec![[radius; 2]; 4], "border": { "widths": [9, 9, 9, 9], "colors": [BLACK, BLACK, BLACK, BLACK], "styles": vec!["double"; 4] } }]));
+        let y = border(16.0);
+        assert!(y(16, 1) < 20 && y(16, 4) > 230 && y(16, 7) < 20 && y(16, 11) > 230, "recto por arriba");
+        assert!(y(5, 5) < 40 && y(7, 7) > 200 && y(9, 9) < 40 && y(12, 12) > 230, "y en la diagonal: {} {} {} {}", y(5, 5), y(7, 7), y(9, 9), y(12, 12));
+        let y = border(0.0);
+        assert!(y(1, 1) < 20 && y(4, 4) > 230 && y(7, 7) < 20 && y(4, 16) > 230 && y(1, 4) < 20, "en ángulo recto, como siempre");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
     fn sombra_interior_y_sombra_con_su_propio_hueco() {
         let y = paint(serde_json::json!([{ "kind": "paint", "rect": [8, 8, 16, 16], "color": BLACK, "shadow": { "inset": true, "hole": [0, 0, 32, 32] } }]));
         assert!(y(2, 16) < 20 && y(16, 16) > 230 && y(40, 16) > 230);
@@ -420,5 +399,48 @@ mod tests {
         let fill = serde_json::json!({ "kind": "shape", "quad": [0, 0, 64, 32], "rect": [0, 0, 64, 32], "radius": 0, "softness": 1, "color": BLACK, "opacity": 1 });
         let y = paint(serde_json::json!([{ "kind": "group", "mask": { "kind": "box", "rect": [0, 0, 32, 32], "radii": [[16, 16], [0, 0], [0, 0], [0, 0]] }, "draws": [fill] }]));
         assert!(y(1, 1) > 230 && y(30, 1) < 20 && y(1, 30) < 20 && y(40, 16) > 230);
+    }
+
+    /// Cuántos píxeles de una fila no son ni blancos ni negros.
+    fn soft(y: &impl Fn(usize, usize) -> i32, row: usize) -> usize {
+        (0..64).filter(|&x| (30..225).contains(&y(x, row))).count()
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn deformada_por_un_grupo_los_bordes_siguen_siendo_de_un_pixel() {
+        // Ocho veces más ancha: sin contar con la deformación, el borde se difuminaría 8 px.
+        let wide = |paint: serde_json::Value| paint_in(serde_json::json!([8, 0, 0, 1, 0, 0]), paint);
+        let stops = [[0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, 1.0]];
+        let y = wide(serde_json::json!({ "rect": [1, 0, 5, 32], "radii": [[0, 0], [1, 2], [0, 0], [0, 0]], "gradient": { "kind": "linear", "stops": stops } }));
+        assert!(y(6, 16) > 230 && y(10, 16) < 20 && y(46, 16) < 20 && y(50, 16) > 230 && soft(&y, 16) <= 2, "{} borrosos", soft(&y, 16));
+        let line = serde_json::json!({ "widths": [0, 1, 0, 1], "colors": [BLACK, BLACK, BLACK, BLACK] });
+        let y = wide(serde_json::json!({ "rect": [1, 0, 6, 32], "border": line }));
+        assert!(y(12, 16) < 20 && y(30, 16) > 230 && y(52, 16) < 20 && soft(&y, 16) <= 4, "{} borrosos", soft(&y, 16));
+        let y = wide(serde_json::json!({ "rect": [0, 0, 8, 32], "tile": [0, 0, 2, 32], "step": [4, 0], "gradient": { "kind": "linear", "stops": stops } }));
+        assert!(y(8, 16) < 20 && y(24, 16) > 230 && y(40, 16) < 20 && soft(&y, 16) <= 4, "{} borrosos", soft(&y, 16));
+    }
+
+    fn paint_in(matrix: serde_json::Value, mut one: serde_json::Value) -> impl Fn(usize, usize) -> i32 {
+        one["kind"] = "paint".into();
+        paint(serde_json::json!([{ "kind": "group", "matrix": matrix, "draws": [one] }]))
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn dentro_de_una_capa_con_filtro_y_mezcla() {
+        let red = serde_json::json!({ "kind": "paint", "rect": [0, 0, 32, 32], "radii": [[8, 8], [0, 0], [0, 0], [0, 0]], "color": [1, 0, 0, 1] });
+        let gray = serde_json::json!({ "kind": "color", "matrix": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]] });
+        let y = paint(serde_json::json!([{ "kind": "group", "filters": [gray], "blend": "multiply", "draws": [red] }]));
+        assert!(y(16, 16) < 20 && y(0, 0) > 230 && y(40, 16) > 230);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn no_hay_limite_de_dibujos_por_fotograma() {
+        let mut draws: Vec<_> = (0..1100).map(|_| serde_json::json!({ "kind": "paint", "rect": [0, 0, 8, 8], "color": [1, 1, 1, 1] })).collect();
+        draws.push(serde_json::json!({ "kind": "paint", "rect": [32, 0, 32, 32], "color": BLACK }));
+        let y = paint(draws.into());
+        assert!(y(48, 16) < 20 && y(4, 4) > 230);
     }
 }

@@ -120,8 +120,9 @@ export function fillDraw({ color, gradient, tile }, rect, corners, s, opacity, a
 
 export const borderDraw = (border, rect, corners, opacity) => ({ ...shape(rect, corners, opacity), border: paintBorder(border) });
 
-function tiled(tile, [x, y], s) {
+function tiled(tile, rect, s) {
   if (!tile) return null;
+  const [x, y] = rect;
   const { stepX = 0, stepY = 0 } = tile;
   return { tile: [x + tile.x * s, y + tile.y * s, tile.width * s, tile.height * s], ...((stepX || stepY) && { step: [stepX * s, stepY * s] }) };
 }

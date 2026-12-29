@@ -1,10 +1,13 @@
+
 // Traductor de valores CSS de `style={{...}}` a números y estructuras que entiende el layout (fondos, bordes y sombras, en
 // paint.mjs). Lo que el motor no sabe pintar lanza un error con el nombre de la propiedad: el layout lo convierte en un aviso
 // y sigue sin ese efecto.
 import { parseColor } from "../color.mjs";
-import { evaluate, isMath, setViewport, split } from "./values.mjs";
+import * as plain from "../filters.mjs";
+import * as mat from "../matrix.mjs";
+import { angle, evaluate, factor, isMath, number, setViewport, split } from "./values.mjs";
 
-export { isMath, setViewport };
+export { angle, factor, isMath, number, setViewport };
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis o de comillas. */
 export function splitTop(s, sep = ",") {
@@ -57,18 +60,6 @@ export function length(v, opts = {}) {
   if (!q.pct) return q.px ?? q.n;
   return q.px ? new Mixed((size) => q.px + (size * q.pct) / 100) : { percent: q.pct };
 }
-
-/** Número sin unidad, también si es una cuenta; NaN si no lo es. */
-export function number(v) {
-  if (typeof v !== "string" || !isMath(v)) return Number(v);
-  try {
-    return evaluate(v.trim())?.n ?? NaN;
-  } catch {
-    return NaN;
-  }
-}
-/** Lo mismo, y un porcentaje es una fracción: "50%" -> 0.5. */
-export const factor = (v) => (/%\s*$/.test(v) && !isMath(v) ? parseFloat(v) / 100 : number(v));
 
 /** px de una longitud ya leída, si el 100 % mide `size`. */
 export const resolve = (l, size) => (typeof l === "number" ? l : l instanceof Mixed ? l.at(size) : (size * l.percent) / 100);
@@ -271,76 +262,105 @@ export function textDecoration(style, opts) {
   return out;
 }
 
-const num = (s, size, opts) => along(s.trim(), size, opts);
 
-/** Ángulo CSS -> grados. */
-export function angle(v) {
-  let q = null;
-  try {
-    q = evaluate(String(v).trim());
-  } catch {
-    // una cuenta mal escrita: el mismo aviso
-  }
-  if (q?.deg == null && q?.n !== 0) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
-  return q.deg ?? 0;
-}
-
-/** filter -> { blur: sigma en px, unsupported: nombres de las demás funciones }. */
-export function filter(v) {
-  const out = { blur: 0, unsupported: [] };
-  if (v == null || String(v).trim() === "none") return out;
-  for (const fn of splitTop(String(v).trim(), " ")) {
-    const [, name, arg] = fn.match(/^([\w-]+)\((.*)\)$/s) ?? [null, fn, ""];
-    if (name === "blur") out.blur = Math.hypot(out.blur, length(arg.trim() || 0)); // dos seguidos suman varianzas
-    else out.unsupported.push(name);
-  }
-  return out;
+/**
+ * filter (o backdrop-filter) -> { blur, steps, unsupported }: con solo desenfoques, su sigma en px; si no, todos los pasos en
+ * orden (ver filters.mjs). `unsupported`: un mensaje por cada función que se salta.
+ */
+export function filter(v, opts = {}) {
+  const { steps, errors } = plain.parseFilter(v, { length: (l) => px(l, opts), ...(opts.color && { color: opts.color }) });
+  const blur = plain.onlyBlur(steps);
+  return blur == null ? { blur: 0, steps, unsupported: errors } : { blur, steps: [], unsupported: errors };
 }
 
 /**
  * transform -> { tx, ty, scale, rotate }: p' = t + scale * R(rotate) * p (alrededor del transform-origin, que aplica el
- * layout), con rotate en grados. Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los
- * porcentajes.
+ * layout), con rotate en grados. Si hace algo más (escala desigual o negativa, skew, 3D...), { matrix }: 16 números como los de
+ * matrix3d(). Las funciones se componen en orden, como en CSS. `w`, `h`: tamaño de la caja, para los porcentajes.
  */
 export function transform(v, w, h, opts) {
   const out = { tx: 0, ty: 0, scale: 1, rotate: 0 };
   if (v == null || String(v).trim() === "none") return out;
-  for (const fn of String(v).matchAll(/([a-zA-Z0-9]+)\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g)) {
-    const [, name, raw] = fn;
-    const args = splitTop(raw).map((a) => a.trim());
-    const translate = (x, y) => {
-      const a = (out.rotate * Math.PI) / 180;
-      out.tx += out.scale * (Math.cos(a) * x - Math.sin(a) * y);
-      out.ty += out.scale * (Math.sin(a) * x + Math.cos(a) * y);
-    };
-    switch (name) {
-      case "translate":
-      case "translate3d":
-        translate(num(args[0], w, opts), args[1] ? num(args[1], h, opts) : 0);
-        break;
-      case "translateX":
-        translate(num(args[0], w, opts), 0);
-        break;
-      case "translateY":
-        translate(0, num(args[0], h, opts));
-        break;
-      case "scale":
-      case "scale3d": {
-        const sx = factor(args[0]);
-        const sy = args[1] ? factor(args[1]) : sx;
-        if (Math.abs(sx - sy) > 1e-6) throw new Error(`transform scale(${raw}) with different x and y is not supported`);
-        out.scale *= sx;
-        break;
-      }
-      case "rotate":
-      case "rotateZ":
-        out.rotate += angle(args[0]);
-        break;
-      default:
-        throw new Error(`transform ${name}() is not supported`);
+  const steps = plain.functions(v).map(([name, raw]) => {
+    try {
+      return transformStep(name, splitTop(raw), w, h, opts);
+    } catch (e) {
+      throw new Error(`transform ${name}(${raw}): ${e.message}`);
     }
+  });
+  if (!steps.every((s) => s.move || s.scale || s.turn != null)) return { matrix: mat.multiply(mat.IDENTITY, ...steps.map(stepMatrix)) };
+  for (const { move, scale, turn } of steps) {
+    if (move) {
+      const a = (out.rotate * Math.PI) / 180;
+      out.tx += out.scale * (Math.cos(a) * move[0] - Math.sin(a) * move[1]);
+      out.ty += out.scale * (Math.sin(a) * move[0] + Math.cos(a) * move[1]);
+    } else if (scale) out.scale *= scale;
+    else out.rotate += turn;
   }
   return out;
+}
+
+const stepMatrix = ({ move, scale, turn, matrix }) => matrix ?? (move ? mat.translation(...move) : scale ? mat.scaling(scale) : mat.rotation(turn));
+
+/** Una función de transform: { move: [x, y] }, { scale }, { turn: grados } o, si no es ninguna de esas, { matrix }. */
+function transformStep(name, args, w, h, opts) {
+  const move = (x, y = "0", z = "0") => {
+    const [dx, dy, dz] = [along(x, w, opts), along(y, h, opts), px(z, opts)];
+    return dz ? { matrix: mat.translation(dx, dy, dz) } : { move: [dx, dy] };
+  };
+  const size = (x, y = x, z = "1") => {
+    const [sx, sy, sz] = [x, y, z].map(plain.ratio);
+    return sx > 0 && Math.abs(sx - sy) <= 1e-6 && (sz === 1 || sz === sx) ? { scale: sx } : { matrix: mat.scaling(sx, sy, sz) };
+  };
+  const numbers = (count) => {
+    if (args.length !== count) throw new Error(`it takes ${count} numbers`);
+    return { matrix: mat.matrix4(args.map(plain.ratio)) };
+  };
+  switch (name) {
+    case "translate":
+    case "translate3d":
+      return move(...args);
+    case "translateX":
+      return move(args[0]);
+    case "translateY":
+      return move("0", args[0]);
+    case "translateZ":
+      return move("0", "0", args[0]);
+    case "scale":
+    case "scale3d":
+      return size(...args);
+    case "scaleX":
+      return size(args[0], "1");
+    case "scaleY":
+      return size("1", args[0]);
+    case "scaleZ":
+      return { matrix: mat.scaling(1, 1, plain.ratio(args[0])) };
+    case "rotate":
+    case "rotateZ":
+      return { turn: angle(args[0]) };
+    case "rotateX":
+      return { matrix: mat.rotation(angle(args[0]), 1, 0, 0) };
+    case "rotateY":
+      return { matrix: mat.rotation(angle(args[0]), 0, 1, 0) };
+    case "rotate3d": {
+      const [x, y, z] = args.slice(0, 3).map(plain.ratio);
+      return { matrix: mat.rotation(angle(args[3]), x, y, z) };
+    }
+    case "skew":
+      return { matrix: mat.skewing(angle(args[0]), angle(args[1] ?? "0")) };
+    case "skewX":
+      return { matrix: mat.skewing(angle(args[0])) };
+    case "skewY":
+      return { matrix: mat.skewing(0, angle(args[0])) };
+    case "matrix":
+      return numbers(6);
+    case "matrix3d":
+      return numbers(16);
+    case "perspective":
+      return { matrix: args[0] === "none" ? mat.IDENTITY : mat.perspective(px(args[0], opts)) };
+    default:
+      throw new Error("it is not supported");
+  }
 }
 
 const WEIGHTS = { normal: 400, bold: 700, lighter: 300, bolder: 700 };

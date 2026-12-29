@@ -7,11 +7,26 @@
 @fragment
 fn fs_video(v: VOut) -> @location(0) vec4f {
   let uv = video_uv(v.uv);
-  var y = textureSample(tex_y, samp, uv).r;
-  var c = textureSample(tex_uv, samp, uv).rg - vec2f(0.5);
-  if (d.params.w > 1.5) {
-    return textureSample(tex_y, samp, uv) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  var one = textureSample(tex_y, samp, uv);
+  var two = textureSample(tex_uv, samp, uv).rg;
+  if (d.mat[0].w == 1.0) {
+    let part = d.color2.zw - d.color2.xy;
+    let n = taps(v.px, vec2f(textureDimensions(tex_y)) * abs(part));
+    one = vec4f(0.0);
+    two = vec2f(0.0);
+    for (var i = 0; i < n.x * n.y; i++) {
+      let at = uv + tap(v.px, n, i) * part;
+      one += textureSampleLevel(tex_y, samp, at, 0.0);
+      two += textureSampleLevel(tex_uv, samp, at, 0.0).rg;
+    }
+    one /= f32(n.x * n.y);
+    two /= f32(n.x * n.y);
   }
+  if (d.params.w > 1.5) {
+    return one * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  }
+  var y = one.r;
+  var c = two - vec2f(0.5);
   if (d.params.w < 0.5) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
     c = c * (255.0 / 224.0);
