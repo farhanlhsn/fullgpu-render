@@ -44,7 +44,7 @@ const SHIMS = {
   "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "effects", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animated-emoji", "animation-utils", "captions", "effects", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
 

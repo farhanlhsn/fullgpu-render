@@ -261,6 +261,12 @@ test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las
   await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
 });
 
+test("@remotion/animated-emoji es el del proyecto, y sus vídeos conservan la transparencia", async () => {
+  const emoji = pkg("@remotion/animated-emoji", `import { OffthreadVideo, staticFile } from "remotion"; import { createElement } from "react"; export const AnimatedEmoji = ({ emoji }) => createElement(OffthreadVideo, { src: staticFile(emoji + "-1x.webm"), transparent: true, style: { width: 90, height: 90 } });`);
+  const { streams, warnings } = await compiled(await project({ "index.jsx": root(`return <AnimatedEmoji emoji="smile" />;`, `import { AnimatedEmoji } from "@remotion/animated-emoji";`), ...emoji }, { mediaRoot: tmpdir() }));
+  assert.deepEqual([streams.map((s) => [s.file, s.opaque]), warnings], [[["smile-1x.webm", undefined]], []]);
+});
+
 test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {
   const index = root(`return <p>{typeof other} {seen.join(" | ")}</p>;`, `import { parseMedia, downloadAndParseMedia, other } from "@remotion/media-parser";
     const seen = [];
