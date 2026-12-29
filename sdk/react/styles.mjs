@@ -620,8 +620,13 @@ const MISSING = "stylesheets need the packages postcss and postcss-selector-pars
 
 /** Saca de un árbol los <style>: devuelve los nodos que quedan y apunta sus textos en `found`. */
 function takeSheets(nodes, found) {
-  if (!nodes.some((n) => n.type === "style" || n.children?.length)) return nodes;
+  if (!nodes.some((n) => n.type === "style" || n.type === "link" || n.children?.length)) return nodes;
   return nodes.filter((n) => {
+    if (n.type === "link") {
+      const { rel, href } = n.props;
+      if (/\bstylesheet\b/i.test(rel ?? "") && href && matchMedia(n)) found.push(`@import url(${JSON.stringify(href)});`);
+      return false;
+    }
     if (n.type !== "style") {
       if (n.children?.length) n.children = takeSheets(n.children, found);
       return true;
@@ -637,11 +642,24 @@ const usesVars = (nodes) => nodes.some((n) => (n.props?.style && Object.entries(
 
 /**
  * Prepara los estilos de una composición: devuelve `host -> { host, text }`, que aplica a los nodos de un fotograma la hoja del
- * proyecto (`css`) y los <style> que haya entre ellos. Sin hojas ni var() los deja como están, y no carga nada.
+ * proyecto (`css`) y los <style> que haya entre ellos. Sin hojas ni var() los deja como están, y no carga nada. Las fuentes de
+ * las hojas van a `fonts`, un FontBook.
  */
-export function frameStyles({ css = "", width, height, warn }) {
+export function frameStyles({ css = "", width, height, warn, fonts }) {
   const stylers = new Map();
   let lib = null;
+  const env = { width, height };
+  /** Declara los @font-face de unas hojas y los de las que importan de la web, que solo se leen para eso. */
+  const declare = async ({ fontFaces, imports }, StyleSheets) => {
+    for (const url of imports) {
+      const text = await fonts.stylesheet(url);
+      if (text == null) continue;
+      const far = new StyleSheets([text], env, warn);
+      far.fontFaces.forEach((f) => fonts.addFontFace(f, url.replace(/^\/\//, "https://")));
+      if (far.rules.length) warn(`only the fonts of the stylesheet ${url} are used: its rules are ignored`);
+    }
+    fontFaces.forEach((f) => fonts.addFontFace(f));
+  };
   return async (tree) => {
     const found = [];
     const host = takeSheets(tree, found);
@@ -653,7 +671,9 @@ export function frameStyles({ css = "", width, height, warn }) {
     let styler = stylers.get(key);
     if (!styler) {
       if (stylers.size > 20) stylers.clear(); // un <style> distinto en cada fotograma
-      stylers.set(key, (styler = new Styler(new StyleSheets([PAGE, css, ...found], { width, height }, warn), { width, height, warn })));
+      const sheets = new StyleSheets([PAGE, css, ...found], env, warn);
+      if (fonts) await declare(sheets, StyleSheets);
+      stylers.set(key, (styler = new Styler(sheets, { width, height, warn })));
     }
     return { host: styler.apply(host), text: styler.text };
   };

@@ -6,7 +6,7 @@
 // si no está, se descarga de la release de GitHub que corresponde a la versión del paquete.
 import { spawnSync, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync, realpathSync } from "node:fs";
-import { resolve, dirname, join, basename, extname } from "node:path";
+import { resolve, dirname, join, basename, extname, isAbsolute } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { drawCount } from "./compose.mjs";
@@ -145,8 +145,8 @@ export function pickComposition(comps, id) {
 
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
-  const missing = [...new Set(files)].filter((f) => !exists(join(mediaRoot, f)));
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.fonts ?? []).map((f) => f.file), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const missing = [...new Set(files)].filter((f) => !exists(isAbsolute(f) ? f : join(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   let maxDraws = 0;
   let worst = 0;
@@ -196,7 +196,7 @@ async function loadEntry(entry, mediaRoot) {
   return { kind: "react", comps: await loadProject(file, { mediaRoot: defaultMediaRoot({ mediaRoot, react: true, cwd: process.cwd(), exists: existsSync }) }) };
 }
 
-const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+const estimateText = async (specs) => specs.map((s) => s.text == null ? {} : ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
 async function textMeasurer({ download, warnings }) {
@@ -244,7 +244,7 @@ async function prepare(args, { download }) {
 async function compileWith(p, opts = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { sink: opts.sink, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
+    return await compile(p.comp, { sink: opts.sink, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure, warn: (msg) => p.warnings.add(msg) });
   } finally {
     if (!opts.keepOpen) await p.done();
   }

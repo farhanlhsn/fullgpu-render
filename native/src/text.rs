@@ -780,12 +780,16 @@ impl TextRasterizer {
         let font = self.fonts.get_font(key.font_id, key.font_weight)?;
         let size = f32::from_bits(key.font_size_bits);
         let mut scaler = self.scaler.builder(font.as_swash()).size(size).build();
-        let slant = key.flags.contains(CacheKeyFlags::FAKE_ITALIC).then(|| Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0)));
+        // swash lo hace crecer hacia arriba y a la derecha; aquí, hacia los cuatro lados por igual.
+        let extra = size * bold_extra(size) / 2.0;
+        let centered = Transform::translation(-extra, -extra);
+        let slant = key.flags.contains(CacheKeyFlags::FAKE_ITALIC);
+        let place = if slant { centered.then(&Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))) } else { centered };
         Render::new(&[Source::Outline])
             .format(Format::Alpha)
             .offset(Vector::new(key.x_bin.as_float(), key.y_bin.as_float()))
-            .embolden(size * bold_extra(size) / 2.0) // crece eso a cada lado
-            .transform(slant)
+            .embolden(extra)
+            .transform(Some(place))
             .render(&mut scaler, key.glyph_id)
     }
 
