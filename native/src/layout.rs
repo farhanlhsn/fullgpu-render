@@ -2,10 +2,12 @@
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
 use crate::paint::Paint;
+use std::sync::Arc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use crate::export::Export;
+use crate::source::Source;
 
 #[derive(Deserialize)]
 pub struct Layout {
@@ -302,15 +304,20 @@ pub struct Stream {
     /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
     #[serde(default = "every_frame")]
     pub step: usize,
-    /// Si la fuente es de rango completo; lo averigua el motor.
+    /// Si se pinta sin su transparencia, en caso de tenerla.
+    #[serde(default)]
+    pub opaque: bool,
+    /// Si es HDR y se deja tal cual, sin pasarlo a SDR (sale lavado, como en Remotion con toneMapped={false}).
+    #[serde(default)]
+    pub raw: bool,
+    /// Lo que hay en el archivo; lo averigua el motor.
     #[serde(skip)]
-    pub full_range: bool,
+    pub source: Arc<Source>,
 }
 
-impl Stream {
-    /// Segundos de fuente que hay que decodificar (con un fotograma de margen).
-    pub fn src_duration(&self, fps: f64) -> f64 {
-        (self.frames + 1) as f64 * self.rate / fps
+impl Default for Stream {
+    fn default() -> Self {
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, opaque: false, raw: false, source: Default::default() }
     }
 }
 
@@ -555,12 +562,6 @@ mod tests {
         assert_eq!((old.file.as_deref(), old.rate, old.preserve_pitch, &old.volume), (None, 1.0, true, &Volume::Level(1.0)));
         assert_eq!((new.file.as_deref(), new.rate, new.preserve_pitch, &new.volume), (Some("b.mp4"), 1.5, false, &Volume::Level(0.3)));
         assert_eq!(faded.volume, Volume::Curve(vec![[0.0, 0.0], [0.5, 1.0]]));
-    }
-
-    #[test]
-    fn duracion_de_fuente_con_margen() {
-        let l = Layout::parse(SAMPLE).unwrap();
-        assert!((l.streams[0].src_duration(30.0) - 572.0 * 0.3 / 30.0).abs() < 1e-9);
     }
 
     #[test]
