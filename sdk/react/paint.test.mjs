@@ -132,6 +132,13 @@ test("border-radius: longhands, % y elipses", () => {
   assert.deepEqual(insetRadius([[10, 10], [0, 0], [4, 4], [8, 8]], 100, 50, [2, 6, 2, 2]), [[8, 8], [0, 0], [0, 0], [6, 6]]);
 });
 
+test("inset y outset: un lado más claro que otro, y lo casi negro se aclara por los dos, como en Chrome", () => {
+  const colors = (v) => bordersOf({ border: v }, TS).map((s) => s.color);
+  const [dark, light] = ["rgba(84, 84, 84, 1)", "rgba(168, 168, 168, 1)"];
+  assert.deepEqual(colors("1px outset #000"), [light, dark, dark, light]);
+  assert.deepEqual(colors("1px inset #000"), [dark, light, light, dark]);
+});
+
 test("box-shadow: todas, con spread, inset y el color del texto si no lo dicen", () => {
   assert.deepEqual(boxShadows("0 40px 80px rgba(31,31,31,0.28)", TS), [{ x: 0, y: 40, blur: 80, color: "rgba(31,31,31,0.28)" }]);
   assert.deepEqual(boxShadows("red 2px 4px 6px 1px, inset 0 0 .1em", TS), [{ x: 2, y: 4, blur: 6, color: "red", spread: 1 }, { x: 0, y: 0, blur: 2, color: "rgba(16, 32, 48, 1)", inset: true }]);
