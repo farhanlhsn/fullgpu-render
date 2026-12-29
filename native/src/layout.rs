@@ -162,6 +162,9 @@ pub struct TextSpec {
     /// Idioma (`lang` de HTML): con `normal_line_height`, decide qué fuente de reserva sale en Linux y la forma de los ideogramas. Sin
     /// él, inglés.
     pub lang: Option<String>,
+    /// Píxeles de la salida que ocupa cada px, si no es uno: con `normal_line_height`, las medidas de las fuentes y las líneas base se
+    /// redondean a ellos y no a px, como Chrome con ese devicePixelRatio.
+    pub density: Option<f32>,
 }
 
 /// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
@@ -277,6 +280,7 @@ impl Default for TextSpec {
             balance: false,
             snap: None,
             lang: None,
+            density: None,
         }
     }
 }
