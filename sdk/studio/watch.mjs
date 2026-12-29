@@ -56,7 +56,7 @@ export function watchFiles(changed) {
     /** Archivos sueltos, una carpeta entera (`dir`) y si, además, vale cualquier otro de sus carpetas (`any`: algo no se encontró). */
     set({ list, dir = null, any = false }) {
       const real = list.map((f) => resolve(f)).filter((f) => !IGNORED.test(f));
-      files = new Map(real.map((f) => [f, print(f)]));
+      files = new Map(real.map((f) => [f, files.has(f) ? files.get(f) : print(f)])); // con la huella de antes: puede haber un aviso en camino
       loose = any;
       tree = dir && existsSync(dir) ? resolve(dir) : null;
       const want = new Map(real.map((f) => [dirname(f), false]));

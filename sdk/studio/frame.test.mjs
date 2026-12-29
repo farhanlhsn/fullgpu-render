@@ -88,3 +88,20 @@ test("describeError da el archivo y la línea del proyecto, con el código de al
   assert.deepEqual([failed.message, failed.file, failed.line, failed.column], ["Unexpected \";\"", file, 1, 12]);
   assert.equal(describeError("texto suelto").message, "texto suelto");
 });
+
+test("las fuentes van con el fotograma, y un texto tiene otro id si cambia la suya", async () => {
+  const layoutOf = (fonts) => ({
+    scene: { width: 9, height: 9, fps: 30, texts: [{ id: "t0", text: "a", font: "Uno, Arial" }, { id: "t1", text: "a", font: "Arial" }] },
+    streams: [], audio: null, images: [], svgs: [{ id: "s0", svg: "<text font-family='uno'>a</text>" }], frames: [{ draws: [{ kind: "text", id: "t0" }, { kind: "text", id: "t1" }, { kind: "svg", id: "s0" }] }], ...fonts,
+  });
+  const pack = (fonts, stamp = () => "1") => {
+    const { json, files } = packFrame(layoutOf(fonts), { frame: 0, stamp });
+    const l = JSON.parse(`{${json}}`);
+    return { files, fonts: l.fonts, ids: l.frames[0].draws.map((d) => d.id) };
+  };
+  const uno = { family: "Uno", file: "/f/uno.woff2", weight: 400 };
+  const [none, some, edited, local] = [pack({}), pack({ fonts: [uno] }), pack({ fonts: [uno] }, () => "2"), pack({ fonts: [{ family: "Uno", local: "Uno Regular", weight: 400 }] })];
+  assert.deepEqual([some.fonts, some.files, none.fonts, local.files], [[uno], ["/f/uno.woff2"], undefined, []]);
+  for (const i of [0, 2]) assert.equal(new Set([none, some, edited, local].map((p) => p.ids[i])).size, 4, `el dibujo ${i} usa la fuente`);
+  assert.equal(new Set([none, some, edited, local].map((p) => p.ids[1])).size, 1, "Arial no es de las suyas");
+});

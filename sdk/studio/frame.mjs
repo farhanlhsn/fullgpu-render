@@ -16,15 +16,22 @@ export const streamId = ({ file, rate, srcStartSec }, { frame, fps, stamp }) => 
 export function packFrame(layout, { frame, stamp }) {
   const ids = new Map();
   const files = new Set();
+  const { streams, frames, audio, scene, fonts = [], ...lists } = layout;
+  // Un texto o un SVG que nombra una fuente del proyecto es otro si cambia ella: el motor lo guarda ya pintado.
+  const faces = fonts.map((f) => (f.file && files.add(f.file), [f.family.toLowerCase(), hash(f, f.file ? stamp(f.file) : null)]));
+  const facesOf = (spec) => {
+    if (!faces.length || spec.file) return [];
+    const said = JSON.stringify(spec).toLowerCase();
+    return faces.filter(([family]) => said.includes(family)).map(([, own]) => own);
+  };
   const named = (list) =>
     list.map(({ id, ...spec }) => {
       if (spec.file) files.add(spec.file);
-      const own = hash(spec, spec.file ? stamp(spec.file) : null);
+      const own = hash(spec, spec.file ? stamp(spec.file) : null, ...facesOf(spec));
       ids.set(id, own);
       return { id: own, ...spec };
     });
-  const { streams, frames, audio, scene, ...lists } = layout;
-  const out = { scene: { ...scene, texts: named(scene.texts) } };
+  const out = { ...(fonts.length && { fonts }), scene: { ...scene, texts: named(scene.texts) } };
   // images, svgs y cualquier otra lista de cosas con id que dibujen los fotogramas.
   for (const [k, v] of Object.entries(lists)) out[k] = Array.isArray(v) ? named(v) : v;
   const own = streams.map((s) => {

@@ -17,7 +17,7 @@ const write = (name, text) => (writeFileSync(join(dir, name), text), join(dir, n
 async function open(entry, t, options = {}) {
   const events = [];
   const waiting = [];
-  const c = startCompiler({ entry, mediaRoot: join(dir, "public"), measure, ...options, on: (e) => {
+  const c = startCompiler({ entry, mediaRoot: { sdk: join(dir, "public"), react: join(dir, "public") }, measure, ...options, on: (e) => {
     events.push(e);
     for (const w of [...waiting]) if (w.match(e)) (waiting.splice(waiting.indexOf(w), 1), w.ok(e));
   } });
@@ -90,7 +90,6 @@ export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 4
 ]);`), t);
   const { kind, comps } = await c.ready;
   assert.deepEqual([kind, comps[0].id, comps[0].durationInFrames], ["sdk", "demo", 40]);
-  await c.call("root", { mediaRoot: join(dir, "public") });
   const { sel } = await c.call("select", { comp: "demo" });
   await c.call("frame", { sel, frame: 0 });
   await assert.rejects(c.call("frame", { sel, frame: 25 }), /missing media: nada\.png/);
@@ -108,7 +107,6 @@ test("un archivo que no es un vídeo es un error de sus fotogramas", async (t) =
 import { composition, video } from ${JSON.stringify(SDK)};
 export default composition({ width: 640, height: 360, fps: 30, durationInFrames: 60 }, ({ frame }) => [frame > 0 && video({ src: "a.mp4", x: 0, y: 0, width: 100, height: 100 })]);`), t);
   await c.ready;
-  await c.call("root", { mediaRoot: join(dir, "public") });
   const { sel } = await c.call("select", { comp: "videos" });
   await c.call("frame", { sel, frame: 0 });
   await assert.rejects(c.call("frame", { sel, frame: 1 }), /could not read a\.mp4 as a video/);
@@ -129,4 +127,75 @@ test("un error al cargar, un bucle sin fin y un process.exit no tumban a nadie",
     const { sel } = await c.call("select", { comp: name.split(".")[0] });
     await assert.rejects(c.call("frame", { sel, frame: 3 }), message);
   }
+});
+
+const WOFF2 = Buffer.concat([Buffer.from("wOF2"), Buffer.alloc(40)]);
+/** Un motor que mide y que no tiene instalada ninguna fuente: todas salen con "Suplente". Apunta lo que le llega. */
+const ruler = () => {
+  const asks = [];
+  return { asks, measure: async (specs, fonts) => (asks.push({ specs, ...fonts }), specs.map((s) => (s.families ? { families: s.families.map(() => "Suplente") } : s.locals ? { locals: s.locals.map(() => false) } : { width: 10, lines: 1, normalLineHeight: 12, height: 12, baseline: 10 }))) };
+};
+
+test("las fuentes del proyecto llegan a quien mide y a quien pinta, y las que faltan son un aviso", async (t) => {
+  writeFileSync(join(dir, "public", "uno.woff2"), WOFF2);
+  mkdirSync(join(dir, "css"), { recursive: true });
+  writeFileSync(join(dir, "css", "dos.woff2"), WOFF2);
+  write("css/a.css", '@font-face { font-family: Dos; src: url("./dos.woff2") } .dos { font-family: Dos, Arial }');
+  const entry = write("fuentes.tsx", `
+import { AbsoluteFill, Composition, registerRoot, staticFile } from "remotion";
+import "./css/a.css";
+new FontFace("Uno", \`url(\${staticFile("uno.woff2")})\`).load().then((f) => document.fonts.add(f));
+const Title = () => <AbsoluteFill><p style={{ fontFamily: "Uno" }}>uno</p><p className="dos">dos</p><p style={{ fontFamily: "Nadie, Uno Más" }}>tres</p></AbsoluteFill>;
+registerRoot(() => <Composition id="A" component={Title} durationInFrames={3} fps={10} width={64} height={36} />);`);
+  const { asks, measure } = ruler();
+  const c = await open(entry, t, { measure });
+  await c.ready;
+  const { files } = await c.until((e) => e.event === "inputs");
+  assert.ok(files.includes(join(dir, "css", "a.css")));
+  const { sel } = await c.call("select", { comp: "A" });
+  const { json, fonts } = await c.call("frame", { sel, frame: 0 });
+  const layout = JSON.parse(json);
+  assert.deepEqual(layout.fonts.map((f) => [f.family, f.file]).sort(), [["Dos", "../css/dos.woff2"], ["Uno", "uno.woff2"]]);
+  const pass = await c.until((e) => e.event === "pass" && e.finished);
+  assert.deepEqual(pass.errors, []);
+  assert.deepEqual(pass.warnings, ['font "Nadie" is not installed and the project does not load it: its texts are drawn with Suplente']);
+
+  // Cada petición dice con qué fuentes hay que medir, todas y en orden: quien mide puede haberse cerrado.
+  const texts = asks.filter((a) => a.specs.some((s) => s.text));
+  assert.ok(fonts && texts.every((a) => a.key === fonts));
+  assert.ok(asks.every((a) => a.specs.every((s) => !s.fonts)));
+  assert.deepEqual([...new Set(texts.at(-1).fonts.flatMap((l) => l.fonts.map((f) => f.family)))].sort(), ["Dos", "Uno"]);
+  assert.equal(texts.at(-1).fonts[0].root, join(dir, "public"));
+  // Y se vigilan, estén donde estén.
+  const media = c.events.filter((e) => e.event === "media").flatMap((e) => e.files);
+  assert.ok(media.includes(join(dir, "public", "uno.woff2")) && media.includes(join(dir, "css", "dos.woff2")));
+
+  // El mismo nombre con otro archivo dentro son otras fuentes.
+  writeFileSync(join(dir, "css", "dos.woff2"), Buffer.concat([WOFF2, WOFF2]));
+  const again = await open(entry, t, { measure });
+  await again.ready;
+  const b = await again.call("frame", { sel: (await again.call("select", { comp: "A" })).sel, frame: 0 });
+  assert.notEqual(b.fonts, fonts);
+  const id = (json, text) => JSON.parse(json).scene.texts.find((x) => x.text === text).id;
+  assert.equal(id(b.json, "uno"), id(json, "uno"));
+  assert.notEqual(id(b.json, "dos"), id(json, "dos"));
+});
+
+test("una composición del SDK con fuentes, y una que no es una fuente", async (t) => {
+  writeFileSync(join(dir, "public", "uno.woff2"), WOFF2);
+  const code = (src) => `import { composition, text } from ${JSON.stringify(SDK)};
+export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 30, fonts: [{ family: "Uno", src: ${JSON.stringify(src)} }] }, () => [text({ text: "a", font: "Uno", x: 1, y: 9 }), text({ text: "b", font: "Nadie", x: 1, y: 9 })]);`;
+  const { measure } = ruler();
+  const c = await open(write("letra.mjs", code("uno.woff2")), t, { measure });
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "letra" });
+  const { json, fonts } = await c.call("frame", { sel, frame: 4 });
+  assert.deepEqual([JSON.parse(json).fonts, !!fonts], [[{ family: "Uno", file: "uno.woff2", weight: 400 }], true]);
+  assert.match((await c.until((e) => e.event === "pass" && e.finished)).warnings.join(), /^font "Nadie" is not installed[^,]*$/);
+
+  writeFileSync(join(dir, "public", "mal.woff2"), "<html>");
+  const bad = await open(write("mala.mjs", code("mal.woff2")), t, { measure });
+  await bad.ready;
+  await bad.call("frame", { sel: (await bad.call("select", { comp: "mala" })).sel, frame: 0 });
+  assert.match((await bad.until((e) => e.event === "pass" && e.finished)).warnings.join(), /mal\.woff2 is not a font file/);
 });

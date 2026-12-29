@@ -1,8 +1,8 @@
 //! El layout según llega: de un archivo entero o, por stdin, línea a línea mientras aún se está calculando. Un hilo lee y
 //! otro prevé qué texturas pide cada fotograma; el que pinta recibe los fotogramas en orden con todo listo.
 //!
-//! Por stdin (`--stream`), cada línea es un objeto JSON: primero { scene, root, out }; luego partes con textos, imágenes, SVG,
-//! planos y fotogramas (todo opcional; lo que usa un fotograma va en su parte o en una anterior), y la última, con
+//! Por stdin (`--stream`), cada línea es un objeto JSON: primero { scene, root, out }; luego partes con fuentes, textos, imágenes,
+//! SVG, planos y fotogramas (todo opcional; lo que usa un fotograma va en su parte o en una anterior), y la última, con
 //! { audio, end: true }. { abort: true } lo deja sin terminar.
 
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::export::Export;
 use crate::ffmpeg;
+use crate::fonts::{self, FontSpec};
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
 use crate::rasters::{needs, Gpu, Job, Key, Rasters};
 
@@ -47,6 +48,7 @@ pub struct Header {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct Part {
+    fonts: Vec<FontSpec>,
     texts: Vec<TextSpec>,
     images: Vec<ImageSpec>,
     svgs: Vec<SvgSpec>,
@@ -61,7 +63,7 @@ impl Part {
     /// Un layout entero, aparte de su escena.
     pub fn split(mut layout: Layout) -> (Scene, Self) {
         let texts = std::mem::take(&mut layout.scene.texts);
-        (layout.scene, Self { texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false })
+        (layout.scene, Self { fonts: layout.fonts, texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false })
     }
 
     pub fn take_streams(&mut self) -> Vec<Stream> {
@@ -331,6 +333,8 @@ impl Planner {
 
     /// false si quien pinta ya no está.
     pub fn plan(&mut self, part: Part, mut send: impl FnMut(Step) -> bool) -> anyhow::Result<bool> {
+        // Antes que nada: los textos de esta parte ya las usan.
+        fonts::register(&part.fonts, &self.root)?;
         self.count.fetch_add(part.texts.len(), Ordering::Relaxed);
         self.texts.extend(part.texts.into_iter().map(|t| (t.id.clone(), Arc::new(t))));
         self.images.extend(part.images.into_iter().map(|i| (i.id, format!("{}/{}", self.root, i.file))));
