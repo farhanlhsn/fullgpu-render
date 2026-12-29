@@ -89,7 +89,7 @@ export function createProps(root, on) {
 
   function draw() {
     const names = [...new Set([...Object.keys(fields?.fields ?? {}), ...Object.keys(value)])];
-    if (!names.length) return root.replaceChildren(h("p", { class: "dim" }, "This composition has no props. Give it defaultProps to edit them here."));
+    if (!names.length) return root.replaceChildren(h("p", { class: "dim" }, "This composition has no props to edit. The defaultProps of a Remotion composition show up here."));
     const pick = (v) => h("button", { type: "button", class: "quiet", "aria-pressed": String(view === v), onclick: () => ((view = v), draw()) }, v === "form" ? "Form" : "JSON");
     const reset = h("button", { type: "button", id: "props-reset", onclick: () => ((value = structuredClone(base)), draw(), commit()) }, "Reset");
     const head = h("header", {}, pick("form"), pick("json"), h("span", { class: "grow" }), reset);

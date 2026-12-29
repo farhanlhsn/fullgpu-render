@@ -481,8 +481,13 @@ addEventListener("keydown", (e) => {
   act(e);
 });
 
-// Un clic no deja el foco en el botón: si no, el espacio lo repetiría en vez de reproducir. Con el teclado sí se queda.
-addEventListener("click", (e) => e.detail > 0 && e.target.closest?.("button")?.blur());
+// Con el ratón, los mandos no se quedan con el foco: si no, el espacio los repetiría en vez de reproducir. Con el teclado sí.
+let mouse = false;
+addEventListener("pointerdown", () => (mouse = true), true);
+addEventListener("keydown", () => (mouse = false), true);
+addEventListener("click", (e) => mouse && e.target.closest?.("button")?.blur());
+for (const id of ["rate", "quality", "zoom"]) $(id).addEventListener("change", () => mouse && $(id).blur());
+$("frame").addEventListener("keydown", (e) => e.key === "Enter" && $("frame").blur());
 
 // ---------- Preferencias ----------
 
