@@ -35,6 +35,13 @@ const IN_SKIA = /[\\/]@shopify[\\/]react-native-skia[\\/](?:lib[\\/]module|lib[\
 const NATIVE = `module.exports = { Platform: { OS: "web", select: (o) => o.web ?? o.default }, TurboModuleRegistry: { get: () => null, getEnforcing: () => null } };`;
 
 const MODULES = {
+  "@remotion/rive": {
+    needs: ["@rive-app/canvas-advanced"],
+    via: "@remotion/rive", // con pnpm solo la ve él
+    code: (dir, file) => `import init from ${JSON.stringify(pathToFileURL(file).href)};
+import { setup } from ${url("rive.mjs")};
+export const { RemotionRiveCanvas } = setup(init, ${JSON.stringify(dirname(file))});`,
+  },
   "@remotion/skia": {
     needs: ["react", "@shopify/react-native-skia"],
     code: `import { Canvas } from "@shopify/react-native-skia";
@@ -113,16 +120,17 @@ export const canvases = {
       before.add(() => loadCanvasKit(path));
       return { contents: `import { loadCanvasKit } from ${url("canvaskit.mjs")}; export default () => loadCanvasKit(${JSON.stringify(path)});`, loader: "js" };
     });
-    b.onResolve({ filter: /^@remotion\/(three|skia)($|\/)/ }, (a) => (MODULES[a.path] ? { path: a.path, namespace: "fullgpu-canvas", pluginData: { dir: a.resolveDir } } : null));
+    b.onResolve({ filter: /^@remotion\/(three|skia|rive)($|\/)/ }, (a) => (MODULES[a.path] ? { path: a.path, namespace: "fullgpu-canvas", pluginData: { dir: a.resolveDir } } : null));
     b.onResolve({ filter: /^file:/ }, (a) => ({ path: a.path, external: true }));
     b.onResolve({ filter: POST }, (a) => ({ path: a.path, namespace: "fullgpu-nothing" }));
     b.onLoad({ filter: /.*/, namespace: "fullgpu-nothing" }, ({ path }) => ({ contents: NOTHING(path), loader: "js" }));
     b.onLoad({ filter: /.*/, namespace: "fullgpu-canvas" }, ({ path, pluginData: { dir } }) => {
-      const { needs, code } = MODULES[path];
-      const missing = needs.filter((n) => !find(dir, n));
+      const { needs, code, via } = MODULES[path];
+      const from = (via && find(dir, `${via}/package.json`)) ?? join(dir, "_");
+      const missing = needs.filter((n) => !find(dirname(from), n) && !find(dir, n));
       if (missing.length) return { errors: [{ text: `${path} needs ${missing.map((m) => `"${m}"`).join(" and ")} in your project: npm install ${missing.join(" ")}` }] };
       if (needs.includes("three") && !find(dir, "three/webgpu")) return { errors: [{ text: `${path} needs three 0.167 or later here (it is drawn with the WebGPU renderer of "three/webgpu"): npm install three@latest` }] };
-      return { contents: code, loader: "js", resolveDir: dir };
+      return { contents: typeof code === "function" ? code(dir, find(dirname(from), needs[0]) ?? find(dir, needs[0])) : code, loader: "js", resolveDir: dir };
     });
   },
 };

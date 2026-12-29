@@ -220,3 +220,56 @@ test("registerRoot() puede llegar tarde, como con LoadSkia()", async () => {
   writeFileSync(join(dir, "index.tsx"), `import { Composition, registerRoot } from "remotion"; (async () => { await new Promise((r) => setTimeout(r, 30)); registerRoot(() => <Composition id="A" component={() => null} width={4} height={4} fps={30} durationInFrames={1} />); })();`);
   assert.deepEqual((await loadProject(join(dir, "index.tsx"))).map((c) => c.id), ["A"]);
 });
+
+/** Un .riv mínimo: un cuadrado rojo de 100 px que en 1 s va de x = 50 a x = 350 ("move") o de y = 50 a y = 250 ("drop") en una mesa de 400x300. */
+function riv() {
+  const out = [];
+  const uint = (v) => (out.push(v > 127 ? (v & 127) | 128 : v), v > 127 && uint(v >> 7));
+  const float = (v) => out.push(...new Uint8Array(new Float32Array([v]).buffer));
+  const text = (v) => (uint(v.length), out.push(...Buffer.from(v)));
+  const color = (v) => out.push(...new Uint8Array(new Uint32Array([v]).buffer));
+  const object = (type, ...props) => (uint(type), props.forEach(([key, write, v]) => (uint(key), write(v))), uint(0));
+  const parent = (id) => [5, uint, id];
+  out.push(...Buffer.from("RIVE"), 7, 0, 0, 0);
+  object(23);
+  object(1, [4, text, "Main"], [7, float, 400], [8, float, 300]);
+  object(3, parent(0), [13, float, 50], [14, float, 150]);
+  object(7, parent(1), [20, float, 100], [21, float, 100]);
+  object(20, parent(1));
+  object(18, parent(3), [37, color, 0xffff0000]);
+  for (const [name, key, from, to] of [["move", 13, 50, 350], ["drop", 14, 50, 250]]) {
+    object(31, [55, text, name], [56, uint, 30], [57, uint, 30]);
+    object(25, [51, uint, 1]);
+    object(26, [53, uint, key]);
+    object(30, [67, uint, 0], [68, uint, 1], [70, float, from]);
+    object(30, [67, uint, 30], [68, uint, 1], [70, float, to]);
+  }
+  return Buffer.from(out);
+}
+
+const RIVE = ["@rive-app/canvas-advanced", "@napi-rs/canvas"];
+const rive = (props, extra = "") => entry(`${extra} return <Sequence from={-15} layout="none"><RemotionRiveCanvas src={staticFile("a.riv")} ${props} /></Sequence>;`, `import { RemotionRiveCanvas } from "@remotion/rive";`);
+
+test("<RemotionRiveCanvas>: cada fotograma está en su segundo de la animación", needs(...RIVE), async () => {
+  const files = { "public/a.riv": riv() };
+  const { frames, warnings } = await project(rive(`ref={ref} onLoad={(file) => { globalThis.rived = file.artboardCount(); }}`, `const ref = useRef(null); globalThis.riveRef = ref;`), files);
+  assert.deepEqual(warnings, []);
+  assert.equal(globalThis.rived, 1);
+  assert.equal(globalThis.riveRef.current.getArtboard().name, "Main");
+  assert.deepEqual([frames[0][0].width, frames[0][0].height, frames[0][0].size], [400, 300, [400, 300]]);
+  // Fotograma 15 de 30: el centro va por x = 200; en el 17, por x = 220.
+  near(frames[0][0].at(200, 150), [255, 0, 0, 255]);
+  near(frames[0][0].at(145, 150), [0, 0, 0, 0]);
+  near(frames[0][0].at(265, 150), [0, 0, 0, 0]);
+  near(frames[2][0].at(265, 150), [255, 0, 0, 255]);
+  near(frames[2][0].at(165, 150), [0, 0, 0, 0]);
+  const drop = await project(rive(`animation="drop" style={{ width: 200, height: 150 }}`), files);
+  near(drop.frames[0][0].at(50, 150), [255, 0, 0, 255]);
+  near(drop.frames[0][0].at(200, 150), [0, 0, 0, 0]);
+  assert.deepEqual(drop.frames[0][0].size, [200, 150]);
+});
+
+test("<RemotionRiveCanvas>: una animación que no está o un archivo que no es de Rive anulan el render", needs(...RIVE), async () => {
+  await assert.rejects(project(rive(`animation="nada"`), { "public/a.riv": riv() }), /a\.riv has no animation "nada"/);
+  await assert.rejects(project(rive(""), { "public/a.riv": "hola" }), /is not a Rive file/);
+});
