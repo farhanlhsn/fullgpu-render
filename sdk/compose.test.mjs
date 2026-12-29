@@ -666,3 +666,15 @@ test("vídeo con position, fit none y un radio por esquina", async () => {
   const cut = await vid({ radius: [10, 0, 0, 0] });
   assert.deepEqual([cut.kind, cut.mask.kind, cut.mask.radii[0]], ["group", "box", [10, 10]]);
 });
+
+test("texto con trazo, funciones de la fuente, espacios y recorte", async () => {
+  const [t] = (await compile(comp(() => [text({ text: ["a", { text: "b", stroke: { width: 4, color: "blue" }, rise: 6, features: ["smcp"], wordSpacing: 2 }], x: 0, y: 0, size: 20, stroke: { width: 2, color: "#FF0000", under: true }, features: { tnum: 1 }, wordSpacing: 3, indent: 10, maxWidth: 90, wrap: "word", maxLines: 2, balance: true })]), { probe })).scene.texts;
+  assert.deepEqual([t.stroke, t.features, t.wordSpacing, t.indent, t.wrap, t.maxLines, t.balance], [{ width: 2, color: "#ff0000", under: true }, { tnum: 1 }, 3, 10, "word", 2, true]);
+  assert.deepEqual([t.spans[1].stroke, t.spans[1].rise, t.spans[1].features, t.spans[1].wordSpacing], [{ width: 4, color: "#0000ff" }, 6, { smcp: 1 }, 2]);
+});
+
+test("la sombra translúcida de un texto con trazo es una sola silueta", async () => {
+  const { scene: { texts }, frames } = await compile(comp(() => [text({ text: "a", x: 0, y: 0, size: 20, stroke: { width: 2, color: "red" }, shadow: { x: 1, y: 1, color: "rgba(0,0,0,0.5)" } })]), { probe });
+  assert.deepEqual([texts[0].color, texts[0].stroke.color], ["#000000", "#000000"]);
+  assert.equal(frames[0].draws[0].opacity ?? frames[0].draws[0].alpha, 0.5);
+});

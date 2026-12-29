@@ -207,6 +207,21 @@ struct Styled {
     height: f32,
 }
 
+/// Lo que hay que mover una línea que no cabe en `box_w`, y cuánto se sale: como en CSS, empieza en su borde y se sale por el final.
+fn spill(glyphs: &[LayoutGlyph], w: f32, box_w: f32, align: Align) -> Option<(f32, f32)> {
+    let over = w - box_w;
+    let first = glyphs.first().filter(|_| over > 0.5)?;
+    if first.level.is_rtl() {
+        return Some((box_w - glyphs.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max), over));
+    }
+    let shift = match align {
+        Align::Center => over / 2.0,
+        Align::Right | Align::End => over,
+        _ => 0.0,
+    };
+    Some((shift, over))
+}
+
 /// Las mismas líneas repartidas en el ancho más pequeño en el que no hacen falta más, colocadas en su caja de `width`.
 fn balanced(place: &dyn Fn(Option<f32>, Option<Align>) -> Vec<(LayoutLine, usize)>, count: usize, width: f32, align: Align) -> Vec<(LayoutLine, usize)> {
     let (mut lo, mut hi) = (0.0, width);
@@ -582,7 +597,7 @@ impl TextRasterizer {
         // Lo que no cabe: las líneas de más y, sin partir, las que se salen.
         let total = lines.len();
         let limit = spec.max_lines.map_or(total, |m| m.max(1));
-        let lines: Vec<(LayoutLine, Rc<str>)> = lines
+        let mut lines: Vec<(LayoutLine, Rc<str>)> = lines
             .into_iter()
             .take(limit)
             .enumerate()
@@ -596,6 +611,11 @@ impl TextRasterizer {
             })
             .collect();
         let width = lines.iter().map(|(l, _)| l.w).fold(0.0f32, f32::max);
+        for (line, _) in &mut lines {
+            if let Some((shift, _)) = spill(&line.glyphs, line.w, box_w, align) {
+                line.glyphs.iter_mut().for_each(|g| g.x += shift);
+            }
+        }
 
         let mut y = 0.0;
         let lines = lines
@@ -832,8 +852,9 @@ impl TextRasterizer {
         // Tinta fuera de la caja: la inclinación, lo que recorta un espaciado negativo, las letras más altas que su línea y
         // un subrayado muy separado.
         let below = most(&|r| r.rules.iter().map(|d| d.top + d.height).fold(0.0, f32::max));
+        let over = (s.width - s.box_w).max(0.0).ceil() as u32; // una palabra que no cabe
         let stroke = most(&|r| r.stroke.map_or(0.0, |s| 2.0 * s.0)); // las puntas llegan a cuatro medios grosores
-        let bleed = [most(&|r| if r.italic { r.size * 0.35 } else { 0.0 }) + most(&|r| -r.letter_spacing) + stroke, vpad(most(&|r| r.size) as f32).max(below) + stroke];
+        let bleed = [most(&|r| if r.italic { r.size * 0.35 } else { 0.0 }) + most(&|r| -r.letter_spacing) + stroke + over, vpad(most(&|r| r.size) as f32).max(below) + stroke];
         let mut img = Self::blank(s.box_w.ceil() as u32 + 2 * (PAD as u32 + bleed[0]), s.height.ceil() as u32 + 2 * bleed[1], bleed, k);
         let pen = Pen { pad: [PAD + bleed[0] as i32, bleed[1] as i32], k, flat: spec.flat };
         for row in &s.lines {
@@ -857,11 +878,19 @@ impl TextRasterizer {
         let top = if spec.line_height.is_some() { vpad(spec.font_size) } else { 0 };
         let (buf, box_w) = self.layout(spec, line_h);
         let lines = buf.layout_runs().count().max(1) as u32;
-        let mut img = Self::blank(box_w.ceil() as u32 + 2 * PAD as u32, (lines as f32 * line_h).ceil() as u32 + 2 * top, [0, 0], k);
-        let pen = Pen { pad: [PAD, top as i32], k, flat: spec.flat };
+        let align = alignment(spec);
+        let out = |r: &cosmic_text::LayoutRun| spill(r.glyphs, r.line_w, box_w, align).unwrap_or_default();
+        let over = buf.layout_runs().map(|r| out(&r).1).fold(0.0f32, f32::max).ceil() as u32;
+        let mut img = Self::blank(box_w.ceil() as u32 + 2 * (PAD as u32 + over), (lines as f32 * line_h).ceil() as u32 + 2 * top, [over, 0], k);
+        let pen = Pen { pad: [PAD + over as i32, top as i32], k, flat: spec.flat };
         for run in buf.layout_runs() {
+            let (shift, _) = out(&run);
             for g in run.glyphs {
-                self.stamp(&mut img, g, run.line_y, pen, color);
+                if shift == 0.0 {
+                    self.stamp(&mut img, g, run.line_y, pen, color);
+                } else {
+                    self.stamp(&mut img, &LayoutGlyph { x: g.x + shift, ..g.clone() }, run.line_y, pen, color);
+                }
             }
         }
         img
@@ -1677,6 +1706,13 @@ ii", 32.0) };
             assert!(m(Breaks::Word).width > 300.0);
             assert!(m(Breaks::WordOrGlyph).lines > 4 && m(Breaks::WordOrGlyph).width <= 100.0);
             assert!(m(Breaks::Glyph).lines <= m(Breaks::WordOrGlyph).lines);
+            // La que se sale empieza en el borde de su caja, aunque esté centrada, y no se corta en el de la imagen.
+            for align in ["left", "center", "right"] {
+                let img = t.raster_spec(&TextSpec { normal_line_height: styled, font: Some("Liberation Sans".into()), text_align: Some(align.into()), ..long(Breaks::Word) });
+                let (x0, x1) = ink_columns(&img, 0..img.h);
+                let left = PAD as u32 + img.bleed[0];
+                assert!(x0.abs_diff(left) <= 4 && x1 > left + 300 && x1 < img.w - 1, "{align}: {x0}..{x1} de {}, borde en {left}", img.w);
+            }
         }
         // Equilibrado: las mismas líneas, más cortas, y centradas en su caja.
         let base = TextSpec { max_width: Some(500.0), text_align: Some("center".into()), ..styled("uno dos tres cuatro cinco", "Liberation Sans", 50.0) };

@@ -25,6 +25,9 @@ export const rect = (props) => ({ type: "rect", ...props });
 /**
  * Texto centrado en (x, y): { text, x, y, size, weight, color, font, align: "center" | "left", maxWidth, anchor: "center" | "bottom",
  * background, scale, opacity, lineHeight (px, o "normal": la de la fuente), textAlign (líneas partidas: "left" | "center" | "right"),
+ * gradient (como el de rect, visto a través de las letras), stroke: { width, color, under } (trazo del contorno; under: por debajo
+ * del relleno), features: { tnum: 1 } o ["tnum"] (OpenType), wordSpacing, indent, wrap: "word" | "glyph" (por defecto, entre palabras
+ * y, si una no cabe, por dentro), maxLines y ellipsis (con maxWidth: lo que no cabe acaba en "…"), balance (líneas parecidas),
  * italic, letterSpacing (px), shadow: { x, y, blur, color } o una lista (como `text-shadow`), decoration: "underline" |
  * "overline" | "line-through" | { line, color, thickness, offset } o una lista }. `text` también puede ser una lista de trozos,
  * cada uno un string o { text, ...estilo propio } con size, weight, color, font, italic, letterSpacing, lineHeight, opacity,
@@ -107,8 +110,16 @@ const decorations = (v) =>
 /** Carácter que ocupa el sitio de una caja en una línea de texto; permite partir la línea antes y después, como CSS. */
 export const HOLE = "\uFFFC";
 
-/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. */
-function textSpan(piece) {
+/** Trazo de un texto o de un trozo -> el del motor; `opacity`: la del trozo. */
+const strokeOf = ({ width, color, under }, opacity = 1) => {
+  const [r, g, b, a] = parseColor(color ?? "#000000");
+  return { width, color: hexa(`rgba(${r}, ${g}, ${b}, ${a * opacity})`), ...(under && { under: true }) };
+};
+/** Funciones OpenType -> { etiqueta: valor }. */
+const tagsOf = (v) => (Array.isArray(v) ? Object.fromEntries(v.map((t) => [t, 1])) : v);
+
+/** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. `stroke`: el trazo del texto. */
+function textSpan(piece, stroke) {
   if (typeof piece !== "object") return { text: String(piece) };
   const span = { text: String(piece.text ?? "") };
   if (piece.size != null) span.fontSize = piece.size;
@@ -120,6 +131,11 @@ function textSpan(piece) {
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
   if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
   if (piece.decoration != null) span.decorations = decorations(piece.decoration);
+  // El color de un tramo lleva dentro su opacidad: la del trazo va en el suyo.
+  if (piece.stroke != null || (stroke && piece.opacity != null)) span.stroke = strokeOf(piece.stroke ?? stroke, piece.opacity);
+  if (piece.features) span.features = tagsOf(piece.features);
+  if (piece.wordSpacing != null) span.wordSpacing = piece.wordSpacing;
+  if (piece.rise) span.rise = piece.rise;
   return span;
 }
 
@@ -129,7 +145,7 @@ const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}/u;
 export function textSpec(node) {
   // En una lista, como React: null, false, true y "" no pintan nada.
   const pieces = Array.isArray(node.text) ? node.text.filter((p) => p != null && typeof p !== "boolean" && p !== "") : [String(node.text)];
-  const spans = pieces.map(textSpan);
+  const spans = pieces.map((p) => textSpan(p, node.stroke));
   const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
@@ -139,6 +155,10 @@ export function textSpec(node) {
   if (node.letterSpacing) spec.letterSpacing = node.letterSpacing;
   if (node.decoration != null) spec.decorations = decorations(node.decoration);
   if (node.flat && EMOJI.test(spec.text)) spec.flat = true;
+  if (node.stroke?.width > 0) spec.stroke = strokeOf(node.stroke);
+  if (node.features) spec.features = tagsOf(node.features);
+  for (const k of ["wordSpacing", "indent", "maxLines", "ellipsis", "balance"]) if (node[k]) spec[k] = node[k];
+  if (node.wrap) spec.wrap = node.wrap;
   // exact (interno): medidas de CSS aunque la altura de línea sea fija, para conocer la línea base (ver splitText).
   const back = node.exact || pieces.some((p) => p?.lineHeight === "normal");
   if (node.lineHeight === "normal" || back) spec.normalLineHeight = true;
@@ -152,8 +172,8 @@ export function textSpec(node) {
 
 /** TextSpec para medir: la de pintar sin colores ni líneas, que no cambian el tamaño. */
 export function measureSpec(node) {
-  const { color, decorations, flat, ...spec } = textSpec(node);
-  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, ...s }) => s);
+  const { color, decorations, flat, stroke, ...spec } = textSpec(node);
+  if (spec.spans) spec.spans = spec.spans.map(({ color, opacity, decorations, stroke, ...s }) => s);
   return spec;
 }
 
@@ -162,6 +182,7 @@ export function measureSpec(node) {
  * `only` guardan su sitio sin pintarse.
  */
 function tinted(node, color, only = () => true) {
+  const edge = (v) => (v == null || color == null ? v : { ...v, color });
   const paint = (v) => (v == null || color == null ? v : listOf(v).map((d) => (typeof d === "string" || !d.color ? d : { ...d, color })));
   const piece = (p) => {
     if (p == null || typeof p === "boolean" || p === "" || p.box) return p;
@@ -169,11 +190,13 @@ function tinted(node, color, only = () => true) {
     if (!only(p)) return { ...rest, opacity: 0 };
     if (own != null) rest.color = color ?? own;
     if (decoration != null) rest.decoration = paint(decoration);
+    if (rest.stroke) rest.stroke = edge(rest.stroke);
     return rest;
   };
   const { shadow, decoration, gradient, through, ...rest } = node;
   const out = { ...rest, flat: true, color: color ?? node.color, text: Array.isArray(node.text) ? node.text.map(piece) : node.text };
   if (decoration != null) out.decoration = paint(decoration);
+  if (out.stroke) out.stroke = edge(out.stroke);
   return out;
 }
 
@@ -200,10 +223,14 @@ function shadowed(node) {
   const shadowOf = (p) => JSON.stringify(listOf(p?.shadow === undefined ? node.shadow : p.shadow));
   const pieces = listOf(node.text).filter((p) => p != null && typeof p !== "boolean" && p !== "" && !p.box);
   const { scale = 1 } = node;
+  const outlined = [node, ...pieces].some((p) => p.stroke?.width > 0);
   const layers = [];
   for (const key of new Set(pieces.map(shadowOf))) {
     for (const { x = 0, y = 0, blur = 0, color } of JSON.parse(key).reverse()) {
-      const copy = { ...tinted(node, color, (p) => shadowOf(p) === key), x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
+      // Con trazo, letra y trazo hacen una sola silueta: se pinta opaca y el alfa va en todo el texto.
+      const [r, g, b, a] = parseColor(color ?? "#000000");
+      const [ink, opacity] = outlined && color != null && a < 1 ? [`rgb(${r}, ${g}, ${b})`, { opacity: (node.opacity ?? 1) * a }] : [color, {}];
+      const copy = { ...tinted(node, ink, (p) => shadowOf(p) === key), ...opacity, x: (node.x ?? 0) + x * scale, y: (node.y ?? 0) + y * scale };
       layers.push(blur > 0 ? group({ blur: (blur / 2) * scale }, copy) : copy);
     }
   }
@@ -247,7 +274,7 @@ async function splitText(node, measure) {
     const { x: dx, y: dy, scale: s, rotate, blur, opacity: o, ...own } = p;
     const size = own.size ?? base.size ?? 48;
     const lineHeight = own.lineHeight ?? base.lineHeight ?? Math.ceil(size * (base.maxWidth ? 1.3 : 1.6)); // la de por defecto del motor
-    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration"].map((k) => [k, own[k] ?? base[k]]));
+    const style = Object.fromEntries(["size", "weight", "color", "font", "italic", "letterSpacing", "shadow", "decoration", "stroke", "features", "wordSpacing"].map((k) => [k, own[k] ?? base[k]]));
     const word = { type: "text", ...style, text: String(own.text ?? ""), lineHeight, exact: true, x: 0, y: 0 };
     const m = await measure(measureSpec(word));
     words.set(p, { word, m, move: { x: dx ?? 0, y: dy ?? 0, scale: s, rotate, blur, opacity: o } });

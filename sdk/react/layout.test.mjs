@@ -184,7 +184,6 @@ test("lo que no se puede aplicar a un trozo se avisa; display saca al hijo del t
   const warnings = [];
   await draw(h("div", null, "a ", h("span", { style: { transform: "scale(2)", width: 4, color: "red", willChange: "transform" } }, "b"), h("sup", null, "c")), { warnings });
   assert.deepEqual(warnings.sort(), [
-    "<sup> inside a line of text is drawn without its default look",
     'style.transform has no effect on an inline <span>, as in a browser: add display: "inline-block"',
     'style.width on <span> inside a line of text is not supported yet: add display: "inline-block"',
   ]);
@@ -769,4 +768,53 @@ test("tamaños de letra con nombre, line-height en texto y bolder", async () => 
   assert.deepEqual([t.size, t.lineHeight, t.text[0].weight], [40, 60, 900]);
   const [u] = await draw(h("div", { style: { fontSize: "x-large", lineHeight: "150%" } }, "a"));
   assert.deepEqual([u.size, u.lineHeight], [24, 36]);
+});
+
+test("trazo, relleno propio de las letras, funciones de la fuente y espacio entre palabras", async () => {
+  const [t] = await draw(h("div", { style: { fontSize: 40, color: "red", WebkitTextStroke: "2px blue", WebkitTextFillColor: "transparent", paintOrder: "stroke fill", wordSpacing: "0.5em", textIndent: 20, fontVariantNumeric: "tabular-nums slashed-zero", fontFeatureSettings: '"ss01", "liga" 0' } }, "abc"));
+  assert.deepEqual(t.stroke, { width: 2, color: "blue", under: true });
+  assert.deepEqual([t.color, t.wordSpacing, t.indent, t.features], ["transparent", 20, 20, { tnum: 1, zero: 1, ss01: 1, liga: 0 }]);
+  // Sin color, el trazo es del color del texto; un trozo puede quitarlo o poner el suyo.
+  const [u] = await draw(h("div", { style: { color: "red", WebkitTextStrokeWidth: 1 } }, "a ", h("b", { style: { WebkitTextStroke: "3px lime" } }, "b"), h("i", { style: { WebkitTextStrokeWidth: 0 } }, "c")));
+  assert.deepEqual([u.stroke, u.text[1].stroke, u.text[2].stroke], [{ width: 1, color: "red" }, { width: 3, color: "lime" }, { width: 0, color: "transparent" }]);
+  const warnings = [];
+  await draw(h("div", { style: { WebkitTextFillColor: "nope", textIndent: "10%" } }, "x"), { warnings });
+  assert.equal(warnings.length, 2, warnings.join("; "));
+});
+
+test("cómo se parte o se recorta un texto que no cabe", async () => {
+  const of = async (style, text = "abcdefgh ijkl mnop") => (await draw(h("div", { style: { width: 60, fontSize: 20, ...style } }, text)))[0];
+  const how = ({ maxWidth, wrap, ellipsis, maxLines, balance }) => ({ maxWidth, wrap, ellipsis, maxLines, balance });
+  const none = { maxWidth: 60, wrap: undefined, ellipsis: undefined, maxLines: undefined, balance: undefined };
+  assert.deepEqual(how(await of({})), { ...none, wrap: "word" }, "CSS no parte una palabra si no se le pide");
+  for (const s of [{ overflowWrap: "break-word" }, { wordWrap: "break-word" }, { overflowWrap: "anywhere" }, { wordBreak: "break-word" }]) assert.deepEqual(how(await of(s)), none, JSON.stringify(s));
+  assert.equal((await of({ wordBreak: "break-all" })).wrap, "glyph");
+  assert.equal((await of({ textWrap: "balance" })).balance, true);
+  assert.equal((await of({ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" })).maxLines, 2);
+  const cut = { whiteSpace: "nowrap", textOverflow: "ellipsis" };
+  assert.deepEqual(how(await of({ ...cut, overflow: "hidden" })), { ...none, ellipsis: true });
+  assert.deepEqual(how(await of(cut)), { ...none, maxWidth: undefined }, "sin overflow, CSS no recorta");
+  assert.deepEqual(how(await of({ ...cut, overflow: "hidden" }, "ab")), { ...none, maxWidth: undefined }, "cabe");
+  assert.equal((await of({ whiteSpace: "pre-line", width: 500 }, "a   b\n  c")).text, "a b\nc");
+});
+
+test("<sup>, <sub> y vertical-align suben o bajan su trozo; small-caps lo pone en mayúsculas pequeñas", async () => {
+  const [t] = await draw(h("div", { style: { fontSize: 30 } }, "x", h("sup", null, "2"), h("sub", null, "i"), h("span", { style: { verticalAlign: 4 } }, "u")));
+  const [, sup, sub, up] = t.text;
+  assert.deepEqual([sup.rise, sub.rise, up.rise], [11, -7, 4]);
+  near(sup.size, 25);
+  const [c] = await draw(h("div", { style: { fontSize: 30, fontVariantCaps: "small-caps" } }, "Hola"));
+  assert.deepEqual(c.text.map((p) => p.text ?? p), ["H", "OLA"]);
+  near(c.text[1].size, 21);
+});
+
+test("visibility: hidden guarda el sitio sin pintar, y un hijo visible se ve", async () => {
+  const hidden = { visibility: "hidden", background: "red" };
+  const nodes = await draw(h("div", { style: { width: 200 } }, h("div", { style: { ...hidden, height: 50 } }, "x", h("div", { style: { visibility: "visible", background: "blue", height: 10 } })), h("div", { style: { background: "lime", height: 5 } })));
+  assert.deepEqual(nodes.map((n) => [n.color, n.y]), [["blue", 20], ["lime", 50]].map(([c, y]) => [c, y === 20 ? nodes[0].y : y]));
+  const [t] = await draw(h("div", null, "a", h("span", { style: { visibility: "hidden" } }, "b"), "c"));
+  assert.deepEqual([t.text[1].text, t.text[1].opacity], ["b", 0]);
+  // Un vídeo oculto se sigue oyendo.
+  const [v] = await draw(h(Video, { src: "a.mp4", style: { visibility: "hidden", width: 100, height: 100 } }));
+  assert.deepEqual([v.type, v.opacity], ["video", 0]);
 });
