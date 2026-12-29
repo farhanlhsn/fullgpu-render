@@ -98,8 +98,8 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 
 ## 5. Rules that avoid most mistakes
 
-- Animate only from the frame (`useCurrentFrame()`, `frame` in the SDK). Every frame is rendered on its own: state,
-  refs and effects do not carry over between frames.
+- Animate only from the frame (`useCurrentFrame()`, `frame` in the SDK): frames may be drawn in any order, so do not count them in
+  state or refs.
 - Set `fontFamily` (React) or `font` (SDK). For fonts that are not installed use `@remotion/google-fonts/Inter` or `@font-face` in React, and
   `composition({ fonts: [{ family, src }] })` in the SDK. React text without a family renders in Times New Roman, as in a browser.
 - `className`, stylesheets and Tailwind work in React components (install `tailwindcss` in the project). `@keyframes` and `transition` do not run.
@@ -113,6 +113,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   work), or `svg({ svg: "<svg viewBox=...>", x, y, width, height })` in the SDK. To make a line draw itself, animate
   `strokeDashoffset`. To move or scale a finished drawing, put the `transform` on the `<svg>` or a parent, not on its insides: it is
   then drawn once instead of on every frame.
+- `<canvas>`, `@remotion/three`, `skia`, `rive` and `effects` work, and need packages in the project: `@napi-rs/canvas` for 2D canvases, `webgpu` for
+  Three.js, both for effects. The error or warning gives the `npm install` command. There is no WebGL: Three.js runs on WebGPU, so use node
+  materials (TSL) and not GLSL. A canvas is slower than CSS or `<svg>`: use it only for what they cannot draw.
 - Style single words inside a paragraph with inline children (`<span style={{ color, fontWeight, fontStyle }}>`), or in
   the SDK with `text: ["one ", { text: "word", color: "#F472B6" }]`. To move, scale, rotate or blur words one by one, add
   `display: "inline-block"` to the span (a plain inline span ignores `transform`, as in a browser) and keep the spaces
@@ -132,4 +135,5 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 ` is a space, as in CSS. |
 | `doctor` fails on NVENC or CUDA | Install an ffmpeg build with NVENC and CUDA (on Windows: gyan.dev "full"). |
 | `font "X" is not installed and the project does not load it` warning | Declare the font (see section 5), or choose one that is installed. |
+| `... needs the npm package "webgpu"`, or `needs "three" in your project` | Run the `npm install` of the message in the project. |
 | `X.css uses Tailwind, and the project does not have it` | `npm install tailwindcss` in the project. |
