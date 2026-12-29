@@ -2,7 +2,7 @@
 // avanza lo que va de un fotograma a otro, así que cada uno sale siempre igual.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { activeEffects, Chain } from "./effects.mjs";
+import { activeEffects, Chain } from "./effect-chain.mjs";
 import { cancelRender, track, warn } from "./env.mjs";
 import { useImperativeHandle, useLayoutEffect, useRef } from "./hooks.mjs";
 import { BLANK, createCanvas, openCanvas, pixelsOfImage, readSource } from "./image.mjs";

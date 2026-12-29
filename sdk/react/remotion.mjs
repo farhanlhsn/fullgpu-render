@@ -3,7 +3,7 @@
 import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
 import { useContext } from "./hooks.mjs";
 import { color as parseCss } from "./css.mjs";
-import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effects.mjs";
+import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effect-chain.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as env from "./env.mjs";

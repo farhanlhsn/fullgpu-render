@@ -2,7 +2,7 @@
 // del vídeo se pinta el que toca. El motor solo dibuja y sube cada imagen distinta una vez.
 import { animation } from "../media-cache.mjs";
 import { localMedia, once, resolveMedia } from "./assets.mjs";
-import { activeEffects, EffectImage } from "./effects.mjs";
+import { activeEffects, EffectImage } from "./effect-chain.mjs";
 import { fromRoot, toFile, track } from "./env.mjs";
 import { createElement as h } from "./runtime.mjs";
 import { mediaFrame, timed, timeline } from "./remotion.mjs";

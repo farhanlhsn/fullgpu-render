@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
-import { createCurveSampler } from "./effects.mjs";
+import { createCurveSampler } from "./effect-chain.mjs";
 import { resetEnv } from "./env.mjs";
 import { videoFrame } from "./frames.mjs";
 import { useProjectReact, useState } from "./hooks.mjs";
