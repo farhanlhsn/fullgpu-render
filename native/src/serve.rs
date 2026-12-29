@@ -576,7 +576,8 @@ impl Videos {
                     let health = Health { path, stream: s.clone(), fps, got: 0, hurt: false };
                     return Ok(Source::Shared { dec, bufs, turn: 0, row, health });
                 }
-                Err(e) if e.to_string().contains("no frames") => return Ok(Source::Pipe(channel().1)), // ya se ha acabado
+                // Ya se ha acabado: lo que se ve lo pone `ending`. Tampoco da fotogramas un vídeo que NVDEC no admite (muy pequeño).
+                Err(e) if e.to_string().contains("no frames") && s.source.end.is_some_and(|end| s.src_start_sec >= end) => return Ok(Source::Pipe(channel().1)),
                 Err(e) => eprintln!("{path}: decoding through a pipe: {e:#}"),
             }
         }
@@ -842,6 +843,23 @@ mod tests {
             let said = told(&play(name));
             assert!(said.iter().any(|(about, m)| about == name && m.contains(what)), "{said:?}");
         }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn un_video_demasiado_pequeno_para_nvdec_no_se_queda_en_el_final() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        let gray = "color=c=black:s=16x16:r=30:d=2,format=yuv420p,geq=lum='30+N*3':cb=128:cr=128";
+        ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", gray, &format!("{root}/test-diminuto.mp4")]), &Default::default()).unwrap();
+        let at = |id: u64, sec: f64| {
+            let video = json!({ "kind": "video", "source": format!("v{id}"), "quad": [0, 0, 64, 32], "rect": [0, 0, 64, 32], "radius": 0, "softness": 0.001, "opacity": 1 });
+            let stream = json!({ "id": format!("v{id}"), "file": "test-diminuto.mp4", "srcStartSec": sec, "rate": 1, "from": 0, "frames": 60, "w": 16, "h": 16 });
+            json!({ "id": id, "layout": layout(json!([video]), json!([stream])) })
+        };
+        let r = ask(root, &[at(1, 0.0), at(2, 1.0), at(3, 1.96), at(4, 9.0)]);
+        let level = |id: u64| pixel(&r[&id].1, 64, 32, 16)[0] as i32;
+        assert!(level(1) + 60 < level(2) && level(2) + 60 < level(3), "{} {} {}", level(1), level(2), level(3));
+        assert!((level(3) - level(4)).abs() < 5, "tras el final se queda en el último");
     }
 
     #[test]

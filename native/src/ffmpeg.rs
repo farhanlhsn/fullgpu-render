@@ -181,11 +181,14 @@ pub fn ending(path: &str, s: &Stream, fps: f64, gpu: bool) -> Option<Vec<u8>> {
         while let Ok(Some(frame)) = dec.next_frame() {
             last = Some(frame);
         }
-        if last.is_some() || at == 0.0 {
+        if last.is_some() {
             return last;
         }
+        if at == 0.0 {
+            break;
+        }
     }
-    None
+    if gpu { ending(path, s, fps, false) } else { None } // NVDEC no puede con él
 }
 
 /// Archivos que NVDEC no ha podido con ellos.
