@@ -2,6 +2,8 @@
 // la que @remotion/google-fonts y @remotion/fonts cargan las suyas. Aquí solo se apuntan: de descargar las que hacen falta para
 // los textos que salen se encarga FontBook (../fonts.mjs), así que un loadFont() sin pesos no trae la familia entera.
 
+import { fontSources } from "../fonts.mjs";
+
 /** Las fuentes declaradas, en el orden en que se crean, como las quiere FontBook.add(). */
 export const declaredFonts = [];
 export const resetFonts = () => void (declaredFonts.length = 0);
@@ -13,9 +15,6 @@ class FontData {
   }
 }
 
-/** `url("a.woff2") format("woff2"), url(b.woff)` -> sus direcciones. */
-const urls = (src) => [...src.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
-
 export class FontFace {
   status = "unloaded";
 
@@ -23,9 +22,9 @@ export class FontFace {
     const { weight = "normal", style = "normal", unicodeRange = "U+0-10FFFF", stretch = "normal", display = "auto", featureSettings = "normal" } = Object.fromEntries(Object.entries(descriptors).filter(([, v]) => v != null));
     Object.assign(this, { family, weight: String(weight), style, unicodeRange, stretch, display, featureSettings });
     this.loaded = Promise.resolve(this);
-    const src = typeof source === "string" ? urls(source) : source instanceof FontData ? source.url : source;
+    const src = typeof source === "string" ? fontSources(source) : source instanceof FontData ? source.url : source;
     // Se apunta ya, y no en document.fonts.add(), para no depender de cuándo acaben las promesas del proyecto.
-    if (src?.length !== 0) declaredFonts.push({ family, src, weight, style, unicodeRange });
+    if (src?.length !== 0) declaredFonts.push({ ...descriptors, family, src, weight, style, unicodeRange });
   }
 
   load() {

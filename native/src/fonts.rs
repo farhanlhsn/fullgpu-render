@@ -14,18 +14,26 @@ use serde::Deserialize;
 use swash::FontRef;
 
 /// Una cara de `fonts`.
-#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[derive(Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FontSpec {
     pub family: String,
     /// Archivo, desde la carpeta de los medios o con ruta absoluta.
+    #[serde(default)]
     pub file: String,
+    /// En lugar de un archivo, una fuente instalada: su nombre completo o PostScript, como en local() de CSS.
+    pub local: Option<String>,
     #[serde(default)]
     pub weight: Weights,
     /// "normal" (por defecto), "italic" u "oblique".
     pub style: Option<String>,
     /// Caracteres para los que vale, como en CSS: "U+0000-00FF, U+20AC". Por defecto, todos.
     pub unicode_range: Option<String>,
+    /// Medidas que mandan sobre las de la fuente, en partes del tamaño de letra: las *-override y size-adjust de @font-face.
+    pub ascent_override: Option<f32>,
+    pub descent_override: Option<f32>,
+    pub line_gap_override: Option<f32>,
+    pub size_adjust: Option<f32>,
 }
 
 /// Peso de una cara: uno, o el primero y el último de una variable.
@@ -106,6 +114,39 @@ fn unpack(raw: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     }
 }
 
+/// Escribe en las tablas de una fuente las medidas que pide `spec`: así valen igual para medir, para pintar y para los SVG.
+fn adjust(font: &mut [u8], index: u32, spec: &FontSpec) -> Option<()> {
+    fn long(f: &[u8], at: usize) -> Option<usize> {
+        Some(u32::from_be_bytes(f.get(at..at + 4)?.try_into().ok()?) as usize)
+    }
+    fn short(f: &[u8], at: usize) -> Option<usize> {
+        Some(u16::from_be_bytes(f.get(at..at + 2)?.try_into().ok()?) as usize)
+    }
+    fn put(f: &mut [u8], at: usize, v: [u8; 2]) -> Option<()> {
+        f.get_mut(at..at + 2)?.copy_from_slice(&v);
+        Some(())
+    }
+    let start = if font.starts_with(b"ttcf") { long(font, 12 + 4 * index as usize)? } else { 0 };
+    let table = |f: &[u8], tag: &[u8]| (0..short(f, start + 4)?).map(|i| start + 12 + 16 * i).find(|at| f.get(*at..at + 4) == Some(tag)).and_then(|at| long(f, at + 8));
+    let head = table(font, b"head")?;
+    let em = short(font, head + 18)? as f32;
+    let (hhea, os2) = (table(font, b"hhea")?, table(font, b"OS/2"));
+    // Unas fuentes dan sus medidas en hhea y otras en OS/2.
+    for (v, sign, i) in [(spec.ascent_override, 1.0, 0), (spec.descent_override, -1.0, 2), (spec.line_gap_override, 1.0, 4)] {
+        let Some(v) = v else { continue };
+        let units = ((sign * v * em).round() as i16).to_be_bytes();
+        put(font, hhea + 4 + i, units)?;
+        if let Some(os2) = os2 {
+            put(font, os2 + 68 + i, units)?;
+        }
+    }
+    // Con menos unidades por cuadratín todo sale más grande, también las medidas de arriba, como en CSS.
+    if let Some(k) = spec.size_adjust.filter(|k| *k > 0.0) {
+        put(font, head + 18, ((em / k).round().clamp(16.0, 16384.0) as u16).to_be_bytes())?;
+    }
+    Some(())
+}
+
 /// "U+26, U+0-7F, U+4??" -> intervalos.
 fn ranges(css: &str) -> Vec<RangeInclusive<u32>> {
     css.split(',')
@@ -126,19 +167,29 @@ pub fn register(specs: &[FontSpec], root: &str) -> anyhow::Result<()> {
         if r.faces.iter().any(|f| f.spec == *spec) {
             continue;
         }
-        let path = Path::new(root).join(&spec.file).to_string_lossy().into_owned();
-        let data = match r.files.get(&path) {
-            Some(d) => d.clone(),
-            None => {
+        let (path, index, local) = match &spec.local {
+            Some(name) => {
+                let (data, index) = crate::text::installed(name).ok_or_else(|| anyhow::anyhow!("font {name}: it is not installed"))?;
+                (name.clone(), index, Some(data))
+            }
+            None => (Path::new(root).join(&spec.file).to_string_lossy().into_owned(), 0, None),
+        };
+        let mut data = match (local, r.files.get(&path)) {
+            (Some(d), _) => Arc::new(d),
+            (None, Some(d)) => d.clone(),
+            (None, None) => {
                 let raw = std::fs::read(&path).map_err(|e| anyhow::anyhow!("font {path}: {e}"))?;
                 let data = Arc::new(unpack(raw).map_err(|e| anyhow::anyhow!("font {path}: {e}"))?);
                 r.files.insert(path.clone(), data.clone());
                 data
             }
         };
+        if [spec.ascent_override, spec.descent_override, spec.line_gap_override, spec.size_adjust].iter().any(Option::is_some) {
+            adjust(Arc::<Vec<u8>>::make_mut(&mut data), index, spec);
+        }
         let mut db = Database::new();
-        let id = db.load_font_source(Source::Binary(data.clone())).first().copied();
-        let mut info = id.and_then(|id| db.face(id)).cloned().ok_or_else(|| anyhow::anyhow!("font {path}: not a font this engine can read (ttf, otf, woff or woff2)"))?;
+        db.load_font_source(Source::Binary(data.clone()));
+        let mut info = db.faces().find(|f| f.index == index).cloned().ok_or_else(|| anyhow::anyhow!("font {path}: not a font this engine can read (ttf, otf, woff or woff2)"))?;
         let italic = spec.style.as_deref().is_some_and(|s| s.starts_with("italic") || s.starts_with("oblique"));
         info.id = ID::dummy();
         // Cuenta lo que declara el proyecto, no lo que dice el archivo.
@@ -246,7 +297,7 @@ mod tests {
         let dir = std::env::temp_dir().join("fullgpu-fonts-test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("no.ttf"), b"hola").unwrap();
-        let spec = |file: &str| FontSpec { family: "No".into(), file: file.into(), weight: Weights::default(), style: None, unicode_range: None };
+        let spec = |file: &str| FontSpec { family: "No".into(), file: file.into(), ..Default::default() };
         let root = dir.to_str().unwrap();
         assert!(register(&[spec("no.ttf")], root).unwrap_err().to_string().contains("not a font"));
         assert!(register(&[spec("falta.ttf")], root).unwrap_err().to_string().contains("falta.ttf"));

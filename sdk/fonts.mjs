@@ -44,6 +44,24 @@ function ranges(css) {
   return list.length ? list : null;
 }
 
+/** "90%" o 0.9 -> 0.9; undefined con "normal". */
+function percent(v, name, family) {
+  if (v == null || v === "normal") return undefined;
+  const n = typeof v === "number" ? v : /^\s*[\d.]+%\s*$/.test(v) ? parseFloat(v) / 100 : NaN;
+  if (!(n >= 0 && n < 100)) throw new Error(`fonts: ${name} of "${family}" must be a percentage like "90%" (got ${JSON.stringify(v)})`);
+  return n;
+}
+const OVERRIDES = ["ascentOverride", "descentOverride", "lineGapOverride", "sizeAdjust"];
+
+/** Las alternativas del `src` de un @font-face o de un FontFace que se pueden leer: direcciones y { local: nombre }. */
+export function fontSources(src) {
+  const one = `\\(\\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\\s*\\)`;
+  return [...String(src ?? "").matchAll(new RegExp(`\\b(url|local)${one}(?:\\s*format\\(\\s*["']?([\\w-]+)["']?[^)]*\\))?`, "g"))]
+    .map(([, kind, a, b, c, format]) => ({ kind, value: a ?? b ?? c, format }))
+    .filter(({ kind, value, format }) => kind === "local" || (format ? /^(woff2?|truetype|opentype|collection)(-variations)?$/i.test(format) : !/\.(eot|svg)([?#]|$)/i.test(value)))
+    .map(({ kind, value }) => (kind === "local" ? { local: value } : value));
+}
+
 /** Los trozos de un TextSpec o de un SVG con lo que decide su fuente: [{ font, weight, italic, text }]. */
 function runs(spec) {
   if (spec.svg != null) return svgRuns(spec.svg);
@@ -107,14 +125,24 @@ export class FontBook {
     return this;
   }
 
-  /** { family, src, weight, style, unicodeRange }; `src` es una ruta, una URL, los datos o una lista de alternativas. */
-  add({ family, src, weight, style, unicodeRange } = {}) {
+  /**
+   * { family, src, weight, style, unicodeRange, ascentOverride, descentOverride, lineGapOverride, sizeAdjust }; `src` es una ruta,
+   * una URL, los datos, { local: "Nombre Completo" } (una instalada) o una lista de alternativas.
+   */
+  add({ family, src, weight, style, unicodeRange, stretch, featureSettings, variationSettings, ...more } = {}) {
     if (!family) throw new Error("fonts: every font needs a family and a src");
     if (!src || (Array.isArray(src) && !src.length)) throw new Error(`fonts: "${family}" needs src (a woff2, woff, ttf or otf file, or its URL)`);
     const face = { family: unquote(family), src: [src].flat(), weight: weights(weight, family), italic: /^(italic|oblique)/.test(style ?? ""), unicodeRange: unicodeRange && !/^u\+0+-10ffff$/i.test(unicodeRange.trim()) ? unicodeRange : undefined };
+    for (const k of OVERRIDES) face[k] = percent(more[k], k, family);
+    if (face.sizeAdjust === 0) throw new Error(`fonts: sizeAdjust of "${family}" must be greater than 0%`);
+    const plain = (v) => v == null || /^(normal|auto|100%|(\d|[1-9]\d)(\.\d+)?% 1\d\d(\.\d+)?%)$/.test(String(v).trim());
+    for (const [name, v] of [["font-stretch", stretch], ["font-feature-settings", featureSettings], ["font-variation-settings", variationSettings]]) {
+      if (!plain(v)) this.warn(`${name}: ${v} of the font "${face.family}" is not supported: it is ignored`);
+    }
+    const written = (f) => (f.src.some((s) => typeof s !== "string" && !s.local) ? NaN : JSON.stringify([f.src, OVERRIDES.map((k) => f[k])]));
     const same = (f) => ["weight", "italic", "unicodeRange"].every((k) => String(f[k]) === String(face[k])) && f.family.toLowerCase() === face.family.toLowerCase();
     const old = this.#faces.findIndex(same);
-    if (old >= 0 && String(this.#faces[old].src) === String(face.src) && typeof face.src[0] === "string") return this;
+    if (old >= 0 && written(this.#faces[old]) === written(face)) return this;
     if (old >= 0) this.#faces.splice(old, 1); // con la misma descripción manda la última
     this.#faces.push({ ...face, ranges: ranges(face.unicodeRange) });
     this.#picks.clear();
@@ -123,13 +151,12 @@ export class FontBook {
 
   /** Un @font-face, con sus descriptores en minúsculas. */
   addFontFace(rule, base = null) {
-    const src = [...String(rule.src ?? "").matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)(?:\s*format\(\s*["']?([\w-]+)["']?[^)]*\))?/g)]
-      .map(([, a, b, c, format]) => ({ url: a ?? b ?? c, format }))
-      .filter(({ url, format }) => (format ? /^(woff2?|truetype|opentype|collection)(-variations)?$/i.test(format) : !/\.(eot|svg)([?#]|$)/i.test(url)))
-      .map(({ url }) => (base ? new URL(url, base).href : url));
-    if (!rule["font-family"] || !src.length) return; // solo local(): la da el sistema, si la tiene
+    const src = fontSources(rule.src).map((s) => (base && !s.local ? new URL(s, base).href : s));
+    if (!rule["font-family"] || !src.length) return;
+    const [weight, style, unicodeRange, stretch, featureSettings, variationSettings] = ["font-weight", "font-style", "unicode-range", "font-stretch", "font-feature-settings", "font-variation-settings"].map((k) => rule[k]);
+    const [ascentOverride, descentOverride, lineGapOverride, sizeAdjust] = ["ascent-override", "descent-override", "line-gap-override", "size-adjust"].map((k) => rule[k]);
     try {
-      this.add({ family: rule["font-family"], src, weight: rule["font-weight"], style: rule["font-style"], unicodeRange: rule["unicode-range"] });
+      this.add({ family: rule["font-family"], src, weight, style, unicodeRange, stretch, featureSettings, variationSettings, ascentOverride, descentOverride, lineGapOverride, sizeAdjust });
     } catch (e) {
       this.warn(`@font-face ignored: ${e.message.replace(/^fonts: /, "")}`);
     }
@@ -165,7 +192,7 @@ export class FontBook {
     return this.#picks.get(key);
   }
 
-  /** Fuentes del motor ({ family, file, weight, style, unicodeRange }) que hacen falta para unos textos y SVG. */
+  /** Fuentes del motor ({ family, file o local, weight, style, unicodeRange... }) que hacen falta para unos textos y SVG. */
   async need(specs) {
     if (this.off || !this.#size) return [];
     const wanted = new Set();
@@ -178,14 +205,21 @@ export class FontBook {
         if (picks.some((f) => !f.ranges) && points.every((p) => p < 0x250)) break;
       }
     }
-    return (await Promise.all([...wanted].map((f) => (f.entry ??= this.#locate(f))))).filter(Boolean);
+    return (await Promise.all([...wanted].map((f) => (f.entry ??= this.#locate(f).then((e) => (f.found = e)))))).filter(Boolean);
   }
 
   async #locate(face) {
     const { family, weight, italic, unicodeRange } = face;
-    const entry = (file) => ({ family, file, weight, ...(italic && { style: "italic" }), ...(unicodeRange && { unicodeRange }) });
+    const sizes = Object.fromEntries(OVERRIDES.filter((k) => face[k] != null).map((k) => [k, face[k]]));
+    const entry = (file, from = { file }) => ({ family, ...from, weight, ...(italic && { style: "italic" }), ...(unicodeRange && { unicodeRange }), ...sizes });
     let missing = null;
     for (const src of face.src) {
+      if (src.local) {
+        // Solo el motor sabe si está; sin él se sigue con la siguiente.
+        const [{ locals } = {}] = (await this.measure?.([{ locals: [src.local] }])) ?? [];
+        if (locals?.[0]) return entry(null, src);
+        continue;
+      }
       try {
         const file = await this.#file(src);
         const path = isAbsolute(file) ? file : join(this.mediaRoot, file);
@@ -240,9 +274,10 @@ export class FontBook {
 
   /** `measure` del SDK con las fuentes del proyecto: el motor recibe cada una antes del primer texto que la usa. */
   wrap(measure) {
+    this.measure = measure;
     const sent = new Set();
     return async (specs) => {
-      const fresh = (await this.need(specs)).filter((f) => !sent.has(f) && existsSync(resolve(this.mediaRoot, f.file)));
+      const fresh = (await this.need(specs)).filter((f) => !sent.has(f) && (f.local || existsSync(resolve(this.mediaRoot, f.file))));
       if (!fresh.length) return measure(specs);
       fresh.forEach((f) => sent.add(f));
       return (await measure([{ fonts: fresh, root: this.mediaRoot }, ...specs])).slice(1);
@@ -252,8 +287,9 @@ export class FontBook {
   /** Avisa de las familias que piden unos textos y que nadie tiene. `measure` pregunta al motor, que es quien ve las instaladas. */
   async report(specs, measure) {
     if (this.off) return;
-    this.#size;
-    const own = (n) => this.#faces.some((f) => f.family.toLowerCase() === n.toLowerCase());
+    await this.need(specs);
+    // De una que solo es local() y no está instalada no se ha avisado todavía.
+    const own = (n) => this.#faces.some((f) => f.family.toLowerCase() === n.toLowerCase() && (f.found || f.src.some((s) => !s.local)));
     const lists = [...new Set(specs.flatMap(runs).map((r) => r.font ?? ""))].filter((l) => families(l).length && !COMMON.test(families(l)[0]) && !families(l).some(own));
     if (!lists.length || !measure) return;
     const [{ families: used } = {}] = await measure([{ families: lists }]);

@@ -71,8 +71,6 @@ test("un @font-face da la primera fuente que se puede leer", async () => {
   const b = book();
   b.addFontFace({ "font-family": "'Mi Fuente'", src: `local("Otra"), url("fonts/x.eot?#iefix") format("embedded-opentype"), url(fonts/a.woff2) format("woff2"), url(fonts/b.woff2)`, "font-weight": "bold", "unicode-range": "U+0-7F" });
   assert.deepEqual(await b.need([spec("x", "Mi Fuente")]), [{ family: "Mi Fuente", file: "fonts/a.woff2", weight: 700, unicodeRange: "U+0-7F" }]);
-  b.addFontFace({ "font-family": "Solo Local", src: `local("Arial")` });
-  assert.deepEqual(await b.need([spec("x", "Solo Local")]), []);
 });
 
 test("una fuente en una URL data: o en memoria va a un archivo de la caché", async () => {
@@ -191,4 +189,53 @@ test("cancelar el render deja a medias una descarga", async (t) => {
   const t0 = Date.now();
   await assert.rejects(compile(comp, { signal: ctl.signal, sink: () => {} }), { name: "AbortError" });
   assert.ok(Date.now() - t0 < 3000);
+});
+
+/** Un motor en el que están instaladas las de `names`; `asked` guarda lo que se le pregunta. */
+const engine = (names, asked = []) => async (specs) => specs.map((s) => {
+  if (s.locals) return asked.push(...s.locals), { locals: s.locals.map((n) => names.includes(n)) };
+  return s.families ? { families: s.families.map(() => "Liberation Sans") } : {};
+});
+
+test("local() usa la instalada con ese nombre sin descargar nada, y si no está sigue con la siguiente", async () => {
+  const b = book();
+  const sent = [];
+  const known = engine(["Arial Bold"]);
+  const measure = b.wrap((specs) => (sent.push(...specs), known(specs)));
+  b.addFontFace({ "font-family": "Una", src: `local("No Está"), local('Arial Bold'), url(http://127.0.0.1:1/no.woff2)`, "font-weight": "700" });
+  b.addFontFace({ "font-family": "Otra", src: `local(No Está), url(fonts/a.woff2)` });
+  assert.deepEqual(await b.need([spec("x", "Una")]), [{ family: "Una", local: "Arial Bold", weight: 700 }]);
+  assert.deepEqual(await b.need([spec("x", "Otra")]), [{ family: "Otra", file: "fonts/a.woff2", weight: 400 }]);
+  await measure([spec("x", "Una")]);
+  assert.deepEqual(sent.find((s) => s.fonts).fonts[0].local, "Arial Bold");
+  assert.deepEqual(b.warnings, []);
+});
+
+test("si local() no encuentra ninguna, avisa de con qué sale el texto", async () => {
+  const warnings = [];
+  const run = (names) => compile(composition({ width: 10, height: 10, durationInFrames: 1, fonts: [{ family: "Mía", src: { local: "Rara Regular" } }] }, () => text({ text: "a", font: "Mía" })), { measure: engine(names), warn: (m) => warnings.push(m) });
+  assert.deepEqual((await run(["Rara Regular"])).fonts, [{ family: "Mía", local: "Rara Regular", weight: 400 }]);
+  assert.deepEqual(warnings, []);
+  assert.ok(!("fonts" in (await run([]))));
+  assert.match(warnings.join(), /font "Mía" is not installed .*Liberation Sans/);
+});
+
+test("size-adjust y los *-override llegan al motor en partes del tamaño de letra", async () => {
+  const b = book();
+  b.addFontFace({ "font-family": "Uno", src: "url(fonts/a.woff2)", "ascent-override": "90.5%", "descent-override": "normal", "line-gap-override": "0%", "size-adjust": "107%" });
+  b.add({ family: "Dos", src: "fonts/b.woff2", ascentOverride: 1.2, descentOverride: "20%" });
+  assert.deepEqual(await b.need([spec("x", "Uno")]), [{ family: "Uno", file: "fonts/a.woff2", weight: 400, ascentOverride: 0.905, lineGapOverride: 0, sizeAdjust: 1.07 }]);
+  assert.deepEqual(await b.need([spec("x", "Dos")]), [{ family: "Dos", file: "fonts/b.woff2", weight: 400, ascentOverride: 1.2, descentOverride: 0.2 }]);
+  assert.throws(() => b.add({ family: "Tres", src: "x.woff2", sizeAdjust: "mucho" }), /sizeAdjust of "Tres" must be a percentage/);
+});
+
+test("lo que no se admite de un @font-face avisa una vez, y lo que no cambia nada no", () => {
+  const b = book();
+  const rule = { "font-family": "Uno", src: "url(fonts/a.woff2)" };
+  b.addFontFace({ ...rule, "font-stretch": "100%", "font-feature-settings": "normal", "font-display": "swap" });
+  b.addFontFace({ ...rule, "font-stretch": "75% 125%" });
+  assert.deepEqual(b.warnings, []);
+  for (let i = 0; i < 2; i++) b.addFontFace({ ...rule, "font-stretch": "75%", "font-feature-settings": `"ss01"` });
+  assert.equal(b.warnings.length, 2);
+  assert.match(b.warnings.join("\n"), /font-stretch: 75% of the font "Uno" is not supported[\s\S]*font-feature-settings: "ss01"/);
 });

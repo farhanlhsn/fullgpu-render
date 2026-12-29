@@ -93,6 +93,26 @@ pub struct TextRasterizer {
     scaler: ScaleContext,
 }
 
+/// Las fuentes del sistema, que se buscan una vez por proceso.
+fn found() -> &'static (String, fontdb::Database) {
+    static FOUND: OnceLock<(String, fontdb::Database)> = OnceLock::new();
+    FOUND.get_or_init(|| FontSystem::new().into_locale_and_db())
+}
+
+/// La fuente instalada con ese nombre completo o PostScript, que es lo que busca local() en CSS: sus datos y su posición en ellos.
+pub fn installed(name: &str) -> Option<(Vec<u8>, u32)> {
+    let db = &found().1;
+    let same = |s: &str| s.eq_ignore_ascii_case(name);
+    let full = |data: &[u8], i: u32| {
+        let font = swash::FontRef::from_index(data, i as usize)?;
+        Some(font.localized_strings().any(|s| s.id() == swash::StringId::Full && same(&s.to_string())))
+    };
+    // El nombre completo hay que leerlo del archivo: solo se miran las familias por las que empieza.
+    let starts = |family: &str| name.to_lowercase().starts_with(&family.to_lowercase());
+    let hit = |f: &&fontdb::FaceInfo| same(&f.post_script_name) || (f.families.iter().any(|(n, _)| starts(n)) && db.with_face_data(f.id, full).flatten() == Some(true));
+    db.with_face_data(db.faces().find(hit)?.id, |data, i| (data.to_vec(), i))
+}
+
 /// Las fuentes de reserva de cosmic-text sin las del proyecto, que solo están en las bases de los hilos que ya las han usado:
 /// una letra rara saldría distinta según el hilo.
 struct Spare {
@@ -298,8 +318,7 @@ fn stand_ins(family: &str) -> &'static [&'static str] {
 impl TextRasterizer {
     /// Las fuentes del sistema se buscan una vez por proceso.
     pub fn new() -> Self {
-        static FOUND: OnceLock<(String, fontdb::Database)> = OnceLock::new();
-        let (locale, db) = FOUND.get_or_init(|| FontSystem::new().into_locale_and_db()).clone();
+        let (locale, db) = found().clone();
         Self { fonts: FontSystem::new_with_locale_and_db_and_fallback(locale, db, Spare::new()), cache: SwashCache::new(), web: 0, bold: HashSet::new(), thick: HashMap::new(), scaler: ScaleContext::new() }
     }
 
@@ -886,11 +905,13 @@ enum Ask {
     },
     /// Listas CSS de familias: con qué fuente salen y si es la que se pide (o la sustituta que le corresponde).
     Families { families: Vec<String> },
+    /// Nombres de local(): si cada uno está instalado.
+    Locals { locals: Vec<String> },
 }
 
 /// Modo medición (`fullgpu-render --measure`): un TextSpec JSON por línea de entrada y una respuesta JSON por línea
 /// de salida, en orden. El SDK lo mantiene abierto mientras calcula el layout de los componentes React. Una línea también
-/// puede ser { fonts, root } o { families } (ver `Ask`).
+/// puede ser { fonts, root }, { families } o { locals } (ver `Ask`).
 pub fn serve_measure(t: &mut TextRasterizer, input: impl std::io::BufRead, mut out: impl std::io::Write) -> std::io::Result<()> {
     for line in input.lines() {
         let line = line?;
@@ -904,6 +925,7 @@ pub fn serve_measure(t: &mut TextRasterizer, input: impl std::io::BufRead, mut o
                     Err(e) => serde_json::json!({ "error": e.to_string() }),
                 },
                 Ask::Families { families } => serde_json::json!({ "families": families.iter().map(|f| t.stand_for(f)).collect::<Vec<_>>() }),
+                Ask::Locals { locals } => serde_json::json!({ "locals": locals.iter().map(|n| installed(n).is_some()).collect::<Vec<_>>() }),
             };
             writeln!(out, "{reply}")?;
             out.flush()?;
@@ -1672,7 +1694,7 @@ ii", 32.0) };
         std::fs::create_dir_all(&dir).unwrap();
         let name = format!("{}-{}.ttf", faces[0].0.replace(' ', ""), std::process::id());
         std::fs::write(dir.join(&name), bytes).unwrap();
-        let specs: Vec<_> = faces.iter().map(|(f, w, range)| fonts::FontSpec { family: f.to_string(), file: name.clone(), weight: fonts::Weights::One(*w), style: None, unicode_range: range.map(str::to_string) }).collect();
+        let specs: Vec<_> = faces.iter().map(|(f, w, range)| fonts::FontSpec { family: f.to_string(), file: name.clone(), weight: fonts::Weights::One(*w), unicode_range: range.map(str::to_string), ..Default::default() }).collect();
         fonts::register(&specs, dir.to_str().unwrap()).unwrap();
         family
     }
@@ -1745,5 +1767,50 @@ ii", 32.0) };
         let missing: Vec<bool> = lines[1]["families"].as_array().unwrap().iter().map(|f| !f.is_null()).collect();
         assert_eq!(missing, [false, false, true, false, false]);
         assert!(lines[2]["width"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Caja de la tinta: [izquierda, arriba, derecha, abajo].
+    fn ink_box((w, _, rgba): &(u32, u32, Vec<u8>)) -> [u32; 4] {
+        let seen = || rgba.chunks(4).enumerate().filter(|(_, p)| p[3] > 128).map(|(i, _)| (i as u32 % w, i as u32 / w));
+        [seen().map(|p| p.0).min().unwrap(), seen().map(|p| p.1).min().unwrap(), seen().map(|p| p.0).max().unwrap(), seen().map(|p| p.1).max().unwrap()]
+    }
+
+    #[test]
+    fn local_da_la_instalada_con_ese_nombre_completo_y_ninguna_parecida() {
+        let real = borrowed(&[("Para Nombre", 400, None)], "Arial");
+        fonts::register(&[fonts::FontSpec { family: "Con Local".into(), local: Some(real.clone()), ..Default::default() }], "").unwrap();
+        let mut t = TextRasterizer::new();
+        assert!(picture(&mut t, &with_font("Hola", "Con Local", 400)) == picture(&mut t, &with_font("Hola", &real, 400)));
+        assert!(installed(&format!("{} bold", real.to_lowercase())).is_some());
+        assert!(installed(&format!("{real} No Existe")).is_none());
+        let none = fonts::FontSpec { family: "Sin Local".into(), local: Some("No Existe".into()), ..Default::default() };
+        assert!(fonts::register(&[none], "").unwrap_err().to_string().contains("not installed"));
+        let mut out = vec![];
+        let ask = serde_json::json!({ "locals": [real, "No Existe"] }).to_string();
+        serve_measure(&mut t, ask.as_bytes(), &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().trim(), r#"{"locals":[true,false]}"#);
+    }
+
+    #[test]
+    fn las_medidas_de_font_face_mandan_sobre_las_de_la_fuente() {
+        let real = borrowed(&[("Sin Tocar", 400, None)], "Arial");
+        let own = |family: &str| fonts::FontSpec { family: family.into(), local: Some(real.clone()), ..Default::default() };
+        fonts::register(&[
+            fonts::FontSpec { ascent_override: Some(1.5), descent_override: Some(0.5), line_gap_override: Some(0.25), ..own("Alta") },
+            fonts::FontSpec { size_adjust: Some(1.5), ..own("Grande") },
+            fonts::FontSpec { size_adjust: Some(1.5), ascent_override: Some(1.0), descent_override: Some(0.2), line_gap_override: Some(0.0), ..own("Las Dos") },
+        ], "").unwrap();
+        let mut t = TextRasterizer::new();
+        let normal = |font: &str| TextSpec { normal_line_height: true, ..with_font("Hxg", font, 400) };
+        let m = t.measure(&normal("Alta"));
+        assert_eq!((m.height, m.baseline), (90.0, Some(65.0))); // 40 px: 60 + 20, y 10 de interlineado repartidos
+        assert_eq!(m.width, t.measure(&normal("Sin Tocar")).width);
+        let m = t.measure(&normal("Las Dos"));
+        assert_eq!((m.height, m.baseline), (72.0, Some(60.0))); // size-adjust también cuenta para ellas
+        // Con size-adjust sale como la misma fuente a otro tamaño, en ancho y en tinta.
+        let big = TextSpec { font_size: 60.0, ..normal("Sin Tocar") };
+        assert!((t.measure(&normal("Grande")).width - t.measure(&big).width).abs() < 0.5);
+        let (a, b) = (ink_box(&picture(&mut t, &normal("Grande"))), ink_box(&picture(&mut t, &big)));
+        assert!((0..2).all(|i| (a[i + 2] - a[i]).abs_diff(b[i + 2] - b[i]) <= 1), "{a:?} {b:?}");
     }
 }
