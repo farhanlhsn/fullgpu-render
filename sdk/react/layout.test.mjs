@@ -1012,3 +1012,30 @@ test("lo que va seguido en línea entre bloques comparte su línea", async () =>
   const texts = (await looks(R({ ...PAGE, fontSize: 20 }, "uno ", h("b", null, "dos"), R({ height: 10 }), h("span", { style: { background: "blue", padding: 3 } }, "tres"), R({ height: 5 })))).filter((n) => n.type === "text");
   assert.deepEqual(texts.map((n) => [].concat(n.text).map((t) => t.text ?? t).join("")), ["uno dos", "tres"]);
 });
+
+test("min-content, max-content y fit-content en ancho, alto, mínimos y máximos", async () => {
+  const text = "aaaaaaaa bb cccc"; // a 20 px: 160 de largo; la palabra más larga, 80
+  const sized = async (style, outer = {}) => (await fits(R({ ...PAGE, fontSize: 20, ...outer }, R(style, text))))[1].slice(2);
+  assert.deepEqual(await sized({ width: "min-content" }), [80, 50]);
+  assert.deepEqual(await sized({ width: "max-content" }, { width: 100 }), [160, 25]);
+  assert.deepEqual(await sized({ width: "fit-content" }), [160, 25]);
+  assert.deepEqual(await sized({ width: "fit-content" }, { width: 50 }), [80, 50]);
+  assert.deepEqual(await sized({ width: 10, minWidth: "min-content" }), [80, 50]);
+  assert.deepEqual(await sized({ maxWidth: "max-content" }), [160, 25]);
+  assert.deepEqual(await sized({ height: 10, minHeight: "min-content" }), [400, 25]);
+  assert.deepEqual(await sized({ height: 90, maxHeight: "max-content" }), [400, 25]);
+  assert.deepEqual(await sized({ height: "fit-content" }, { display: "flex", height: 90 }), [160, 25], "no se estira");
+});
+
+test("lh y rlh: la altura de línea de la caja y la de la página", async () => {
+  const high = async (style, outer) => (await place(R({ ...PAGE, ...outer }, R(style))))[1][3];
+  assert.equal(await high({ height: "2lh" }, { fontSize: 20, lineHeight: 1.5 }), 60);
+  assert.equal(await high({ height: "calc(1lh + 1px)" }, { lineHeight: "30px" }), 31);
+  assert.equal(await high({ height: "2lh" }, { fontSize: 20 }), 50);
+  assert.equal(await high({ height: "1rlh" }, { fontSize: 50 }), 20);
+});
+
+test("<q> lleva sus comillas, y otras el de dentro", async () => {
+  const [t] = (await looks(h("div", null, "dice ", h("q", null, "uno ", h("q", null, "dos"))))).filter((n) => n.type === "text");
+  assert.equal([].concat(t.text).map((r) => r.text ?? r).join(""), "dice “uno ‘dos’”");
+});

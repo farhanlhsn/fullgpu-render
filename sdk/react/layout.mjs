@@ -365,7 +365,6 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
       warn(e.message);
     }
     if (style.display === "none") continue;
-    if (n.type === "q") warn("<q> is drawn without its quotation marks");
     if (isInlineBox(style) || isInlineSvg(n) || isPicture(n)) {
       const [b] = box(n, { ts, style: parent, exact: true }, warn);
       Object.assign(b, { rise: ts.rise, outer: ts });
@@ -383,9 +382,16 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
     const [own, o] = [{ ...inherit(ts, style, warn), whiteSpace: ts.whiteSpace }, opacity * Number(style.opacity ?? 1)];
     if (style.verticalAlign != null) own.rise = (ts.rise ?? 0) + risen(style.verticalAlign, ts, own, warn);
     const wrap = Object.keys(style).some(isBoxProp) ? [...wraps, inlineBox(style, own, o, warn)] : wraps;
-    collectRuns(n.children, own, o, warn, style, wrap, out);
+    collectRuns(quoted(n, own), own, o, warn, style, wrap, out);
   }
   return out;
+}
+
+/** Hijos de un elemento; los de un <q>, entre comillas (las inglesas, como Chrome: dobles, y simples las de dentro). */
+function quoted({ type, children }, ts) {
+  if (type !== "q") return children;
+  const [open, close] = (ts.quotes = (ts.quotes ?? 0) + 1) % 2 ? "“”" : "‘’";
+  return [{ type: "#text", text: open }, ...children, { type: "#text", text: close }];
 }
 
 /** Cuánto sube un trozo de texto sobre la línea base de la letra de fuera (`ts`), en px; `own`: su propia letra. */
@@ -542,11 +548,12 @@ function box(n, parent, warn) {
   if (n.type === "li" ? style.display == null || style.display === "list-item" : style.display === "list-item") b.marker = markerOf(b, warn);
   if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
-  if (!flex && n.children.length && n.children.every(isInlineText)) {
-    line(b, n.children, warn);
+  const inside = quoted(n, b.ts);
+  if (!flex && inside.length && inside.every(isInlineText)) {
+    line(b, inside, warn);
     return [b];
   }
-  b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
+  b.children = flex ? inside.flatMap((c) => box(c, b, warn)) : flow(inside, b, warn);
   if (LISTS.has(n.type)) number(b, warn);
   return [b];
 }
@@ -882,6 +889,38 @@ function keepInside(b, texts, late) {
   } });
 }
 
+const isHug = (v) => /^(-webkit-)?(fit|max|min)-content$/.test(v);
+
+/** Medidas que se piden por lo que lleva dentro la caja (min-content, max-content, fit-content): se ponen después de calcular. */
+function hug(b, texts, late) {
+  const { style: s, node } = b;
+  const asked = [["width", 0], ["minWidth", 0], ["maxWidth", 0], ["minHeight", 1], ["maxHeight", 1]].filter(([k]) => isHug(s[k]));
+  if (!asked.length) return;
+  const known = [null, null];
+  late.push({ b, check() {
+    let moved = false;
+    for (const [k, i] of asked) {
+      const now = i ? node.getComputedHeight() : node.getComputedWidth();
+      let v;
+      if (i) v = contentHeight(b, texts, false);
+      else {
+        const by = holder(b)?.node;
+        const [min, max] = [false, true].map((max) => contentWidth(b, texts, max, false, false));
+        const room = () => (by ? by.getComputedWidth() - edgesOf({ node: by }, 0) - marginsOf(b, 0) : Infinity);
+        v = /min-c/.test(s[k]) ? min : /max-c/.test(s[k]) ? max : Math.min(max, Math.max(min, room()));
+      }
+      // Como medida y no como mínimo o máximo, que Yoga aplica tarde: el alto sería el de antes.
+      if (k.startsWith("min") ? now >= v - 0.01 : k.startsWith("max") ? now <= v + 0.01 : Math.abs(v - now) < 0.01) continue;
+      if (known[i] != null && Math.abs(v - known[i]) < 0.01) continue;
+      known[i] = v;
+      if (i) node.setHeight(v);
+      else node.setWidth(v);
+      moved = true;
+    }
+    return moved;
+  } });
+}
+
 /** Cómo crece y encoge una caja dentro de un flex: { grow, shrink, basis }. */
 function flexOf(s) {
   let [grow, shrink, basis] = [0, 1, "auto"];
@@ -1013,14 +1052,12 @@ function applyStyle(node, b, warn, late) {
     const v = bound?.[prop] ?? s[prop];
     if (free && prop === "height") continue;
     if (v == null || (v === "none" || v === "auto") && prop.startsWith("m")) continue;
-    const content = typeof v === "string" && /^(-webkit-)?(fit|max|min)-content$/.test(v);
-    if (prop === "width" && content) {
-      // Tan ancha como lo que lleva dentro: en una columna, sin estirarse.
-      if (v === "min-content") warn("width min-content is laid out like fit-content");
-      if (s.alignSelf == null && !(b.parentFlex && !/^column/.test(b.parent?.style.flexDirection))) node.setAlignSelf(Align.FlexStart);
+    if (isHug(v)) {
+      // Tan ancha como lo que lleva dentro: en una columna, sin estirarse; y en una fila, un alto así tampoco se estira. Ver hug.
+      const across = b.parentFlex && !along(b);
+      if (prop === "width" ? s.alignSelf == null && !across : prop === "height" && across && /^(stretch|normal|auto)$/.test(s.alignSelf ?? b.parent.style.alignItems ?? "stretch")) node.setAlignSelf(Align.FlexStart);
       continue;
     }
-    if (content) continue;
     // Un % de un alto que no se sabe no dice nada: como `auto`, y como 0 o ninguno en los mínimos y máximos.
     const loose = axis && typeof v === "string" && v.includes("%") && b.parent != null && !hasHeight(holder(b));
     if (loose && !isOut(s)) {
@@ -1060,7 +1097,8 @@ function applyStyle(node, b, warn, late) {
     const { grow, shrink, basis } = flexOf(s);
     node.setFlexGrow(grow);
     if (b.parentFlex || s.flex != null || s.flexShrink != null) node.setFlexShrink(shrink);
-    if (basis !== "auto") set("flexBasis", () => putLength(b, basis, along(b), (l) => node.setFlexBasis(l), late));
+    const content = /^((fit|max)-)?content$/.test(basis) && (s[along(b) ? "height" : "width"] ?? "auto") === "auto";
+    if (basis !== "auto" && !content) set("flexBasis", () => putLength(b, basis, along(b), (l) => node.setFlexBasis(l), late));
   }
   const gap = (v) => (v === "normal" ? 0 : css.along(v, 0, b.ts));
   if (s.gap != null) {
@@ -1343,6 +1381,18 @@ function markerNodes(b, [x, y, W], texts, opts) {
   return [{ type: "rect", x: bx, y: by, width: size, height: size, radius: type === "disc" ? size / 2 : 0, color: b.ts.color }];
 }
 
+/** Lo que miden `ch`, `lh` y `rlh` sale de la letra: solo se mide si alguien los usa. */
+function measureUnits(b, texts) {
+  b.units ??= Object.values(b.style).flatMap((v) => (typeof v === "string" ? (v.match(/(?<=[\d.])(ch|r?lh)\b/g) ?? []) : []));
+  if (!b.units.length) return;
+  const { ts } = b;
+  if (b.units.includes("ch")) ts.ch = texts.get(measureSpec(textProps({ ts, text: "0" }))).width;
+  // Como Chrome, que redondea lo que mide una línea normal.
+  const line = (ts) => (ts.lineHeight === "normal" ? Math.round(fontBox({ ts }, texts).height) : lineHeightPx(ts));
+  if (b.units.includes("lh")) ts.lh = line(ts);
+  if (b.units.includes("rlh")) ts.rlh = line(ROOT_TEXT);
+}
+
 function yogaTree(b, texts, warn, late) {
   const node = Yoga.Node.create(config);
   // Lo que se va sabiendo al calcular vale para este nodo: cada ronda empieza de cero.
@@ -1359,14 +1409,16 @@ function yogaTree(b, texts, warn, late) {
   } else if (b.kind === "text") {
     node.setFlexShrink(b.parentFlex ? 1 : 0);
   } else {
-    // El ancho de un "0" solo se mide si alguien lo usa.
-    if ((b.usesCh ??= Object.values(b.style).some((v) => typeof v === "string" && /[\d.]ch\b/.test(v)))) b.ts.ch = texts.get(measureSpec(textProps({ ts: b.ts, text: "0" }))).width;
+    measureUnits(b, texts);
     applyStyle(node, b, warn, late);
     if (b.tag === "img" || b.tag === "video") naturalSize(node, b, texts.sizeOf);
     if (b.marker) roomForMarker(node, b, texts);
   }
 
-  if (b.kind === "element" && b.tag !== "#root") keepInside(b, texts, late);
+  if (b.kind === "element" && b.tag !== "#root") {
+    keepInside(b, texts, late);
+    hug(b, texts, late);
+  }
   if (b.kind === "text" || b.text != null) {
     node.setMeasureFunc((w, wMode) => {
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);

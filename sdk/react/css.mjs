@@ -45,7 +45,8 @@ export const setViewport = (w, h) => {
 };
 
 /** px que mide una unidad de longitud, o undefined si no se conoce. */
-function unitPx(unit, fontSize, ch = fontSize / 2) {
+function unitPx(unit, opts = {}) {
+  const { fontSize = 16, ch = fontSize / 2, lh, rlh } = opts;
   switch (unit) {
     case "px":
       return 1;
@@ -75,10 +76,14 @@ function unitPx(unit, fontSize, ch = fontSize / 2) {
       return 2.4 / 2.54;
     case "ch":
       return ch;
+    case "lh": // sin medir la letra solo se sabe si el estilo dice la altura de línea
+      return lh ?? (typeof opts.lineHeight === "number" ? opts.lineHeight * fontSize : /^[\d.]+px$/.test(opts.lineHeight) ? parseFloat(opts.lineHeight) : undefined);
+    case "rlh":
+      return rlh;
     case "ex":
       return fontSize / 2; // lo que mide en casi todas las letras; Chrome lo lee de la fuente
   }
-  return /^[sld]v(w|h|min|max)$/.test(unit) ? unitPx(unit.slice(1), fontSize) : undefined;
+  return /^[sld]v(w|h|min|max)$/.test(unit) ? unitPx(unit.slice(1)) : undefined;
 }
 
 const TURN = { deg: 1, rad: 180 / Math.PI, turn: 360, grad: 0.9 };
@@ -94,7 +99,7 @@ const FUNCS = {
 };
 
 /** Valor de una expresión de CSS (calc, min, clamp...) en px o en grados. `size`: lo que mide el 100 %. */
-function calculate(s, { fontSize = 16, ch } = {}, size = 0) {
+function calculate(s, opts = {}, size = 0) {
   const tokens = s.toLowerCase().match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?(?:%|[a-z]+)?|[a-z][\w-]*\(?|[-+*/(),]|\S/g) ?? [];
   let at = 0;
   let angles = false;
@@ -133,7 +138,7 @@ function calculate(s, { fontSize = 16, ch } = {}, size = 0) {
     const [, n, unit] = t.match(/^([-+]?[\d.]+(?:e[-+]?\d+(?![a-z]))?)(%|[a-z]*)$/) ?? fail();
     if (unit === "%") return (Number(n) * size) / 100;
     if (TURN[unit]) angles = true;
-    return Number(n) * (unit ? TURN[unit] ?? unitPx(unit, fontSize, ch) ?? fail() : 1);
+    return Number(n) * (unit ? TURN[unit] ?? unitPx(unit, opts) ?? fail() : 1);
   };
   const product = () => {
     let v = value();
@@ -164,13 +169,12 @@ export class Mixed {
 export function length(v, opts = {}) {
   if (v == null || v === "") return undefined;
   if (typeof v === "number") return v;
-  const { fontSize = 16, ch } = opts;
   const s = String(v).trim();
   if (s === "auto") return "auto";
   const m = s.match(/^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/i);
   if (m) {
     if (m[2] === "%") return { percent: Number(m[1]) };
-    const px = m[2] ? unitPx(m[2].toLowerCase(), fontSize, ch) : 1;
+    const px = m[2] ? unitPx(m[2].toLowerCase(), opts) : 1;
     if (px != null && Number.isFinite(Number(m[1]) * px)) return Number(m[1]) * px;
   }
   if (!isMath(s)) throw new Error(`length "${s}" is not supported`);
