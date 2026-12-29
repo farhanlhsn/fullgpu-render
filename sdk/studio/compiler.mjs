@@ -1,0 +1,92 @@
+// El proyecto cargado en su hilo (worker.mjs), visto desde el servidor: pide cosas y recibe promesas. Si se atasca, se le corta.
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+
+const WORKER = fileURLToPath(new URL("./worker.mjs", import.meta.url));
+/** Un fotograma que tarda más que esto es un bucle sin fin, o casi. */
+const PATIENCE = 30_000;
+
+/** Error del proyecto, con lo que hay que enseñar en `detail` (ver errors.mjs). */
+export class ProjectError extends Error {
+  constructor(detail) {
+    super(detail.message);
+    this.detail = detail;
+  }
+}
+
+/**
+ * Empieza a cargar `entry`. `measure(specs)` mide textos; `on(evento)` recibe lo que el hilo cuenta por su cuenta. `ready` se cumple con
+ * { kind, comps } o falla con un ProjectError.
+ */
+export function startCompiler({ entry, mediaRoot, props, measure, on, patience = PATIENCE }) {
+  const worker = new Worker(WORKER, { workerData: { entry, mediaRoot, props }, stdout: false, stderr: false });
+  const waiting = new Map();
+  let ids = 0;
+  let gone = null;
+  let ready;
+  let failed;
+  const loaded = new Promise((ok, bad) => ([ready, failed] = [ok, bad]));
+  loaded.catch(() => {});
+
+  const end = (message) => {
+    if (gone) return;
+    gone = new ProjectError({ message, excerpt: [], stack: [], more: 0 });
+    failed(gone);
+    for (const w of waiting.values()) w.bad(gone);
+    waiting.clear();
+    clearInterval(watchdog);
+    on({ event: "gone", message });
+  };
+  // Mientras el código del proyecto no suelte el hilo no puede contestar a nada: se mira cuánto lleva lo más antiguo.
+  let heard = performance.now();
+  const loadTimer = performance.now();
+  let isReady = false;
+  const watchdog = setInterval(() => {
+    const oldest = isReady ? Math.max(heard, Math.min(...[...waiting.values()].map((w) => w.since))) : Math.max(heard, loadTimer);
+    if ((isReady && !waiting.size) || performance.now() - oldest < patience) return;
+    end(`the project has not answered for ${Math.round(patience / 1000)} s: is there an endless loop in a component?`);
+    worker.terminate();
+  }, Math.min(1000, patience / 4));
+  watchdog.unref();
+
+  worker.on("message", (m) => {
+    heard = performance.now();
+    if (m.event === "measure") {
+      measure(m.specs).then(
+        (results) => worker.postMessage({ measured: m.ask, results }),
+        (e) => worker.postMessage({ measured: m.ask, error: e.message }),
+      );
+    } else if (m.event === "ready") {
+      isReady = true;
+      ready(m);
+    } else if (m.event === "failed") {
+      isReady = true;
+      failed(new ProjectError(m.error));
+    } else if (m.event) on(m);
+    else {
+      const w = waiting.get(m.id);
+      waiting.delete(m.id);
+      m.error ? w?.bad(new ProjectError(m.error)) : w?.ok(m.ok);
+    }
+  });
+  worker.on("error", (e) => end(`the project stopped: ${e.message}`));
+  worker.on("exit", (code) => end(`the project closed its thread (process.exit(${code})?)`));
+
+  return {
+    ready: loaded,
+    /** Pide algo al hilo: call("frame", { sel, frame }) y demás (ver JOBS en worker.mjs). */
+    call: (what, args = {}) =>
+      new Promise((ok, bad) => {
+        if (gone) return bad(gone);
+        waiting.set(++ids, { ok, bad, since: performance.now() });
+        worker.postMessage({ id: ids, do: what, ...args });
+      }),
+    async close() {
+      gone ??= new ProjectError({ message: "the project was reloaded", excerpt: [], stack: [], more: 0 });
+      clearInterval(watchdog);
+      for (const w of waiting.values()) w.bad(gone);
+      waiting.clear();
+      await worker.terminate();
+    },
+  };
+}

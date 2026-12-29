@@ -1,0 +1,388 @@
+// Hilo que carga el proyecto y calcula sus fotogramas para el Studio. Cada recarga estrena hilo: los módulos se leen de nuevo, y lo que
+// el código del proyecto haga mal (un bucle sin fin, process.exit) no se lleva por delante al servidor.
+//
+// Recibe { id, do, ... } y contesta { id, ok } o { id, error }. Por su cuenta manda { event, ... }: "inputs" (archivos de los que
+// sale el proyecto), "ready", "failed", "tracks", "pass" (repaso de toda la composición: avisos, sonido) y "measure" (textos por medir).
+import { existsSync, rmSync, statSync } from "node:fs";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parentPort, workerData } from "node:worker_threads";
+import { compile, drawCount, probeDuration, probeSize } from "../compose.mjs";
+import { describeError } from "./errors.mjs";
+import { describeFields } from "./fields.mjs";
+import { packFrame, soundWindow, streamId } from "./frame.mjs";
+import { sdkTracks, tracks } from "./timeline.mjs";
+
+process.setSourceMapsEnabled(true);
+const { entry } = workerData;
+const MAX_DRAWS = 512; // gpu.rs
+const KEEP = 600; // fotogramas calculados que se guardan por composición
+const AHEAD = 45; // los que se calculan por delante mientras se reproduce
+
+const post = (m) => parentPort.postMessage(m);
+const tick = () => new Promise((r) => setImmediate(r));
+
+// ---------- Textos: los mide el servidor, que recuerda lo ya medido entre recargas ----------
+
+let asked = 0;
+const measuring = new Map();
+const measure = (specs) =>
+  new Promise((ok, bad) => {
+    measuring.set(++asked, { ok, bad });
+    post({ event: "measure", ask: asked, specs });
+  });
+
+// ---------- Archivos ----------
+
+let mediaRoot = ".";
+const once = (fn) => {
+  const known = new Map();
+  return (k) => (known.has(k) ? known.get(k) : known.set(k, fn(k)).get(k));
+};
+const pathOf = (file) => (isAbsolute(file) && existsSync(file) ? file : join(mediaRoot, file));
+const stamp = once((file) => {
+  try {
+    const s = statSync(pathOf(file));
+    return `${s.mtimeMs}-${s.size}`;
+  } catch {
+    return null;
+  }
+});
+// Un vídeo que no está se avisa por su nombre al pedir el fotograma, como `check`: aquí no puede romper el resto.
+const probe = once(async (src) => {
+  if (!existsSync(pathOf(src))) return { w: 1920, h: 1080 };
+  try {
+    return probeSize(pathOf(src));
+  } catch {
+    throw new Error(`could not read ${src} as a video`);
+  }
+});
+const sourceDuration = once((src) => probeDuration(pathOf(src)));
+const missing = (files) => files.filter((f) => stamp(f) == null).map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
+
+// ---------- Carga ----------
+
+let comps = [];
+let kind = "react";
+
+async function load() {
+  const file = resolve(entry);
+  if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
+  const files = (meta) => [...new Set([file, ...Object.keys(meta.inputs).map((f) => resolve(f)).filter((f) => existsSync(f))])];
+  if (/\.m?js$/.test(file)) {
+    // Una composición del SDK se carga tal cual. esbuild solo dice de qué archivos sale y señala mejor los errores de sintaxis.
+    const { build } = await import("esbuild");
+    const { metafile } = await build({ entryPoints: [file], bundle: true, write: false, metafile: true, platform: "node", format: "esm", packages: "external", logLevel: "silent" });
+    post({ event: "inputs", files: files(metafile) });
+    const uses = Object.values(metafile.inputs).flatMap((i) => i.imports.map((x) => x.path));
+    if (!uses.some((p) => /^(react|remotion)$/.test(p))) {
+      const mod = await import(pathToFileURL(file).href);
+      const c = mod.default;
+      if (!c?.render) throw new Error(`${basename(file)} has no composition: it must \`export default composition(...)\`, or be a Remotion entry that calls registerRoot()`);
+      kind = "sdk";
+      comps = [{ id: basename(file, extname(file)), width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }];
+      return;
+    }
+  }
+  const { loadProject } = await import("../react/project.mjs");
+  let bundle = [];
+  const onBuild = (meta) => {
+    bundle = Object.keys(meta.outputs).map((f) => resolve(f));
+    post({ event: "inputs", files: files(meta) });
+  };
+  try {
+    comps = await loadProject(file, { mediaRoot: workerData.mediaRoot, inputProps: workerData.props, sourcemap: true, onBuild });
+  } finally {
+    for (const f of bundle) rmSync(f, { force: true });
+  }
+}
+
+const plain = (v) => {
+  try {
+    return JSON.parse(JSON.stringify(v ?? {}));
+  } catch {
+    return {}; // con referencias circulares no se puede enseñar
+  }
+};
+
+// ---------- Composiciones preparadas: una por id y props ----------
+
+const prepared = new Map();
+
+async function select({ comp: id, props }) {
+  const key = JSON.stringify([id, props ?? null]);
+  const found = prepared.get(key);
+  if (found) return enter(found);
+  const from = comps.find((c) => c.id === id);
+  if (!from) throw new Error(`No composition "${id}" (found: ${comps.map((c) => c.id).join(", ") || "none"})`);
+  const info = { ...from };
+  let own = props;
+  if (info.calculateMetadata) {
+    const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: id });
+    for (const [k, v] of Object.entries(meta ?? {})) if (v != null && k !== "props") info[k] = v;
+    if (meta?.props) own = meta.props;
+  }
+  for (const k of ["width", "height", "fps", "durationInFrames"]) {
+    if (!(Number.isFinite(info[k]) && info[k] > 0)) throw new Error(`${id} has no valid ${k} (got ${info[k]}): set it on <Composition> or return it from calculateMetadata`);
+  }
+  const warnings = new Set();
+  const list = tracks(info.durationInFrames);
+  // Dos copias: los componentes pueden guardar estado de un fotograma al siguiente, y el repaso va por su cuenta.
+  const { reactComposition } = kind === "react" ? await import("../react/project.mjs") : {};
+  const make = (track) => {
+    if (kind === "react") return inTurn(reactComposition(info, { props: own, measure, warn: (m) => warnings.add(m), sourceDuration, track }));
+    const c = info.comp;
+    if (!track) return inTurn(c);
+    const render = async (ctx) => {
+      const tree = await c.render(ctx);
+      sdkTracks(tree, { frame: ctx.frame, fps: ctx.fps, track });
+      return tree;
+    };
+    return inTurn({ ...c, render });
+  };
+  const p = {
+    key, warnings, list,
+    comp: make(),
+    full: make(list.root),
+    frames: new Map(),
+    sizes: new Map(),
+    errors: new Map(),
+    pass: null, // promesa del repaso
+    audio: undefined, // undefined: aún no se sabe
+    info: {
+      sel: key, id, width: info.width, height: info.height, fps: info.fps, durationInFrames: Math.floor(info.durationInFrames), still: !!info.still,
+      props: plain({ ...info.defaultProps, ...own }), defaultProps: plain(info.defaultProps), fields: describeFields(info.schema),
+    },
+  };
+  prepared.set(key, p);
+  // Cambiar props en el editor prepara una composición por pulsación: solo se guardan las últimas.
+  for (const old of [...prepared.values()].slice(0, -4)) leave(old);
+  return enter(p);
+}
+
+/** La misma composición, pero sin empezar un fotograma antes de acabar el anterior: comparten los componentes. */
+function inTurn(c) {
+  let tail = Promise.resolve();
+  const render = (ctx) => {
+    const mine = tail.then(() => c.render(ctx));
+    tail = mine.catch(() => {});
+    return mine;
+  };
+  return { ...c, render };
+}
+
+let current = null;
+function enter(p) {
+  current = p;
+  p.pass ??= review(p);
+  tell(p);
+  return p.info;
+}
+function leave(p) {
+  prepared.delete(p.key);
+  p.gone = true;
+  p.comp.close?.();
+  p.full.close?.();
+}
+const of = (sel) => {
+  const p = prepared.get(sel);
+  if (!p) throw new Error("stale selection");
+  return p;
+};
+
+// ---------- Fotogramas ----------
+
+async function frame(p, f) {
+  const known = p.frames.get(f);
+  if (known) {
+    p.frames.delete(f); // al final: es el usado más recientemente
+    p.frames.set(f, known);
+    return known;
+  }
+  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], measure, probe });
+  const draws = drawCount(layout.frames[0].draws);
+  if (draws > MAX_DRAWS) throw new Error(`${draws} draws in frame ${f}: the engine draws at most ${MAX_DRAWS} per frame`);
+  const packed = packFrame(layout, { frame: f, stamp });
+  const [lost] = missing(packed.files);
+  if (lost) throw new Error(lost);
+  for (const s of packed.streams) grow(p, s.id, s);
+  p.frames.set(f, packed);
+  if (p.frames.size > KEEP) p.frames.delete(p.frames.keys().next().value);
+  return packed;
+}
+
+const grow = (p, id, { w, h }) => {
+  if (w > (p.sizes.get(id)?.w ?? 0)) p.sizes.set(id, { w, h });
+};
+// Suelto, un vídeo se decodifica al tamaño de ese fotograma, como en `still`; seguido, al mayor que va a tener, como en `render`.
+const sized = (p, s, live) => (live ? { ...s, ...p.sizes.get(s.id) } : s);
+
+/** Vídeos que empiezan en los próximos fotogramas ya calculados, para que el motor los vaya abriendo. */
+function upcoming(p, f, streams) {
+  const seen = new Set(streams.map((s) => s.id));
+  const soon = [];
+  for (let k = f + 1; k <= f + AHEAD; k++) {
+    for (const s of p.frames.get(k)?.streams ?? []) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      soon.push(sized(p, s, true));
+    }
+  }
+  return soon;
+}
+
+async function frameJob({ sel, frame: f, live, pace = 1 }) {
+  const p = of(sel);
+  const { json, streams } = await frame(p, f);
+  if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace };
+  return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [] };
+}
+
+// ---------- Repaso de toda la composición, sin prisa: avisos y errores (como `check`), sonido y línea de tiempo ----------
+
+async function review(p) {
+  await tick();
+  const total = p.info.durationInFrames;
+  const { fps } = p.info;
+  const look = async (f) => {
+    await breathe();
+    if (p.gone) throw new Error("gone");
+    if (p.list.news() || f % 10 === 0) tell(p);
+    return p.full.render({ frame: f, fps, width: p.info.width, height: p.info.height, durationInFrames: total });
+  };
+  try {
+    // Primero, un vistazo donde empieza cada secuencia: la línea de tiempo sale casi entera enseguida.
+    const seen = new Set();
+    for (let f = 0; f != null && seen.size < 60; f = p.list.starts().find((s) => !seen.has(s))) {
+      seen.add(f);
+      await look(f);
+    }
+    tell(p, true);
+    const files = new Set();
+    let worst = [0, 0];
+    const sink = (part) => {
+      for (const [k, v] of Object.entries(part)) if (Array.isArray(v) && k !== "frames") for (const x of v) if (x.file) files.add(x.file);
+      for (const s of part.streams ?? []) grow(p, streamId(s, { frame: s.from, fps, stamp }), s);
+      for (const { draws } of part.frames ?? []) {
+        const n = drawCount(draws);
+        if (n > worst[0]) worst = [n, p.counted ?? 0];
+        p.counted = (p.counted ?? 0) + 1;
+      }
+      if (part.end) p.audio = part.audio;
+    };
+    const comp = { ...p.full, render: async (ctx) => ((p.done = ctx.frame + 1), look(ctx.frame)) };
+    await compile(comp, { mediaRoot, measure, probe, sink });
+    for (const c of p.audio?.clips ?? []) files.add(c.file ?? p.audio.file);
+    for (const m of missing([...files])) p.errors.set(m, null);
+    if (worst[0] > MAX_DRAWS) p.errors.set(`${worst[0]} draws in frame ${worst[1]}: the engine draws at most ${MAX_DRAWS} per frame`, worst[1]);
+    post({ event: "media", files: [...files].map(pathOf) });
+  } catch (e) {
+    if (p.gone) return;
+    p.errors.set(`frame ${Math.max(0, (p.done ?? 1) - 1)}: ${e.message}`, Math.max(0, (p.done ?? 1) - 1));
+    p.audio ??= null;
+  }
+  p.finished = true;
+  tell(p, true);
+}
+
+let told = 0;
+/** Cuenta cómo va el repaso; sin `now`, como mucho cinco veces por segundo. */
+function tell(p, now = false) {
+  if (p !== current || (!now && performance.now() - told < 200)) return;
+  told = performance.now();
+  post({
+    event: "pass", sel: p.key, done: p.finished ? p.info.durationInFrames : (p.done ?? 0), total: p.info.durationInFrames, finished: !!p.finished, audio: p.audio === undefined ? null : !!p.audio,
+    tracks: p.list.all(), warnings: [...p.warnings], errors: [...p.errors].map(([message, frame]) => ({ message, frame })),
+  });
+}
+
+// ---------- Sonido ----------
+
+async function sound({ sel, from, seconds }) {
+  const p = of(sel);
+  // Si el repaso está a punto de acabar merece la pena esperarlo: un tramo suelto no conoce lo que empezó antes y no se ve.
+  await Promise.race([p.pass, new Promise((r) => setTimeout(r, 1200))]);
+  if (p.audio !== undefined) return soundWindow(p.audio, from, from + seconds);
+  const { fps, durationInFrames } = p.info;
+  const first = Math.floor(from * fps);
+  const comp = { ...p.comp, render: async (ctx) => (await breathe(), p.comp.render(ctx)) };
+  const { audio } = await compile(comp, { mediaRoot, measure, probe, range: [first, Math.min(durationInFrames, Math.ceil((from + seconds) * fps))] });
+  if (!audio) return null;
+  return soundWindow({ ...audio, clips: audio.clips.map((c) => ({ ...c, fromSec: c.fromSec + first / fps })) }, from, from + seconds);
+}
+
+// ---------- Turnos: primero lo que se ha pedido, luego los fotogramas siguientes y, cuando no hay nada, el repaso ----------
+
+const queue = [];
+let wanted = null;
+let running = null;
+let last = performance.now();
+
+function pump() {
+  running ??= (async () => {
+    for (;;) {
+      if (performance.now() - last > 8) {
+        await tick(); // deja entrar los mensajes: puede haber algo más urgente, o ya no hacer falta lo que hay
+        last = performance.now();
+      }
+      const job = queue.shift();
+      if (job) await answer(job);
+      else if (wanted && wanted.next <= wanted.last && wanted.next < wanted.p.info.durationInFrames && !wanted.p.gone) {
+        const { p, next, pace } = wanted;
+        wanted.next += pace;
+        await frame(p, next).catch(() => {}); // si falla, ya fallará cuando se pida
+      } else break;
+    }
+    running = null;
+  })();
+  return running;
+}
+
+/** El repaso espera aquí a que no haya nada más urgente. */
+async function breathe() {
+  if (performance.now() - last > 8) {
+    await tick();
+    last = performance.now();
+  }
+  while (running) await running;
+}
+
+const JOBS = { frame: frameJob };
+
+async function answer({ id, do: what, ...args }) {
+  try {
+    post({ id, ok: await JOBS[what](args) });
+  } catch (e) {
+    post({ id, error: describeError(e) });
+  }
+}
+
+parentPort.on("message", (m) => {
+  if (m.measured) {
+    const w = measuring.get(m.measured);
+    measuring.delete(m.measured);
+    return m.error ? w.bad(new Error(m.error)) : w.ok(m.results);
+  }
+  if (m.do === "root") {
+    mediaRoot = m.mediaRoot;
+    return post({ id: m.id, ok: true });
+  }
+  if (m.do === "drop") {
+    const drop = new Set(m.ids);
+    for (const j of queue.splice(0)) drop.has(j.id) ? post({ id: j.id, ok: null }) : queue.push(j);
+    return;
+  }
+  // Elegir composición y el sonido no hacen cola detrás de los fotogramas.
+  const direct = { select, sound }[m.do];
+  if (direct) return void direct(m).then((ok) => post({ id: m.id, ok }), (e) => post({ id: m.id, error: describeError(e) }));
+  queue.push(m);
+  pump();
+});
+
+process.on("uncaughtException", (e) => post({ event: "problem", error: describeError(e) }));
+process.on("unhandledRejection", (e) => post({ event: "problem", error: describeError(e) }));
+
+load().then(
+  () => post({ event: "ready", kind, comps: comps.map(({ id, width, height, fps, durationInFrames, folder, still }) => ({ id, width, height, fps, durationInFrames, folder: folder ?? [], still: !!still })) }),
+  (e) => post({ event: "failed", error: describeError(e) }),
+);

@@ -19,6 +19,7 @@ export const USAGE = `Usage:
   fullgpu render <entry> [CompositionId] <out.mp4>         render a video
   fullgpu still <entry> [CompositionId] <out.png> [--frame N[,N...]]
                                                            render single frames as PNG (default: frame 0)
+  fullgpu studio <entry> [--port N] [--no-open]            live preview in the browser (alias: preview)
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
                                                            features, missing media, draw limits
@@ -32,6 +33,8 @@ Options:
   --props <json>        input props for a Remotion composition
   --public-dir <dir>    where media paths and staticFile() resolve (alias: --media-root)
                         default: ./public for Remotion entries if it exists, otherwise the current directory
+  --port <n>            studio: port to listen on (default: a free one)
+  --no-open             studio: do not open the browser
   --json                print one JSON object on stdout ({ "ok": true|false, ... })
 
 Environment:
@@ -50,6 +53,7 @@ export function parseArgs(argv) {
   if (cmd === "--version" || cmd === "-v") return { command: "version" };
   const json = rest.includes("--json");
   if (cmd === "doctor") return { command: "doctor", json };
+  if (cmd === "studio" || cmd === "preview") return studioArgs(rest);
   const spec = COMMANDS[cmd];
   if (!spec) throw new Error(`Unknown command: ${cmd}`);
 
@@ -84,6 +88,20 @@ export function parseArgs(argv) {
   if (cmd === "check") delete base.out;
   if (cmd === "still") base.frames = frames;
   return base;
+}
+
+function studioArgs(rest) {
+  const own = { port: 0, open: true };
+  const others = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--no-open") own.open = false;
+    else if (rest[i] === "--port") {
+      own.port = Number(rest[++i]);
+      if (!Number.isInteger(own.port) || own.port < 0 || own.port > 65535) throw new Error("--port takes a port number: --port 3000");
+    } else others.push(rest[i]);
+  }
+  const { entry, mediaRoot, props } = parseArgs(["check", ...others]);
+  return { command: "studio", entry, mediaRoot, props, ...own };
 }
 
 export function assetName(platform, arch) {
@@ -363,7 +381,15 @@ async function doctor() {
   return { ok, result: { checks }, text };
 }
 
-const HANDLERS = { render, still, compositions, check, doctor };
+/** Vista previa en el navegador; no vuelve hasta que la cierran. */
+async function studio(args) {
+  if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
+  const { runStudio } = await import("./studio/run.mjs");
+  const mediaRoot = (kind) => defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot });
+}
+
+const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 export async function main(argv = process.argv.slice(2)) {
   let args;

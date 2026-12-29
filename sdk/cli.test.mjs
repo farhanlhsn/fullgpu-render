@@ -132,3 +132,10 @@ test("engineMissingMessage explica cómo seguir cuando no hay binario para la ve
   assert.match(m, /v0\.9\.0/);
   assert.match(m, /FULLGPU_BIN/);
 });
+
+test("parseArgs entiende studio y su alias preview", () => {
+  assert.deepEqual(parseArgs(["studio", "src/index.tsx"]), { command: "studio", entry: "src/index.tsx", mediaRoot: undefined, props: undefined, port: 0, open: true });
+  assert.deepEqual(parseArgs(["preview", "a.mjs", "--no-open", "--port", "4000", "--public-dir", "p", "--props", '{"a":1}']), { command: "studio", entry: "a.mjs", mediaRoot: "p", props: { a: 1 }, port: 4000, open: false });
+  assert.throws(() => parseArgs(["studio", "a.mjs", "--port", "x"]), /--port takes a port number/);
+  assert.throws(() => parseArgs(["studio"]), /entry file/);
+});

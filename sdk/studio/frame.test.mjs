@@ -1,0 +1,90 @@
+// Tests de lo que se manda al motor: fotogramas sueltos con ids estables, tramos de sonido y errores legibles.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { compile, composition, group, image, text, video } from "../compose.mjs";
+import { packFrame, streamId, soundWindow } from "./frame.mjs";
+import { describeError } from "./errors.mjs";
+
+const probe = async () => ({ w: 1920, h: 1080 });
+const comp = composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => [
+  video({ src: "a.mp4", x: 0, y: 0, width: 320 + frame, height: 180, startFrom: 2, playbackRate: 1.5 }),
+  frame > 10 && text({ text: "uno", x: 10, y: 10 }),
+  group({ blur: 3 }, [text({ text: "dos", x: 10, y: 10 }), image({ src: "logo.png", x: 0, y: 0, width: 10, height: 10 })]),
+]);
+const packed = async (frame, stamp = () => "1") => {
+  const p = packFrame(await compile(comp, { probe, range: [frame, frame + 1] }), { frame, stamp });
+  return { ...p, layout: JSON.parse(`{${p.json},"streams":${JSON.stringify(p.streams)}}`) };
+};
+
+test("los ids de un fotograma dependen solo del contenido: lo mismo en otro fotograma es lo mismo para el motor", async () => {
+  const [a, b] = [await packed(5), await packed(50)];
+  const id = (p, t) => p.layout.scene.texts.find((x) => x.text === t)?.id;
+  assert.ok(id(b, "uno") && !id(a, "uno"));
+  assert.equal(id(a, "dos"), id(b, "dos"), "aunque antes fuera t0 y ahora t1");
+  assert.equal(a.layout.images[0].id, b.layout.images[0].id);
+  assert.equal(a.streams[0].id, b.streams[0].id);
+  // Los dibujos, también dentro de grupos, apuntan a los ids nuevos.
+  const [clip, one, blurred] = b.layout.frames[0].draws;
+  assert.equal(clip.source, b.streams[0].id);
+  assert.equal(one.id, id(b, "uno"));
+  assert.deepEqual(blurred.draws.map((d) => d.id), [id(b, "dos"), b.layout.images[0].id]);
+  // El vídeo se pide por el segundo de la fuente que se ve.
+  assert.ok(Math.abs(b.streams[0].srcStartSec - (2 + (50 / 30) * 1.5)) < 1e-9);
+});
+
+test("un archivo que cambia en el disco tiene otro id", async () => {
+  const [a, b] = [await packed(5), await packed(5, (f) => (f === "logo.png" ? "2" : "1"))];
+  assert.notEqual(a.layout.images[0].id, b.layout.images[0].id);
+  assert.equal(a.streams[0].id, b.streams[0].id);
+  assert.deepEqual(a.files.sort(), ["a.mp4", "logo.png"]);
+});
+
+test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", async () => {
+  const whole = await compile(comp, { probe });
+  const [s] = whole.streams;
+  assert.equal(streamId(s, { frame: s.from, fps: 30, stamp: () => "1" }), (await packed(33)).streams[0].id);
+  assert.equal(s.w, 410, "en el layout entero ya se sabe el tamaño mayor");
+});
+
+test("soundWindow deja los tramos que suenan entre dos instantes, empezando cerca", () => {
+  const audio = { file: "a.mp3", clips: [
+    { fromSec: 0, srcStartSec: 1, durationSec: 10, volume: [[0, 0], [10, 1]] },
+    { fromSec: 2, srcStartSec: 0, durationSec: 1 },
+    { file: "b.mp3", fromSec: 1, srcStartSec: 0, durationSec: 9, rate: 2 },
+  ] };
+  const w = soundWindow(audio, 4, 6);
+  assert.deepEqual(w.clips, [
+    // Medio segundo antes: el decodificador necesita algo de carrerilla.
+    { fromSec: 3.5, srcStartSec: 4.5, durationSec: 2.5, volume: [[-3.5, 0], [6.5, 1]] },
+    // Con la velocidad cambiada, desde su principio: si no, se oirían las uniones.
+    { file: "b.mp3", fromSec: 1, srcStartSec: 0, durationSec: 5, rate: 2 },
+  ]);
+  assert.equal(soundWindow(audio, 20, 22), null);
+  assert.equal(soundWindow(null, 0, 2), null);
+});
+
+test("describeError da el archivo y la línea del proyecto, con el código de alrededor", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-studio-"));
+  const file = join(dir, "roto.mjs");
+  writeFileSync(file, 'const a = 1;\n\nexport function pinta() {\n  throw new Error("no hay datos");\n}\n');
+  const { pinta } = await import(file);
+  let e;
+  try {
+    pinta();
+  } catch (err) {
+    e = describeError(err);
+  }
+  assert.deepEqual([e.message, e.file, e.line, e.column], ["no hay datos", file, 4, 9]);
+  assert.deepEqual(e.excerpt.map((l) => l.n), [2, 3, 4, 5, 6]);
+  assert.equal(e.excerpt[2].text, '  throw new Error("no hay datos");');
+  assert.equal(e.stack[0].name, "pinta");
+
+  const { build } = await import("esbuild");
+  writeFileSync(file, "const a = (;\n");
+  const failed = await build({ entryPoints: [file], write: false, logLevel: "silent" }).catch(describeError);
+  assert.deepEqual([failed.message, failed.file, failed.line, failed.column], ["Unexpected \";\"", file, 1, 12]);
+  assert.equal(describeError("texto suelto").message, "texto suelto");
+});

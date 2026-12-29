@@ -1,0 +1,131 @@
+// Tests del hilo que calcula: carga de proyectos de los dos tipos, fotogramas, repaso, sonido y proyectos que se portan mal.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startCompiler } from "./compiler.mjs";
+
+const SDK = fileURLToPath(new URL("../index.mjs", import.meta.url));
+const measure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25, height: s.fontSize * 1.25, baseline: s.fontSize }));
+const dir = realpathSync(mkdtempSync(join(tmpdir(), "fullgpu-studio-")));
+mkdirSync(join(dir, "public"));
+const write = (name, text) => (writeFileSync(join(dir, name), text), join(dir, name));
+
+/** Un proyecto cargado, con lo que ha ido contando. */
+async function open(entry, t, options = {}) {
+  const events = [];
+  const waiting = [];
+  const c = startCompiler({ entry, mediaRoot: join(dir, "public"), measure, ...options, on: (e) => {
+    events.push(e);
+    for (const w of [...waiting]) if (w.match(e)) (waiting.splice(waiting.indexOf(w), 1), w.ok(e));
+  } });
+  t.after(() => c.close());
+  const until = (match) => events.find(match) ?? new Promise((ok) => waiting.push({ match, ok }));
+  return { ...c, events, until };
+}
+
+const REMOTION = `
+import { AbsoluteFill, Audio, Composition, Folder, Sequence, Still, registerRoot, useCurrentFrame } from "remotion";
+import { LABEL } from "./label";
+const Title = ({ title, size }: { title: string; size: number }) => {
+  const frame = useCurrentFrame();
+  if (frame === 7 && title === "roto") throw new Error("siete");
+  return <AbsoluteFill style={{ background: "#123" }}><Sequence from={5} name="Late"><h1 style={{ fontSize: size, WebkitTextStroke: "1px red" } as any}>{title + LABEL}</h1></Sequence></AbsoluteFill>;
+};
+registerRoot(() => <>
+  <Folder name="Shorts"><Folder name="Old"><Composition id="A" component={Title} durationInFrames={20} fps={10} width={320} height={180} defaultProps={{ title: "hola", size: 20 }}
+    calculateMetadata={({ props }) => ({ durationInFrames: props.title.length * 5, props: { ...props, size: props.size + 1 } })} /></Folder></Folder>
+  <Still id="B" component={Title} width={100} height={100} defaultProps={{ title: "b", size: 9 }} />
+</>);
+`;
+
+test("un proyecto de Remotion: composiciones, props, metadatos y fotogramas", async (t) => {
+  write("label.ts", 'export const LABEL = "!";');
+  const c = await open(write("index.tsx", REMOTION), t);
+  const { kind, comps } = await c.ready;
+  assert.equal(kind, "react");
+  assert.deepEqual(comps.map((x) => [x.id, x.folder, x.still]), [["A", ["Shorts", "Old"], false], ["B", [], true]]);
+  const { files } = await c.until((e) => e.event === "inputs");
+  assert.ok(files.includes(join(dir, "index.tsx")) && files.includes(join(dir, "label.ts")));
+
+  const a = await c.call("select", { comp: "A" });
+  assert.deepEqual([a.width, a.fps, a.durationInFrames, a.props, a.defaultProps], [320, 10, 20, { title: "hola", size: 21 }, { title: "hola", size: 20 }]);
+  const longer = await c.call("select", { comp: "A", props: { title: "hola mundo" } });
+  assert.equal(longer.durationInFrames, 50, "calculateMetadata se rehace con las props");
+
+  const { json } = await c.call("frame", { sel: longer.sel, frame: 6 });
+  const layout = JSON.parse(json);
+  assert.equal(layout.scene.texts[0].text, "hola mundo!");
+  assert.equal(layout.frames.length, 1);
+
+  const pass = await c.until((e) => e.event === "pass" && e.finished && e.sel === longer.sel);
+  assert.deepEqual(pass.tracks.map((x) => [x.name, x.from, x.duration]), [["Late", 5, 45]]);
+  assert.match(pass.warnings.join(), /WebkitTextStroke/);
+  assert.deepEqual([pass.errors, pass.audio], [[], false]);
+});
+
+test("un error de un fotograma señala la línea del código original, y los demás siguen", async (t) => {
+  const c = await open(write("index.tsx", REMOTION), t);
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "A", props: { title: "roto" } });
+  await assert.rejects(c.call("frame", { sel, frame: 7 }), (e) => {
+    assert.deepEqual([e.detail.message, e.detail.file, e.detail.line], ["siete", join(dir, "index.tsx"), 6]);
+    return true;
+  });
+  await c.call("frame", { sel, frame: 8 });
+  const pass = await c.until((e) => e.event === "pass" && e.finished);
+  assert.deepEqual(pass.errors, [{ message: "frame 7: siete", frame: 7 }]);
+});
+
+test("una composición del SDK: pistas, medios que faltan y sonido", async (t) => {
+  const c = await open(write("demo.mjs", `
+import { composition, rect, sequence, audio, image } from ${JSON.stringify(SDK)};
+export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 40 }, ({ frame }) => [
+  rect({ x: 0, y: 0, width: 64, height: 36 }),
+  frame === 0 && audio({ src: "a.mp3", from: 0, durationInSeconds: 3, volume: 0.5 }),
+  sequence({ from: 20, name: "Logo" }, () => image({ src: "nada.png", x: 0, y: 0, width: 9, height: 9 })),
+]);`), t);
+  const { kind, comps } = await c.ready;
+  assert.deepEqual([kind, comps[0].id, comps[0].durationInFrames], ["sdk", "demo", 40]);
+  await c.call("root", { mediaRoot: join(dir, "public") });
+  const { sel } = await c.call("select", { comp: "demo" });
+  await c.call("frame", { sel, frame: 0 });
+  await assert.rejects(c.call("frame", { sel, frame: 25 }), /missing media: nada\.png/);
+  const pass = await c.until((e) => e.event === "pass" && e.finished);
+  assert.deepEqual(pass.tracks.map((x) => [x.kind, x.name, x.from, x.duration]), [["audio", "a.mp3", 0, 30], ["sequence", "Logo", 20, 20]]);
+  assert.deepEqual([pass.audio, pass.errors.map((e) => e.message.split(" (")[0]).sort()], [true, ["missing media: a.mp3", "missing media: nada.png"]]);
+  // Aunque el nodo solo sale en el primer fotograma, el sonido sigue.
+  assert.deepEqual((await c.call("sound", { sel, from: 2, seconds: 2 })).clips, [{ fromSec: 1.5, srcStartSec: 1.5, durationSec: 1.5, volume: 0.5 }]);
+  assert.equal(await c.call("sound", { sel, from: 3, seconds: 1 }), null);
+});
+
+test("un archivo que no es un vídeo es un error de sus fotogramas", async (t) => {
+  writeFileSync(join(dir, "public", "a.mp4"), "x");
+  const c = await open(write("videos.mjs", `
+import { composition, video } from ${JSON.stringify(SDK)};
+export default composition({ width: 640, height: 360, fps: 30, durationInFrames: 60 }, ({ frame }) => [frame > 0 && video({ src: "a.mp4", x: 0, y: 0, width: 100, height: 100 })]);`), t);
+  await c.ready;
+  await c.call("root", { mediaRoot: join(dir, "public") });
+  const { sel } = await c.call("select", { comp: "videos" });
+  await c.call("frame", { sel, frame: 0 });
+  await assert.rejects(c.call("frame", { sel, frame: 1 }), /could not read a\.mp4 as a video/);
+});
+
+test("un error al cargar, un bucle sin fin y un process.exit no tumban a nadie", async (t) => {
+  const syntax = await open(write("roto.tsx", "const a = <div>;\n"), t);
+  await assert.rejects(syntax.ready, (e) => (assert.deepEqual([e.detail.file, e.detail.line], [join(dir, "roto.tsx"), 2]), true));
+  const nothing = await open(write("vacio.mjs", "export const x = 1;"), t);
+  await assert.rejects(nothing.ready, /export default composition/);
+  const gone = await open(join(dir, "no.tsx"), t);
+  await assert.rejects(gone.ready, /Entry file not found/);
+
+  const LOOP = (body) => `import { composition } from ${JSON.stringify(SDK)};\nexport default composition({ width: 2, height: 2, durationInFrames: 9 }, ({ frame }) => { if (frame === 3) ${body}; return []; });`;
+  for (const [name, body, message] of [["bucle.mjs", "for (;;);", /endless loop/], ["fuera.mjs", "process.exit(4)", /process\.exit\(4\)/]]) {
+    const c = await open(write(name, LOOP(body)), t, { patience: 600 });
+    await c.ready;
+    const { sel } = await c.call("select", { comp: name.split(".")[0] });
+    await assert.rejects(c.call("frame", { sel, frame: 3 }), message);
+  }
+});
