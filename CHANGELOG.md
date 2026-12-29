@@ -76,6 +76,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `mask` on groups, and `decorations` on texts.
 
 ### Changed
+- React projects take a little longer to lay out, about 0.15 ms per frame, because more of CSS is resolved. On an RTX 5060 the 1800 frames of the benchmark scene went from 3.8 s
+  to 4.1 s; the engine is as fast as before.
 - Compositions with many videos start sooner: with 50 in the first frame, about 3 s instead of more than 10 s on an RTX 5060.
 - A `.mov` output is now ProRes, as in Remotion. Pass `--codec h264` for the old kind of file.
 - `still` writes the pixels without loss (they used to go through H.264), and a React composition without a background gives a transparent PNG.
