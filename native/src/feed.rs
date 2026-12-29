@@ -226,20 +226,16 @@ struct Planner {
 }
 
 impl Planner {
-    /// Un archivo del layout: los que escribe el SDK para el motor vienen con la ruta entera.
+    /// Los píxeles que escribe el SDK para el motor vienen con la ruta entera.
     fn path(&self, file: &str) -> String {
-        if std::path::Path::new(file).is_absolute() { file.into() } else { format!("{}/{file}", self.root) }
+        if std::path::Path::new(file).is_absolute() { file.into() } else { ffmpeg::media_path(&self.root, file) }
     }
 
     /// false si quien pinta ya no está.
     fn plan(&mut self, part: Part, mut send: impl FnMut(Step) -> bool) -> anyhow::Result<bool> {
         self.count.fetch_add(part.texts.len(), Ordering::Relaxed);
         self.texts.extend(part.texts.into_iter().map(|t| (t.id.clone(), Arc::new(t))));
-<<<<<<< HEAD
         self.images.extend(part.images.into_iter().map(|i| (i.id.clone(), i)));
-=======
-        self.images.extend(part.images.into_iter().map(|i| (i.id, ffmpeg::media_path(&self.root, &i.file))));
->>>>>>> wt/packages
         self.svgs.extend(part.svgs.into_iter().map(|s| (s.id.clone(), Arc::new(s))));
         for frame in part.frames {
             let needs = needs(&frame.draws);
@@ -248,7 +244,7 @@ impl Planner {
                     Key::Text(id, step) => self.texts.get(id).map(|t| Job::Text(t.clone(), *step)),
                     Key::Image(id) => self.images.get(id).map(|i| match i.raw {
                         Some(raw) => Job::Raw(self.path(&i.file), raw, i.temp),
-                        None => Job::Image(self.path(&i.file)),
+                        None => Job::Image(ffmpeg::media_path(&self.root, &i.file)),
                     }),
                     Key::Svg(id, step) => self.svgs.get(id).map(|s| Job::Svg(s.clone(), *step, self.root.clone())),
                 };
