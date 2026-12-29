@@ -234,7 +234,9 @@ test("una casilla se estira como cualquier caja, y sin su aspecto mide lo que ll
 test("<input type=\"image\"> es una imagen, con su width; sin src, su alt", async () => {
   const out = await draw(h("div", null, h("input", { type: "image", src: "/go.png", width: 60, height: "30" })));
   assert.deepEqual(out.filter((n) => n.type === "image").map(spot), [[0, 0, 60, 30]]);
-  assert.deepEqual(words(await draw(h("input", { type: "image", alt: "Send" }))).map(text), ["Send"]);
+  const warnings = [];
+  assert.deepEqual(words(await draw(h("input", { type: "image", alt: "Send" }), { warnings })).map(text), ["Send"]);
+  assert.match(warnings.join(), /<input type="image"> without a src/);
 });
 
 test("el texto de un botón no se parte por lo que se pierde al contar en 1/64 px", async () => {

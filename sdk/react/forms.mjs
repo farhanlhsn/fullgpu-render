@@ -576,6 +576,7 @@ const MAKE = {
       for (const k of ["width", "height"]) if (n.props[k] != null && Number.isFinite(parseFloat(n.props[k]))) style[k] ??= /%$/.test(n.props[k]) ? n.props[k] : parseFloat(n.props[k]);
       return [];
     }
+    c.warn('<input type="image"> without a src: only its text is drawn, not the icon of a broken image');
     return [say(String(n.props.alt ?? n.props.value ?? "Submit"))];
   },
 };
