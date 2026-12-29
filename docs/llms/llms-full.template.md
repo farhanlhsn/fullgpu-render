@@ -236,59 +236,67 @@ Semantics to keep in mind:
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
   keeps the pitch in `remotion`'s components and changes it in `@remotion/media`'s; set `preservePitch` to choose.
   A sound plays only on the frames where its component is mounted. Mono files play at full level on both channels.
-- `<Img>`: stretched to its box (`objectFit` other than `fill` is ignored).
 - `<Sequence>` wraps children in an `AbsoluteFill` unless `layout="none"`, like Remotion, and `useCurrentFrame()`
   inside it starts at 0 at the sequence's `from`. `useVideoConfig().durationInFrames` is the sequence's duration.
 
 ### CSS
 
+Styles come from `style`, from classes and from stylesheets, with the cascade of a browser:
+
+- **Stylesheets**: `import "./style.css"`, CSS modules (`import styles from "./x.module.css"`), `.scss` / `.sass` (needs `sass` in the project), `<style>` and
+  `@import`. Selectors, specificity, `!important`, `@layer`, `@media`, `@supports`, nesting, `var()`, `::before` and `::after`.
+- **Tailwind** 4 and 3, compiled with the `tailwindcss` of the project (`npm install tailwindcss`): the stylesheet with `@import "tailwindcss"` or the
+  `@tailwind` lines only has to be imported by the entry. `tailwind.config.*` is read.
+- `@keyframes`, `animation` and `transition` do not run (warning): animate from the frame.
+
 Style properties the layout reads: {{CSS_PROPS}}.
 
-- Values: numbers are px; strings may use `px`, `%`, `em`, `rem`. No `calc()`, `vw`, `vh`.
-- Layout is flexbox (Yoga). `display: block` (the default) stacks children vertically and stretches them; `display:
+- **Values**: px (also plain numbers), `%`, `em`, `rem`, `vw`, `vh`, `vmin`, `vmax`, `in`, `cm`, `mm`, `pt`, `calc()`, `min()`, `max()`, `clamp()`.
+  Colors: every CSS name, hex, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()`, `color-mix()`, `currentColor`.
+- **Layout** is flexbox (Yoga) and grid. `display: block` (the default) stacks children vertically and stretches them; `display:
   flex` defaults to `flexDirection: "row"` like the web. `position: absolute` is relative to the parent box;
-  `left` + `right` (or `top` + `bottom`) without a size stretch the box between them, as in CSS.
-- Browser defaults that apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`;
-  `h1`, `h2`, `h3`, `p`, `strong`, `b`, `em`, `i`, `small`, `code` have their usual sizes, weights and margins. Set `fontFamily` explicitly.
-- Text: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
-  keeps its own `color`, `opacity`, `fontSize`, `fontWeight`, `fontStyle`, `fontFamily`, `letterSpacing`, `lineHeight`
-  and `textTransform`. It also takes `background`, `padding`, `margin`, `border`, `borderRadius` and `boxShadow` (not in %):
+  `left` + `right` (or `top` + `bottom`) without a size stretch the box between them, as in CSS. `inset`, `aspectRatio`, `zIndex` and stacking contexts work.
+- **Grid**: `gridTemplateColumns` / `gridTemplateRows` with px, %, `fr`, `auto`, `min-content`, `max-content`, `minmax()`, `fit-content()`, `repeat()` (also `auto-fill` and
+  `auto-fit`), named lines and areas; spans, negative lines, `gridAutoFlow`, `gap`, and every `justify-*`, `align-*` and `place-*`. No `subgrid`.
+- **Browser defaults** apply: text is black, 16 px, `"Times New Roman", serif`, weight 400, `line-height: normal`; headings, paragraphs, lists (with their markers),
+  `strong`, `em`, `small`, `code`, `pre`, `blockquote`, `hr`, `sup`, `sub` and links look as in a page without styles. Set `fontFamily` explicitly.
+- **Text**: a box whose children are all inline (`<span>`, `<strong>`, `<em>`, `<br>`...) is one paragraph, and each child
+  keeps its own text styles. It also takes `background`, `padding`, `margin`, `border`, `borderRadius` and `boxShadow` (not in %):
   the box follows the text and is split where the line breaks, as in a browser. `transform` has no effect on it.
-- `textShadow` (any number of shadows) and `textDecoration` (`underline`, `overline`, `line-through`, with
-  `textDecorationColor` and `textDecorationThickness`; `wavy`, `dotted`, `dashed` and `double` are drawn solid, with a warning).
-- Words that move on their own: give the child `display: "inline-block"` (or `"inline-flex"`). It is then a box that
-  takes its place in the line, wraps with the text and sits on its baseline, and `transform`, `filter: blur()`,
+  - `textAlign` (also `justify`), `lineHeight`, `letterSpacing`, `wordSpacing`, `textIndent`, `textTransform`, `whiteSpace`, `wordBreak`, `overflowWrap`,
+    `textWrap: "balance"`, `textOverflow: "ellipsis"`, `WebkitLineClamp`, `fontVariant*`, `fontFeatureSettings`, `verticalAlign`.
+  - `textShadow` (any number of shadows) and `textDecoration` (`underline`, `overline`, `line-through`, with
+    `textDecorationColor` and `textDecorationThickness`; `wavy`, `dotted`, `dashed` and `double` are drawn solid, with a warning).
+  - Gradient text: `backgroundImage` with `backgroundClip: "text"` and a transparent `color` or `WebkitTextFillColor`. Outlines: `WebkitTextStroke`, with
+    `paintOrder: "stroke"` to keep the stroke behind the letters.
+  - A line break in the source is a space unless `whiteSpace` keeps it; `<br>` always breaks.
+- **Words that move on their own**: give the child `display: "inline-block"` (or `"inline-flex"`). It is then a box that
+  takes its place in the line, wraps with the text and sits on its baseline, and `transform`, `filter`,
   `opacity`, `margin`, `padding`, `background`, `border`, `borderRadius` and `width`/`height` work on it. Animating
   `transform` never moves the other words. Spaces go between the boxes, not inside them:
   `{words.map((w, i) => <Fragment key={i}><span style={{ display: "inline-block", transform }}>{w}</span>{" "}</Fragment>)}`.
-  Of `verticalAlign`, these boxes take `baseline`, `middle` and lengths.
 - Text enlarged with `scale` stays sharp: the engine also draws it at 2x, 4x, 8x... when a draw needs it. Texts and SVGs
   are drawn shortly before the frame that shows them and dropped from GPU memory when it fills up, so a text that changes on
   every frame of a long video is fine.
-- `<svg>`: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
+- **Boxes**: `background` with several layers, each a color, `linear-gradient()`, `radial-gradient()`, `conic-gradient()` (also `repeating-`, up to 32 stops) or
+  `url()`, with `backgroundSize`, `backgroundPosition`, `backgroundRepeat`, `backgroundOrigin` and `backgroundClip`; `border` per side, solid, dashed, dotted, double,
+  inset or outset; `borderRadius` per corner, also elliptical; any number of `boxShadow`, with spread and `inset`; `outline`; `opacity`; `visibility`.
+- **Images and videos**: `objectFit` and `objectPosition`. An `<Img>` without a size takes the size of its file.
+- **Transforms**: every function of `transform`, 2D and 3D, and `rotate`, `scale`, `translate`, `transformOrigin`, `perspective`, `perspectiveOrigin`, `transformStyle:
+  "preserve-3d"`, `backfaceVisibility`.
+- **Effects**: `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.
+- **Clipping and masking**: `overflow: "hidden"` (with the rounded corners); `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32
+  points); `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`.
+- **`<svg>`**: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
   `<use>`, `strokeDasharray` / `strokeDashoffset` (lines that draw themselves), `currentColor`, and `transform`, `transformOrigin` and
   `transformBox: "fill-box"` in the `style` of its children. The `<svg>` itself is a box: it takes size, margin, `opacity`,
-  `transform`, `filter: blur()`, `background` and so on, and sits in a line of text like an icon. `className` and
-  stylesheets outside the `<svg>` do nothing; `<foreignObject>` is skipped with a warning. `<Img src="x.svg">` works too.
+  `transform`, `filter`, `background` and so on, and sits in a line of text like an icon. `<foreignObject>` is skipped with a warning. `<Img src="x.svg">` works too.
   An `<svg>` whose content changes is drawn again on every frame (on the CPU, in parallel); one that only moves, scales or
   fades is drawn once per size.
-- Also for text: `textTransform`, `textAlign`, `whiteSpace: "nowrap" | "pre"`, `lineHeight` (number, px or %).
-  Line breaks follow CSS: a `
-` in the text is a space unless `whiteSpace: "pre"`; `<br>` always breaks. Lines
-  (wrapped or broken) are aligned with each other by `textAlign`.
-- Paint: `background` / `backgroundColor` / `backgroundImage` with a color or a `linear-gradient(...)` (first and last
-  stop), `border` (one width and color for all sides), `borderRadius` (one value, px or %), `boxShadow` (first shadow;
-  no `inset`, no spread), `opacity`, `transform` with `translate`, `translateX/Y`, `translate3d`, uniform `scale`
-  and `rotate` / `rotateZ` (also the `rotate` property), `transformOrigin`, `filter: blur()`, `overflow: "hidden"` (cuts
-  the content to the box, with its rounded corners).
-- Clipping and masking: `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32 points);
-  `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`, every stop included.
-- Colors: hex, `rgb()`, `rgba()`, `hsl()`, `hsla()`, basic names, `transparent`.
 
-Not supported yet (reported as warnings by `check` and skipped): `<canvas>`, 3D transforms (`rotateX/Y`,
-`perspective`), `skew` (it works inside `<svg>`), filters other than `blur()`, `backdropFilter`, masks made of an image or of several
-layers, `clipPath` with `path()` or `url()`, `mixBlendMode`, `zIndex` ordering (paint order is tree order), `toneFrequency`,
-`audioStreamIndex`.
+Not supported (reported as warnings by `check` and skipped): `@keyframes`, `transition`, `@container`, `::first-letter`, `subgrid`, `url()` filters,
+`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`, `<iframe>`, `<table>` and form
+elements, `toneFrequency`, `audioStreamIndex`.
 
 ## In a web page
 
