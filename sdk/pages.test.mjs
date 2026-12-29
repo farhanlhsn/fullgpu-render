@@ -197,6 +197,17 @@ test("se espera a lo que la página pinta con un script después de cargar", wit
   assert.deepEqual([at(got, 5, 5), got.notes], [[200, 0, 0, 255], []]);
 });
 
+test("la primera foto de una página con scripts espera a lo que pinten un poco después; si no pintan nada, las siguientes ya no", withChrome, async () => {
+  const cam = camera();
+  const page = (n, wait) => ({ src: `data:text/html,${encodeURIComponent(body("", `<script>setTimeout(() => (document.body.style.background = "rgb(${n},0,0)"), ${wait})</script>`))}` });
+  for (const n of [1, 2]) assert.deepEqual(at(await shoot(page(n, 250), cam), 5, 5), [n, 0, 0, 255]);
+  const quick = (n) => ({ srcDoc: body("", `<script>document.body.style.background = "rgb(${n},0,0)"</script>`) });
+  await shoot(quick(1), cam);
+  const from = performance.now();
+  for (const n of [2, 3, 4]) assert.deepEqual(at(await shoot(quick(n), cam), 5, 5), [n, 0, 0, 255]);
+  assert.ok(performance.now() - from < 1200, `${performance.now() - from} ms`);
+});
+
 test("una que no para de cambiar sale como esté, y las siguientes ya no esperan tanto", withChrome, async () => {
   const cam = camera({ patience: 2000 });
   const page = (n) => body("", `<canvas width=20 height=10></canvas><script>const c = document.querySelector("canvas").getContext("2d"); let n = ${n}; (function go() { c.fillStyle = "rgb(" + (n++ % 200) + ",0,0)"; c.fillRect(0, 0, 20, 10); requestAnimationFrame(go) })()</script>`);

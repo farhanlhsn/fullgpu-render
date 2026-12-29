@@ -18,6 +18,7 @@ const HOST_PAGE = "<!doctype html><title>fullgpu-render</title><style>html,body{
 
 const TABS = 4; // páginas a la vez: con más, el navegador ya no va más rápido
 const PATIENCE = 3000; // ms a que se quede quieta después de cargar
+const QUIET = 500; // ms sin cambiar, para la primera foto de una página con scripts
 const LOAD = 30_000; // el de delayRender() en Remotion
 const LARGEST = 4096 * 4096; // píxeles de una foto, y sus lados
 const SIDE = 16_384;
@@ -163,6 +164,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
   const given = new Map(); // dirección bajo GIVEN -> lo que hay
   const names = new Map(); // y al revés: src -> dirección
   const restless = new Set(); // las que no se quedan quietas
+  const quietly = new Map(); // página con scripts -> ms sin cambiar hasta darla por acabada
   let exe; // undefined: aún no se ha buscado
   let missing = null;
   let browser = null; // promesa de { chrome, tabs, ... }
@@ -445,31 +447,44 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
     return { scripts: all.some((r) => r.scripts), moving: all.some((r) => r.moving) };
   }
 
-  /** Foto en base64 cuando se queda quieta: si no tiene scripts ni pide nada, ya lo está; si los tiene, cuando salen dos iguales. */
+  /**
+   * Foto en base64 cuando se queda quieta: si no tiene scripts ni pide nada, ya lo está; si los tiene, cuando salen dos iguales. La primera de
+   * cada página espera un poco más, por si pinta algo con retraso, y si lo hace esperan también las siguientes.
+   */
   async function still(tab, spec) {
     const family = spec.srcDoc != null ? "srcDoc" : nameOf(spec);
     const end = performance.now() + (tab.loaded.late ? 0 : restless.has(family) ? patience / 10 : patience);
+    const quiet = quietly.get(family) ?? QUIET;
     let before = null;
+    let since = 0; // desde cuándo es la misma
     let moving = false;
+    let settled = false; // si ya han salido dos iguales
+    let delayed = false; // y luego ha cambiado
     for (;;) {
-      const late = performance.now() > end;
+      const now = performance.now();
+      const late = now > end;
       // Se ha ido a otra dirección entre medias: se vuelve a mirar.
-      const now = await calmed(tab).catch((e) => {
+      const found = await calmed(tab).catch((e) => {
         if (late || !/context|frame|session/i.test(e.message)) throw e;
         return { scripts: true };
       });
-      moving ||= now.moving;
+      moving ||= found.moving;
       const { data } = await tab.send("Page.captureScreenshot", { format: "png", optimizeForSpeed: true });
-      const busy = tab.requests.size > 0;
       const same = data === before;
+      if (!same) {
+        delayed ||= settled;
+        since = now;
+      }
+      settled ||= same;
       if (late && !same) moving = true;
-      if (late || (!busy && (same || !now.scripts))) {
+      if (late || (!tab.requests.size && (!found.scripts || (same && now - since >= quiet)))) {
         if (late) restless.add(family);
+        else if (found.scripts && quiet) quietly.set(family, delayed || quietly.get(family) ? QUIET : 0);
         if (moving && !tab.loaded.late) tab.notes.add(`${nameOf(spec)} moves by itself, and here it is drawn still: make it depend on the frame instead, for example srcDoc={html(frame)} or src={\`page.html?frame=\${frame}\`}`);
         return data;
       }
       before = data;
-      await pause(30);
+      await pause(quiet && settled ? 100 : 30);
     }
   }
 
@@ -595,6 +610,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       shots.clear();
       total = 0;
       restless.clear();
+      quietly.clear();
       if (exe === null) exe = undefined; // puede que ya lo haya
       const before = browser;
       if (!before) return;
