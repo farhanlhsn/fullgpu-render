@@ -14,7 +14,6 @@ import { compileWith, defaultMediaRoot, findBinary, getCompositions, prepare, ve
 
 export { assetName, binaryCandidates, releaseUrl, cacheDir, defaultMediaRoot, stillPath, engineMissingMessage, pickComposition } from "./api.mjs";
 
-const MAX_DRAWS = 512;
 export const USAGE = `Usage:
   fullgpu render <entry> [CompositionId] <out.mp4>         render a video, a GIF, the sound alone (out.mp3) or,
                                                            with --sequence, a folder of images
@@ -23,7 +22,7 @@ export const USAGE = `Usage:
   fullgpu studio <entry> [--port N] [--no-open]            live preview in the browser (alias: preview)
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
-                                                           features, missing media, draw limits
+                                                           features, missing media
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -190,18 +189,12 @@ export function missingOutputs(encoders) {
   return Object.entries(needs).filter(([, e]) => !new RegExp(`\\s${e}\\s`).test(encoders)).map(([name, e]) => `${name} (${e})`);
 }
 
-/** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
+/** Revisión de un layout compilado: medios que no existen y los dibujos del fotograma que más lleva. */
 export function checkLayout(layout, { exists, mediaRoot }) {
   const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.fonts ?? []).flatMap((f) => f.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
   const missing = [...new Set(files)].filter((f) => !exists(isAbsolute(f) ? f : join(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
-  let maxDraws = 0;
-  let worst = 0;
-  layout.frames.forEach((f, i) => {
-    const n = drawCount(f.draws);
-    if (n > maxDraws) [maxDraws, worst] = [n, i];
-  });
-  if (maxDraws > MAX_DRAWS) errors.push(`${maxDraws} draws in frame ${worst}: the engine draws at most ${MAX_DRAWS} per frame`);
+  const maxDraws = layout.frames.reduce((n, f) => Math.max(n, drawCount(f.draws)), 0);
   return { missing, maxDraws, errors };
 }
 

@@ -8,6 +8,18 @@ fn fs_video(v: VOut) -> @location(0) vec4f {
   let uv = video_uv(v.uv);
   var y = textureSample(tex_y, samp, uv).r;
   var c = textureSample(tex_uv, samp, uv).rg - vec2f(0.5);
+  if (d.mat[0].w == 1.0) {
+    let part = d.color2.zw - d.color2.xy;
+    let n = taps(v.px, vec2f(textureDimensions(tex_y)) * abs(part));
+    var sum = vec3f(0.0);
+    for (var i = 0; i < n.x * n.y; i++) {
+      let at = uv + tap(v.px, n, i) * part;
+      sum += vec3f(textureSampleLevel(tex_y, samp, at, 0.0).r, textureSampleLevel(tex_uv, samp, at, 0.0).rg);
+    }
+    sum /= f32(n.x * n.y);
+    y = sum.x;
+    c = sum.yz - vec2f(0.5);
+  }
   if (d.params.w < 0.5) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
     c = c * (255.0 / 224.0);

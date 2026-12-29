@@ -62,8 +62,22 @@ fn sd_box(px: vec2f, r: vec4f, rx: vec4f, ry: vec4f) -> f32 {
   return length(max(a, vec2f(0.0))) + min(max(a.x, a.y), 0.0);
 }
 
+// Lo que mide un píxel de pantalla al cruzar el borde del que `sd` es la distancia, en las coordenadas de lo dibujado (1 si
+// solo gira).
+fn grain(sd: f32) -> f32 {
+  if (d.mat[0].w != 1.0) {
+    return 1.0;
+  }
+  return max(length(vec2f(dpdx(sd), dpdy(sd))), 1e-6);
+}
+
 fn soft(sd: f32) -> f32 {
-  return 1.0 - smoothstep(-0.5, 0.5, sd);
+  return 1.0 - smoothstep(-0.5, 0.5, sd / grain(sd));
+}
+
+// Lo que mide un píxel de pantalla en cada eje.
+fn grid(px: vec2f) -> vec2f {
+  return vec2f(pixel(px, vec2f(1.0, 0.0)), pixel(px, vec2f(0.0, 1.0)));
 }
 
 // Cuánto se mete el lado de la caja por una esquina, a `y` px de su borde de arriba o de abajo.
@@ -107,9 +121,9 @@ fn in_tile(px: vec2f) -> vec2f {
   return q - select(vec2f(0.0), floor(q / max(p.step.xy, vec2f(1e-6))) * p.step.xy, p.step.xy > vec2f(0.0));
 }
 
-// Parte del píxel que cae dentro de un tramo de 0 a `size`; una baldosa pegada a la siguiente no tiene borde.
-fn along(q: f32, size: f32, step: f32) -> f32 {
-  return select(clamp(min(q, size - q) + 0.5, 0.0, 1.0), 1.0, step > 0.0 && step <= size + 1e-3);
+// Parte del píxel (que mide `unit`) que cae dentro de un tramo de 0 a `size`; una baldosa pegada a la siguiente no tiene borde.
+fn along(q: f32, size: f32, step: f32, unit: f32) -> f32 {
+  return select(clamp(min(q, size - q) / unit + 0.5, 0.0, 1.0), 1.0, step > 0.0 && step <= size + 1e-3);
 }
 
 fn stop_at(i: i32) -> f32 {
@@ -154,35 +168,67 @@ fn plain(px: vec2f) -> vec4f {
     return vec4f(d.color.rgb * d.color.a, d.color.a);
   }
   let q = in_tile(px);
-  return gradient(q) * along(q.x, p.tile.z, p.step.x) * along(q.y, p.tile.w, p.step.y);
+  let unit = grid(px);
+  return gradient(q) * along(q.x, p.tile.z, p.step.x, unit.x) * along(q.y, p.tile.w, p.step.y, unit.y);
 }
 
 // Color del fondo sacado de la textura de una imagen.
-fn picture(px: vec2f) -> vec4f {
-  let texel = px * vec2f(textureDimensions(img)) / max(p.art.zw, vec2f(1e-3));
-  let lod = level(dpdx(texel), dpdy(texel));
+fn picture_at(px: vec2f, unit: vec2f, lod: f32) -> vec4f {
   let q = in_tile(px) - p.art.xy;
   let seam = select(vec2f(0.0), p.step.xy, p.art.zw >= p.tile.zw - vec2f(1e-3));
-  let inside = along(q.x, p.art.z, seam.x) * along(q.y, p.art.w, seam.y);
+  let inside = along(q.x, p.art.z, seam.x, unit.x) * along(q.y, p.art.w, seam.y, unit.y);
   return textureSampleLevel(img, samp, q / max(p.art.zw, vec2f(1e-3)), lod) * inside;
+}
+
+fn picture(px: vec2f) -> vec4f {
+  let unit = grid(px);
+  let each = vec2f(textureDimensions(img)) / max(p.art.zw, vec2f(1e-3)); // texels por px de la caja
+  let flat_lod = level_at(px * each);
+  if (d.mat[0].w != 1.0) {
+    return picture_at(px, unit, flat_lod);
+  }
+  let size = each * d.quad.zw;
+  let step = texels(px, size);
+  let lod = min(level(min(step.x, step.y)), f32(textureNumLevels(img) - 1u));
+  let n = taps(px, size / exp2(lod));
+  var sum = vec4f(0.0);
+  for (var i = 0; i < n.x * n.y; i++) {
+    sum += picture_at(px + tap(px, n, i) * d.quad.zw, unit, lod);
+  }
+  return sum / f32(n.x * n.y);
+}
+
+// Tinta del texto que cubre el quad.
+fn glyph(v: VOut) -> f32 {
+  if (d.mat[0].w != 1.0) {
+    return textureSampleLevel(glyphs, samp, v.uv, 0.0).a;
+  }
+  let n = taps(v.px, vec2f(textureDimensions(glyphs)));
+  var sum = 0.0;
+  for (var i = 0; i < n.x * n.y; i++) {
+    sum += textureSampleLevel(glyphs, samp, v.uv + tap(v.px, n, i), 0.0).a;
+  }
+  return sum / f32(n.x * n.y);
 }
 
 fn box_coverage(px: vec2f) -> f32 {
   let outer = soft(sd_box(px, d.rect, p.radii_x, p.radii_y));
-  if (p.mode.x < 3.5 || outer <= 0.0 || outer >= 1.0) {
-    return outer;
+  // Con homografía, `border` mira cuánto cambia de un píxel al de al lado: tienen que llegar todos.
+  if (p.mode.x < 3.5 || (d.mat[0].w != 1.0 && (outer <= 0.0 || outer >= 1.0))) {
+    return outer * thin(px, d.rect);
   }
-  return under_border(outer, border(px).a);
+  return under_border(outer, border(px).a) * thin(px, d.rect);
 }
 
-// Parte de un trazo a rayas (o a puntos) de ancho w que cubre el punto a `s` px de su principio y a `n` de su eje.
-fn dash(s: f32, n: f32, w: f32, style: f32, on: f32, period: f32) -> f32 {
+// Parte de un trazo a rayas (o a puntos) de ancho w que cubre el punto a `s` px de su principio y a `n` de su eje. Un píxel
+// de pantalla mide `unit`.
+fn dash(s: f32, n: f32, w: f32, style: f32, on: f32, period: f32, unit: f32) -> f32 {
   let m = s - floor(s / period) * period;
   if (style > 1.5) {
     let near = min(m, period - m);
-    return clamp(0.5 - (length(vec2f(near, n)) - w * 0.5), 0.0, 1.0);
+    return clamp(0.5 - (length(vec2f(near, n)) - w * 0.5) / unit, 0.0, 1.0);
   }
-  return clamp(min(m, on - m) + 0.5, 0.0, 1.0);
+  return clamp(min(m, on - m) / unit + 0.5, 0.0, 1.0);
 }
 
 // Distancia recorrida por el eje del trazo desde el final de la esquina de arriba a la izquierda, en sentido horario.
@@ -222,18 +268,22 @@ fn around(px: vec2f, r: vec4f, rx: vec4f, ry: vec4f) -> f32 {
 
 // Borde: el anillo entre la forma y su interior, con el color y el estilo del lado en el que cae cada punto.
 fn border(px: vec2f) -> vec4f {
-  let outer = soft(sd_box(px, d.rect, p.radii_x, p.radii_y));
+  let far = sd_box(px, d.rect, p.radii_x, p.radii_y);
+  let outer = soft(far);
+  let round = any(p.radii_x > vec4f(0.0));
   let has_hole = min(p.hole.z, p.hole.w) > 0.0;
   let inner = select(0.0, soft(sd_box(px, p.hole, p.hole_x, p.hole_y)), has_hole);
   let ring = clamp(outer - inner, 0.0, 1.0);
   let q = px - d.rect.xy;
   let depth = vec4f(q.y, d.rect.z - q.x, d.rect.w - q.y, q.x);
+  let unit = grid(px);
+  let mean = (unit.x + unit.y) * 0.5;
   if (p.ring.y > 0.0) {
     let w = p.widths.x;
     let mid = vec4f(d.rect.xy + vec2f(w * 0.5), d.rect.zw - vec2f(w));
     let rx = max(p.radii_x - vec4f(w * 0.5), vec4f(0.0));
     let ry = max(p.radii_y - vec4f(w * 0.5), vec4f(0.0));
-    let c = dash(around(px, mid, rx, ry), sd_box(px, mid, rx, ry), w, p.styles.x, p.ring.x, p.ring.y);
+    let c = dash(around(px, mid, rx, ry), sd_box(px, mid, rx, ry), w, p.styles.x, p.ring.x, p.ring.y, mean);
     // El color, el del lado que tiene más cerca su orilla.
     var side = 0;
     for (var i = 1; i < 4; i++) {
@@ -250,11 +300,12 @@ fn border(px: vec2f) -> vec4f {
       continue;
     }
     let style = p.styles[i];
+    let across = select(unit.x, unit.y, i % 2 == 0);
     if (style > 0.5 && style < 2.5) {
       // Cada lado es una línea de esquina a esquina: en ellas se ven los dos.
       let s = select(q.y, q.x, i % 2 == 0) - select(0.0, w * 0.5, style > 1.5);
-      let c = dash(s, depth[i] - w * 0.5, w, style, p.dashes[i].x, p.dashes[i].y);
-      let strip = select(clamp(min(depth[i], w - depth[i]) + 0.5, 0.0, 1.0), 1.0, style > 1.5) * outer;
+      let c = dash(s, depth[i] - w * 0.5, w, style, p.dashes[i].x, p.dashes[i].y, select(unit.y, unit.x, i % 2 == 0));
+      let strip = select(clamp(min(depth[i], w - depth[i]) / across + 0.5, 0.0, 1.0), 1.0, style > 1.5) * outer;
       let one = p.sides[i] * c * strip;
       out = one + out * (1.0 - one.a);
       continue;
@@ -262,13 +313,15 @@ fn border(px: vec2f) -> vec4f {
     var mine = 1.0;
     for (var j = 0; j < 4; j++) {
       if (j != i && p.widths[j] > 0.0) {
-        mine *= clamp(0.5 + (share[j] - share[i]) / length(vec2f(1.0 / w, 1.0 / p.widths[j])), 0.0, 1.0);
+        mine *= clamp(0.5 + (share[j] - share[i]) / length(vec2f(1.0 / w, 1.0 / p.widths[j])) / mean, 0.0, 1.0);
       }
     }
     if (style > 2.5) {
       // Doble: el tercio de fuera y el de dentro.
       let third = max(w / 3.0, 1.0);
-      mine *= clamp(max(third - depth[i], depth[i] - (w - third)) + 0.5, 0.0, 1.0);
+      // Con esquinas redondas se cuenta desde la curva de fuera y desde la de dentro.
+      let band = select(vec2f(depth[i], w - depth[i]), vec2f(-far, sd_box(px, p.hole, p.hole_x, p.hole_y)), round && has_hole);
+      mine *= clamp((third - min(band.x, band.y)) / across + 0.5, 0.0, 1.0);
     }
     out += p.sides[i] * mine * ring;
   }
@@ -295,10 +348,10 @@ fn fs_paint_image(v: VOut) -> @location(0) vec4f {
 // El fondo visto a través de las letras de un texto ya rasterizado, que cubre el quad.
 @fragment
 fn fs_paint_text(v: VOut) -> @location(0) vec4f {
-  return plain(v.px) * textureSampleLevel(glyphs, samp, v.uv, 0.0).a * box_coverage(v.px) * d.params.z * clip_coverage(v.pos);
+  return plain(v.px) * glyph(v) * box_coverage(v.px) * d.params.z * clip_coverage(v.pos);
 }
 
 @fragment
 fn fs_paint_image_text(v: VOut) -> @location(0) vec4f {
-  return picture(v.px) * textureSampleLevel(glyphs, samp, v.uv, 0.0).a * box_coverage(v.px) * d.params.z * clip_coverage(v.pos);
+  return picture(v.px) * glyph(v) * box_coverage(v.px) * d.params.z * clip_coverage(v.pos);
 }

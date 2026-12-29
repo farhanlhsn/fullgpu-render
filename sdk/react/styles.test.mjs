@@ -94,10 +94,10 @@ test("::before y ::after con content", () => {
   assert.equal(n.children[0].children.length, 0);
 });
 
-test("translate, scale y rotate van delante de transform", () => {
-  assert.deepEqual(one("translate: 10px 20px; scale: 1.5; transform: skewX(3deg)"), { transform: "translate(10px, 20px) scale(1.5) skewX(3deg)" });
-  assert.deepEqual(one("translate: -50% -50%", { style: { transform: "rotate(5deg)" } }), { transform: "translate(-50%, -50%) rotate(5deg)" });
-  assert.deepEqual(one("scale: 150%"), { transform: "scale(1.5)" });
+test("translate, scale y rotate llegan tal cual: es el layout quien los pone delante de transform", () => {
+  assert.deepEqual(one("translate: 10px 20px; scale: 1.5; transform: skewX(3deg)"), { translate: "10px 20px", scale: 1.5, transform: "skewX(3deg)" });
+  assert.deepEqual(one("translate: -50% -50%", { style: { transform: "rotate(5deg)" } }), { translate: "-50% -50%", transform: "rotate(5deg)" });
+  assert.deepEqual(one("scale: none; rotate: none; translate: none"), {});
 });
 
 test("dentro de un <svg> solo llega lo que un svg entiende", () => {

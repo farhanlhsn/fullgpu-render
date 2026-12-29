@@ -1,5 +1,5 @@
 // Texto de los valores de CSS: partirlo por donde toca, sustituir var() y calcular calc() y compañía con sus unidades. Es la única
-// cuenta de longitudes que hay: la usan los `style` (css.mjs), las hojas de estilos (styles.mjs) y los <svg>.
+// cuenta de longitudes que hay: la usan los `style` (css.mjs), las hojas de estilos (styles.mjs), los <svg> y los filtros del SDK.
 
 /** Posición del paréntesis que cierra el de `s[open]`, sin contar los de dentro ni los de los textos; -1 si no se cierra. */
 export function closing(s, open) {
@@ -294,6 +294,39 @@ export function pixels(s, env) {
   }
   if (!q || q.pct || (q.n != null && q.n !== 0)) return null;
   return q.px ?? (q.n === 0 ? 0 : null);
+}
+
+/** Número sin unidad, también si es una cuenta; NaN si no lo es. */
+export function number(v) {
+  if (typeof v !== "string" || !isMath(v)) return Number(v);
+  try {
+    return evaluate(v.trim())?.n ?? NaN;
+  } catch {
+    return NaN;
+  }
+}
+
+/** Lo mismo, y un porcentaje es una fracción: "50%" -> 0.5, y "calc(50% * -1)" -> -0.5. */
+export function factor(v) {
+  if (typeof v !== "string" || !v.includes("%")) return number(v);
+  try {
+    const q = evaluate(v.trim());
+    return q?.px === 0 ? q.pct / 100 : q?.n ?? NaN;
+  } catch {
+    return NaN;
+  }
+}
+
+/** Ángulo CSS -> grados. */
+export function angle(v) {
+  let q = null;
+  try {
+    q = evaluate(String(v).trim());
+  } catch {
+    // una cuenta mal escrita: el mismo aviso
+  }
+  if (q?.deg == null && q?.n !== 0) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
+  return q.deg ?? 0;
 }
 
 // ---------- Hojas de estilos y SVG ----------

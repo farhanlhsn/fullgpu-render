@@ -344,6 +344,7 @@ impl Painter {
         let Shot { ask, scene, streams, step, n } = shot;
         let (w, h) = (scene.width, scene.height);
         if self.size.as_ref().is_none_or(|(a, b, bg, _)| (*a, *b, bg) != (w, h, &scene.background)) {
+            self.size = None; // si no cabe, que el siguiente no crea que sigue como estaba
             comp.resize(w, h, &scene.background);
             let whole = comp.device().create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -658,15 +659,21 @@ mod tests {
         let lost = json!({ "kind": "image", "id": "no", "quad": [0, 0, 8, 8], "radius": 0, "opacity": 1 });
         let mut broken = layout(json!([lost]), json!([]));
         broken["images"] = json!([{ "id": "no", "file": "no-existe.png" }]);
-        let many: Vec<Value> = (0..600).map(|_| red.clone()).collect();
+        // Un vídeo que no está entre los del fotograma, a medio pintar una capa; y un lienzo que no cabe en una textura.
+        let stray = json!({ "kind": "video", "source": "no", "quad": [0, 0, 8, 8], "rect": [0, 0, 8, 8], "radius": 0, "softness": 1, "opacity": 1 });
+        let half_way = json!({ "kind": "group", "opacity": 0.5, "draws": [red, stray] });
+        let mut huge = layout(json!([red]), json!([]));
+        huge["scene"]["width"] = json!(1 << 20);
         let r = ask("/tmp", &[
             json!({ "id": 1, "layout": layout(json!([red]), json!([])) }),
             json!({ "id": 2, "layout": layout(json!([red]), json!([])), "divide": 2 }),
             json!({ "id": 3, "layout": broken }),
-            json!({ "id": 4, "layout": layout(json!(many), json!([])) }),
+            json!({ "id": 4, "layout": layout(json!([half_way]), json!([])) }),
             json!({ "id": 5, "nada": true }),
             json!({ "id": 6, "layout": 7 }),
             json!({ "id": 7, "layout": layout(json!([red]), json!([])), "png": true }),
+            json!({ "id": 8, "layout": huge }),
+            json!({ "id": 9, "layout": layout(json!([red]), json!([])) }),
         ]);
         let (head, data) = &r[&1];
         assert_eq!((head["width"].as_u64(), head["height"].as_u64(), data.len()), (Some(64), Some(32), 64 * 32 * 4));
@@ -676,12 +683,13 @@ mod tests {
         assert_eq!((pixel(half, 32, 2, 2), pixel(half, 32, 20, 10)), ([255, 0, 0, 255], [16, 32, 48, 255]));
         let error = |id: u64| r[&id].0["error"].as_str().unwrap().to_string();
         assert!(error(3).contains("no-existe.png"), "{}", error(3));
-        assert!(error(4).contains("the engine failed on this frame"), "{}", error(4));
+        assert!([4, 8].iter().all(|&id| error(id).contains("the engine failed on this frame")), "{} {}", error(4), error(8));
         assert!(error(5).contains("nothing to do") && error(6).contains("invalid request"));
         let mut png = png::Decoder::new(std::io::Cursor::new(&r[&7].1)).read_info().unwrap();
         let mut rgb = vec![0; png.output_buffer_size().unwrap()];
         png.next_frame(&mut rgb).unwrap();
         assert!(rgb.chunks(3).zip(data.chunks(4)).all(|(a, b)| a == &b[..3]));
+        assert!(&r[&9].1 == data, "tras un lienzo imposible");
     }
 
     #[test]

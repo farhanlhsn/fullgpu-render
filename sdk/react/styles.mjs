@@ -195,23 +195,6 @@ function over(base, top) {
   return out;
 }
 
-/** translate, scale y rotate -> transform, que es donde los lee el layout: en CSS van por fuera de él y en ese orden. */
-function joinTransforms(style) {
-  const { translate, scale, rotate, transform, ...rest } = style;
-  if (translate == null && scale == null) return style;
-  const on = (v) => v != null && v !== "none" && v !== "";
-  const list = (v) => split(String(v), " ");
-  const turns = [];
-  if (on(translate)) turns.push(`translate${list(translate).length > 2 ? "3d" : ""}(${list(translate).join(", ")})`);
-  if (on(rotate)) turns.push(/^[xyz]\s/i.test(rotate) ? `rotate${rotate[0].toUpperCase()}(${rotate.slice(1).trim()})` : `rotate(${rotate})`);
-  if (on(scale)) {
-    const by = list(scale).map((s) => (s.endsWith("%") ? String(parseFloat(s) / 100) : s));
-    turns.push(`scale(${(by[0] === by[1] ? by.slice(0, 1) : by.slice(0, 2)).join(", ")})`);
-  }
-  if (on(transform)) turns.push(transform);
-  return turns.length ? { ...rest, transform: turns.join(" ") } : rest;
-}
-
 // ---------- Elementos y contextos ----------
 
 let ids = 0;
@@ -382,14 +365,13 @@ export class Styler {
       style = over(style, this.#inline(inline, made.ctx));
       if (made.urgent) style = over(style, made.urgent);
     }
-    if (!el.inSvg) style = joinTransforms(style);
     n.props.style = style;
     if (style.display === "none" || n.props.dangerouslySetInnerHTML) return;
     this.#children(n.children, el, made.ctx);
     if (made.marker) n.marker = made.marker;
     for (const [which, at] of [["before", 0], ["after", Infinity]]) {
       const p = made[which];
-      if (p) n.children.splice(at, 0, { type: "span", props: { style: joinTransforms(p.style) }, children: p.text ? [{ type: "#text", text: p.text, children: [] }] : [] });
+      if (p) n.children.splice(at, 0, { type: "span", props: { style: p.style }, children: p.text ? [{ type: "#text", text: p.text, children: [] }] : [] });
     }
   }
 

@@ -430,12 +430,11 @@ test("filter: blur difumina el elemento con sus hijos en su propia escala", asyn
   assert.deepEqual(warnings, []);
 });
 
-test("lo que filter y transform no soportan se avisa y el elemento se pinta igual", async () => {
+test("lo que filter no soporta se avisa y el elemento se pinta igual", async () => {
   const warnings = [];
-  const [r] = await draw(h("div", { style: { width: 10, height: 10, background: "red", transform: "rotateY(45deg)", filter: "grayscale(1)" } }), { warnings });
+  const [r] = await draw(h("div", { style: { width: 10, height: 10, background: "red", filter: "url(#x)" } }), { warnings });
   assert.equal(r.type, "rect");
-  assert.match(warnings.join("\n"), /rotateY/);
-  assert.match(warnings.join("\n"), /filter grayscale\(\) is not supported/);
+  assert.match(warnings.join("\n"), /filter url\(#x\): it is not supported/);
 });
 
 test("border: un rect con trazo (con o sin fondo) y radio recortado a la mitad de la caja", async () => {
@@ -1013,6 +1012,7 @@ test("<Img> en una línea se apoya en la línea base, y sola en su caja deja deb
   assert.deepEqual(await boxes({ display: "flex", alignItems: "center" }, img({ width: 60 })), [[0, 0, 400, 40], [0, 0, 60, 40]]);
   assert.deepEqual(await at(R({ ...PAGE, textAlign: "center" }, img({ width: 60 }))), [170, 0, 60, 40]);
   assert.deepEqual(await at(R({ ...PAGE, height: 90 }, img({ width: "100%", height: "100%" }))), [0, 0, 400, 90], "llena su caja, como siempre");
+  assert.deepEqual(await place(R({ ...PAGE, fontSize: 20, height: 200, display: "flex", flexDirection: "column" }, R({}, img({ width: 60 })))), [[0, 0, 400, 200], [0, 0, 400, 47], [0, 0, 60, 40]], "también en una columna con alto");
   assert.deepEqual(await boxes({}, R({ height: 10 }), img({ width: 60, height: "50%" }), R({ height: 10 })), [[0, 0, 400, 67], [0, 0, 400, 10], [0, 10, 60, 40], [0, 57, 400, 10]]);
 });
 

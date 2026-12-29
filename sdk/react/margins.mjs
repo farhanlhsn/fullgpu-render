@@ -24,13 +24,14 @@ function give(b, edge, v) {
  * - flow: esas cajas; `closed`: [arriba, abajo], si algo impide que los márgenes de dentro salgan por ahí;
  * - empty: si, sin nada dentro que ocupe, sus dos márgenes se tocan;
  * - own: [margin-top, margin-bottom], en px;
+ * - leaf: si lo que lleva dentro se calcula aparte (una rejilla);
  * - drop: si el último margen de dentro no cuenta para nada (su alto no sale de lo que lleva dentro).
  * Devuelve los márgenes que asoman por arriba y por abajo, y si se tocan (`through`).
  */
 export function collapse(b, what) {
-  const { block, flow, closed, empty, own, drop } = what(b);
+  const { block, flow, closed, empty, own, drop, leaf } = what(b);
   const [first, last] = own.map((v) => strut(v));
-  if (!block) for (const c of b.children) collapse(c, what);
+  if (!block && !leaf) for (const c of b.children) collapse(c, what);
   if (!block) return { top: first, bottom: last, through: false };
   let cur = strut(); // los márgenes que se van juntando desde la última caja
   let used = 0; // lo que de ellos ya se ha puesto delante de cajas vacías

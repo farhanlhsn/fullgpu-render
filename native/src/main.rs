@@ -14,6 +14,7 @@ mod ffmpeg;
 mod fonts;
 mod gpu;
 mod layout;
+mod matrix;
 mod paint;
 mod picture;
 mod pixels;
