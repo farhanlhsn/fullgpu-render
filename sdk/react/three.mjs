@@ -12,7 +12,10 @@ import { createElement as h, currentContexts } from "./runtime.mjs";
 import { beginFrame, likeWebGL } from "./webgl.mjs";
 
 const tick = () => new Promise((r) => setImmediate(r));
-const same = (a, b) => a === b || (!!a && !!b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) === !Array.isArray(b) && Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([k, v]) => Object.is(v, b[k]) || (Array.isArray(v) && same(v, b[k]))));
+const plain = (v) => !!v && typeof v === "object" && [Object.prototype, Array.prototype, null].includes(Object.getPrototypeOf(v));
+/** Si dos opciones del lienzo dicen lo mismo. De una función escrita en el JSX hay otra en cada fotograma: no cuenta. */
+const same = (a, b) =>
+  Object.is(a, b) || (typeof a === "function" && typeof b === "function") || (plain(a) && plain(b) && !Array.isArray(a) === !Array.isArray(b) && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => k in b && same(a[k], b[k])));
 
 /** Anula el render con un error de dentro de la escena. */
 function fail(error) {
@@ -113,7 +116,12 @@ class Scene {
     this.root ??= this.open(options);
     const root = await this.root;
     if (this.closed) return;
-    if (!same(options, this.options)) await this.configure(root, options);
+    if (!same(options, this.options)) {
+      await this.configure(root, options);
+      // El renderer estrena texturas del tamaño del lienzo, y Dawn solo suelta las de antes al enviar algo: sin pintar no se enviaría nada.
+      this.device.queue.submit([]);
+      await this.device.queue.onSubmittedWorkDone();
+    }
     const turn = ++this.turn;
     const committed = new Promise((resolve, reject) => this.waiting.push({ turn, resolve, reject }));
     const settle = (what, value) => {

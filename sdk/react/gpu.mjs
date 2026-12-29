@@ -1,6 +1,6 @@
 // WebGPU fuera del navegador (Dawn, con el paquete `webgpu`), para lo que el proyecto pinta por su cuenta: Three.js y los
 // <canvas> con getContext("webgpu"). El resultado se lee de la GPU y va al motor como un mapa de bits (sdk/bitmap.mjs).
-import { track } from "./env.mjs";
+import { cancelRender, throwIfCancelled, track, warn } from "./env.mjs";
 import { loadPackage } from "./optional.mjs";
 import { BLANK, pixelsOfImage, provide } from "./image.mjs";
 
@@ -29,7 +29,7 @@ async function open(user) {
     const adapter = await native({ powerPreference: "high-performance", ...options });
     if (!adapter) return null;
     const request = adapter.requestDevice.bind(adapter);
-    adapter.requestDevice = async (descriptor) => withImages(await request(descriptor));
+    adapter.requestDevice = async (descriptor) => withImages(watched(await request(descriptor)));
     return adapter;
   };
   Object.defineProperty(gpu, "getPreferredCanvasFormat", { value: () => "rgba8unorm", configurable: true });
@@ -47,6 +47,21 @@ async function open(user) {
     requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxTextureDimension2D, maxColorAttachmentBytesPerSample },
   });
   return { gpu, device };
+}
+
+/** Los errores que nadie recoge: sin memoria, lo pintado no vale; los demás solo se avisan, como en la consola de un navegador. */
+function watched(device) {
+  device.addEventListener("uncapturederror", (e) => {
+    e.preventDefault();
+    const [first] = e.error.message.split("\n");
+    if (!(e.error instanceof GPUOutOfMemoryError)) return warn(`WebGPU: ${first}`);
+    try {
+      cancelRender(new Error(`the GPU ran out of memory while the project was drawing (Three.js or a WebGPU <canvas>): ${first}`));
+    } catch {
+      // también lo lanza: aquí basta con que quede apuntado
+    }
+  });
+  return device;
 }
 
 /** Dawn no sabe copiar imágenes ni lienzos de JS a una textura: se copian sus píxeles. */
@@ -142,6 +157,7 @@ export class GpuCanvas {
     encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: stride }, [width, height]);
     device.queue.submit([encoder.finish()]);
     return buffer.mapAsync(GPUMapMode.READ).then(() => {
+      throwIfCancelled();
       const data = new Uint8Array(buffer.getMappedRange());
       if (/^bgra8/.test(format)) for (let i = 0; i < data.length; i += 4) [data[i], data[i + 2]] = [data[i + 2], data[i]];
       const release = () => {
