@@ -49,18 +49,20 @@ for (const [axis, start, end] of [["Inline", "Left", "Right"], ["Block", "Top", 
 const UNPREFIXED = /^Webkit(Mask.*|BackgroundClip|BackdropFilter|BoxShadow|Transform(Origin)?|Filter|BorderRadius|BoxSizing|ClipPath|TextDecoration.*|Flex.*|AlignItems|JustifyContent|UserSelect|PerspectiveOrigin|Perspective|BackfaceVisibility|FontFeatureSettings|Hyphens)$/;
 
 /** Lo que no cambia un fotograma: nada que avisar. */
-const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|listStyle.*|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|outlineOffset|fieldSizing|interpolateSize|viewTransition.*)$/;
+const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|listStyle.*|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
 
 /** Valores que ya son los de cualquier elemento: no se le pasan al layout, que tendría que mirarlos (o avisaría de ellos). */
 const INITIAL = {
-  ...Object.fromEntries([...box("margin"), ...box("padding"), "outlineWidth"].map((k) => [k, "0px"])),
-  ...Object.fromEntries(["maxWidth", "maxHeight", "backgroundImage", "boxShadow", "filter", "backdropFilter", "transform", "translate", "scale", "rotate", "clipPath", "maskImage", "textDecorationLine", "float", "clear", "outline", "outlineStyle", "perspective"].map((k) => [k, "none"])),
+  ...Object.fromEntries([...box("margin"), ...box("padding")].map((k) => [k, "0px"])),
+  ...Object.fromEntries(["maxWidth", "maxHeight", "backgroundImage", "boxShadow", "filter", "backdropFilter", "transform", "translate", "scale", "rotate", "clipPath", "maskImage", "textDecorationLine", "float", "clear", "perspective"].map((k) => [k, "none"])),
   ...Object.fromEntries(["minWidth", "minHeight", ...INSET, "zIndex", "flexBasis", "alignSelf", "justifySelf", "aspectRatio", "willChange", "isolation", "columns"].map((k) => [k, "auto"])),
   ...Object.fromEntries(["fontVariant", "fontStretch", "fontFeatureSettings", "fontVariationSettings", "fontKerning", "wordBreak", "overflowWrap", "mixBlendMode", "backgroundBlendMode", "alignItems", "alignContent", "justifyContent", "justifyItems", "rowGap", "columnGap"].map((k) => [k, "normal"])),
   fontKerning: "auto", fontOpticalSizing: "auto", backgroundColor: "rgba(0, 0, 0, 0)", opacity: "1", position: "static", boxSizing: "border-box", flexGrow: "0", order: "0", visibility: "visible",
   overflow: "visible", verticalAlign: "baseline", textOverflow: "clip", textWrap: "wrap", textWrapMode: "wrap", hyphens: "manual", direction: "ltr", tableLayout: "auto",
   color: "#000000", fontSize: "16px", fontWeight: "400", fontStyle: "normal", backfaceVisibility: "visible", transformStyle: "flat", wordSpacing: "0px", textIndent: "0px",
 };
+/** Funciones de transform que no mueven nada. */
+const STILL = /(translate|rotate|skew)[XYZ]?\(\s*0(px|deg|%)?\s*(,\s*0(px|deg|%)?\s*)*\)|scale[XYZ]?\(\s*1\s*(,\s*1\s*)*\)/g;
 const same = (a, b) => a === b || (b === "0px" && a === "0") || (b === "rgba(0, 0, 0, 0)" && a === "transparent");
 
 /** Propiedades que se heredan y que un `inherit` puede pedir. */
@@ -82,7 +84,15 @@ const four = (v) => {
   const [t, r = t, b = t, l = r] = split(v, " ");
   return [t, r, b, l];
 };
-const BORDER_STYLES = /^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i;
+const BORDER_STYLES = /^(auto|none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i;
+/** `1px solid red`, en cualquier orden -> [grosor, estilo, color]. */
+function borderParts(v) {
+  const parts = split(v, " ");
+  const style = parts.find((p) => BORDER_STYLES.test(p));
+  const width = parts.find((p) => isLength(p) || /^(thin|medium|thick)$/i.test(p));
+  return [width ?? "medium", style ?? "none", parts.find((p) => p !== style && p !== width) ?? "currentcolor"];
+}
+const OUTLINE = ["outlineWidth", "outlineStyle", "outlineColor"];
 
 /** Pone una declaración en `out`, con los atajos deshechos en las propiedades que los forman. Las de después mandan. */
 function put(out, name, v) {
@@ -92,6 +102,8 @@ function put(out, name, v) {
   const each = (names, values) => set(names, all ? v : values());
   const pair = () => (([a, b = a]) => [a, b])(split(v, " "));
   switch (prop) {
+    case "all":
+      return void (out.clear(), /^revert/i.test(v) || out.set("all", v));
     case "margin":
     case "padding":
       return each(box(prop), () => four(v));
@@ -114,15 +126,11 @@ function put(out, name, v) {
     case "borderInline":
     case "borderBlock": {
       const sides = prop === "border" ? box("border") : prop === "borderInline" ? ["borderLeft", "borderRight"] : prop === "borderBlock" ? ["borderTop", "borderBottom"] : [prop];
-      const parts = all ? [] : split(v, " ");
-      const style = parts.find((p) => BORDER_STYLES.test(p));
-      const width = parts.find((p) => isLength(p) || /^(thin|medium|thick)$/i.test(p));
-      const color = parts.find((p) => p !== style && p !== width);
-      for (const [k, x] of [["Width", width ?? "medium"], ["Style", style ?? "none"], ["Color", color ?? "currentcolor"]]) set(sides.map((s) => s + k), all ? v : x);
-      return;
+      const parts = all ? [] : borderParts(v);
+      return ["Width", "Style", "Color"].forEach((k, i) => set(sides.map((s) => s + k), all ? v : parts[i]));
     }
     case "outline":
-      return set([prop], /^(0|none)\b/.test(v) ? "none" : v);
+      return each(OUTLINE, () => borderParts(v));
     case "gap":
       return each(["rowGap", "columnGap"], pair);
     case "overflow":
@@ -160,7 +168,7 @@ function put(out, name, v) {
         const color = split(v, " ").find((p) => !isLength(p) && !/^(none|repeat.*|no-repeat|space|round|scroll|fixed|local|center|top|bottom|left|right|cover|contain|auto|\/|(border|padding|content)-box|text)$/i.test(p));
         return void out.set("backgroundColor", color ?? "transparent");
       }
-      const alone = split(v, ",").every((l) => split(l, " ").length === 1);
+      const alone = split(v, ",").every((l) => l.endsWith(")") && split(l, " ").length === 1 && !/^(rgb|hsl|color)/i.test(l));
       return void out.set(alone ? "backgroundImage" : "background", v);
     }
   }
@@ -511,6 +519,13 @@ export class Styler {
       return r;
     };
 
+    // `all: unset` quita también lo que el navegador da a la etiqueta.
+    if (map.has("all")) {
+      map.delete("all");
+      for (const k of Object.keys(ua)) if (!map.has(k)) map.set(k, "unset");
+      if (!map.has("display")) map.set("display", "inline");
+    }
+
     // Primero la letra y el color, de los que dependen los em y currentcolor de las demás.
     const env = { ...this.env, fontSize: parent.fontSize, color: null };
     const sizeOf = (v) => {
@@ -564,17 +579,15 @@ export class Styler {
         if (/^(Webkit)?(transition|transitionProperty)$/.test(k) && !/^(none|all)\b(?!.*[1-9])/.test(raw)) this.warn(`CSS transitions do nothing in a video (${where}): animate from useCurrentFrame()`);
         continue;
       }
-      if (k === "all") {
-        this.warn("the CSS property all is not supported yet");
-        continue;
-      }
       if (el.inSvg && !IN_SVG.has(k) && k !== "textDecorationLine") continue;
       let v = raw;
       if (typeof v === "string") {
-        v = k === "fontFamily" || k === "content" ? v : resolveValue(v, k === "color" ? { ...env, color: null } : el.inSvg || k === "fill" || k === "stroke" ? { ...env, color: null } : env);
+        v = k === "content" ? v : k === "fontFamily" ? v.replace(/\s+/g, " ") : resolveValue(v, k === "color" ? { ...env, color: null } : el.inSvg || k === "fill" || k === "stroke" ? { ...env, color: null } : env);
         if (!/["']/.test(v)) v = v.replace(/\s+/g, " ").trim();
+        if (k === "fill" || k === "stroke") v = v.replace(/^currentcolor$/i, "currentColor"); // como lo escribe SVG
         if (k === "boxShadow" || (k === "textShadow" && v !== "none")) v = shadows(v, env);
         if (k === "scale" || k === "transform") v = v.replace(/(?<=^|[\s(,])(-?[\d.]+)%/g, (all, n, at, s) => (k === "scale" || /scale[XYZ3d]*\([^)]*$/.test(s.slice(0, at)) ? String(Number((n / 100).toFixed(6))) : all));
+        if (k === "transform") v = v.replace(STILL, "").trim() || "none"; // Tailwind 3 los pone siempre todos
         if (k === "fontWeight" && /^(bolder|lighter)$/.test(v)) {
           const base = Number({ normal: 400, bold: 700 }[parent.text.fontWeight] ?? parent.text.fontWeight ?? 400);
           v = String(v === "bolder" ? (base < 350 ? 400 : base < 550 ? 700 : 900) : base < 550 ? 100 : base < 750 ? 400 : 700);
@@ -588,12 +601,21 @@ export class Styler {
       if (inline !== undefined && ua[k] == null && same(v, INITIAL[k]) && !(INHERITED.has(k) && parent.text[k] != null)) continue;
       out[el.inSvg && k === "textDecorationLine" ? "textDecoration" : k] = number(k, v);
     }
-    if (inline !== undefined && own.text.fontWeight != null && out.fontWeight != null) own.text.fontWeight = out.fontWeight;
+    // Los hijos heredan el valor ya calculado, salvo lo que cambie el style propio.
+    if (inline !== undefined) {
+      for (const k in out) {
+        if (!INHERITED.has(k) || k === "fontSize" || own.text[k] !== map.get(k)) continue;
+        const px = /^(letterSpacing|lineHeight|textIndent)$/.test(k) && /(em|%)$/.test(out[k]) ? (/%$/.test(out[k]) ? (parseFloat(out[k]) / 100) * own.fontSize : pixels(out[k], env)) : null;
+        own.text[k] = px == null ? out[k] : `${px}px`;
+      }
+    }
     if (!el.inSvg) collapse(out, own.color, inline === undefined);
     return { style: out, once };
   }
 }
 
+/** Lo que Remotion pone en su página. No va en ninguna capa: manda sobre las clases de Tailwind 4. */
+const PAGE = "* { box-sizing: border-box }";
 const MISSING = "stylesheets need the packages postcss and postcss-selector-parser: npm install postcss postcss-selector-parser";
 
 /** Saca de un árbol los <style>: devuelve los nodos que quedan y apunta sus textos en `found`. */
@@ -631,7 +653,7 @@ export function frameStyles({ css = "", width, height, warn }) {
     let styler = stylers.get(key);
     if (!styler) {
       if (stylers.size > 20) stylers.clear(); // un <style> distinto en cada fotograma
-      stylers.set(key, (styler = new Styler(new StyleSheets([css, ...found], { width, height }, warn), { width, height, warn })));
+      stylers.set(key, (styler = new Styler(new StyleSheets([PAGE, css, ...found], { width, height }, warn), { width, height, warn })));
     }
     return { host: styler.apply(host), text: styler.text };
   };
@@ -655,6 +677,12 @@ function collapse(out, color, keep) {
   const read = (names) => names.map((n) => out[n]);
   const equal = (list) => list.every((v) => v === list[0]);
   const WORDS = { thin: "1px", medium: "3px", thick: "5px" };
+  if (OUTLINE.some((k) => out[k] != null)) {
+    const { outlineWidth: w = "3px", outlineStyle: style = "none", outlineColor: c = color } = out;
+    for (const k of OUTLINE) delete out[k];
+    if (!/^(none|auto|hidden)$/i.test(style) && parseFloat(WORDS[w] ?? w) !== 0) out.outline = `${WORDS[w] ?? w} ${style} ${c}`;
+    else delete out.outlineOffset;
+  } else delete out.outlineOffset;
   if (box("border", "Width").some((k) => out[k] != null) || box("border", "Style").some((k) => out[k] != null)) {
     const sides = SIDES.map((s) => {
       const style = out[`border${s}Style`] ?? "none";
@@ -673,7 +701,7 @@ function collapse(out, color, keep) {
   const corners = read(CORNERS);
   if (corners.every((v) => v != null) && equal(corners)) {
     CORNERS.forEach((k) => delete out[k]);
-    if (corners[0] !== 0 && corners[0] !== "0px") out.borderRadius = corners[0];
+    if (corners[0] !== 0 && corners[0] !== "0px") out.borderRadius = typeof corners[0] === "string" ? corners[0].replace(" ", " / ") : corners[0];
   } else for (const k of CORNERS) if (out[k] === 0 || out[k] === "0px") if (!keep) delete out[k];
   if (out.overflowX != null && out.overflowX === out.overflowY) {
     if (out.overflowX !== "visible") out.overflow = out.overflowX;

@@ -63,3 +63,11 @@ test("un degradado en oklab lleva paradas entre medias", () => {
   assert.equal(split(g.slice(g.indexOf("(") + 1, -1), ",").length, 10);
   assert.equal(r("linear-gradient(90deg, red, blue)"), "linear-gradient(90deg, red, blue)");
 });
+
+test("mezclas por el tono: oklch y hsl, por el lado que se pida", () => {
+  assert.equal(r("color-mix(in hsl, #ff0000, #00ff00)"), "rgba(255, 255, 0, 1)");
+  assert.equal(r("color-mix(in hsl longer hue, #ff0000, #00ff00)"), "rgba(0, 0, 255, 1)");
+  assert.equal(r("color-mix(in hsl, red, white)").startsWith("rgba("), true);
+  const g = r("linear-gradient(in hsl, #ff0000, #00ff00)");
+  assert.match(g, /rgba\(255, 255, 0, 1\) 50%/);
+});

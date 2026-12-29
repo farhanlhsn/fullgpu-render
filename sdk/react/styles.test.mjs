@@ -22,6 +22,11 @@ test("los atajos acaban en los nombres que lee el layout", () => {
   assert.deepEqual(one("border: 0 solid; border-color: blue"), {});
   assert.deepEqual(one("border-radius: 8px"), { borderRadius: "8px" });
   assert.deepEqual(one("border-radius: 8px 8px 0 0"), { borderTopLeftRadius: "8px", borderTopRightRadius: "8px" });
+  assert.deepEqual(one("border-radius: 10px / 20px"), { borderRadius: "10px / 20px" });
+  assert.deepEqual(one("background: linear-gradient(red, blue), yellow"), { background: "linear-gradient(red, blue), yellow" });
+  assert.deepEqual(one("outline: 2px solid red; outline-offset: 3px"), { outline: "2px solid red", outlineOffset: "3px" });
+  assert.deepEqual(one("outline: none; outline-offset: 3px"), {});
+  assert.deepEqual(one("color: red; all: unset; width: 3px"), { display: "inline", width: "3px" });
   assert.deepEqual(one("background: red"), { backgroundColor: "red" });
   assert.deepEqual(one("background: linear-gradient(red, blue)"), { backgroundImage: "linear-gradient(red, blue)" });
   assert.deepEqual(one("background: url(a.png) center / cover; background-color: red"), { background: "url(a.png) center / cover", backgroundColor: "red" });
@@ -98,6 +103,8 @@ test("dentro de un <svg> solo llega lo que un svg entiende", () => {
   const [svg] = run("*{margin:0;padding:4px} .f{fill:red;stroke-width:3} svg{display:block}", h("svg", {}, h("path", { className: "f" })));
   assert.deepEqual(svg.children[0].props.style, { fill: "red", strokeWidth: "3" });
   assert.equal(svg.props.style.display, "block");
+  const [icon] = run(".s{stroke:currentcolor}", h("svg", { className: "s" }, h("path", { className: "s" })));
+  assert.deepEqual([icon.props.style, icon.children[0].props.style], [{ stroke: "currentColor" }, { stroke: "currentColor" }]);
 });
 
 test("animation y transition avisan, una hoja sin ellas no", () => {
@@ -126,4 +133,9 @@ test("los estilos repetidos se calculan una vez, y cambian con el style propio",
   assert.equal(frame("blue", 10).color, "blue");
   assert.equal(st.count, before);
   assert.equal(frame("green", 10).color, "green");
+});
+
+test("lo que se hereda de la página llega ya calculado", () => {
+  const st = new Styler(new StyleSheets([":root{--l: calc(3 / 2)} html{line-height: var(--l); letter-spacing: .1em; font-size: 20px} body{font-family: A,\n   B}"], env), { ...env, ua });
+  assert.deepEqual(st.text, { fontSize: 20, lineHeight: 1.5, letterSpacing: "2px", fontFamily: "A, B" });
 });

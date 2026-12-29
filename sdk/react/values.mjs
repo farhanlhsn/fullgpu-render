@@ -331,10 +331,10 @@ function readColor(css, env) {
   return out.length === 4 && out.every(Number.isFinite) ? out : null;
 }
 
-/** color-mix(): en oklab (también si pide un espacio parecido: oklch con un transparente, lab...) o en srgb. */
+/** color-mix(): una mezcla de dos colores en el espacio que diga. */
 function mixColors([how, ...rest], env) {
-  const space = how.match(/^in\s+([\w-]+)$/i)?.[1].toLowerCase();
-  if (!space || rest.length !== 2) return null;
+  const [, space, hue] = how.match(/^in\s+([\w-]+)(?:\s+(\w+)\s+hue)?$/i) ?? [];
+  if (!SPACES[space?.toLowerCase()] || rest.length !== 2) return null;
   const parts = rest.map((p) => {
     const at = p.match(/^([\d.]+)%\s+|\s+([\d.]+)%$/);
     return { c: readColor(at ? p.replace(at[0], "") : p, env), p: at ? Number(at[1] ?? at[2]) / 100 : null };
@@ -344,21 +344,46 @@ function mixColors([how, ...rest], env) {
   p ??= q == null ? 0.5 : 1 - q;
   q ??= 1 - p;
   if (!(p + q > 0)) return null;
-  const [a, b] = parts.map((v) => v.c);
-  // Con un transparente el color no cambia, sea cual sea el espacio; en los polares, dos colores de verdad van por el tono.
-  const clear = a[3] === 0 || b[3] === 0;
-  if (!clear && !/^(srgb|oklab)$/.test(space)) return null;
-  const mixed = blend(a, b, q / (p + q), space === "srgb" ? "srgb" : "oklab");
+  const mixed = blend(parts[0].c, parts[1].c, q / (p + q), space.toLowerCase(), hue);
   mixed[3] *= Math.min(1, p + q);
   return mixed;
 }
 
-/** Mezcla [r, g, b, a] con el alfa premultiplicado, como CSS. */
-function blend(a, b, t, space) {
-  const [to, from] = space === "oklab" ? [rgbToOklab, oklabToRgb] : [(v) => v, (v) => v];
+const polar = ([l, a, b]) => [l, Math.hypot(a, b), Math.hypot(a, b) < 1e-4 ? null : (Math.atan2(b, a) * 180) / Math.PI];
+const rgbToHsl = ([r, g, b]) => {
+  const [hi, lo] = [Math.max(r, g, b), Math.min(r, g, b)];
+  const [l, d] = [(hi + lo) / 2, hi - lo];
+  if (d < 1e-6) return [null, 0, l];
+  const h = hi === r ? ((g - b) / d) % 6 : hi === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, d / (1 - Math.abs(2 * l - 1)), l];
+};
+/** Espacios en que se mezclan colores: de sRGB, a sRGB y qué componente es un tono. */
+const SPACES = {
+  srgb: [(v) => v, (v) => v],
+  "srgb-linear": [(v) => v.map(toLinear), (v) => v.map(toGamma)],
+  oklab: [rgbToOklab, oklabToRgb],
+  oklch: [(v) => polar(rgbToOklab(v)), (v) => oklabToRgb(cartesian(v)), 2],
+  hsl: [rgbToHsl, hslToRgb, 0],
+};
+// Casi iguales a la vista, y sin su propia cuenta.
+Object.assign(SPACES, { lab: SPACES.oklab, lch: SPACES.oklch, hwb: SPACES.hsl });
+
+/** Mezcla [r, g, b, a] con el alfa premultiplicado, como CSS. `hue`: por qué lado va el tono (shorter, longer...). */
+function blend(a, b, t, space, hue = "shorter") {
+  const [to, from, tone = -1] = SPACES[space];
   const [x, y] = [to(a.slice(0, 3)), to(b.slice(0, 3))];
   const alpha = a[3] * (1 - t) + b[3] * t;
-  return [...from(x.map((v, i) => (alpha ? (v * a[3] * (1 - t) + y[i] * b[3] * t) / alpha : 0))), alpha];
+  if (tone >= 0) {
+    // Un gris o un transparente no tiene tono: vale el del otro.
+    if (a[3] === 0 || x[tone] == null) x[tone] = y[tone] ?? 0;
+    if (b[3] === 0 || y[tone] == null) y[tone] = x[tone];
+    const d = ((y[tone] - x[tone]) % 360 + 360) % 360; // siempre hacia delante
+    const far = d > 180 || (d === 180 && y[tone] < x[tone]);
+    const back = { shorter: far, longer: !far && d > 0, increasing: false, decreasing: d > 0 }[hue.toLowerCase()] ?? far;
+    y[tone] = x[tone] + (back ? d - 360 : d);
+  }
+  const mix = (v, i) => (i === tone ? v * (1 - t) + y[i] * t : alpha ? (v * a[3] * (1 - t) + y[i] * b[3] * t) / alpha : 0);
+  return [...from(x.map(mix)), alpha];
 }
 
 const byte = (v) => Math.round(clamp(v) * 255);
@@ -376,8 +401,8 @@ function colors(s, env) {
 const STEPS = 8;
 
 /**
- * Degradados con `in oklab` (o con colores de los que lo piden por defecto): las mismas paradas y otras entre medias, para que
- * mezclarlas en sRGB dé lo mismo.
+ * Degradados que no se mezclan en sRGB (`in oklab`, o con colores que lo piden por defecto): las mismas paradas y otras entre
+ * medias, para que en sRGB den lo mismo.
  */
 function gradients(s, env) {
   if (!/gradient\(/i.test(s)) return s;
@@ -386,7 +411,9 @@ function gradients(s, env) {
     const space = parts[0].match(/(?:^|\s)in\s+([\w-]+)(\s+(shorter|longer|increasing|decreasing)\s+hue)?/i);
     if (space) parts[0] = parts[0].replace(space[0], "").trim();
     if (!parts[0]) parts.shift();
-    if ((space?.[1] ?? (MODERN.test(args) ? "oklab" : "srgb")).toLowerCase() !== "oklab") return `${name}(${parts.join(", ")})`;
+    const how = (space?.[1] ?? (MODERN.test(args) ? "oklab" : "srgb")).toLowerCase();
+    if (how === "srgb" || !SPACES[how]) return `${name}(${parts.join(", ")})`;
+    const steps = SPACES[how][2] == null ? STEPS : 2 * STEPS;
     const out = [];
     let last = null;
     for (const p of parts) {
@@ -399,7 +426,7 @@ function gradients(s, env) {
       if (stop && p === parts.at(-1) && spots.length === 0) stop.at = [100];
       if (stop && last && last.at.at(-1) != null && stop.at[0] != null) {
         const [from, to] = [last.at.at(-1), stop.at[0]];
-        for (let k = 1; k < STEPS && to > from; k++) out.push(`${writeColor(blend(last.rgba, rgba, k / STEPS, "oklab"))} ${tidy(from + ((to - from) * k) / STEPS)}%`);
+        for (let k = 1; k < steps && to > from; k++) out.push(`${writeColor(blend(last.rgba, rgba, k / steps, how, space?.[3]))} ${tidy(from + ((to - from) * k) / steps)}%`);
       }
       out.push(p);
       last = stop;
