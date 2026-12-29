@@ -92,6 +92,26 @@ test("con demasiado por leer se espera a que el motor lea, y un vídeo a medias 
   bitmaps.dispose();
 });
 
+test("un vídeo que cambia de velocidad se parte si hace falta para que el motor pueda leer", async () => {
+  const bitmaps = store({ limit: 4 * px(0, 100).length });
+  const at = (frame) => 1 + (frame / 10) ** 2;
+  const render = ({ frame }) => [video({ src: "v.mp4", x: 0, y: 0, width: 10, height: 10, id: "v", at: at(frame) }), bitmap({ x: 0, y: 0, width: 10, height: 10, data: px(frame, 100) })];
+  const [files, streams, frames] = [new Map(), new Map(), []];
+  const sink = async (p) => {
+    p.images?.forEach((i) => files.set(i.id, i.file));
+    p.streams?.forEach((s) => streams.set(s.id, s));
+    for (const f of p.frames ?? []) {
+      const s = streams.get(f.draws[0].source); // ya ha llegado
+      frames.push(s.times[frames.length - s.from]);
+      setTimeout(() => rmSync(files.get(f.draws.at(-1).id), { force: true }), 3);
+    }
+  };
+  await compile(comp(render, 30), { bitmaps, probe: async () => ({ w: 640, h: 480 }), sink });
+  assert.deepEqual(frames, Array.from({ length: 30 }, (_, f) => at(f)));
+  assert.ok(streams.size > 1 && streams.size < 30, `${streams.size} planos`);
+  bitmaps.dispose();
+});
+
 test("si el motor se cierra mientras se espera, sale su error; y un error al calcular corta el render", async () => {
   const bitmaps = store({ limit: 100 });
   let calls = 0;

@@ -12,6 +12,7 @@ import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
 import * as mat from "./matrix.mjs";
 import { shownSize } from "./natural-size.mjs";
 import { FontBook } from "./fonts.mjs";
+import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
 
 export { shownSize };
@@ -66,11 +67,19 @@ export const bitmap = (props) => ({ type: "bitmap", ...props });
  * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio. Si el
  * archivo tiene transparencia (WebM con alfa, ProRes 4444, GIF) se ve lo de detrás; transparent: false la quita. El HDR se pasa a
  * SDR, salvo con toneMapped: false.
+ * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
  */
 export const video = (props) => ({ type: "video", ...props });
 /**
+ * Paso de una escena a otra: { effect, progress: 0 a 1, x, y, width, height, opacity } y las opciones del efecto (ver transitions.mjs):
+ * "dissolve", "linearBlur", "zoomBlur", "ripple", "crosswarp", "crossZoom", "dreamyZoom", "swap", "bookFlip" o "filmBurn". `before` y
+ * `after` son los nodos de cada escena, en las mismas coordenadas que la transición; se pintan los dos y se ve lo que cae en su caja.
+ */
+export const transition = (props, before, after) => ({ type: "transition", ...props, before: [before], after: [after] });
+/**
  * Audio: { src, from, startFrom (s), durationInSeconds, volume, playbackRate, preservePitch }. volume (1 = el del archivo) se lee
  * en cada fotograma: interpolate(frame, ...) hace un fundido. preservePitch: false cambia el tono con la velocidad, como una cinta.
+ * at: segundo de la fuente que suena en este fotograma, como en video.
  */
 export const audio = (props) => ({ type: "audio", ...props });
 /**
@@ -413,11 +422,44 @@ function simplify(points, eps = 5e-4) {
 }
 
 /**
+ * Un sonido que cambia de velocidad llega como un tramo por fotograma: une los seguidos de la misma fuente en uno con `times`, los
+ * puntos [fotograma, segundo de la fuente] por los que pasa. `step`: de cuántos en cuántos fotogramas se ha mirado.
+ */
+function ramps(clips, fps, step) {
+  const out = [];
+  for (const c of clips) {
+    const [f] = c.levels.keys();
+    if (c.levels.size > 1 || !(c.whileShown || c.at != null)) {
+      out.push(c);
+      continue;
+    }
+    // El inicio de una <Sequence> que empieza en cada fotograma está redondeado a fotogramas: si cuadra, vale lo que da la velocidad.
+    const rounded = c.at == null && Math.abs(c.from - f) < 1e-6;
+    const at = c.at ?? c.startFrom + ((f - c.from) / fps) * c.rate;
+    const [ahead] = out.filter((r) => r.ramp && r.next === f && r.span === c.span && r.src === c.src && r.preservePitch === c.preservePitch).sort((a, b) => Math.abs(a.due - at) - Math.abs(b.due - at));
+    const joins = ahead && Math.abs(ahead.due - at) < RAMP.gap * step;
+    const due = joins && rounded && Math.abs(ahead.due - at) <= step / fps + 1e-9 ? ahead.due : at;
+    const next = { next: f + step, due: due + (c.rate * step) / fps };
+    if (joins) {
+      Object.assign(ahead, next).ramp.push([f, due]);
+      for (const [k, v] of c.levels) ahead.levels.set(k, v);
+    } else out.push({ ...c, ...next, levels: new Map(c.levels), ramp: [[f, at]], alone: c });
+  }
+  return out.map(({ ramp, alone, due, next, ...c }) => {
+    if (!ramp) return c;
+    if (ramp.length === 1 && alone.at == null) return alone;
+    const [from] = ramp[0];
+    const times = [...ramp, [next, due]].map(([f, at]) => [round5((f - from) / fps), round5(at)]);
+    return { ...c, from, seconds: (ramp.length * step) / fps, startFrom: times[0][1], rate: 1, whileShown: true, times };
+  });
+}
+
+/**
  * Tramo de audio del motor (con su `src`) a partir de un sonido y del volumen que tuvo en cada fotograma; null si no se oye.
  * `first` es el fotograma que será el 0 de la salida, `step`, de cuántos en cuántos se han mirado, y `limit`, los segundos que
  * se oyen como mucho desde `first`.
  */
-function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels }, { first, fps, step = 1, limit = Infinity }) {
+function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels, times }, { first, fps, step = 1, limit = Infinity }) {
   let [fromSec, srcStartSec, durationSec] = [from / fps, startFrom, seconds];
   const shown = [...levels.keys()];
   if (whileShown) {
@@ -448,13 +490,26 @@ function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileSh
   if (fixed && level === 0) return null;
   const clip = { src, fromSec, srcStartSec, durationSec };
   if (rate !== 1) clip.rate = rate;
-  if (rate !== 1 && !preservePitch) clip.preservePitch = false;
+  if (times) clip.times = times;
+  if ((rate !== 1 || times) && !preservePitch) clip.preservePitch = false;
   if (!fixed) clip.volume = simplify(points);
   else if (level !== 1) clip.volume = level;
   return clip;
 }
 
 const even = (v) => Math.max(2, Math.ceil(v / 2) * 2);
+
+// Un vídeo que cambia de velocidad lleva el momento de la fuente de cada fotograma (`times`), y un solo decodificador los sigue.
+// Hacia atrás hay que tener en memoria todo el tramo; hacia delante, un tramo sin fin retendría los fotogramas que lo usan.
+const RAMP = { forward: 300, backward: 16, gap: 1 };
+/** ¿Puede seguir un plano, que ya ha pasado por `times`, en el momento `at`? `gap`: segundos que puede saltar. */
+function follows(times, at, gap) {
+  const [last, way] = [times.at(-1), Math.sign(times.at(-1) - times[0])];
+  const step = Math.abs(at - last) < 1e-9 ? 0 : Math.sign(at - last);
+  if (Math.abs(at - last) > gap || (step && way && step !== way)) return false;
+  const back = (step || way) < 0;
+  return times.length < (back ? RAMP.backward : RAMP.forward);
+}
 
 /** Tamaño { w, h } con el que se ve un vídeo, o null si solo tiene sonido. */
 export const probeSize = (file) => shownSize(probeFile(file));
@@ -466,6 +521,7 @@ function videosIn(node, frame) {
   if (Array.isArray(node)) return node.flatMap((n) => videosIn(n, frame));
   if (!node || node.opacity <= 0) return [];
   if (node.type === "group") return videosIn(node.children, frame);
+  if (node.type === "transition") return videosIn([node.before, node.after], frame);
   const local = frame - (node.from ?? 0);
   if (local < 0 || local >= (node.durationInFrames ?? Infinity)) return [];
   return node.type === "sequence" ? videosIn(node.render(local), local) : node.type === "video" ? [node.src] : [];
@@ -552,6 +608,7 @@ const passes = (filters) => {
 export const drawCount = (draws, outer = null) =>
   draws.reduce((n, d) => {
     if (d.kind === "text") return n + (d.bg ? 2 : 1);
+    if (d.kind === "transition") return n + 1 + drawCount(d.before) + drawCount(d.after);
     if (d.kind !== "group") return n + 1;
     const steps = [...(d.blur ? [{ kind: "blur", sigma: d.blur }] : []), ...(d.filters ?? [])];
     const layer = steps.length || (d.opacity ?? 1) < 1 || d.mask || d.blend || d.isolate;
@@ -616,7 +673,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const imageIds = new Map();
   const svgs = [];
   const svgIds = new Map();
-  const streams = new Map();
+  const streams = []; // planos, por orden de aparición
+  const playing = new Map(); // el último de cada vídeo (su clave)
   const sizes = new Map();
   const clips = new Map();
 
@@ -695,16 +753,16 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (!Number.isFinite(volume)) throw new Error(`the volume of ${node.src} must be a number (got ${volume} in frame ${ctx.start + ctx.frame})`);
     if (!clips.has(key)) {
       const { src, preservePitch = true, whileShown = false } = node;
-      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, levels: new Map(), span, ...props });
+      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, at: node.at, levels: new Map(), span, ...props });
     }
     clips.get(key).levels.set(ctx.start + ctx.frame, Math.max(0, volume));
   };
 
-  let shown; // el fotograma que se está compilando
+  let drawn; // el fotograma que se está compilando
   /** Tamaño de un vídeo. Los que salen por primera vez en un fotograma se piden a la vez: uno a uno, cincuenta tardan segundos. */
   const sizeOfVideo = (src) => {
     if (!sizes.has(src)) {
-      for (const s of [src, ...videosIn(shown.tree, shown.frame)]) {
+      for (const s of [src, ...videosIn(drawn.tree, drawn.frame)]) {
         if (sizes.has(s) || isRemote(s) || isData(s)) continue; // lo que aún no se ha descargado, cuando le toque
         const size = (async () => probe(s))();
         size.catch(() => {}); // fallará si se llega a pintar
@@ -732,25 +790,29 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const paint = alpha ? hexa : hex;
   const out = size ?? { width: Math.floor(width * scale + 1e-6), height: Math.floor(height * scale + 1e-6) };
   const scene = { width: out.width, height: out.height, fps: fps / every, background: paint(background), ...(scale !== 1 && { scale }) };
-  let used = new Set(); // planos del fotograma que se está compilando
+  let shown = new Map(); // vídeos del fotograma que se está compilando
   let maps = []; // y sus mapas de bits
+  const pairs = new Map(); // transiciones de las que ya ha salido una escena
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
-  const placed = ({ srcW, srcH, near, span: { first, last, at }, ...s }) => {
+  const placed = ({ id, file, w, h, look, near, times, began, srcW, srcH, ...s }) => {
+    const own = { id, file, w, h, ...look };
     // Si nunca llega a la mitad de su tamaño, un navegador leería su mipmap más pequeño que aún tenga un píxel por cada uno del lienzo
     // (ver level en compose.wgsl). Se decodifica al doble de ese, partiéndolo por la mitad, y lo que falta lo junta el shader: el
     // color viene a la mitad que la luz, y así no pierde nada.
     if (near > 2.002) {
       const halve = Math.floor(Math.log2(near) + 1e-3) - 1;
-      [s.w, s.h] = [srcW, srcH].map((v) => Array.from({ length: halve }).reduce((n) => even(n / 2), even(v)));
-      if (halve) s.halve = halve;
-      s.shrink = near; // el Studio, que lo compila fotograma a fotograma, busca con él dónde se ve más grande
+      [own.w, own.h] = [srcW, srcH].map((v) => Array.from({ length: halve }).reduce((n) => even(n / 2), even(v)));
+      if (halve) own.halve = halve;
+      own.shrink = near; // el Studio, que lo compila fotograma a fotograma, busca con él dónde se ve más grande
     }
+    if (times) return { ...own, srcStartSec: Math.min(times[0], times.at(-1)), rate: 1, from: began, frames: times.length, times };
+    const { first, last, at } = s.span;
     const skipped = Math.ceil((Math.max(first, Math.ceil(s.from)) - first) / every);
     const start = first + skipped * every;
     const end = Math.min(Math.ceil(s.from + s.frames - 1e-6), parts.length > 1 ? last : Infinity);
     const srcStartSec = start > s.from ? s.srcStartSec + ((start - s.from) / fps) * s.rate : s.srcStartSec;
-    return { ...s, srcStartSec, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
+    return { ...own, srcStartSec, rate: s.rate, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
   };
 
   const frames = [];
@@ -776,8 +838,10 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     // Solo las de los textos de esta parte: mientras se buscan se compila el fotograma siguiente, que puede traer más.
     const fresh = await newFonts([...(part.texts ?? []), ...(part.svgs ?? [])]);
     if (fresh.length) part.fonts = fresh;
-    // Un plano está decidido cuando ya se decodifica a su tamaño completo o ha pasado su último fotograma.
-    const ready = [...streams.values()].filter((s) => !sent.streams.has(s.id) && (s.w === even(s.srcW) || s.span !== span || f + every >= s.from + s.frames - 1e-6));
+    // Un plano está decidido cuando ya se decodifica a su tamaño completo o ha pasado su último fotograma. En el primero aún no se
+    // sabe si es un vídeo que cambia de velocidad.
+    const over = (s) => (s.times ? s.last < frameCount : s.w === even(s.srcW) || s.span !== span || f + every >= s.from + s.frames - 1e-6);
+    const ready = streams.filter((s) => !sent.streams.has(s.id) && (f === Infinity || (force && frames.some((fr) => fr.used.has(s.id))) || ((s.uses > 1 || s.last < frameCount) && over(s))));
     ready.forEach((s) => sent.streams.add(s.id));
     if (ready.length) part.streams = ready.map(placed);
     const held = frames.findIndex((fr) => [...fr.used].some((id) => !sent.streams.has(id)));
@@ -837,11 +901,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       const draws = [];
       const ctx = { frame: f, start: 0, end: durationInFrames, tx: 0, ty: 0, s: scale, o: 1, m: mat.FLAT };
       const tree = await render({ frame: f, fps, width, height, durationInFrames, scale });
-      shown = { tree, frame: f };
+      drawn = { tree, frame: f };
       await walk(tree, ctx, draws);
-      const [frame, own] = [sink ? { draws, used } : { draws }, maps];
-      [used, maps] = [new Set(), []];
       const n = frameCount++;
+      const used = assign(f);
+      const [frame, own] = [sink ? { draws, used } : { draws }, maps];
+      [shown, maps] = [new Map(), []];
+      pairs.clear();
       tail = tail.then(() => settle(n, f, frame, own));
       tail.catch(() => {}); // el error sale en el await de abajo
       flight.push(tail);
@@ -850,6 +916,47 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     await tail;
   } finally {
     await tail.catch(() => {}); // que nada se quede escribiendo si falla un fotograma
+  }
+
+  /** Da a cada vídeo del fotograma `f` su plano; devuelve los ids de los que se usan. */
+  function assign(f) {
+    const used = new Set();
+    const taken = new Set();
+    const join = (s, v) => {
+      taken.add(s);
+      used.add(s.id);
+      s.uses++;
+      s.last = frameCount;
+      if (v.w > s.w) [s.w, s.h] = [v.w, v.h];
+      s.near = Math.min(s.near, v.near);
+      for (const d of v.draws) d.source = s.id;
+      playing.set(v.key, s);
+    };
+    const fresh = [];
+    for (const v of shown.values()) {
+      const s = playing.get(v.key);
+      if (s && !s.times && !v.ramp) join(s, v);
+      else fresh.push([v, s]);
+    }
+    for (const [v, own] of fresh) {
+      // La misma fuente un momento después (o antes): el vídeo cambia de velocidad.
+      const gone = (s) => s && !taken.has(s) && s.file === v.file && Object.keys(s.look).join() === Object.keys(v.look).join() && s.span === span && s.last === frameCount - 1 && !sent.streams.has(s.id) && (s.times || s.uses === 1);
+      const goes = (s) => gone(s) && follows(s.times ?? [s.at], v.at, RAMP.gap * every);
+      const s = goes(own) ? own : streams.findLast(goes);
+      if (s) {
+        (s.times ??= [s.at]).push(v.at);
+        join(s, v);
+        continue;
+      }
+      const lone = streams.findLast(gone);
+      if (lone) lone.times ??= [lone.at]; // da un salto: de lo de antes solo se ve ese fotograma
+      // Uno que se empieza a ver con el vídeo en marcha se decodifica desde ahí.
+      const from = f > Math.ceil(v.from - 1e-6) ? f : v.from;
+      const { file, look, rate, at, srcW, srcH } = v;
+      streams.push({ id: `v${streams.length}`, file, look, near: Infinity, srcStartSec: v.startFrom + ((from - v.from) / fps) * rate, rate, from, frames: v.from + v.frames - from, w: 2, h: 2, srcW, srcH, at, span, began: frameCount - 1, uses: 0, times: v.ramp ? [at] : null });
+      join(streams.at(-1), v);
+    }
+    return used;
   }
 
   async function walk(node, ctx, draws) {
@@ -874,6 +981,26 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const m = matrixOf(node);
         if (node.backface === "hidden" && mat.facesAway(m)) return unseen(node.children, ctx);
         return warped(node, mat.flatten(m), ctx, draws);
+      }
+      case "transition": {
+        const { before, after, pair, ...props } = node;
+        const scene = async (nodes) => {
+          const list = [];
+          if (nodes) await walk(nodes, { ...ctx, o: 1 }, list);
+          return list;
+        };
+        const d = { ...transitionDraw(props, box(node), opacity), before: await scene(before), after: await scene(after) };
+        // Las dos escenas pueden venir en nodos distintos, con la misma `pair`: se pintan donde está la segunda, y donde estaba la
+        // primera (que ya puede ir dentro de otro dibujo) no queda nada.
+        const first = after && pairs.get(pair);
+        if (first) {
+          d.before = first.before;
+          for (const k in first) delete first[k];
+          Object.assign(first, { kind: "group", draws: [] });
+          pairs.delete(pair);
+        } else if (pair != null) pairs.set(pair, d);
+        if (opacity > 0 && d.rect[2] > 0 && d.rect[3] > 0) draws.push(d);
+        return;
       }
       case "sequence": {
         const local = ctx.frame - node.from;
@@ -932,7 +1059,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
       case "audio": {
         const from = ctx.start + (node.from ?? 0);
-        hear(`${span.at}|audio|${node.src}|${from}|${node.startFrom ?? 0}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
+        hear(`${span.at}|audio|${node.src}|${from}|${node.startFrom ?? 0}|${node.whileShown ? (node.playbackRate ?? 1) : ""}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
         return;
       }
       case "svg":
@@ -993,19 +1120,18 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           visible = [Math.min(1, r[2] / scale / src.w), Math.min(1, r[3] / scale / src.h)];
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
-        if (!streams.has(key)) {
-          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, ...look, srcW: src.w, srcH: src.h, near: Infinity, span });
-        }
-        const s = streams.get(key);
-        s.near = Math.min(s.near, src.w / (r[2] / visible[0]), src.h / (r[3] / visible[1]));
+        const at = node.at ?? startFrom + (node.slack ?? 0) + ((absFrame - from) / fps) * rate;
+        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: startFrom + (node.slack ?? 0), rate, from, frames, at, ramp: node.at != null, look, near: Infinity, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
+        const v = shown.get(key);
+        v.near = Math.min(v.near, src.w / (r[2] / visible[0]), src.h / (r[3] / visible[1]));
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.
         const w = Math.min(src.w, r[2] / visible[0]);
-        if (w > s.w) {
-          s.w = even(w);
-          s.h = even((s.w * src.h) / src.w);
+        if (w > v.w) {
+          v.w = even(w);
+          v.h = even((v.w * src.h) / src.w);
         }
-        used.add(s.id);
-        const d = { kind: "video", source: s.id, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv };
+        const d = { kind: "video", source: null, rect: r, quad: r, radius: round(node, r), softness: 1, opacity, uv };
+        v.draws.push(d);
         // Con esquinas distintas se recorta como una capa.
         draws.push(corners.radii ? { kind: "group", mask: { kind: "box", rect: outer, radii: corners.radii }, draws: [d] } : d);
         return;
@@ -1162,7 +1288,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     else planes.push({ m, node: group({}, [n]), ctx, backface, shared: true });
   }
 
-  const sounds = [...clips.values()].flatMap(({ span: { first, last, at }, ...c }) => {
+  const sounds = ramps([...clips.values()], fps, every).flatMap(({ span: { first, last, at }, ...c }) => {
     const clip = soundClip(c, { first, fps, step: every, limit: spans ? (Math.min(last, durationInFrames) - first) / fps : Infinity });
     if (clip && at) clip.fromSec = round5(clip.fromSec + (at * every) / fps);
     return clip ?? [];
@@ -1176,5 +1302,5 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     return { scene, frameCount };
   }
   await newFonts([...texts, ...svgs]);
-  return { scene: { ...scene, texts }, ...(fonts.size && { fonts: [...fonts] }), streams: [...streams.values()].map(placed), audio, images, ...(svgs.length && { svgs }), frames };
+  return { scene: { ...scene, texts }, ...(fonts.size && { fonts: [...fonts] }), streams: streams.map(placed), audio, images, ...(svgs.length && { svgs }), frames };
 }

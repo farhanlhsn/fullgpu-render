@@ -286,12 +286,41 @@ test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las
   await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
 });
 
-test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el proyecto: avisan de lo que falta", async () => {
+test("@remotion/animated-emoji es el del proyecto, y sus vídeos conservan la transparencia", async () => {
+  const emoji = pkg("@remotion/animated-emoji", `import { OffthreadVideo, staticFile } from "remotion"; import { createElement } from "react"; export const AnimatedEmoji = ({ emoji }) => createElement(OffthreadVideo, { src: staticFile(emoji + "-1x.webm"), transparent: true, style: { width: 90, height: 90 } });`);
+  const { streams, warnings } = await compiled(await project({ "index.jsx": root(`return <AnimatedEmoji emoji="smile" />;`, `import { AnimatedEmoji } from "@remotion/animated-emoji";`), ...emoji }, { mediaRoot: tmpdir() }));
+  assert.deepEqual([streams.map((s) => [s.file, s.opaque]), warnings], [[["smile-1x.webm", undefined]], []]);
+});
+
+test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {
+  const index = root(`return <p>{typeof other} {seen.join(" | ")}</p>;`, `import { parseMedia, downloadAndParseMedia, other } from "@remotion/media-parser";
+    const seen = [];
+    await parseMedia({ src: staticFile("a b.mp4") }).then((r) => seen.push(r));
+    await parseMedia({ src: "https://x.test/a.mp4" }).then((r) => seen.push(r));
+    await parseMedia({ src: staticFile("a.mp4"), reader: "suyo" }).then((r) => seen.push(r));
+    await downloadAndParseMedia({ src: staticFile("a.mp4") }).then((r) => seen.push(r));`);
+  const parser = pkg("@remotion/media-parser", `const show = async ({ src, reader }) => [reader, src.replace(/.*fullgpu-project-[^/]*/, "")].join(" "); export const parseMedia = show; export const downloadAndParseMedia = show; export const other = 1;`);
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index, ...parser, "node_modules/@remotion/media-parser/universal.js": `export const universalReader = "disco";` }, { mediaRoot: tmpdir() }));
+  assert.equal(scene.texts[0].text, `number disco ${tmpdir()}/a b.mp4 | https://x.test/a.mp4 | suyo ${tmpdir()}/a.mp4 | disco ${tmpdir()}/a.mp4`.replaceAll("|  ", "| "));
+  assert.deepEqual(warnings, []);
+  await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-parser is not installed: npm install @remotion\/media-parser/);
+});
+
+test("useGsapTimeline() usa el gsap del proyecto, con el DOM de gsap.mjs, y sin él dice cómo instalarlo", async () => {
+  const index = root(`const ref = useGsapTimeline(({ timeline }) => { timeline.go("p"); }); return <div ref={ref}><p>hola</p></div>;`, `import { useGsapTimeline } from "@remotion/gsap";`);
+  const gsap = `const timeline = () => { let found = []; return { call() {}, kill() {}, getChildren: () => [], go: (s) => (found = document.querySelectorAll(s)), totalTime: (t) => found.forEach((e) => (e.style.fontSize = 10 + t * 30 + "px")) }; };
+    export const gsap = typeof window === "undefined" ? null : { timeline, globalTimeline: { getChildren: () => [] }, utils: { selector: () => null } };`;
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index, ...pkg("gsap", gsap) }));
+  assert.deepEqual([scene.texts.map((t) => t.fontSize), warnings], [[10, 11, 12], []]);
+  await assert.rejects(compiled(await project({ "index.jsx": index })), /needs the gsap package: npm install gsap/);
+});
+
+test("los paquetes que pintan con WebGL no impiden cargar el proyecto: avisan de lo que falta", async () => {
   const index = root(
-    `const ref = useGsapTimeline(() => {}); return <div ref={ref}><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
-    `import { useGsapTimeline } from "@remotion/gsap"; import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
+    `return <div><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
+    `import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
   );
   const { scene, warnings } = await compiled(await project({ "index.jsx": index }));
   assert.equal(scene.texts[0].text, "hola");
-  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is not supported", "the effect blur() needs the ", "the effect starburst() needs", "useGsapTimeline() is not sup"]);
+  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is drawn with fu", "the effect blur() needs the ", "the effect starburst() needs"]);
 });

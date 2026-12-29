@@ -4,6 +4,7 @@ import { FontBook } from "../fonts.mjs";
 import { isForeign, resolveMedia } from "./assets.mjs";
 import { clearPending, enter } from "./env.mjs";
 import { declaredFonts } from "./fonts.mjs";
+import { playTimelines } from "./gsap.mjs";
 import { createElement, Root } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { urlOf } from "./paint.mjs";
@@ -122,6 +123,7 @@ export function reactComposition(info, { props = {}, measure, measureNow, fontsN
       enter(own);
       try {
         const page = await styled(await root.render(element, { ...info, frame, props: all, sourceDuration: duration, track }));
+        playTimelines(page.host); // detrás de las hojas: anima desde lo que ellas dicen
         await localize(page.host, sourceSize);
         if (sourceAhead) await meet(page.host);
         for (const h of canvasesIn(page.host)) {

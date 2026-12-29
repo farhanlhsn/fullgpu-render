@@ -175,6 +175,9 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `from` is the start frame (relative to the enclosing `sequence`), `startFrom` is the offset into the file in
   **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. It
   is silent unless you pass `volume` (`1` plays the file's own sound as it is); a file without sound is fine.
+  The picture is the last one of the file that has already started, as in a browser, at any frame rate and speed.
+  For a **speed that changes** pass `at`, the second of the file to show in this frame, instead of `startFrom` and `playbackRate`:
+  `video({ src, at: interpolate(frame, [0, 60, 120], [0, 1, 5]), ... })`. It can stop and go backwards, and the sound follows it; `audio` takes it too.
   `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
@@ -188,6 +191,11 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `{ kind: "radial", center, radius, stops }`, `{ kind: "ellipse", center, radius }` or `{ kind: "polygon", points }`;
   `radius` is a number or `[rx, ry]`, and stops and points are at most 32. Both are in the children's coordinates and turn
   with them.
+- `transition({ effect, progress, x, y, width, height, opacity }, before, after)`: goes from one scene to another with a shader. `progress` is from `0` to `1`, and `before`
+  and `after` are nodes, or lists of them, in the same coordinates as the box. Both are drawn, and what falls outside the box is cut. Effects and their options:
+  `"dissolve"` (`lineWidth`, `spreadColor`, `hotColor`, `pow`, `intensity`), `"linearBlur"` (`intensity`), `"zoomBlur"` (`rotation`, in radians), `"ripple"` (`amplitude`, `speed`),
+  `"crosswarp"`, `"crossZoom"` (`strength`), `"dreamyZoom"` (`rotation`, `scale`), `"swap"` (`reflection`, `perspective`, `depth`),
+  `"bookFlip"` (`direction`: `"from-right"`, `"from-left"`, `"from-top"`, `"from-bottom"`) and `"filmBurn"` (`seed`).
   More options of `group`, which `rect`, `image`, `svg`, `video` and `text` take too:
   - Transforms: `scale` (a number or `[sx, sy]`), `skew: [x, y]` or a number (degrees), `rotateX`, `rotateY` (degrees), `z` and `perspective` (px), or `matrix`
     (6 or 16 numbers, as in CSS). `preserve3d: true` puts the children of a group in the same 3D space and paints them from back to front (a cube,
@@ -257,8 +265,11 @@ DOM. Any other package (d3, lucide-react, react-icons, zod...) bundles normally 
 
 | Package | Notes |
 |---|---|
-| `@remotion/media`, `media-utils`, `preload`, `gif`, `layout-utils`, `motion-blur`, `fonts`, `google-fonts`, `noise`, `paths`, `shapes`, `captions`, `animation-utils`, `rounded-text-box`, `zod-types`, `openai-whisper`, `elevenlabs`, `starburst` | Work as they are |
-| `@remotion/transitions` | `TransitionSeries`, timings and presentations. A shader presentation that is not supported cross-fades, with a warning |
+| `@remotion/media`, `media-utils`, `preload`, `gif`, `layout-utils`, `motion-blur`, `fonts`, `google-fonts`, `noise`, `paths`, `shapes`, `captions`, `animation-utils`, `rounded-text-box`, `rough-notation`, `animated-emoji`, `sfx`, `zod-types`, `openai-whisper`, `elevenlabs`, `starburst` | Work as they are |
+| `@remotion/transitions` | `TransitionSeries`, timings and all the presentations, also those that are a shader. With a warning: the `effects` of a presentation are left out, `blurSlide()` slides without blur, and `makeHtmlInCanvasPresentation()` cross-fades |
+| `@remotion/light-leaks` | `<LightLeak>` has the timing and colors of Remotion, but its own pattern: a `seed` gives another shape |
+| `@remotion/gsap` | Needs `gsap` in the project. `useGsapTimeline()` animates styles, transforms and SVG attributes. What depends on a size that only the layout knows is taken as 0, with a warning: give the element a size in px. CSS custom properties (`--x`) are not animated |
+| `@remotion/media-parser` | `parseMedia()` and `downloadAndParseMedia()`, with URLs and `staticFile()` |
 | `@remotion/lottie` | Needs `lottie-web` in the project |
 | `@remotion/three`, `skia`, `rive`, `effects` | Need more packages: see Canvases |
 | `@remotion/renderer`, `lambda`, `cloudrun`, `bundler`, `cli`... | They are for Node programs, not for compositions: the error names them |
@@ -275,6 +286,9 @@ Semantics to keep in mind:
 - `<Video>`/`<OffthreadVideo>`/`@remotion/media` `<Video>`: `trimBefore`/`trimAfter` (or `startFrom`/`endAt`) in
   frames, `playbackRate`, `objectFit` (`cover`, `contain` (the default), `fill`), `muted`. Give it a size, for example
   `style={{ width: "100%", height: "100%" }}`. Its sound is mixed unless it is `muted`.
+- A video shows the same picture of its file as in Remotion, at any frame rate and speed. The speed can change: `playbackRate` as a function on
+  `@remotion/media`'s `<Video>` and `<Audio>` and on `<Sequence>`, or a `<Sequence from={frame}>` with another `trimBefore` in every frame. It costs one decoder, and the
+  sound follows the speed.
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
@@ -454,3 +468,4 @@ await renderOnServer({
 - Intersecting planes in `preserve-3d` are sorted by depth, not cut where they cross.
 - Renders are deterministic: the same code, props and media give the same frames.
 - When the GPU is missing or busy the engine fails with an error from wgpu or ffmpeg; run `npx fullgpu doctor`.
+- If the engine crashes in the middle of a render, the command ends with exit code 1 and the reason. In the Studio, the frame shows the error and the next one starts the engine again.

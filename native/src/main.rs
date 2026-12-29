@@ -8,6 +8,7 @@
 //! Imprime en stdout un JSON con las métricas.
 
 mod audio;
+mod crash;
 mod develop;
 mod emoji;
 mod export;
@@ -43,6 +44,7 @@ use feed::{Cancel, Feed};
 use layout::Stream;
 
 fn main() -> anyhow::Result<()> {
+    crash::install();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--measure") => Ok(text::serve_measure(&mut text::TextRasterizer::new(), std::io::stdin().lock(), std::io::stdout().lock())?),
@@ -205,7 +207,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
         }
         enc.finish(&cancel)
     });
-    let mut active: Vec<(Stream, Receiver<anyhow::Result<Vec<u8>>>)> = Vec::new();
+    let mut active: Vec<(Stream, Receiver<anyhow::Result<Option<Vec<u8>>>>)> = Vec::new();
     let mut max_active = 0;
 
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
@@ -222,9 +224,9 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, &s.source);
-                let mut frames = ffmpeg::Frames::open(&ffmpeg::media_path(&feed.root, &s.file), &s, fps)?;
+                let (stream, path) = (s.clone(), ffmpeg::media_path(&feed.root, &s.file));
                 let (tx, rx) = sync_channel(4);
-                thread::spawn(move || frames.try_for_each(|frame| tx.send(frame)));
+                thread::spawn(move || ffmpeg::play(&path, &stream, fps, |frame| tx.send(frame).is_ok()));
                 active.push((s, rx));
             }
             // Libera los planos terminados (cierra su ffmpeg al soltar el receptor).
@@ -241,7 +243,9 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
                 let t = Instant::now();
                 // Si un plano da menos fotogramas de los previstos, se queda en el último.
                 if let Ok(frame) = rx.recv() {
-                    comp.upload(&s.id, &frame?);
+                    if let Some(frame) = frame? {
+                        comp.upload(&s.id, &frame);
+                    }
                 }
                 decode_wait += t.elapsed();
             }

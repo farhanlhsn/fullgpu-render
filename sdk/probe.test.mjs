@@ -73,6 +73,7 @@ test("un vídeo cortado solo se dice si se llega a ver hasta donde acaba", () =>
   assert.deepEqual(says({}, 2.07), cut);
   assert.deepEqual([20, 40].map((frames) => says({ frames, step: 3 }, 2.07, 10)), [[], cut], "de cada tres fotogramas, uno");
   assert.deepEqual(says({ frames: 60 }, 2.07), []);
+  assert.deepEqual([[0, 1.9, 1], [0, 3, 1]].map((times) => says({ times }, 2.07)), [[], cut], "a velocidad variable, el segundo más lejano al que llega");
   assert.deepEqual(says({}, 3.9), [], "por un fotograma no se avisa");
   assert.deepEqual(says({}, null), []);
   const late = { ...VIDEO, duration: undefined, tags: { DURATION: "00:00:05.400000000" } };

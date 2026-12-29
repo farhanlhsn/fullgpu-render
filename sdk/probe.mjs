@@ -122,7 +122,7 @@ function declaredEnd(track, format) {
 
 /**
  * Avisos de un vídeo. `info`: lo que dice ffprobe; `uses`: los planos que salen de él ({ opaque, raw, srcStartSec, rate,
- * frames }); `fps`: los de la salida; `last`: el segundo en que acaba de verdad, si se ha mirado.
+ * frames, times }); `fps`: los de la salida; `last`: el segundo en que acaba de verdad, si se ha mirado.
  */
 export function videoProblems(file, info, uses, { fps = 30, last = null } = {}) {
   const name = file.split(/[/\\]/).at(-1);
@@ -141,7 +141,8 @@ export function videoProblems(file, info, uses, { fps = 30, last = null } = {}) 
     else if ((rgb || alpha) && !raw && vivid) says.add(`${name} will show wrong colors: HDR and BT.2020 are not converted in a video with transparency`);
   }
   const end = declaredEnd(track, info.format);
-  const seen = Math.max(...uses.map((u) => (u.srcStartSec ?? 0) + ((u.frames ?? 0) * (u.rate ?? 1)) / fps));
+  // Los de velocidad variable dicen el segundo de cada fotograma (`times`, ver compose.mjs).
+  const seen = Math.max(...uses.map((u) => (u.times ? u.times.reduce((a, b) => Math.max(a, b)) : (u.srcStartSec ?? 0) + ((u.frames ?? 0) * (u.rate ?? 1)) / fps)));
   if (last != null && end != null && Math.min(end, seen) - last > 0.25) says.add(`${name} is cut short: it ends at ${last.toFixed(1)} s of the ${end.toFixed(1)} s it declares, and its last picture stays on screen`);
   return [...says];
 }

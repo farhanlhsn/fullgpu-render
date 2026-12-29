@@ -643,13 +643,34 @@ test("la posición de un <svg> se ajusta al píxel, como en Chrome, salvo la que
   assert.deepEqual((await at(h("div", { style: { transform: "translate(0.25px, 0.5px)" } }, icon))), [0.25, 0.5]);
 });
 
-test("un <svg> con el alto en % llena su caja si tiene alto; si no, sale de su proporción", async () => {
-  const svg = (style) => h("svg", { viewBox: "0 0 200 100", width: 200, height: 100, style: { width: "100%", height: "100%", ...style } });
-  const size = async (style, wrap = (x) => x) => (await draw(h(AbsoluteFill, null, wrap(h("div", { style }, svg()))))).filter((n) => n.type === "svg").map((n) => [n.width, n.height])[0];
-  assert.deepEqual(await size({ width: 300, height: 80 }), [300, 80]);
-  assert.deepEqual(await size({ width: 300 }), [300, 150]);
-  assert.deepEqual(await size({ position: "absolute", top: 0, bottom: 0, width: 50 }), [50, 1080]);
-  assert.deepEqual(await size({ flex: 1 }, (x) => h("div", { style: { display: "flex", width: 400, height: 90 } }, x)), [400, 90]);
+test("un <svg> o un <img> con el alto en % llena su caja si tiene alto; si no, sale de su proporción", async () => {
+  const measure = async (specs) => specs.map((s) => ({ width: 15, height: 18, baseline: 14, lines: 1, normalLineHeight: 18, boxes: (s.runs ?? []).filter((r) => r.box).map(() => ({ x: 15, y: 0 })) }));
+  const full = { width: "100%", height: "100%" };
+  const svg = (style) => h("svg", { viewBox: "0 0 200 100", width: 200, height: 100, style: { ...full, ...style } });
+  const img = h("img", { src: "photo.png", style: full });
+  const flat = (list) => list.flatMap((n) => (n.type === "group" ? flat(n.children) : [n]));
+  const high = async (el, style, outer) => {
+    const box = h("div", { style: { position: "absolute", width: 150, height: 170, ...outer } }, h("div", { style }, el));
+    const out = flat(await layoutFrame(renderFrame(h(AbsoluteFill, null, box), { ...CONFIG, frame: 0 }), { ...CONFIG, measure, sizeOf: () => ({ w: 240, h: 160, ratio: 1.5 }) }));
+    return out.find((n) => n.type !== "text").height;
+  };
+  const [w, column] = [{ width: 90 }, { display: "flex", flexDirection: "column" }];
+  // Medido en Chrome. En una columna con alto, la caja mide el dibujo y el hueco de debajo, y de eso sale el 100 %.
+  assert.deepEqual([await high(svg(), w), await high(img, w)], [45, 60]);
+  assert.deepEqual([await high(svg(), w, column), await high(img, w, column)], [49, 64]);
+  assert.deepEqual([await high(svg({ display: "block" }), w), await high(svg({ display: "block" }), w, column)], [45, 45]);
+  assert.deepEqual([await high(svg(), w, { display: "flex" }), await high(svg(), w, { display: "grid" })], [170, 170]);
+  assert.deepEqual([await high(svg(), { width: 90, height: 80 }), await high(svg(), { position: "absolute", top: 0, bottom: 0, width: 50 })], [80, 170]);
+  assert.equal(await high(["ab", svg({ key: 1, width: 40 })], { width: 90, height: 60 }), 60);
+});
+
+test("una caja colocada que va en una línea de texto se pinta en su turno, no con el texto", async () => {
+  const over = h("div", { key: 1, style: { position: "absolute", top: 0, left: 0, width: 5, height: 5, background: "#ff0000" } });
+  const line = (style) => h("span", { key: 2, style: { display: "inline-block", ...style } }, h("div", { style: { width: 60, height: 20, background: "#00ff00" } }));
+  const colors = async (style, text) => (await draw(h("div", { style: { position: "relative" } }, over, text, line(style)))).map((n) => n.color);
+  assert.deepEqual(await colors({}), ["#00ff00", "#ff0000"]);
+  assert.deepEqual(await colors({ position: "relative" }), ["#ff0000", "#00ff00"]);
+  assert.deepEqual(await colors({ position: "relative", zIndex: -1 }, "ab"), ["#00ff00", "#000000", "#ff0000"]);
 });
 
 test("un texto que se parte conserva el ancho que tenía: con el de su línea más larga, redondeado, se partiría otra vez", async () => {
@@ -930,6 +951,12 @@ test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe 
   await draw(h("div", { style: { textShadow: "0 0 4px var(--x)" } }, "a"), { warnings });
   assert.equal(warnings.length, 2, warnings.join("; "));
   assert.match(warnings[1], /^textShadow: unknown color/);
+});
+
+test("un <svg> absoluto con el alto en % toma el de su caja aunque ella no lo diga", async () => {
+  const mark = (style) => h("svg", { style: { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", ...style } });
+  const [node] = (await draw(h("div", { style: { display: "flex" } }, h("div", { style: { position: "relative" } }, mark(), h("div", { style: { width: 60, height: 20 } }))))).filter((n) => n.type === "svg");
+  assert.deepEqual([node.width, node.height], [60, 20]);
 });
 
 // Los números de estos tests son los de getBoundingClientRect en Chrome.

@@ -85,6 +85,10 @@ pub struct Source {
     pub size: (u32, u32),
     /// Decodificador de la CPU, si no vale el que elige ffmpeg.
     pub decoder: Option<&'static str>,
+    /// Fotogramas por segundo: los que hacen falta para caer en todos los suyos, si no van a un ritmo fijo.
+    pub fps: f64,
+    /// Segundo del archivo en el que empieza la pista.
+    pub start: f64,
     /// Segundo del archivo en el que dice acabar la pista.
     pub end: Option<f64>,
     /// Unidad en la que cuenta el tiempo, en segundos (numerador y denominador).
@@ -119,6 +123,8 @@ impl Default for Source {
             deep: false,
             size: (0, 0),
             decoder: None,
+            fps: 30.0,
+            start: 0.0,
             end: None,
             tick: (1, 90_000),
             back: 0.0,
@@ -194,6 +200,9 @@ impl Source {
             deep: pixels.ends_with("le") || pixels.ends_with("be"),
             size: ["width", "height"].map(|k| track[k].as_u64().unwrap_or(0) as u32).into(),
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
+            // r_frame_rate es la base de tiempos en algunos archivos: entonces se mira cada poco, y basta.
+            fps: ratio(text("r_frame_rate")).filter(|fps| *fps <= 480.0).unwrap_or(240.0),
+            start,
             end: number(&track["duration"]).map(|d| start + d).or(last),
             tick: text("time_base").split_once('/').and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?))).unwrap_or((1, 90_000)),
             back: match probed["format"]["format_name"].as_str() {
@@ -206,6 +215,11 @@ impl Source {
             crossed: codec == "mpeg4" && track["has_b_frames"].as_u64() > Some(0),
             dolby: side("dv_profile").and_then(number) == Some(5.0),
         })
+    }
+
+    /// Qué fotograma suyo se ve en el segundo `at`: el último que ya ha empezado, como en un reproductor.
+    pub fn frame_at(&self, at: f64) -> usize {
+        ((at - self.start).max(0.0) * self.fps + 1e-4) as usize
     }
 
     /// Sin su transparencia.
@@ -282,6 +296,13 @@ fn turn(matrix: &str) -> Option<[i8; 4]> {
     let size = x.first()?.hypot(*x.get(1)?);
     let t = [x[0], x[1], *y.first()?, *y.get(1)?].map(|v| (v / size).round() as i8);
     (t[0] * t[3] - t[1] * t[2] != 0 && t[0] * t[1] == 0).then_some(t)
+}
+
+/// "30000/1001" como número; None si no dice nada ("0/0").
+fn ratio(t: &str) -> Option<f64> {
+    let (n, d) = t.split_once('/')?;
+    let v = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 /// "00:01:02.500" en segundos.
@@ -444,6 +465,18 @@ mod tests {
         assert_eq!(parse(json!({ "tags": { "DURATION": "00:01:02.500000000" } })).end, Some(62.5));
         let late = json!({ "streams": [{ "index": 0, "codec_type": "video", "start_time": "5.5", "tags": { "DURATION": "00:00:09.000000000" } }], "format": { "start_time": "5.0" } });
         assert_eq!(Source::parse(&late).unwrap().end, Some(4.0), "un Matroska que no empieza en 0");
+    }
+
+    #[test]
+    fn sabe_que_fotograma_se_ve_en_cada_momento() {
+        let of = |rate: &str, start: &str, at: &[f64]| {
+            let s = parse(json!({ "r_frame_rate": rate, "start_time": start }));
+            at.iter().map(|&t| s.frame_at(t)).collect::<Vec<_>>()
+        };
+        assert_eq!(of("25/1", "0", &[1.0, 1.05, 1.07, 1.3, -1.0]), [25, 26, 26, 32, 0]);
+        assert_eq!(of("30000/1001", "0", &[1.0, 1.001, 2.002]), [29, 30, 60]);
+        assert_eq!(of("30/1", "0.5", &[0.2, 0.5, 1.0]), [0, 0, 15], "hasta que empieza se ve el primero");
+        assert_eq!(of("90000/1", "0", &[1.0]), [240], "sin un ritmo que se sepa se mira 240 veces por segundo");
     }
 
     #[test]

@@ -36,17 +36,16 @@ const SHIMS = {
   "@remotion/motion-blur": "motion-blur.mjs",
   "@remotion/preload": "preload.mjs",
   "@remotion/transitions": "transitions.mjs",
-  "@remotion/gsap": "stubs.mjs",
   "@remotion/light-leaks": "stubs.mjs",
   "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "effects", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animated-emoji", "animation-utils", "captions", "effects", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
 
 // Módulos hechos de uno propio y de un paquete del proyecto (`needs`): `make` da el código, con lo que hay que importar para
-// llegar a cada uno; `real` es null si el paquete no está instalado.
+// llegar a cada uno; `real` es null si el paquete no está instalado. `web`: si es para una página.
 const HYBRIDS = {
   // Lo que calcula es el suyo; lo que lee archivos con el navegador, no.
   "@remotion/media-utils": {
@@ -54,6 +53,22 @@ const HYBRIDS = {
     needs: "@remotion/media-utils",
     make: (own, real) => `export * from ${real}; export { getAudioData, useAudioData, useWindowedAudioData, getAudioDurationInSeconds, getAudioDuration, getVideoMetadata, getImageDimensions } from ${own};`,
   },
+  // Solo acepta URL completas, si no se le da con qué leer: lo de staticFile() se lee con el lector que trae para el disco. En una
+  // página basta el suyo.
+  "@remotion/media-parser": {
+    own: "media-parser.mjs",
+    needs: "@remotion/media-parser",
+    make: (own, real, web) => `import * as real from ${real}; ${web ? "const universalReader = undefined;" : 'import { universalReader } from "@remotion/media-parser/universal";'} import { fromDisk } from ${own}; export * from ${real};
+      export const [parseMedia, downloadAndParseMedia] = [real.parseMedia, real.downloadAndParseMedia].map((f) => fromDisk(f, universalReader));`,
+  },
+  // Los trazos los hace el roughjs que instala el paquete.
+  "@remotion/rough-notation": {
+    own: "rough-notation.mjs",
+    needs: "@remotion/rough-notation",
+    make: (own) => `import rough from "roughjs"; import { annotations } from ${own}; export const { Highlight, Underline, StrikeThrough, CrossedOff, Box, Bracket, Circle } = annotations(rough.generator());`,
+  },
+  // Anima los nodos del fotograma con el gsap del proyecto.
+  "@remotion/gsap": { own: "gsap.mjs", needs: "gsap", make: (own, real) => `${real ? `import { gsap } from ${real};` : "const gsap = null;"} import { hook } from ${own}; export const useGsapTimeline = hook(gsap);` },
   // El dibujo lo calcula lottie-web, que tiene que estar instalado.
   "@remotion/lottie": { own: "lottie.mjs", needs: "lottie-web", make: (own, real) => `${real ? `import * as player from ${real};` : "const player = null;"} import { usePlayer } from ${own}; usePlayer(player); export { Lottie, getLottieMetadata } from ${own};` },
 };
@@ -94,11 +109,16 @@ const reactShims = ({ web = false, note, onAsset }) => ({
       const url = JSON.stringify(at(own));
       const found = await b.resolve(needs, { importer, resolveDir, kind: "import-statement", pluginData: "real" });
       if (needs === path && found.errors.length) return { errors: [{ text: `${path} is not installed: npm install ${path}` }] };
-      return { contents: make(url, found.errors.length ? null : JSON.stringify(found.path)), resolveDir, loader: "js" };
+      return { contents: make(url, found.errors.length ? null : JSON.stringify(found.path), web), resolveDir: found.errors.length ? resolveDir : dirname(found.path), loader: "js" };
     });
     // lottie-web busca el navegador al cargarse: aquí es el de dom.mjs.
     b.onLoad({ filter: /[\\/]lottie-web[\\/]build[\\/]player[\\/].*\.js$/ }, (a) => ({
       contents: `var { document, window, navigator } = globalThis[Symbol.for("fullgpu.dom")] ?? {};\n${readFileSync(a.path, "utf8")}`,
+      loader: "js",
+    }));
+    // Y gsap, si lo usa useGsapTimeline(), el de gsap.mjs.
+    b.onLoad({ filter: /[\\/]node_modules[\\/]gsap[\\/].*\.js$/ }, (a) => ({
+      contents: `var { document, window, getComputedStyle } = globalThis[Symbol.for("fullgpu.gsap")] ?? {};\n${readFileSync(a.path, "utf8")}`,
       loader: "js",
     }));
     // `import foto from "./foto.png"` da su ruta, como en Remotion; en la web, la que tendrá entre los medios.

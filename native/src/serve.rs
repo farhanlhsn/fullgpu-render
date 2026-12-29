@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -29,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::audio;
+use crate::crash;
 use crate::feed::{Part, Planner, Step};
 use crate::ffmpeg::{self, padded_row};
 use crate::gpu::Compositor;
@@ -123,8 +123,8 @@ pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write +
             Reply::Bytes(json!({ "id": id, "cancelled": true }), vec![])
         } else {
             // Un layout imposible no puede dejar sin vista previa a los demás.
-            catch_unwind(AssertUnwindSafe(|| painter.paint(&mut comp, &rasters, shot)))
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("the engine failed on this frame: {}", panic_text(&*e))))
+            crash::caught(|| painter.paint(&mut comp, &rasters, shot))
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("the engine failed on this frame: {e}")))
                 .unwrap_or_else(|e| failure(id, format!("{e:#}")))
         };
         rasters.painted(n + 1);
@@ -137,10 +137,6 @@ pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write +
     drop((painter, replies));
     let _ = writer.join();
     Ok(())
-}
-
-fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
-    e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "unknown error".into())
 }
 
 /// Carpeta que se borra al soltarla, si es de las que hace sdk/bitmap.mjs.
@@ -212,6 +208,10 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
                         found
                     }
                 };
+                // En una vista previa no se sabe qué viene después: la fuente pasa a su ritmo, y se avanza hasta el que toque.
+                if let Some(&at) = s.times.as_ref().and_then(|t| t.first()) {
+                    *s = ffmpeg::from_frame(s, s.source.frame_at(at), i32::MAX as usize, scene.fps);
+                }
             }
             planner.forget();
             let mut step = None;
@@ -909,6 +909,38 @@ mod tests {
         for (name, what) in [("test-aviso-corto.mp4", "is cut short"), ("test-aviso-roto.ts", "is damaged")] {
             let said = told(&play(name));
             assert!(said.iter().any(|(about, m)| about == name && m.contains(what)), "{said:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn sigue_a_uno_de_todo_el_color_que_cambia_de_velocidad() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        // El brillo dice el fotograma, y las columnas son de dos azules.
+        for (name, codec) in [("test-serve-444.mp4", "-c:v libx265 -x265-params lossless=1:log-level=error"), ("test-serve-444.mkv", "-c:v ffv1")] {
+            let film = "nullsrc=s=256x160:r=25:d=1.2,format=yuv444p,geq=lum=60+4*N:cb='if(mod(X,2),108,148)':cr=128";
+            let line = format!("-v error -y -f lavfi -i {film} -pix_fmt yuv444p {codec} {root}/{name}");
+            ffmpeg::run(&line.split(' ').map(String::from).collect::<Vec<_>>(), &Default::default()).unwrap();
+            let times = [0.0, 0.03, 0.05, 0.1, 0.2, 0.41, 0.41, 0.9, 0.5, 0.1];
+            let lines: Vec<Value> = times
+                .iter()
+                .enumerate()
+                .map(|(n, t)| {
+                    let video = json!({ "kind": "video", "source": "r", "quad": [-60, 0, 256, 160], "rect": [-60, 0, 256, 160], "radius": 0, "softness": 0.001, "opacity": 1 });
+                    let stream = json!({ "id": "r", "file": name, "srcStartSec": 0, "rate": 1, "from": 0, "frames": 1, "w": 256, "h": 160, "times": [t] });
+                    json!({ "id": n + 1, "live": n % 2 == 0, "layout": layout(json!([video]), json!([stream])) })
+                })
+                .collect();
+            let r = ask(root, &lines);
+            for (n, t) in times.iter().enumerate() {
+                let (head, data) = &r[&(n as u64 + 1)];
+                assert!(head["error"].is_null(), "{head}");
+                let two = [20, 21].map(|x| pixel(data, 64, x, 16).map(i32::from));
+                // BT.709: el rojo y el verde dicen el brillo, y el azul sube o baja con la columna.
+                let index = ((two[0][0] as f32 / 1.1644 + 16.0 - 60.0) / 4.0).round() as i32;
+                assert_eq!(index, (t * 25.0 + 1e-4) as i32, "{name} en {t}: {two:?}");
+                assert!(two[0][2] - two[1][2] > 60, "{name} en {t}: {two:?}");
+            }
         }
     }
 

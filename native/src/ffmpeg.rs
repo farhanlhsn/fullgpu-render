@@ -39,6 +39,83 @@ pub fn sampling(fps: f64, step: usize) -> String {
     if step > 1 { format!("{fps},framestep={step}") } else { fps }
 }
 
+/// Un plano que enseña los fotogramas de la fuente uno a uno, desde el `first`.
+pub fn from_frame(s: &Stream, first: usize, frames: usize, fps: f64) -> Stream {
+    let src = &s.source;
+    // En medio de cada uno: así da igual cómo estén redondeados sus tiempos.
+    Stream { src_start_sec: src.start + (first as f64 + 0.5) / src.fps, rate: fps / src.fps, step: 1, frames, times: None, ..s.clone() }
+}
+
+/// Un plano que cambia de velocidad (`times`), como uno que saca todos los fotogramas de la fuente por los que pasa, y cuál de ellos va
+/// en cada uno de la salida. None si su velocidad es fija.
+pub fn unroll(s: &Stream, fps: f64) -> Option<(Stream, Vec<usize>)> {
+    let at: Vec<usize> = s.times.as_ref()?.iter().map(|&t| s.source.frame_at(t)).collect();
+    let (first, last) = (*at.iter().min()?, *at.iter().max()?);
+    Some((from_frame(s, first, last - first + 1, fps), at.iter().map(|k| k - first).collect()))
+}
+
+/// Un fotograma decodificado para uno de la salida; None es el mismo que en el anterior.
+pub type Shown = anyhow::Result<Option<Vec<u8>>>;
+
+/// Reparte unos fotogramas de la fuente entre los de la salida según `picks`. Acaba cuando `send` da false o no queda nada: desde ahí
+/// vale el último.
+fn deal(picks: &[usize], mut frames: impl Iterator<Item = anyhow::Result<Vec<u8>>>, mut send: impl FnMut(Shown) -> bool) {
+    if picks.last() < picks.first() {
+        let mut kept: Vec<_> = match frames.take(picks[0] + 1).collect::<anyhow::Result<Vec<_>>>() {
+            Ok(all) => all.into_iter().map(Some).collect(),
+            Err(e) => {
+                send(Err(e));
+                return;
+            }
+        };
+        let Some(last) = kept.len().checked_sub(1) else { return };
+        let mut shown = None;
+        for pick in picks.iter().map(|&k| k.min(last)) {
+            let same = shown.replace(pick) == Some(pick);
+            if !send(Ok(if same { None } else { kept[pick].take() })) {
+                return;
+            }
+        }
+        return;
+    }
+    let mut out = 0;
+    for &pick in picks {
+        let mut frame = None;
+        while out <= pick {
+            match frames.next().transpose() {
+                Ok(Some(f)) => frame = Some(f),
+                Ok(None) => break,
+                Err(e) => {
+                    send(Err(e));
+                    return;
+                }
+            }
+            out += 1;
+        }
+        if (frame.is_none() && out <= pick) || !send(Ok(frame)) {
+            return;
+        }
+    }
+}
+
+/// Decodifica un plano entero por una tubería y da a `send` lo que va en cada fotograma de la salida, hasta que devuelva false.
+pub fn play(path: &str, s: &Stream, fps: f64, mut send: impl FnMut(Shown) -> bool) {
+    let ramp = unroll(s, fps);
+    let mut frames = match Frames::open(path, ramp.as_ref().map_or(s, |(all, _)| all), fps) {
+        Ok(frames) => frames,
+        Err(e) => {
+            send(Err(e));
+            return;
+        }
+    };
+    match ramp {
+        Some((_, picks)) => deal(&picks, frames, send),
+        None => {
+            let _ = frames.all(|frame| send(frame.map(Some)));
+        }
+    }
+}
+
 /// Tamaño al que se decodifica un plano: el suyo, tumbado si la fuente está guardada así.
 pub fn stored_size(s: &Stream) -> (u32, u32) {
     if s.source.sideways() { (s.h, s.w) } else { (s.w, s.h) }
@@ -450,7 +527,7 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn spawn(args: &[String]) -> anyhow::Result<Self> {
-        let mut child = Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+        let mut child = crate::crash::writer(Command::new("ffmpeg").args(args).stdin(Stdio::piped()).stdout(Stdio::null()))?;
         let stdin = child.stdin.take();
         Ok(Self { child, stdin })
     }
@@ -471,6 +548,7 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         let _ = self.child.kill(); // no hace nada si ya ha terminado
         let _ = self.child.wait();
+        crate::crash::wrote(&self.child);
     }
 }
 
@@ -736,6 +814,61 @@ mod tests {
         let got: Vec<_> = frames(&ts, 6.0, 3, 320, 240).into_iter().map(|f| code(&f.unwrap())).collect();
         assert_eq!(got, [180, 181, 182]);
         assert_eq!(said("test-sin-indice.ts"), "");
+    }
+
+    #[test]
+    fn reparte_los_fotogramas_de_un_plano_que_cambia_de_velocidad() {
+        let deal = |picks: &[usize], n: u8| {
+            let mut out = Vec::new();
+            super::deal(picks, (0..n).map(|v| Ok(vec![v])), |f| {
+                out.push(f.unwrap().map(|v| v[0]));
+                true
+            });
+            out
+        };
+        assert_eq!(deal(&[0, 1, 2], 9), [Some(0), Some(1), Some(2)]);
+        assert_eq!(deal(&[0, 0, 3, 3, 4], 9), [Some(0), None, Some(3), None, Some(4)], "repite y salta");
+        assert_eq!(deal(&[0, 3, 6, 9], 5), [Some(0), Some(3), Some(4)], "al acabarse la fuente queda el último");
+        assert_eq!(deal(&[4, 4, 2, 0], 9), [Some(4), None, Some(2), Some(0)], "hacia atrás");
+        assert_eq!(deal(&[6, 5, 1], 3), [Some(2), None, Some(1)], "hacia atrás desde después del final");
+        assert_eq!(deal(&[2, 0], 0), []);
+        // Un error llega una vez, y no sigue nada detrás.
+        for picks in [&[0, 1, 2][..], &[2, 1, 0]] {
+            let mut errors = 0;
+            super::deal(picks, [Ok(vec![0]), Err(anyhow::anyhow!("roto")), Ok(vec![2])].into_iter(), |f| {
+                errors += f.is_err() as usize;
+                true
+            });
+            assert_eq!(errors, 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_plano_con_momentos_ensena_el_fotograma_de_cada_uno() {
+        let luma = |r: &str| format!("color=c=black:s=64x64:r={r}:d=3,format=yuv420p,geq=lum='20+N':cb=128:cr=128");
+        let shown = |path: &str, times: &[f64]| {
+            let s = Stream { times: Some(times.to_vec()), ..stream(0.0, 1.0, times.len(), 64, 64, Source::probe(path).unwrap()) };
+            let mut all: Vec<i32> = vec![];
+            play(path, &s, 30.0, |f| {
+                all.push(f.unwrap().map_or(-1, |f| f[2000] as i32 - 20));
+                true
+            });
+            all
+        };
+        for file in ["test-ritmo.mkv", "test-ritmo.avi", "test-ritmo.mov"] {
+            let path = make(file, &[&luma("25"), "-c:v", "ffv1"]);
+            // 25 fps: 1,0 s es el fotograma 25; 1,05, el 26; 1,3, el 32.
+            assert_eq!(shown(&path, &[1.0, 1.05, 1.07, 1.3]), [25, 26, -1, 32], "{file}");
+            assert_eq!(shown(&path, &[1.3, 1.05, 1.07, 1.0]), [32, 26, -1, 25], "{file} hacia atrás");
+            assert_eq!(shown(&path, &[2.9, 2.96, 3.1, 4.0]), [72, 74], "{file}: al acabarse se queda en el último");
+            assert_eq!(shown(&path, &[5.0, 5.1]), [74], "{file}: después del final");
+        }
+        // Una pista que empieza tarde, y otra sin un ritmo fijo (de 60 fps, los fotogramas 0, 40, 50, 100...).
+        let late = make("test-ritmo-tarde.mkv", &["sine=d=3", "-itsoffset", "0.5", "-f", "lavfi", "-i", &luma("30"), "-c:v", "ffv1", "-c:a", "pcm_s16le"]);
+        assert_eq!(shown(&late, &[0.0, 0.4, 0.55, 1.0, 1.5]), [0, -1, 1, 15, 30]);
+        let uneven = make("test-ritmo-irregular.mkv", &[&format!("{},select='eq(n,0)+eq(n,40)+eq(n,50)+gte(n,100)'", luma("60")), "-fps_mode", "vfr", "-c:v", "ffv1"]);
+        assert_eq!(shown(&uneven, &[0.5, 0.7, 1.0, 1.7]), [0, 40, 50, 102]);
     }
 
     #[test]

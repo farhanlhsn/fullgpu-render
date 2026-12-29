@@ -298,6 +298,8 @@ fn buffers(device: &wgpu::Device, cuda: &Arc<Cuda>, pixels: Pixels, w: u32, h: u
 enum Decoded {
     Shared(usize),
     Bytes(anyhow::Result<Vec<u8>>),
+    /// El mismo que en el fotograma anterior.
+    Same,
 }
 
 struct Source {
@@ -316,35 +318,83 @@ struct Job {
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
     let row = stored_row(&s);
-    let mut dec = match Decoder::open(&cuda, &path, &s, fps) {
+    let backward = s.is_backward();
+    // Lo que se saca de la fuente, y cuál de esos fotogramas va en cada uno de la salida.
+    let (all, picks) = ffmpeg::unroll(&s, fps).unwrap_or_else(|| (s.clone(), (0..s.frames).collect()));
+    let mut dec = match Decoder::open(&cuda, &path, &all, fps) {
         Ok(d) => d,
         // Sin NVDEC para este archivo, o el plano empieza cuando ya ha terminado: lo resuelve la tubería.
         Err(_) => {
-            let piped = |frame| tx.send(Decoded::Bytes(frame));
-            let _ = match ffmpeg::Frames::open(&path, &s, fps) {
-                Ok(mut frames) => frames.try_for_each(piped),
-                Err(e) => piped(Err(e)),
-            };
-            return;
+            return ffmpeg::play(&path, &s, fps, |frame| {
+                tx.send(match frame {
+                    Ok(Some(f)) => Decoded::Bytes(Ok(f)),
+                    Ok(None) => Decoded::Same,
+                    Err(e) => Decoded::Bytes(Err(e)),
+                })
+                .is_ok()
+            });
         }
     };
     let mut got = 0;
-    while got < s.frames {
-        let Ok(slot) = free.recv() else { break };
-        match dec.next(&bufs[slot], row) {
-            Ok(true) if tx.send(Decoded::Shared(slot)).is_ok() => got += 1,
-            Ok(true) => break,
-            Ok(false) => {
-                ffmpeg::cut_short(&path, &s, fps, got);
+    // Escribe en `slot` hasta el fotograma `pick` de los que se sacan, contando los que ya han salido; false si no quedaba ninguno.
+    let mut advance = |slot: usize, pick: usize| -> anyhow::Result<bool> {
+        let before = got;
+        while got <= pick {
+            if !dec.next(&bufs[slot], row)? {
+                ffmpeg::cut_short(&path, &all, fps, got);
                 break;
             }
-            Err(e) => {
-                let _ = tx.send(Decoded::Bytes(Err(e.context(format!("could not decode {path}")))));
-                break;
-            }
+            got += 1;
         }
+        Ok(got > before)
+    };
+    let played = if backward { rewind(&picks, &mut advance, &tx) } else { follow(&picks, &mut advance, &free, &tx) };
+    if let Err(e) = played {
+        let _ = tx.send(Decoded::Bytes(Err(e.context(format!("could not decode {path}")))));
     }
     ffmpeg::damaged(&path, &s, &dec.said());
+}
+
+type Advance<'a> = &'a mut dyn FnMut(usize, usize) -> anyhow::Result<bool>;
+
+/// Manda los fotogramas `picks` según salen, cada uno en un buffer libre; los que se repiten no se copian.
+fn follow(picks: &[usize], advance: Advance, free: &Receiver<usize>, tx: &SyncSender<Decoded>) -> anyhow::Result<()> {
+    let mut last = None;
+    for &pick in picks {
+        let next = if last.replace(pick) == Some(pick) {
+            Decoded::Same
+        } else {
+            let Ok(slot) = free.recv() else { break };
+            if !advance(slot, pick)? {
+                break;
+            }
+            Decoded::Shared(slot)
+        };
+        if tx.send(next).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Lo mismo hacia atrás: guarda los que hacen falta, del primero de la fuente al último, y luego los manda al revés.
+fn rewind(picks: &[usize], advance: Advance, tx: &SyncSender<Decoded>) -> anyhow::Result<()> {
+    let mut wanted = picks.to_vec();
+    wanted.dedup();
+    let n = wanted.len();
+    let mut kept = 0;
+    while kept < n && advance(kept, wanted[n - 1 - kept])? {
+        kept += 1;
+    }
+    let mut shown = None;
+    for pick in picks.iter().take_while(|_| kept > 0) {
+        let slot = (n - 1 - wanted.iter().position(|w| w == pick).unwrap()).min(kept - 1);
+        let same = shown.replace(slot) == Some(slot);
+        if tx.send(if same { Decoded::Same } else { Decoded::Shared(slot) }).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Todo lo que puede fallar al preparar la ruta, para poder volver a las tuberías antes de pintar nada.
@@ -397,7 +447,11 @@ impl Session {
                 for s in feed.starting(f) {
                     comp.add_source(&s.id, s.w, s.h, &s.source);
                     let (w, h) = ffmpeg::stored_size(&s);
-                    let slots = if s.source.cpu_only().is_some() { 0 } else { DEC_SLOTS };
+                    let slots = match () {
+                        _ if s.source.cpu_only().is_some() => 0,
+                        _ if s.is_backward() => s.frames,
+                        _ => DEC_SLOTS,
+                    };
                     let bufs = buffers(comp.device(), &cuda, stored_pixels(&s), w, h, slots)?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
@@ -428,7 +482,7 @@ impl Session {
                             release.push((a.free.clone(), slot));
                         }
                         Ok(Decoded::Bytes(frame)) => comp.upload(id, &frame?),
-                        Err(_) => {}
+                        Ok(Decoded::Same) | Err(_) => {}
                     }
                 }
                 decode_wait += t.elapsed();
@@ -559,6 +613,54 @@ mod tests {
     fn frame_md5(path: &str) -> String {
         let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-i", path, "-f", "framemd5", "-"]).output().unwrap();
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Los de todo el color cuyo brillo dice el fotograma (60 + 4 por cada uno, a 25 fps) y con cada columna de un azul: a la mitad de
+    /// color saldrían todas iguales. Por la GPU y por la CPU.
+    #[test]
+    #[ignore = "necesita ffmpeg y una GPU NVIDIA que decodifique HEVC 4:4:4"]
+    fn a_velocidad_variable_tambien_conservan_todo_el_color() {
+        let (there, back) = (vec![0.0, 0.03, 0.05, 0.1, 0.2, 0.4, 0.41, 0.41, 0.6, 1.0], vec![0.9, 0.7, 0.5, 0.5, 0.3, 0.0]);
+        let want: Vec<i32> = there.iter().chain(&back).map(|t| (t * 25.0 + 1e-4) as i32).collect();
+        let lossless = &["-c:v", "libx265", "-x265-params", "lossless=1:log-level=error"][..];
+        for (name, pixels, codec, wide) in [
+            ("444-8.mp4", "yuv444p", lossless, 1),
+            ("444-10.mp4", "yuv444p10le", lossless, 1),
+            ("422-10.mp4", "yuv422p10le", lossless, 2),
+            ("444.mkv", "yuv444p10le", &["-c:v", "ffv1"][..], 1),
+            ("422.mkv", "yuv422p", &["-c:v", "ffv1"][..], 2),
+        ] {
+            let file = format!("test-rampa-{name}");
+            let film = format!("nullsrc=s=256x160:r=25:d=1.2,format={pixels},geq=lum='(60+4*N)*{0}':cb='if(mod(X,2),108,148)*{0}':cr=128*{0}", if pixels.ends_with("10le") { 4 } else { 1 });
+            let path = format!("{}/target/{file}", env!("CARGO_MANIFEST_DIR"));
+            let made = [&["-v", "error", "-y", "-f", "lavfi", "-i", &film, "-pix_fmt", pixels][..], codec, &[path.as_str()]].concat();
+            ffmpeg::run(&ffmpeg::strings(&made), &Default::default()).unwrap();
+            // Cuatro veces más grande: así el color de cada columna se distingue en un vídeo de salida normal.
+            let draw = |id: &str| format!(r#"{{"draws":[{{"kind":"video","source":"{id}","quad":[0,0,1024,640],"rect":[0,0,1024,640],"radius":0,"softness":0.001,"opacity":1}}]}}"#);
+            let stream = |id: &str, from: usize, t: &[f64]| format!(r#"{{"id":"{id}","file":"{file}","srcStartSec":0,"rate":1,"from":{from},"frames":{},"w":256,"h":160,"times":{t:?}}}"#, t.len());
+            let json = format!(
+                r##"{{"scene":{{"width":1024,"height":640,"fps":30,"background":"#000000","texts":[]}},"audio":null,"streams":[{},{}],"frames":[{}]}}"##,
+                stream("a", 0, &there),
+                stream("b", there.len(), &back),
+                [vec![draw("a"); there.len()], vec![draw("b"); back.len()]].concat().join(",")
+            );
+            for zero in [false, true] {
+                let out = format!("{}/target/test-rampa-{zero}.mp4", env!("CARGO_MANIFEST_DIR"));
+                let mut comp = Compositor::new(1024, 640, "#000000").unwrap();
+                let mut feed = Feed::whole(Layout::parse(&json).unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/target"), comp.max_side(), BUDGET);
+                let stats = crate::render_video(&mut comp, &mut feed, &Export::default(), &temps(&out), zero).unwrap();
+                assert_eq!(stats.zero_copy, zero);
+                let raw = std::process::Command::new("ffmpeg").args(["-v", "error", "-i", &format!("{out}.video.mp4"), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]).output().unwrap().stdout;
+                let shown: Vec<&[u8]> = raw.chunks(1024 * 640 * 3 / 2).collect();
+                let index: Vec<i32> = shown.iter().map(|f| (f[300 * 1024 + 402] as i32 - 60 + 2) / 4).collect();
+                assert_eq!(index, want, "{name}, sin copias {zero}");
+                for f in shown {
+                    // Columnas 100 a 103 de la fuente, en el centro de cada una. A la mitad de color serían todas 128.
+                    let blue = [100, 101, 102, 103].map(|x| f[1024 * 640 + 150 * 512 + x * 2 + 1] as i32);
+                    assert!((0..4).all(|i| if i / wide % 2 == 0 { blue[i] > 134 } else { blue[i] < 122 }), "{name}, sin copias {zero}: {blue:?}");
+                }
+            }
+        }
     }
 
     #[test]

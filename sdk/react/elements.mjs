@@ -54,6 +54,6 @@ function videoOf(host, own, contexts) {
   const { now, config } = contexts.get(Timeline);
   const el = own.el ?? { nodeName: "VIDEO", tagName: "VIDEO", style: {}, paused: true, readyState: 4, addEventListener() {}, removeEventListener() {}, play: async () => {}, pause() {} };
   const { src, transparent, toneMapped } = props;
-  const currentTime = media ? sourceTime(media, now, config.fps) : 0;
-  return Object.assign(el, { src, currentSrc: src, currentTime, frame: () => videoFrame(src, currentTime, { rate: media?.rate, fps: config.fps, transparent, toneMapped }) });
+  const time = media ? sourceTime(media, now, config.fps) : 0;
+  return Object.assign(el, { src, currentSrc: src, currentTime: time - (media?.slack ?? 0), frame: () => videoFrame(src, time, { rate: media?.rate, fps: config.fps, transparent, toneMapped }) });
 }

@@ -289,26 +289,39 @@ function volumeAt(volume, frame) {
 
 /** Nodo anfitrión de vídeo o audio con su tramo absoluto y el punto de inicio en la fuente. */
 export function media(tag, props) {
-  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
+  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, slack = 0, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
   const t = timeline();
   const { fps } = t.config;
   const name = tag === "video" ? "Video" : "Audio";
   if (src == null) throw new Error(`<${name}> needs a src`);
-  if (typeof own === "function" || t.ramp) warn(`a speed that changes over time (playbackRate as a function) is not supported yet on <${name}>: it plays at a fixed speed`);
   const file = localMedia(src);
   const before = trimBefore ?? startFrom ?? 0;
   const after = trimAfter ?? endAt;
-  const outer = t.ramp ? 1 : (t.rate ?? 1);
-  const playbackRate = (typeof own === "function" ? own(0) : own) * outer;
-  const began = t.ramp ? t.first : t.start;
+  const outer = t.rate ?? 1;
   // Con loop, cada vuelta es un tramo propio, como con <Loop>; su duración puede no ser un número entero de fotogramas.
   const source = loop ? (after ?? (t.sourceDuration?.(file) ?? NaN) * fps) : after;
-  const length = source == null || Number.isNaN(source) ? Infinity : (source - before) / playbackRate;
+  const sourceLength = source == null || Number.isNaN(source) ? Infinity : source - before;
+  t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: t.start, to: loop ? t.end : Math.min(t.end, t.start + lasting(own, sourceLength) / outer), hidden: rest.showInTimeline === false });
+  if (typeof own === "function" || t.ramp) {
+    // La velocidad cambia: cada fotograma dice qué momento de la fuente le toca (ver `times` en compose.mjs).
+    const v = span(t, { durationInFrames: sourceLength, playbackRate: own, loop: loop && sourceLength < Infinity, loopBehavior: rest.loopBehavior });
+    if (!v) return null;
+    delete rest.loopBehavior;
+    const at = (before + v.frame) / fps;
+    if (t.frozen) return tag === "video" ? frozen(file, at, rest) : null;
+    const since = v.loop && loopVolumeCurveBehavior === "repeat" ? t.frame - v.loop.iteration * lasting(own, sourceLength) : t.frame;
+    const __media = { start: t.now, end: t.now + 1, startFromSec: at, at: at + slack, rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
+    if (loop && sourceLength === Infinity) __media.unknownLoop = true;
+    return h(tag, { ...rest, src: file, __media });
+  }
+  delete rest.loopBehavior;
+  const playbackRate = own * outer;
+  const began = t.start;
+  const length = sourceLength / playbackRate;
   if (t.frozen) return tag === "video" ? frozen(file, (before + (length < Infinity ? t.frame % (length * playbackRate) : t.frame * (playbackRate / outer))) / fps, rest) : null;
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor((t.now - began) / length + 1e-9) : 0;
   let start = began + (turn ? turn * length : 0);
   const end = Math.min(t.end, start + length);
-  t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: began, to: loop ? t.end : Math.min(t.end, began + length), hidden: rest.showInTimeline === false });
   if (t.now >= end || t.now < start) return null;
   // El volumen cuenta desde el primer fotograma que se oye del tramo, no desde un `from` negativo.
   const heard = t.now - t.first;
@@ -319,7 +332,7 @@ export function media(tag, props) {
     from += (t.first - start) * playbackRate;
     start = t.first;
   }
-  const __media = { start, end, startFromSec: from / fps, rate: playbackRate, preservePitch, muted, volume: volumeAt(volume, Math.min(heard, inTurn) * outer) };
+  const __media = { start, end, startFromSec: from / fps, ...(slack && { slack }), rate: playbackRate, preservePitch, muted, volume: volumeAt(volume, Math.min(heard, inTurn) * outer) };
   if (loop && length === Infinity) __media.unknownLoop = true;
   return h(tag, { ...rest, src: file, __media });
 }
@@ -406,6 +419,7 @@ export const Interactive = {
       return h(AbsoluteFill, { style: { overflow: "hidden", ...(width != null && { width }), ...(height != null && { height }), ...own } }, h(Component, rest));
     }),
 };
+passThrough(...TAGS.map((name) => Interactive[name]));
 
 passThrough(...TAGS.map((name) => Interactive[name]));
 

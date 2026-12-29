@@ -3,9 +3,9 @@
 //! cambia en cada fotograma no guarda una textura por fotograma. El raster es trabajo de CPU: solo sube a la GPU el resultado.
 
 use std::collections::{HashMap, VecDeque};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+use crate::crash::caught;
 use crate::ffmpeg;
 use crate::layout::{Draw, RawSpec, SvgSpec, TextSpec};
 use crate::p3;
@@ -38,6 +38,11 @@ pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
                 Draw::Svg { id, scale, .. } => Key::Svg(id.clone(), svg::step(*scale)),
                 Draw::Group { draws, .. } => {
                     walk(draws, base, out);
+                    continue;
+                }
+                Draw::Transition { before, after, .. } => {
+                    walk(before, base, out);
+                    walk(after, base, out);
                     continue;
                 }
                 Draw::Paint(p) => match (&p.image, &p.svg) {
@@ -216,7 +221,7 @@ impl Rasters {
                 }
             };
             // Un fallo del hilo dejaría al pintor esperando para siempre: sale como error de su fotograma.
-            let done = catch_unwind(AssertUnwindSafe(|| job.run(&mut fonts, self.max_side))).unwrap_or_else(|_| Err(anyhow::anyhow!("could not rasterize {key:?}")));
+            let done = caught(|| job.run(&mut fonts, self.max_side)).unwrap_or_else(|e| Err(anyhow::anyhow!("could not rasterize {key:?}: {e}")));
             let mut s = self.lock();
             let bytes = done.as_ref().map_or(0, |r| r.image.rgba.len() as u64);
             s.pending -= 1;

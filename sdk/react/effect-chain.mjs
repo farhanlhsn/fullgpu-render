@@ -63,7 +63,7 @@ export function EffectSolid({ width, height, color, pixelDensity = 1, style, ...
 }
 
 /** Segundo de su fuente por el que va un vídeo. `media`: dónde está en la línea de tiempo (ver media() en remotion.mjs). */
-export const sourceTime = (media, now, fps) => media.startFromSec + ((now - media.start) / fps) * media.rate;
+export const sourceTime = ({ at, startFromSec, slack = 0, start, rate }, now, fps) => at ?? startFromSec + slack + ((now - start) / fps) * rate;
 
 /** @param now el fotograma de la composición */
 export function EffectVideo({ src, media, now, fps, transparent, toneMapped, style, ...rest }) {

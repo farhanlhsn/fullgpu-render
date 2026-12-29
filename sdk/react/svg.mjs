@@ -193,6 +193,13 @@ function viewBox(props) {
   return v.length === 4 && v[2] > 0 && v[3] > 0 ? v : null;
 }
 
+/** Tamaño natural de un <svg>, como el de una imagen: { w, ratio }; `w` null si no dice su ancho. */
+export function svgNatural(props) {
+  const px = (k) => (/^\s*[\d.]+(px)?\s*$/.test(props[k] ?? "") ? parseFloat(props[k]) : null);
+  const [, , vw = px("width"), vh = px("height")] = viewBox(props) ?? [];
+  return vw > 0 && vh > 0 ? { w: px("width"), ratio: vw / vh } : null;
+}
+
 /**
  * Tamaño de la caja de un <svg> como propiedades de estilo: el del estilo o el de sus atributos; el lado que falta sale de
  * su proporción y, si no la tiene, son los 300 x 150 px de CSS.

@@ -5,8 +5,12 @@ import { createHash } from "node:crypto";
 const hash = (...parts) => createHash("sha1").update(JSON.stringify(parts)).digest("base64url").slice(0, 16);
 const round = (v) => Math.round(v * 1e4) / 1e4;
 
-/** Id de un vídeo que en el fotograma `frame` va por `srcStartSec`: el mismo en todos sus fotogramas. */
-export const streamId = ({ file, rate, srcStartSec, opaque = false, raw = false }, { frame, fps, stamp }) => hash("v", file, stamp(file), rate, round(srcStartSec - (frame * rate) / fps), opaque, raw);
+/**
+ * Id de un vídeo que en el fotograma `frame` va por `srcStartSec`: el mismo en todos sus fotogramas. De uno que cambia de velocidad
+ * (`times`) no se sabe de dónde viene: es el `nth` de su archivo en ese fotograma.
+ */
+export const streamId = ({ file, rate, srcStartSec, times, opaque = false, raw = false }, { frame, fps, stamp, nth = 0 }) =>
+  hash("v", file, stamp(file), ...(times ? ["ramp", nth] : [rate, round(srcStartSec - (frame * rate) / fps)]), opaque, raw);
 
 /**
  * Layout de un fotograma, `compile(comp, { range: [frame, frame + 1] })`, listo para el motor: { json, streams, files }. `json` son los
@@ -40,9 +44,10 @@ export function packFrame(layout, { frame, stamp }) {
   const out = { ...(fonts.length && { fonts }), scene: { ...scene, texts: named(scene.texts) } };
   // images, svgs y cualquier otra lista de cosas con id que dibujen los fotogramas.
   for (const [k, v] of Object.entries(lists)) out[k] = Array.isArray(v) ? named(v) : v;
-  const own = streams.map((s) => {
+  const own = streams.map((s, i) => {
     files.add(s.file);
-    const id = streamId(s, { frame, fps: scene.fps, stamp });
+    const nth = s.times ? streams.slice(0, i).filter((o) => o.times && o.file === s.file).length : 0;
+    const id = streamId(s, { frame, fps: scene.fps, stamp, nth });
     ids.set(s.id, id);
     return { ...s, id };
   });
@@ -58,6 +63,33 @@ export function packFrame(layout, { frame, stamp }) {
   return { json: JSON.stringify({ ...out, audio: null, frames }).slice(1, -1), streams: own, files: [...files] };
 }
 
+/**
+ * Archivos que de un fotograma al siguiente (o al revés) no siguen a su velocidad, pero casi: un vídeo que la cambia en cada uno. De un
+ * solo fotograma no se sabe, y parecería otro vídeo cada vez.
+ */
+export function ramps(a, b) {
+  const alone = (own, other) => own.streams.filter((s) => !other.streams.some((o) => o.id === s.id));
+  const before = alone(a, b);
+  return alone(b, a).filter((s) => before.some((o) => o.file === s.file && Math.abs(o.srcStartSec - s.srcStartSec) < 1)).map((s) => s.file);
+}
+
+/** El fotograma con los vídeos de `files` puestos por momentos (`times`): los mismos en todos sus fotogramas, vayan a la velocidad que vayan. */
+export function alongTimes(packed, { files, stamp }) {
+  if (!packed.streams.some((s) => files.has(s.file))) return packed;
+  const count = new Map();
+  let { json } = packed;
+  const streams = packed.streams.map((s) => {
+    if (!files.has(s.file)) return s;
+    const nth = count.get(s.file) ?? 0;
+    count.set(s.file, nth + 1);
+    const moved = { ...s, rate: 1, frames: 1, times: [s.srcStartSec] };
+    moved.id = streamId(moved, { stamp, nth });
+    json = json.replaceAll(`"${s.id}"`, `"${moved.id}"`);
+    return moved;
+  });
+  return { ...packed, json, streams };
+}
+
 const LEAD = 0.5;
 
 /** Tramos de `audio` que suenan entre los segundos `from` y `to`, para mezclar solo ese trozo; null si no suena nada. */
@@ -65,8 +97,8 @@ export function soundWindow(audio, from, to) {
   const clips = (audio?.clips ?? []).flatMap((c) => {
     const end = Math.min(c.fromSec + c.durationSec, to);
     if (c.fromSec >= to || end <= from) return [];
-    // El motor decodifica desde el principio del tramo: se le acerca. Con otra velocidad no se puede sin que se note la unión.
-    const skip = (c.rate ?? 1) === 1 ? Math.max(0, from - LEAD - c.fromSec) : 0;
+    // El motor decodifica desde el principio del tramo: se le acerca. Con otra velocidad, fija o no, no se puede sin que se note la unión.
+    const skip = (c.rate ?? 1) === 1 && !c.times ? Math.max(0, from - LEAD - c.fromSec) : 0;
     const start = c.fromSec + skip;
     const out = { ...c, fromSec: start, srcStartSec: c.srcStartSec + skip, durationSec: end - start };
     if (skip && Array.isArray(c.volume)) out.volume = c.volume.map(([t, v]) => [t - skip, v]);

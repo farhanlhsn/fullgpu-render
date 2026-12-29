@@ -45,7 +45,13 @@ fn sources(audio: &Audio, channels: impl Fn(&str) -> anyhow::Result<(u32, f64)>)
         if channels == 0 {
             continue;
         }
-        let same = |s: &&mut Source| s.file == file && s.rate == c.rate && (c.rate == 1.0 || s.preserve_pitch == c.preserve_pitch);
+        // Uno que cambia de velocidad se decodifica a la suya, solo para él.
+        if let Some(times) = &c.times {
+            let seek = times.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min).max(0.0);
+            out.push(Source { file, channels, late, rate: 1.0, preserve_pitch: c.preserve_pitch, seek, clips: vec![c] });
+            continue;
+        }
+        let same = |s: &&mut Source| s.file == file && s.clips[0].times.is_none() && s.rate == c.rate && (c.rate == 1.0 || s.preserve_pitch == c.preserve_pitch);
         match out.iter_mut().find(same) {
             Some(s) => {
                 s.seek = s.seek.min(c.src_start_sec);
@@ -106,6 +112,9 @@ impl Source<'_> {
     /// Suma a `pcm`, que empieza en la muestra `start` de la mezcla, lo que suena en él de estos tramos.
     fn add_to(&self, pcm: &mut [f32], start: usize, root: &str, cancel: &Cancel) -> anyhow::Result<()> {
         let end = start + pcm.len() / 2;
+        if let Some(times) = &self.clips[0].times {
+            return self.add_ramp(pcm, start, root, times);
+        }
         // De cada tramo: su inicio en la mezcla y en lo decodificado, y qué muestras suyas caen en esta ventana.
         let spans: Vec<_> = self
             .clips
@@ -151,6 +160,27 @@ impl Source<'_> {
         Ok(())
     }
 
+    /// Lo mismo, de un tramo que cambia de velocidad.
+    fn add_ramp(&self, pcm: &mut [f32], start: usize, root: &str, times: &[[f64; 2]]) -> anyhow::Result<()> {
+        let c = self.clips[0];
+        let (at, until) = (sample(c.from_sec), sample(c.from_sec + c.duration_sec));
+        let (lo, hi) = (at.max(start), until.min(start + pcm.len() / 2));
+        if lo >= hi {
+            return Ok(());
+        }
+        let last = times.iter().map(|p| p[1]).fold(0.0, f64::max);
+        let need = sample((last - self.seek).max(0.0)) + 2 * GRAIN;
+        let done = Command::new("ffmpeg").args(self.decode_args(root, need)).stderr(Stdio::inherit()).output()?;
+        anyhow::ensure!(done.status.success(), "ffmpeg could not decode the audio of {} ({})", self.file, done.status);
+        let src: Vec<[f32; 2]> = done.stdout.chunks_exact(8).map(bytemuck::pod_read_unaligned).collect();
+        let heard = if self.preserve_pitch { stretch } else { tape }(&src, |i| (along(times, i as f64 / RATE) - self.seek) * RATE, lo - at, hi - at);
+        for ((out, v), gain) in pcm[(lo - start) * 2..].chunks_exact_mut(2).zip(heard).zip(Gain::new(&c.volume, lo - at)) {
+            out[0] += v[0] * gain;
+            out[1] += v[1] * gain;
+        }
+        Ok(())
+    }
+
     /// Decodifica `samples` muestras (a la salida, ya con la velocidad) desde `seek` como f32 estéreo de 48 kHz por stdout.
     fn decode_args(&self, root: &str, samples: usize) -> Vec<String> {
         let ext = self.file.rsplit('.').next().unwrap_or("").to_lowercase();
@@ -184,6 +214,71 @@ impl Source<'_> {
         args.extend(strings(&["-map", "0:a:0", "-af", &f.join(","), "-f", "f32le", "-"]));
         args
     }
+}
+
+/// Lo que vale en `t` una línea quebrada; fuera de ella, el extremo.
+fn along(points: &[[f64; 2]], t: f64) -> f64 {
+    let k = points.partition_point(|p| p[0] <= t);
+    match (k.checked_sub(1).map(|k| points[k]), points.get(k)) {
+        (Some([t0, v0]), Some([t1, v1])) => v0 + (v1 - v0) * (t - t0) / (t1 - t0),
+        (Some([_, v]), None) | (None, Some(&[_, v])) => v,
+        (None, None) => 0.0,
+    }
+}
+
+/// Las muestras `lo..hi` de un sonido que lee `src` en `pos(i)`, como una cinta: el tono sube y baja con la velocidad.
+fn tape(src: &[[f32; 2]], pos: impl Fn(usize) -> f64, lo: usize, hi: usize) -> Vec<[f32; 2]> {
+    let at = |p: f64| {
+        let (k, t) = (p.floor(), p.fract() as f32);
+        let get = |k: f64| if k < 0.0 { [0.0; 2] } else { src.get(k as usize).copied().unwrap_or([0.0; 2]) };
+        let (a, b) = (get(k), get(k + 1.0));
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    };
+    (lo..hi)
+        .map(|i| {
+            // Deprisa, cada muestra es la media de lo que recorre: así no aparecen agudos que no estaban.
+            let (p, step) = (pos(i), pos(i + 1) - pos(i));
+            let n = (step.abs().ceil() as usize).clamp(1, 32);
+            let sum = (0..n).map(|k| at(p + step * k as f64 / n as f64)).fold([0.0; 2], |s, v| [s[0] + v[0], s[1] + v[1]]);
+            sum.map(|v| v / n as f32)
+        })
+        .collect()
+}
+
+/// Muestras de cada trozo de `stretch`, y cuánto se puede mover para que encaje con el anterior.
+const GRAIN: usize = 2048;
+const SEEK: isize = 480;
+
+/// Como `tape`, pero con el tono de la fuente: trozos a su velocidad, solapados por la mitad, cada uno donde mejor sigue al anterior.
+fn stretch(src: &[[f32; 2]], pos: impl Fn(usize) -> f64, lo: usize, hi: usize) -> Vec<[f32; 2]> {
+    let hop = GRAIN / 2;
+    let get = |k: isize| usize::try_from(k).ok().and_then(|k| src.get(k)).copied().unwrap_or([0.0; 2]);
+    let mono = |k: isize| get(k).iter().sum::<f32>();
+    let mut out = vec![[0f32; 2]; hi - lo];
+    let mut before: Option<isize> = None;
+    // El primer trozo empieza medio antes: la salida es la suma de dos en todas partes.
+    for g in 0..=hi.div_ceil(hop) {
+        let begin = g as isize * hop as isize - hop as isize;
+        let want = pos(g * hop).round() as isize - hop as isize;
+        let from = match before.map(|b| b + hop as isize) {
+            None => want,
+            Some(next) if next == want => want,
+            Some(next) => {
+                let like = |d: isize, step: usize| (0..hop as isize).step_by(step).map(|k| mono(want + d + k) * mono(next + k)).sum::<f32>();
+                let best = |ds: &mut dyn Iterator<Item = isize>, step| ds.map(|d| (d, like(d, step))).fold((0, f32::MIN), |a, b| if b.1 > a.1 { b } else { a }).0;
+                let near = best(&mut (-SEEK..=SEEK).step_by(6), 8);
+                want + best(&mut (near - 5..=near + 5), 2)
+            }
+        };
+        before = Some(from);
+        for k in 0..GRAIN as isize {
+            let Some(o) = usize::try_from(begin + k).ok().and_then(|i| i.checked_sub(lo)).and_then(|i| out.get_mut(i)) else { continue };
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * (k as f32 + 0.5) / GRAIN as f32).cos();
+            let v = get(from + k);
+            *o = [o[0] + v[0] * w, o[1] + v[1] * w];
+        }
+    }
+    out
 }
 
 /// Cambio de velocidad sin cambiar el tono; atempo mezcla bien entre 0,5 y 2, y fuera de ahí se encadena.
@@ -344,6 +439,37 @@ mod tests {
 
     fn near(got: f64, want: f64, what: &str) {
         assert!((got - want).abs() < 0.015, "{what}: {got:.4}, se esperaba {want}");
+    }
+
+    #[test]
+    fn un_sonido_a_la_velocidad_de_la_fuente_queda_igual() {
+        let src: Vec<[f32; 2]> = (0..9000).map(|i| [(i as f32 * 0.05).sin(), (i as f32 * 0.013).cos()]).collect();
+        let pos = |i: usize| i as f64 + 500.0;
+        for (name, got) in [("cinta", tape(&src, pos, 100, 7000)), ("tono", stretch(&src, pos, 100, 7000))] {
+            assert_eq!(got.len(), 6900);
+            assert!(got.iter().zip(&src[600..]).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3), "{name}");
+        }
+        assert_eq!([-1.0, 0.5, 1.0, 3.0, 9.0].map(|t| along(&[[0.0, 5.0], [1.0, 7.0], [4.0, 1.0]], t)), [5.0, 6.0, 7.0, 3.0, 1.0]);
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_tramo_que_cambia_de_velocidad_con_su_tono_o_como_una_cinta() {
+        // 440 Hz los 3 primeros segundos y 1000 Hz después.
+        make("-f lavfi -i aevalsrc=0.4*sin(2*PI*if(lt(t\\,3)\\,440\\,1000)*t):s=48000:d=9 -ac 1", "tramos.wav");
+        // De la fuente: 0–1 s a velocidad 1, 1–5 s a 2 (en 2 s).
+        let clip = |preserve| serde_json::json!({ "file": "test-tramos.wav", "clips": [
+            { "fromSec": 1, "srcStartSec": 0, "durationSec": 3, "times": [[0, 0], [1, 1], [3, 5]], "preservePitch": preserve, "volume": 0.5 }] });
+        let [l, _] = mixed("rampa-tono", clip(true));
+        near(tone(&l, 0.5, 440.0), 0.0, "antes");
+        near(tone(&l, 1.5, 440.0), 0.2, "a velocidad 1");
+        near(tone(&l, 2.5, 440.0), 0.2, "al doble, el mismo tono");
+        near(tone(&l, 3.5, 1000.0), 0.2, "al doble, lo que toca");
+        let [l, _] = mixed("rampa-cinta", clip(false));
+        near(tone(&l, 1.5, 440.0), 0.2, "cinta a velocidad 1");
+        near(tone(&l, 2.5, 880.0), 0.2, "cinta al doble");
+        near(tone(&l, 3.5, 2000.0), 0.2, "cinta al doble, lo que toca");
+        near(tone(&l, 4.2, 2000.0), 0.0, "al acabar");
     }
 
     #[test]

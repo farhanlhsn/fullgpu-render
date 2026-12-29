@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
+import { sourceTime } from "./effect-chain.mjs";
 import { resetEnv, setWarn } from "./env.mjs";
 import { videoFrame, videoStill } from "./frames.mjs";
 import { pixelsOfImage } from "./image.mjs";
@@ -73,6 +74,9 @@ test("resume lo que dice ffmpeg", () => {
 test("se ve el último fotograma que ya ha empezado", () => {
   assert.deepEqual([0, 0.0399, 0.04, 1, -3].map((t) => frameAt(t, 25)), [0, 0, 1, 25, 0]);
   assert.equal(frameAt(100 / (30000 / 1001), 30000 / 1001), 100, "aunque el redondeo se quede corto");
+  // Los mismos casos que `frame_at` en native/src/source.rs: un vídeo se ve igual en un lienzo y fuera de él.
+  assert.deepEqual([1, 1.05, 1.07, 1.3, -1].map((t) => frameAt(t, 25)), [25, 26, 26, 32, 0]);
+  assert.deepEqual([1, 1.001, 2.002].map((t) => frameAt(t, 30000 / 1001)), [29, 30, 60]);
   assert.deepEqual([30, 29.97, 30000 / 1001, 23.976, 12.5, 10 / 3].map(rational), [[30, 1], [30000, 1001], [30000, 1001], [24000, 1001], [25, 2], [3333, 1000]]);
 });
 
@@ -201,6 +205,19 @@ test("videoFrame() sigue a varios que piden el mismo vídeo a la vez, y a uno qu
     assert.equal(await shown("s30.mkv", time, { fps: 30, rate }), frameAt(time, 30), `en ${time}`);
     time += rate / 30;
   }
+});
+
+test("sourceTime() da a un lienzo el momento de un vídeo que cambia de velocidad, o que se ve un poco antes", { skip }, async () => {
+  steps("n25.mkv", 25, 1.2);
+  const seen = (media, now) => shown("n25.mkv", sourceTime(media, now, 30), { fps: 30, rate: media.rate });
+  const steady = { start: 3, startFromSec: 0.4, rate: 2 };
+  assert.deepEqual([await seen(steady, 3), await seen(steady, 4), await seen(steady, 6)], [10, 11, 15]);
+  const out = [];
+  for (const at of [0.05, 0.1, 0.27, 0.65, 0.5]) out.push(await seen({ start: 0, startFromSec: 9, at, rate: at }, 0));
+  assert.deepEqual(out, [1, 2, 6, 16, 12], "`at` manda");
+  // Un milisegundo de margen (`slack`) no se salta el que está empezando, tampoco al principio.
+  const near = { start: 0, startFromSec: 0, slack: 0.001, rate: 1 };
+  assert.deepEqual([await seen(near, 0), await seen(near, 1), await seen(near, 6), await seen(near, 30)], [0, 0, 5, 25]);
 });
 
 test("videoFrame() avisa de los archivos dañados o cortados, y falla con los que no se pueden leer", { skip }, async () => {

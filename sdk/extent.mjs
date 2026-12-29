@@ -18,7 +18,7 @@ export function extentOf(draws, find) {
   const sides = ([x, y, w, h]) => [x, y, x + w, y + h];
   return draws.reduce((all, d) => {
     if (d.kind === "paint" && !d.rect) return union(all, extentOf([d.text], find));
-    if (d.kind === "paint" || d.quad) return union(all, sides(d.rect ?? d.quad));
+    if (d.kind === "paint" || d.kind === "transition" || d.quad) return union(all, sides(d.rect ?? d.quad));
     if (d.kind === "svg") return union(all, sides([d.x, d.y, find(d.id).width * d.scale, find(d.id).height * d.scale]));
     if (d.kind === "text") {
       const [w, h] = (find(d.id).size ?? guess(find(d.id))).map((v) => v * d.scale);

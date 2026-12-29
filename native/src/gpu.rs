@@ -3,7 +3,7 @@
 
 use crate::develop::{Developer, Print};
 use crate::ffmpeg::{padded_row, strip_rows};
-use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Filter, Mask};
+use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Mask};
 use crate::matrix::Matrix;
 use crate::paint::{self, Paint, PaintUniform};
 use crate::pixels::{Color, Part, Pixels, Plane};
@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 pub const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
 const EFFECTS: &str = include_str!("../../shaders/effects.wgsl");
+const TRANSITIONS: &str = include_str!("../../shaders/transitions.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
 const RGB_TO_PLANES: &str = include_str!("../../shaders/rgb_to_planes.wgsl");
@@ -267,6 +268,8 @@ const SUM_MODE: f32 = 17.0;
 const BACKDROP: u8 = 10;
 const COPY: u8 = 20;
 const SUM: u8 = 21;
+const BEFORE: u8 = 22;
+const AFTER: u8 = 23;
 
 /// Lo que lleva una capa: dibujos, o un grupo que se pinta en ella tal cual y se mezcla después.
 #[derive(Clone, Copy)]
@@ -435,6 +438,7 @@ pub struct Compositor {
     layers: SpareLayers,
     /// Lo de effects.wgsl, que solo se compila si una escena lo usa.
     effects: OnceCell<wgpu::ShaderModule>,
+    transitions: OnceCell<wgpu::ShaderModule>,
     composites: RefCell<HashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>>,
 }
 
@@ -572,6 +576,12 @@ impl Compositor {
             required_features: adapter.features() & wanted,
             ..Default::default()
         }))?;
+        // Sin la GPU no hay nada que hacer, y lo que se le ha pedido no va a llegar.
+        device.set_device_lost_callback(|reason, why| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                crate::crash::die(&format!("the GPU was lost: {why}"));
+            }
+        });
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let compose = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compose"),
@@ -609,6 +619,7 @@ impl Compositor {
             svgs: HashMap::new(),
             layers: HashMap::new(),
             effects: OnceCell::new(),
+            transitions: OnceCell::new(),
             composites: RefCell::default(),
             compose,
             to_nv12: convert,
@@ -856,6 +867,7 @@ impl Compositor {
                 Draw::Shape { quad, .. } | Draw::Video { quad, .. } | Draw::Image { quad, .. } => Some(turned(*quad)),
                 Draw::Svg { .. } => Some(turned(self.svg(d).1)),
                 Draw::Paint(p) => Some(turned(self.paint_quad(p))),
+                Draw::Transition { rect, .. } => Some(turned(*rect)),
                 Draw::Text { .. } => {
                     let (quad, pill) = self.text_quads(d);
                     Some(pill.map_or(turned(quad), |p| union(turned(quad), turned(p))))
@@ -924,7 +936,7 @@ impl Compositor {
                     self.push(rec, &self.shape, u, turn, to, &[]);
                 }
                 Draw::Video { source, quad, rect, radius, softness, opacity, uv } => {
-                    let (y_plane, uv_plane) = rec.videos[source.as_str()].clone();
+                    let (y_plane, uv_plane) = rec.videos.get(source.as_str()).cloned().unwrap_or_else(|| panic!("no video {source} in the layout"));
                     let mut u = DrawUniform::new(*quad, *rect, [0.0; 4], [*radius, *softness, *opacity, self.sources[source].kind]);
                     u.color2 = *uv;
                     let extra = [(1, samp.clone()), (4, wgpu::BindingResource::TextureView(&y_plane)), (5, wgpu::BindingResource::TextureView(&uv_plane))];
@@ -955,6 +967,7 @@ impl Compositor {
                     self.push(rec, &self.image, u, turn, to, &[(1, samp.clone()), (2, wgpu::BindingResource::TextureView(view))]);
                 }
                 Draw::Paint(p) => self.record_paint(rec, p, turn, to),
+                Draw::Transition { .. } => self.record_transition(rec, d, turn, to, depth),
                 Draw::Group { blend, .. } => {
                     // Lo que se suma con `plus-lighter` en varias capas seguidas se acumula en coma flotante: sumar muchas
                     // muy tenues (un desenfoque de movimiento) en 8 bits arrastra el redondeo de cada una.
@@ -1044,6 +1057,38 @@ impl Compositor {
             self.record_backdrop(rec, b, inner, &to, &to, depth);
         }
         self.record(rec, draws, inner, &to, depth);
+    }
+
+    /// Las dos escenas, cada una en su textura, y de ahí a `to` con el shader del efecto.
+    fn record_transition(&self, rec: &mut Recording, d: &Draw, turn: Turn, to: &Target, depth: usize) {
+        let Draw::Transition { effect, rect, progress, params, colors, opacity, before, after } = d else { unreachable!("no es una transición") };
+        let [x, y, w, h] = *rect;
+        let seen = overlap(turn.bounds(*rect), to.seen());
+        if seen[2] <= seen[0] || seen[3] <= seen[1] {
+            return;
+        }
+        let mut u = DrawUniform::new(*rect, *rect, [0.0; 4], [0.0, 1.0, *opacity, *progress]);
+        [u.color2, u.extra] = *colors;
+        bytemuck::cast_slice_mut(&mut u.points)[..4].copy_from_slice(params);
+        let pipe = self.composite(effect.shader(), to.format, Mix::Over);
+        if *effect == Effect::LightLeak {
+            return self.push(rec, &pipe, u, turn, to, &[]);
+        }
+        let limit = self.device.limits().max_texture_dimension_2d as f32;
+        let (x0, y0) = (x.floor(), y.floor());
+        let (x1, y1) = ((x + w).ceil().min(x0 + limit), (y + h).ceil().min(y0 + limit));
+        let dims = [(x1 - x0) as u32, (y1 - y0) as u32];
+        let [before, after] = [(BEFORE, before), (AFTER, after)].map(|(role, draws)| {
+            let tex = self.layer_tex(rec, (depth, 0, role), dims);
+            let scene = Target { view: tex.view.clone(), canvas: [tex.w as f32, tex.h as f32, x0, y0], area: [x0, y0, x1, y1], clip: None, format: self.canvas, sums: false, behind: vec![] };
+            rec.passes.push(Pass { view: tex.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
+            self.record(rec, draws, Turn::NONE, &scene, depth + 1);
+            tex
+        });
+        u.color = [x - x0, y - y0, dims[0] as f32, dims[1] as f32];
+        rec.passes.push(Pass { view: to.view.clone(), clear: None, draws: Vec::new() });
+        let [samp, img] = self.sampled(&before);
+        self.push(rec, &pipe, u, turn, to, &[samp, img, (3, wgpu::BindingResource::TextureView(&after.view))]);
     }
 
     /// Grupos que se suman: en una textura en coma flotante, y de ahí a `to`.
@@ -1146,13 +1191,14 @@ impl Compositor {
         self.push(rec, &pipe, u, turn, to, &self.sampled(src));
     }
 
-    /// Una tubería de effects.wgsl (o de compose.wgsl, para otro formato o mezcla).
+    /// Una tubería de effects.wgsl o de transitions.wgsl (o de compose.wgsl, para otro formato o mezcla).
     fn composite(&self, fs: &'static str, format: wgpu::TextureFormat, mix: Mix) -> wgpu::RenderPipeline {
         let make = || {
-            let module = self.effects.get_or_init(|| {
+            let (cell, source) = if fs.starts_with("tr_") { (&self.transitions, TRANSITIONS) } else { (&self.effects, EFFECTS) };
+            let module = cell.get_or_init(|| {
                 self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("effects"),
-                    source: wgpu::ShaderSource::Wgsl(format!("{COMPOSE}\n{EFFECTS}").into()),
+                    source: wgpu::ShaderSource::Wgsl(format!("{COMPOSE}\n{source}").into()),
                 })
             });
             pipeline(&self.device, module, "vs", fs, format, mix)
@@ -1334,7 +1380,7 @@ impl Compositor {
             use wgpu::TextureFormat as F;
             let limit = self.device.limits().max_texture_dimension_2d;
             let (w, h) = (w.next_multiple_of(256).min(limit).max(old.0), h.next_multiple_of(256).min(limit).max(old.1));
-            let format = if (key.1, key.2) == (0, 0) { self.canvas } else { F::Rgba16Float };
+            let format = if key.1 == 0 && [0, BEFORE, AFTER].contains(&key.2) { self.canvas } else { F::Rgba16Float };
             let new = || {
                 let tex = texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
                 LayerTex { w, h, view: tex.create_view(&Default::default()) }
@@ -1455,6 +1501,8 @@ impl Compositor {
 mod effects_test;
 #[cfg(test)]
 mod filters_test;
+#[cfg(test)]
+mod transitions_test;
 
 #[cfg(test)]
 mod tests {

@@ -81,7 +81,10 @@ async function studio(t, entry, options = {}) {
   });
   let id = 0;
   const send = (m) => (ws.send(JSON.stringify({ id: ++id, ...m })), id);
-  return { ...s, ws, next, send, ask: (m) => next(((want) => (r) => r.id === want)(id + 1), (send(m), 0)), project: await next((m) => m.t === "project", 0) };
+  // Si ni siquiera carga, la prueba falla con su motivo, en vez de esperar para siempre.
+  const project = await next((m) => m.t === "project" || m.t === "broken", 0);
+  if (!project.comps?.length) throw new Error((project.error ?? (await next((m) => m.t === "broken", 0)).error).message);
+  return { ...s, ws, next, send, ask: (m) => next(((want) => (r) => r.id === want)(id + 1), (send(m), 0)), project };
 }
 
 const get = (port, path, headers = {}) =>

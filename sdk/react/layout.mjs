@@ -9,7 +9,7 @@ import * as lists from "./lists.mjs";
 import * as margins from "./margins.mjs";
 import { authored } from "./env.mjs";
 import { share } from "./flex.mjs";
-import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
+import { SVG_STYLE, svgMarkup, svgNatural, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
 import { Cells } from "./cells.mjs";
@@ -398,8 +398,8 @@ const isOut = (style) => style?.position === "absolute" || style?.position === "
 const isBlock = (style) => isOut(style) || (style?.display != null && !/^(inline|none)/.test(style.display));
 // Un <svg> es como una letra grande: va en la línea salvo que su display diga otra cosa.
 const isInlineSvg = (n) => n.type === "svg" && !isBlock(n.props.style);
-// Una imagen, un vídeo o un <canvas>, también, apoyado en la línea base.
-const isPicture = (n) => MEDIA.has(n.type) && n.type !== "svg" && !isBlock(n.props.style);
+// Una imagen, un vídeo o un <canvas>, también, apoyado en la línea base; un <svg>, si su alto depende de su caja.
+const isPicture = (n) => MEDIA.has(n.type) && (n.type !== "svg" || /%/.test(n.props.style?.height ?? n.props.height)) && !isBlock(n.props.style);
 const isInlineText = (n) => n.type === "#text" || isInlineBox(n.props?.style) || isInlineSvg(n) || isPicture(n) || (INLINE.has(n.type) && !isBlock(n.props?.style) && n.children.every(isInlineText));
 
 // <br> se marca aparte: con white-space normal los saltos del texto son espacios, pero un <br> siempre parte la línea.
@@ -614,7 +614,7 @@ function box(n, parent, warn) {
   if (n.type === "li" ? style.display == null || style.display === "list-item" : style.display === "list-item") b.marker = markerOf(b, warn);
   if (n.type === "canvas" || n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
   const flex = isFlex(style) || isGrid(style);
-  const inside = quoted(n, b.ts).map((c) => fitSvg(c, b));
+  const inside = quoted(n, b.ts);
   if (!flex && inside.length && inside.every(isInlineText)) {
     line(b, inside, warn);
     return [b];
@@ -631,13 +631,6 @@ function canvasSize({ props: { width, height }, media }) {
   return { w, h, ratio: w / h };
 }
 const isFlex = (style) => style.display === "flex" || style.display === "inline-flex";
-
-/** Un <svg> con el alto en %: el de su caja, que ocupa como un bloque, o el de su proporción si la caja no tiene alto. */
-function fitSvg(n, b) {
-  const style = n.props?.style;
-  if (n.type !== "svg" || !/%/.test(style?.height)) return n;
-  return { ...n, props: { ...n.props, style: heightBy(b) === true ? { display: "block", ...style } : { ...style, height: "auto" } } };
-}
 
 /** Los hijos de un flex o de una rejilla en el orden que dice su `order`: el de colocarse y el de pintarse. */
 function ordered(children, warn) {
@@ -1103,7 +1096,7 @@ function contentHeight(b, texts, own = true) {
   const px = own && b.kind !== "text" && !(b.parentFlex && s.flex != null && along(b) && fromZero(b) && heightBy(b.parent) !== true) ? sizeAt(s.height, ts) : null;
   let h;
   if (px != null) h = Math.max(px, edges);
-  else if (MEDIA.has(b.tag)) h = node.getComputedHeight();
+  else if (MEDIA.has(b.tag)) h = b.high ? edges + Math.max(0, b.high()) : node.getComputedHeight();
   else if (b.grid) h = edges + b.grid.size(Math.max(0, node.getComputedWidth() - insetOf(b, 0)), null).height;
   else if (b.text != null) h = edges + measureText(b, texts, nowrap(ts) ? null : node.getComputedWidth() - (b.kind === "text" ? 0 : insetOf(b, 0))).height;
   else {
@@ -1450,10 +1443,14 @@ function naturalSize(node, b, natural) {
   const s = b.style;
   const loose = b.parent != null && !isOut(s) && /%/.test(s.height) && !hasHeight(holder(b));
   const auto = (k) => s[k] == null || s[k] === "auto" || (loose && k === "height");
-  if ((!auto("width") && !auto("height")) || s.aspectRatio != null) return;
+  const part = /%/.test(s.height);
+  if ((!auto("width") && !auto("height") && !part) || s.aspectRatio != null) return;
   const size = natural();
   if (!size?.ratio) return;
   const { ratio } = size;
+  // Lo que mide de alto si su % cuenta como `auto`: ver contentHeight.
+  if (part) b.high = () => (auto("width") && size.w != null ? size.w : node.getComputedWidth() - insetOf(b, 0)) / ratio;
+  if (!auto("width") && !auto("height")) return;
   node.setMeasureFunc((w, wMode, h, hMode) => {
     const [wide, high] = [wMode === MeasureMode.Exactly, hMode === MeasureMode.Exactly];
     if (wide) return { width: w, height: high ? h : w / ratio };
@@ -1769,6 +1766,7 @@ function yogaTree(b, texts, warn, late) {
     applyStyle(node, b, warn, late);
     if (b.tag === "img" || b.tag === "video") naturalSize(node, b, () => texts.sizeOf(b.host.props.src));
     if (b.tag === "canvas") naturalSize(node, b, () => canvasSize(b.host));
+    if (b.tag === "svg" && /%/.test(b.style.height)) naturalSize(node, b, () => svgNatural(b.host.props)); // si el % no vale, su proporción
     if (b.marker) roomForMarker(node, b, texts);
   }
 
@@ -1778,11 +1776,7 @@ function yogaTree(b, texts, warn, late) {
     if (loose(b)) hug(b, texts, late, true);
   }
   if (b.kind === "text" || b.text != null) {
-    const only = b.runs?.length === 1 ? b.runs[0].box : null;
-    const natural = only?.tag === "svg" && /%$/.test(only.style.width) ? parseFloat(only.host.props.width ?? 300) : null;
     node.setMeasureFunc((w, wMode) => {
-      // Una caja que se ajusta a un <svg> con el ancho en %: el ancho de su atributo.
-      if (natural > 0 && wMode === MeasureMode.AtMost) w = Math.min(w, natural);
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);
       // Un texto que se parte ocupa todo el ancho que tenía, aunque ninguna de sus líneas llegue.
       const width = wMode === MeasureMode.Exactly || (wMode === MeasureMode.AtMost && m.wraps) ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
@@ -1907,20 +1901,26 @@ function paints(b) {
   return Boolean(familiesOf(b.style) & PAINTED);
 }
 
+/** Las cajas que van en las líneas de un texto. Las que están colocadas (`position`) son capas como las demás. */
+const inLine = (b) => (b.runs ?? []).filter((r) => r.box).map((r) => r.box);
+
 /** Si lo que hay en un contexto de apilado no se pinta en el orden del árbol. Lo normal es que sí, y entonces no se mueve nada. */
 function shuffled(root) {
   let last = [-Infinity, 0];
   let turn = 0;
-  const layered = (b) => b.children.some((c) => c.layer || layered(c));
+  const layered = (b) => inLine(b).some((c) => c.layer) || b.children.some((c) => c.layer || layered(c));
   if (!layered(root)) return false;
+  const late = (key) => {
+    if (key[0] < last[0] || (key[0] === last[0] && key[1] < last[1])) return true;
+    last = key;
+    return false;
+  };
   const visit = (b, owner) => {
+    for (const c of inLine(b)) if (late(c.layer ? [c.layer.z, ++turn] : owner)) return true;
     for (const c of b.children) {
       if (c.kind === "audio") continue;
       const key = c.layer ? [c.layer.z, ++turn] : owner;
-      if (c.layer?.own || paints(c)) {
-        if (key[0] < last[0] || (key[0] === last[0] && key[1] < last[1])) return true;
-        last = key;
-      }
+      if ((c.layer?.own || paints(c)) && late(key)) return true;
       if (!c.layer?.own && visit(c, key)) return true;
     }
     return false;
@@ -2017,7 +2017,6 @@ function emitBox(b, corners, texts, opts, stack) {
   const inherits = hides ? filled(b, { ...pad, width: W - bl - br, height: H - bt - bb }, rest) : look.isRound(corners);
   const inner = [];
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
-  if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
   b.looks = viewOf(s, W, H, b.ts, warn);
   if (b.looks) Object.assign(b.looks, { x: b.looks.x + dx, y: b.looks.y + dy });
   for (const c of b.children) {
@@ -2028,6 +2027,7 @@ function emitBox(b, corners, texts, opts, stack) {
   const own = stack === undefined || b.layer?.own;
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
+  if (b.text != null) inner.push(...textNode(b, ...content, texts, opts, undefined, layers));
   for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers));
   const clips = hides && !inherits;
   if (own) inner.splice(0, inner.length, ...stacked(layers, inner));
@@ -2038,6 +2038,11 @@ function emitBox(b, corners, texts, opts, stack) {
   if (clips && inner.length) kids.push({ type: "group", clip: pad, children: inner });
   else kids.push(...inner);
   kids.push(...front);
+  if (b.host?.props.transition) {
+    // Una de las dos escenas de una transición: compile las junta por su `pair`.
+    const { side, ...rest } = b.host.props.transition;
+    group.children = [{ type: "transition", ...rest, width: w, height: h, [side]: group.children }];
+  }
   return [group];
 }
 
@@ -2137,7 +2142,7 @@ function onPixel(page, y0, { lines, lh, height }) {
   return { top: y - page, snap: (same ? Math.max(0, ...jumps.filter((j) => j <= from)) : from) / 64 / ratio };
 }
 
-function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
+function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }, stack = null) {
   if (!b.text) return [];
   const hidden = b.ts.visibility !== "visible";
   if (hidden && !b.runs) return [];
@@ -2187,14 +2192,17 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
     if (at === null && m.extra) continue; // cae en lo que se recorta
     const [bx, by] = at ?? [0, 0];
     Object.assign(r.box, { corner: [x0 + bx, y0 + by], pageAt: b.page, view: b.looks });
-    boxes.push({ type: "group", opacity: r.opacity, isolate: "auto", children: emit(r.box, 0, texts, opts) });
+    const layer = r.box.layer && stack && { z: r.box.layer.z, turn: opts.turn++ };
+    const group = { type: "group", opacity: r.opacity, isolate: "auto", children: emit(r.box, 0, texts, opts) };
+    if (layer) stack.push(Object.assign(layer, { nodes: [group] }));
+    else boxes.push(group);
   }
   if (m.wraps) Object.assign(node, { maxWidth: round2(W), textAlign: align });
   if (m.extra) Object.assign(node, m.extra);
   if (!m.wraps && m.extra) node.textAlign = align;
   else if (b.text.includes("\n")) node.textAlign = align; // líneas por saltos explícitos: se alinean entre sí
   boxes.unshift(...inlineBoxes(b, m.parts, x0, y0, node, opts));
-  if (boxes.length && !b.runs.some((r) => !r.box && r.text.trim())) return boxes;
+  if ((hole || boxes.length) && !b.runs.some((r) => !r.box && r.text.trim())) return boxes;
   const behind = boxes.filter((n) => n.behind);
   return [...behind, node, ...boxes.filter((n) => !n.behind)];
 }
@@ -2282,7 +2290,7 @@ function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
   const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }) };
-  return { type: "video", src: props.src, ...inPlace(x, y, w, h), radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+  return { type: "video", src: props.src, ...inPlace(x, y, w, h), radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...(media.at != null && { at: media.at }), ...(media.slack && { slack: media.slack }), ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
@@ -2320,7 +2328,10 @@ function svgNode(b, [x, y, w, h], radius, warn) {
   if (!(width > 0 && height > 0)) return [];
   const { style } = b;
   const shown = [style.overflow ?? b.host.props.overflow, style.overflowX, style.overflowY].some((v) => /^visible\b/.test(v));
-  const node = { type: "svg", svg: svgMarkup(b.host, { ts: b.ts, width, height, warn }), x: css.toPixel(x), y: css.toPixel(y), width, height };
+  // `draw`: lo de dentro depende de lo que mida la caja (rough-notation.mjs).
+  const { draw, ...props } = b.host.props;
+  const host = draw ? { ...b.host, props, children: draw(width, height) } : b.host;
+  const node = { type: "svg", svg: svgMarkup(host, { ts: b.ts, width, height, warn }), x: css.toPixel(x), y: css.toPixel(y), width, height };
   return [{ ...node, ...(shown ? { overflow: true } : look.isRound(radius) && { radius }) }];
 }
 
@@ -2339,5 +2350,5 @@ function audioNode(b, { fps, warn }) {
   const { media, props } = b.host;
   const heard = sound(b, warn);
   if (!heard) return [];
-  return [{ type: "audio", src: props.src, from: media.start, startFrom: media.startFromSec, durationInSeconds: (media.end - media.start) / fps, playbackRate: media.rate, ...heard }];
+  return [{ type: "audio", src: props.src, from: media.start, startFrom: media.startFromSec, durationInSeconds: (media.end - media.start) / fps, playbackRate: media.rate, ...(media.at != null && { at: media.at }), ...heard }];
 }

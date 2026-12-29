@@ -816,3 +816,274 @@ fn fs_paint_image_text(v: VOut) -> @location(0) vec4f {\n\
 return picture(v.px) * glyph(v) * box_coverage(v.px) * d.params.z * clip_coverage(v.pos);\n\
 }\n\
 ";
+
+export const transitions = "// Transiciones entre dos escenas ya pintadas (Draw::Transition): va detrás de compose.wgsl, del que usa los uniformes y `vs`.\n\
+//\n\
+// Todas menos tr_zoom_blur son versiones en WGSL de efectos de GL Transitions (https://github.com/gl-transitions/gl-transitions):\n\
+//   dissolve de hjm1fb, LinearBlur, ripple y swap de gre, crosswarp de Eke Péter, CrossZoom de rectalogic (adaptado por gre),\n\
+//   DreamyZoom de Zeh Fernando, BookFlip de hong y FilmBurn de Anastasia Dunbar.\n\
+//\n\
+// MIT License. Copyright (c) 2017-present gl-transitions contributors\n\
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation\n\
+// files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy,\n\
+// modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software\n\
+// is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be\n\
+// included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY\n\
+// KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND\n\
+// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,\n\
+// WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR\n\
+// OTHER DEALINGS IN THE SOFTWARE.\n\
+//\n\
+// Aquí `uv` va de 0 a 1 con la y hacia arriba, como en GLSL. Los uniformes: d.params.w es el avance, d.points[0] y [1] son los\n\
+// parámetros de cada efecto y d.color, la esquina de la caja en las texturas (px) y lo que ocupan de ellas.\n\
+@group(0) @binding(2) var before: texture_2d<f32>;\n\
+@group(0) @binding(3) var after: texture_2d<f32>;\n\
+const PI = 3.14159265358979;\n\
+fn texel(uv: vec2f) -> vec2f {\n\
+return clamp(d.color.xy + vec2f(uv.x, 1.0 - uv.y) * d.rect.zw, vec2f(0.5), d.color.zw - 0.5);\n\
+}\n\
+fn prev(uv: vec2f) -> vec4f {\n\
+return textureSampleLevel(before, samp, texel(uv) / vec2f(textureDimensions(before)), 0.0);\n\
+}\n\
+fn next(uv: vec2f) -> vec4f {\n\
+return textureSampleLevel(after, samp, texel(uv) / vec2f(textureDimensions(after)), 0.0);\n\
+}\n\
+fn up(v: VOut) -> vec2f {\n\
+return vec2f(v.uv.x, 1.0 - v.uv.y);\n\
+}\n\
+fn shown(c: vec4f, v: VOut) -> vec4f {\n\
+let a = clamp(c.a, 0.0, 1.0);\n\
+return vec4f(clamp(c.rgb, vec3f(0.0), vec3f(a)), a) * d.params.z * coverage(v.px) * clip_coverage(v.pos);\n\
+}\n\
+fn rand2(co: vec2f) -> f32 {\n\
+return fract(sin(dot(co, vec2f(12.9898, 78.233))) * 43758.5453);\n\
+}\n\
+@fragment\n\
+fn tr_dissolve(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let old = prev(up(v));\n\
+let c = old.rgb / max(old.a, 1e-5);\n\
+let left = 0.5 + 0.5 * dot(c, vec3f(0.299, 0.587, 0.114)) - t;\n\
+if (left < 0.001) {\n\
+return shown(next(up(v)), v);\n\
+}\n\
+let heat = 1.0 - smoothstep(0.0, d.points[0].x, left);\n\
+let burn = pow(mix(d.color2.rgb, d.extra.rgb, heat), vec3f(d.points[0].y)) * d.points[0].z;\n\
+return shown(vec4f(mix(c, burn, heat * step(0.0001, t)) * old.a, old.a), v);\n\
+}\n\
+@fragment\n\
+fn tr_linear_blur(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let reach = d.points[0].x * (0.5 - abs(0.5 - t));\n\
+let n = 20;\n\
+var a = vec4f(0.0);\n\
+var b = vec4f(0.0);\n\
+for (var i = 0; i < n * n; i++) {\n\
+let uv = up(v) + reach * (vec2f(f32(i / n), f32(i % n)) / f32(n) - 0.5);\n\
+a += prev(uv);\n\
+b += next(uv);\n\
+}\n\
+return shown(mix(a, b, t) / f32(n * n), v);\n\
+}\n\
+@fragment\n\
+fn tr_ripple(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let uv = up(v);\n\
+let dir = uv - 0.5;\n\
+let shift = dir * (sin(t * length(dir) * d.points[0].x - t * d.points[0].y) + 0.5) / 30.0 * t;\n\
+return shown(mix(prev(uv + shift), next(uv), smoothstep(0.2, 1.0, t)), v);\n\
+}\n\
+@fragment\n\
+fn tr_crosswarp(v: VOut) -> @location(0) vec4f {\n\
+let uv = up(v);\n\
+let x = smoothstep(0.0, 1.0, d.params.w * 2.0 + uv.x - 1.0);\n\
+return shown(mix(prev((uv - 0.5) * (1.0 - x) + 0.5), next((uv - 0.5) * x + 0.5), x), v);\n\
+}\n\
+@fragment\n\
+fn tr_cross_zoom(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let uv = up(v);\n\
+var fade = select(1.0 - 0.5 * exp2(-20.0 * t + 10.0), 0.5 * exp2(20.0 * t - 10.0), t < 0.5);\n\
+fade = select(select(fade, 1.0, t >= 1.0), 0.0, t <= 0.0);\n\
+let force = d.points[0].x * 0.5 * (1.0 - cos(2.0 * PI * t));\n\
+let to_center = vec2f(0.75 - 0.5 * t, 0.5) - uv;\n\
+let offset = rand2(uv);\n\
+var sum = vec4f(0.0);\n\
+var total = 0.0;\n\
+for (var i = 0; i <= 40; i++) {\n\
+let part = (f32(i) + offset) / 40.0;\n\
+let weight = 4.0 * (part - part * part);\n\
+let at = uv + to_center * part * force;\n\
+sum += mix(prev(at), next(at), fade) * weight;\n\
+total += weight;\n\
+}\n\
+return shown(sum / total, v);\n\
+}\n\
+@fragment\n\
+fn tr_dreamy_zoom(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let ratio = d.rect.z / d.rect.w;\n\
+let half = select(2.0 - 2.0 * t, 2.0 * t, t < 0.5);\n\
+let angle = d.points[0].x * PI / 80.0 * select(-half, half, t < 0.5);\n\
+let q = (up(v) - 0.5) / mix(1.0, d.points[0].y, half) * vec2f(ratio, 1.0);\n\
+let at = vec2f(cos(angle) * q.x - sin(angle) * q.y, sin(angle) * q.x + cos(angle) * q.y) / vec2f(ratio, 1.0) + 0.5;\n\
+var c: vec4f;\n\
+if (t < 0.5) {\n\
+c = prev(at);\n\
+} else {\n\
+c = next(at);\n\
+}\n\
+return shown(vec4f(c.rgb + half * c.a, c.a), v);\n\
+}\n\
+fn within(p: vec2f) -> bool {\n\
+return all(p > vec2f(0.0)) && all(p < vec2f(1.0));\n\
+}\n\
+fn on_floor(p: vec2f) -> vec2f {\n\
+return p * vec2f(1.0, -1.2) + vec2f(0.0, -0.02);\n\
+}\n\
+@fragment\n\
+fn tr_swap(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let uv = up(v);\n\
+let slant = d.points[0].y;\n\
+let go = mix(1.0, d.points[0].z, t);\n\
+let come = mix(1.0, d.points[0].z, 1.0 - t);\n\
+let a = (uv - vec2f(1.0, 0.5)) * vec2f(go / (1.0 - slant * t), go / (1.0 - go * slant * t * (0.5 - uv.x))) + vec2f(1.0, 0.5);\n\
+let b = (uv - vec2f(0.0, 0.5)) * vec2f(come / (1.0 - slant * (1.0 - t)), come / (1.0 - come * slant * (1.0 - t) * uv.x)) + vec2f(0.0, 0.5);\n\
+if (within(a) && (t < 0.5 || !within(b))) {\n\
+return shown(prev(a), v);\n\
+}\n\
+if (within(b)) {\n\
+return shown(next(b), v);\n\
+}\n\
+var c = vec3f(0.0);\n\
+let fa = on_floor(a);\n\
+let fb = on_floor(b);\n\
+if (within(fa)) {\n\
+c += prev(fa).rgb * d.points[0].x * fa.y;\n\
+}\n\
+if (within(fb)) {\n\
+c += next(fb).rgb * d.points[0].x * fb.y;\n\
+}\n\
+return shown(vec4f(c, 1.0), v);\n\
+}\n\
+@fragment\n\
+fn tr_book_flip(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let m = mat2x2f(d.points[0].xy, d.points[0].zw);\n\
+let p = (up(v) - 0.5) * m + 0.5;\n\
+let shade = vec4f(vec3f(max(0.7, abs(t - 0.5) * 2.0)), 1.0);\n\
+let turned = p.x >= 1.0 - t;\n\
+var at = p;\n\
+let lifted = (p.x < 0.5) == turned;\n\
+if (p.x < 0.5 && turned) {\n\
+at = vec2f((p.x - 0.5) / (t - 0.5) * 0.5 + 0.5, (p.y - 0.5) / (0.5 + (1.0 - t) * (0.5 - p.x) / 0.5) * 0.5 + 0.5);\n\
+} else if (p.x >= 0.5 && !turned) {\n\
+at = vec2f((p.x - t) / (0.5 - t) * 0.5, (p.y - 0.5) / (0.5 + t * (p.x - 0.5) / 0.5) * 0.5 + 0.5);\n\
+}\n\
+let back = m * (at - 0.5) + 0.5;\n\
+let lit = select(vec4f(1.0), shade, lifted);\n\
+if (turned) {\n\
+return shown(next(back) * lit, v);\n\
+}\n\
+return shown(prev(back) * lit, v);\n\
+}\n\
+fn rand1(co: f32) -> f32 {\n\
+return fract(sin(co * 24.9898 + d.points[0].x) * 43758.5453);\n\
+}\n\
+fn rand3(co: vec2f, k: f32) -> f32 {\n\
+return fract(sin(dot(co + 10.0, vec2f(12.9898 + k * 0.5, 78.233 + d.points[0].x))) * 43758.5453);\n\
+}\n\
+fn ease2(x: f32) -> f32 {\n\
+return select(2.0 * x * x, 1.0 - 2.0 * (1.0 - x) * (1.0 - x), x > 0.5);\n\
+}\n\
+fn corners4(co: vec2f, k: f32) -> vec4f {\n\
+let c = floor(co);\n\
+return vec4f(rand3(c, k), rand3(c + vec2f(1.0, 0.0), k), rand3(c + vec2f(0.0, 1.0), k), rand3(c + vec2f(1.0, 1.0), k));\n\
+}\n\
+fn bilinear(c: vec4f, co: vec2f) -> f32 {\n\
+let x = ease2(fract(co.x));\n\
+return mix(mix(c.x, c.y, x), mix(c.z, c.w, x), ease2(fract(co.y)));\n\
+}\n\
+fn smooth_random(co: vec2f, k: f32) -> f32 {\n\
+return bilinear(mix(corners4(co, floor(k)), corners4(co, floor(k + 1.0)), ease2(fract(k))), co);\n\
+}\n\
+@fragment\n\
+fn tr_film_burn(v: VOut) -> @location(0) vec4f {\n\
+let t = 1.0 - d.params.w;\n\
+var p = v.uv;\n\
+let open = sin(t * PI);\n\
+var glow = 0.0;\n\
+for (var i = 0.0; i < 13.0; i += 1.0) {\n\
+glow += sin(p.x * rand1(i) * 6.0 + t * 8.0 + rand1(i + 1.43)) * sin(p.y * rand1(i + 4.4) * 6.0 + t * 6.0 + rand1(i + 2.4));\n\
+let x = p.x - bilinear(corners4(vec2f(t * 1.3), i + 1.0), vec2f(t * 1.3));\n\
+let sharp = mix(20.0, 70.0, rand1(i));\n\
+glow += 1.0 - clamp(length(vec2f(x, p.y - smooth_random(vec2f(t * 0.5), i + 6.25))) * sharp, 0.0, 1.0);\n\
+}\n\
+glow = (glow + 4.0) / 11.0;\n\
+let light = pow(abs(glow * vec3f(1.0, 0.7, 0.6)), vec3f(1.0, 2.0 - open, 1.3)) * open;\n\
+p = (p - 0.5) * (1.0 + smooth_random(vec2f(t * 5.0), 6.3) * open * 0.05) + 0.5;\n\
+let blur = open * 0.03;\n\
+let turned = select(pow(2.0 * t, 10.0) / 2.0, 1.0 - pow(2.0 - 2.0 * t, 10.0) / 2.0, t > 0.5);\n\
+var sum = vec4f(0.0);\n\
+for (var i = 0.0; i < 50.0; i += 1.0) {\n\
+let a = degrees(i / 50.0 * 360.0);\n\
+let at = p + vec2f(cos(a), sin(a)) * (rand2(vec2f(i, p.x + p.y)) + blur) * blur;\n\
+sum += mix(next(vec2f(at.x, 1.0 - at.y)), prev(vec2f(at.x, 1.0 - at.y)), turned);\n\
+}\n\
+sum /= 50.0;\n\
+return shown(vec4f(sum.rgb + light * sum.a, sum.a), v);\n\
+}\n\
+@fragment\n\
+fn tr_zoom_blur(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let ratio = d.rect.z / d.rect.w;\n\
+let wide = vec2f(ratio, 1.0);\n\
+let p = (up(v) - 0.5) * wide;\n\
+let far = vec2f(t, 1.0 - t);\n\
+let angle = d.points[0].x * vec2f(t, t - 1.0);\n\
+let c = cos(angle);\n\
+let s = sin(angle);\n\
+let fit = 1.0 / (abs(c) + abs(s) * max(ratio, 1.0 / ratio));\n\
+let a = vec2f(c.x * p.x - s.x * p.y, s.x * p.x + c.x * p.y) / wide * fit.x;\n\
+let b = vec2f(c.y * p.x - s.y * p.y, s.y * p.x + c.y * p.y) / wide * fit.y;\n\
+var sum = vec4f(0.0);\n\
+for (var i = 0.0; i < 32.0; i += 1.0) {\n\
+let z = 1.0 + (0.0125 - 0.375 * (i + 0.5) / 32.0) * far;\n\
+sum += mix(prev(a * z.x + 0.5), next(b * z.y + 0.5), t);\n\
+}\n\
+return shown(sum / 32.0, v);\n\
+}\n\
+fn dice(c: vec2f, seed: f32) -> f32 {\n\
+var h = bitcast<u32>(i32(c.x)) * 1597334677u ^ bitcast<u32>(i32(c.y)) * 3812015801u ^ bitcast<u32>(seed) * 2654435769u;\n\
+h = (h ^ (h >> 15u)) * 2246822519u;\n\
+h = (h ^ (h >> 13u)) * 3266489917u;\n\
+return f32((h ^ (h >> 16u)) >> 8u) / 16777215.0;\n\
+}\n\
+fn grain(p: vec2f, seed: f32) -> f32 {\n\
+let c = floor(p);\n\
+let f = smoothstep(vec2f(0.0), vec2f(1.0), p - c);\n\
+return mix(mix(dice(c, seed), dice(c + vec2f(1.0, 0.0), seed), f.x), mix(dice(c + vec2f(0.0, 1.0), seed), dice(c + vec2f(1.0), seed), f.x), f.y);\n\
+}\n\
+@fragment\n\
+fn tr_light_leak(v: VOut) -> @location(0) vec4f {\n\
+let t = d.params.w;\n\
+let seed = d.points[0].x;\n\
+let wide = vec2f(d.rect.z / d.rect.w, 1.0);\n\
+let p = (up(v) - 0.5) * wide;\n\
+let turn = 2.0 * PI * (dice(vec2f(1.0, 7.0), seed) + 0.35 * smoothstep(0.3, 0.7, t));\n\
+let side = vec2f(cos(turn), sin(turn));\n\
+let drift = vec2f(t * 1.3, -t * 0.9);\n\
+let wave = 0.65 * grain(p * 1.5 + drift, seed) + 0.35 * grain(p * 3.1 - drift, seed + 3.0) - 0.5;\n\
+let reach = length(wide) * 0.5;\n\
+let open = smoothstep(0.12, 0.5, min(t, 1.0 - t));\n\
+let depth = dot(p, side) / reach + 0.9 * wave - 1.4 + 2.75 * open;\n\
+let light = smoothstep(0.0, 0.55, depth) * min(open * 4.0, 1.0);\n\
+let warm = smoothstep(-0.5, 0.6, dot(p, vec2f(-side.y, side.x)) + 0.8 * wave + 0.25 * side.x);\n\
+let c = mix(vec3f(1.0, 0.58, 0.09), vec3f(1.0, 1.0, 0.24), warm);\n\
+let a = -radians(d.points[0].y);\n\
+let axis = vec3f(0.57735);\n\
+let hue = c * cos(a) + cross(axis, c) * sin(a) + axis * dot(axis, c) * (1.0 - cos(a));\n\
+return shown(vec4f(clamp(hue, vec3f(0.0), vec3f(1.0)) * mix(0.72, 1.0, light) * light, light), v);\n\
+}\n\
+";

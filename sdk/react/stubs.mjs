@@ -1,8 +1,8 @@
 // Paquetes que en Remotion pintan con WebGL o mueven el DOM. Lo que no se puede dibujar avisa y se deja como está; el proyecto
-// se carga igual. `<Starburst>` sí se dibuja: son sectores, que caben en un <svg>.
+// se carga igual. `<Starburst>` sí se dibuja: son sectores, que caben en un <svg>; `<LightLeak>`, con un shader del motor.
 import { warn } from "./env.mjs";
 import { createElement as h } from "./react.mjs";
-import { interpolateColors, Sequence, useVideoConfig } from "./remotion.mjs";
+import { interpolateColors, Sequence, timeline, useVideoConfig } from "./remotion.mjs";
 
 const descriptor = (name, needs) => () => ({ effect: name, needs });
 /** Módulo con cualquier nombre que se le pida: los efectos son muchos, y quien los recibe en `effects` ya avisa. */
@@ -11,15 +11,16 @@ globalThis[Symbol.for("fullgpu.effects")] = new Proxy({}, { get: (_, name) => (t
 export const [starburst, lightLeak] = [descriptor("starburst"), descriptor("lightLeak")];
 export const [starburstEffectSchema, lightLeakEffectSchema] = [{}, {}];
 
-export function LightLeak() {
-  warn("<LightLeak> is not supported by fullgpu-render: it is left out");
-  return null;
+function Leak({ seed, hueShift, style }) {
+  const { frame, duration } = timeline();
+  const box = { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", ...style };
+  return h("div", { style: box, transition: { effect: "lightLeak", progress: Math.min(1, frame / Math.max(1, duration)), seed, hueShift, side: "before" } });
 }
 
-/** GSAP mueve elementos del DOM, que aquí no existe. */
-export function useGsapTimeline() {
-  warn("useGsapTimeline() is not supported by fullgpu-render: the elements are drawn without their animation");
-  return { current: null };
+/** Con el tiempo y los colores de Remotion, pero con otra forma: la suya sale de su shader. */
+export function LightLeak({ seed = 0, hueShift = 0, style, className, children, ...sequence }) {
+  warn("<LightLeak> is drawn with fullgpu-render's own pattern: a seed gives another shape than in Remotion");
+  return h(Sequence, sequence, h(Leak, { seed, hueShift, style }));
 }
 
 const STEPS = 24; // tramos de color a cada lado de un rayo suavizado
@@ -45,8 +46,9 @@ function Rays({ rays, colors, rotation, smoothness, vignette, originOffsetX, ori
   for (let i = 0; i < rays; i++) {
     sector(i, i + 1 + (i < rays - 1 ? under : 0), color(i));
     for (const [edge, side, other] of soft > 0 ? [[i, 1, color(i - 1)], [i + 1, -1, color(i + 1)]] : []) {
-      for (let k = 0; k < STEPS; k++) {
-        const [a, b] = [edge + (side * soft * k) / STEPS, edge + (side * soft * (k + 1)) / STEPS];
+      // Del más ancho al más estrecho, uno encima de otro: entre dos vecinos no asoma el rayo.
+      for (let k = STEPS - 1; k >= 0; k--) {
+        const [a, b] = [edge, edge + (side * soft * (k + 1)) / STEPS];
         sector(Math.min(a, b), Math.max(a, b), interpolateColors(smooth((k + 0.5) / STEPS), [0, 1], [other, color(i)]));
       }
     }

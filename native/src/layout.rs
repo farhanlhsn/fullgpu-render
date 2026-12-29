@@ -327,6 +327,9 @@ pub struct Stream {
     pub frames: usize,
     pub w: u32,
     pub h: u32,
+    /// El segundo de la fuente que muestra cada fotograma, si la velocidad cambia: entonces `rate` no cuenta. No cambia de sentido.
+    #[serde(default)]
+    pub times: Option<Vec<f64>>,
     /// Si solo sale uno de cada `step` fotogramas de la composición: la fuente se muestrea a todos sus fps y se queda uno de
     /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
     #[serde(default = "every_frame")]
@@ -345,9 +348,16 @@ pub struct Stream {
     pub source: Arc<Source>,
 }
 
+impl Stream {
+    /// ¿Va hacia atrás? Entonces se decodifica entero antes de mostrar el primer fotograma.
+    pub fn is_backward(&self) -> bool {
+        self.times.as_ref().is_some_and(|t| t.last() < t.first())
+    }
+}
+
 impl Default for Stream {
     fn default() -> Self {
-        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, halve: 0, opaque: false, raw: false, source: Default::default() }
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, times: None, step: 1, halve: 0, opaque: false, raw: false, source: Default::default() }
     }
 }
 
@@ -372,6 +382,9 @@ pub struct Clip {
     /// Con `rate`: true conserva el tono; false lo sube o lo baja, como una cinta.
     #[serde(default = "yes")]
     pub preserve_pitch: bool,
+    /// Si la velocidad cambia: puntos [segundos desde el inicio del tramo, segundo de la fuente] unidos por rectas. `rate` no cuenta.
+    #[serde(default)]
+    pub times: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     pub volume: Volume,
 }
@@ -505,8 +518,62 @@ pub enum Draw {
         #[serde(default)]
         isolate: bool,
     },
+    /// El paso de una escena (`before`) a otra (`after`) con un shader de transitions.wgsl, dentro de `rect`.
+    Transition {
+        effect: Effect,
+        rect: [f32; 4],
+        /// De 0 a 1.
+        progress: f32,
+        /// Los del efecto: ver transitions.wgsl.
+        #[serde(default)]
+        params: [f32; 4],
+        #[serde(default)]
+        colors: [[f32; 4]; 2],
+        #[serde(default = "one")]
+        opacity: f32,
+        #[serde(default)]
+        before: Vec<Draw>,
+        #[serde(default)]
+        after: Vec<Draw>,
+    },
     /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
     Paint(Box<Paint>),
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Effect {
+    BookFlip,
+    Crosswarp,
+    CrossZoom,
+    Dissolve,
+    DreamyZoom,
+    FilmBurn,
+    /// Una luz sobre lo que haya debajo, sin escenas.
+    LightLeak,
+    LinearBlur,
+    Ripple,
+    Swap,
+    ZoomBlur,
+}
+
+impl Effect {
+    /// Su función en transitions.wgsl.
+    pub fn shader(self) -> &'static str {
+        match self {
+            Self::BookFlip => "tr_book_flip",
+            Self::Crosswarp => "tr_crosswarp",
+            Self::CrossZoom => "tr_cross_zoom",
+            Self::Dissolve => "tr_dissolve",
+            Self::DreamyZoom => "tr_dreamy_zoom",
+            Self::FilmBurn => "tr_film_burn",
+            Self::LightLeak => "tr_light_leak",
+            Self::LinearBlur => "tr_linear_blur",
+            Self::Ripple => "tr_ripple",
+            Self::Swap => "tr_swap",
+            Self::ZoomBlur => "tr_zoom_blur",
+        }
+    }
 }
 
 /// Un paso de `filter`. Las medidas, en las coordenadas de los dibujos del grupo.
