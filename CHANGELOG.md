@@ -3,6 +3,12 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- Colors: the raw NV12 sent to ffmpeg is now tagged as limited-range BT.709. Newer ffmpeg versions converted the untagged
+  frames on the CPU, which shifted colors and cost most of the encoder's CPU time.
+
 ## [0.5.0] - 2026-10-30
 
 ### Added

@@ -47,7 +47,10 @@ pub fn encode_args(w: u32, h: u32, fps: u32, out: &str) -> Vec<String> {
     let gop = (2 * fps).to_string();
     let fps = fps.to_string();
     strings(&[
-        "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &size, "-r", &fps, "-i", "-",
+        "-v", "error", "-y", "-f", "rawvideo",
+        // El shader ya entrega BT.709 limitado: sin decirlo en la entrada, ffmpeg lo reconvierte por CPU (auto_scale).
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-pix_fmt", "nv12", "-s", &size, "-r", &fps, "-i", "-",
         "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-b:v", "8M", "-g", &gop,
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
         out,
@@ -216,6 +219,37 @@ mod tests {
         assert!(a.contains("-g 60"));
         assert!(!a.contains("-map"));
         assert!(a.ends_with("out.mp4"));
+    }
+
+    #[test]
+    fn etiqueta_el_color_de_la_entrada_cruda() {
+        // Sin etiquetas en la entrada, ffmpeg inserta un auto_scale por CPU (csp unknown -> bt709) que desvía el color.
+        let a = encode_args(1920, 1080, 30, "out.mp4").join(" ");
+        let (input, _) = a.split_once(" -i - ").unwrap();
+        assert!(input.contains("-colorspace bt709"), "{input}");
+        assert!(input.contains("-color_range tv"), "{input}");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn nvenc_conserva_el_color_exacto() {
+        // #F4F1EC en BT.709 de rango limitado: un fondo plano debe salir con los mismos Y, U, V que entran.
+        let (w, h, yuv) = (640u32, 360u32, [223u8, 126, 130]);
+        let mut frame = vec![yuv[0]; (w * h) as usize];
+        frame.extend([yuv[1], yuv[2]].repeat((w * h / 4) as usize));
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-color.mp4");
+        let mut enc = Encoder::spawn(&encode_args(w, h, 30, path)).unwrap();
+        for _ in 0..10 {
+            enc.write(&frame).unwrap();
+        }
+        enc.finish().unwrap();
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "nv12", "-"])
+            .output()
+            .unwrap();
+        let center = (h / 2 * w + w / 2) as usize;
+        let uv = (w * h + h / 4 * w + w / 2) as usize;
+        assert_eq!([out.stdout[center], out.stdout[uv], out.stdout[uv + 1]], yuv);
     }
 
     #[test]
