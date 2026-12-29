@@ -1,5 +1,6 @@
 // Rust/wgpu: el vídeo llega en NV12 (plano Y R8 + plano UV RG8) y se convierte a RGB aquí (BT.709).
-// d.params.w = 1 si la fuente es de rango completo (yuvj420p), 0 si es de rango limitado.
+// d.params.w = 1 si la fuente es de rango completo (yuvj420p), 0 si es de rango limitado. Con 2, en tex_y ya hay RGB
+// premultiplicado: un vídeo con transparencia, o uno revelado antes (source.wgsl).
 @group(0) @binding(4) var tex_y: texture_2d<f32>;
 @group(0) @binding(5) var tex_uv: texture_2d<f32>;
 
@@ -8,6 +9,9 @@ fn fs_video(v: VOut) -> @location(0) vec4f {
   let uv = video_uv(v.uv);
   var y = textureSample(tex_y, samp, uv).r;
   var c = textureSample(tex_uv, samp, uv).rg - vec2f(0.5);
+  if (d.params.w > 1.5) {
+    return textureSample(tex_y, samp, uv) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  }
   if (d.params.w < 0.5) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
     c = c * (255.0 / 224.0);

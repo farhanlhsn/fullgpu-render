@@ -7,6 +7,7 @@
 //! Imprime en stdout un JSON con las métricas.
 
 mod audio;
+mod develop;
 mod export;
 mod feed;
 mod ffmpeg;
@@ -15,8 +16,10 @@ mod layout;
 mod pixels;
 mod rasters;
 mod sharp;
+mod source;
 mod svg;
 mod text;
+mod warn;
 #[cfg(feature = "zerocopy")]
 mod zerocopy;
 
@@ -82,7 +85,7 @@ fn audio_only() -> anyhow::Result<()> {
     let audible = audio::mix(&header.root, audio.as_ref(), &temps.part, &export.audio, &export.metadata_args(), &cancel)?;
     anyhow::ensure!(audible, "the composition has no sound");
     export.finish(&temps, &header.out, true, &cancel)?;
-    println!("{}", serde_json::json!({ "audioClips": audio.map_or(0, |a| a.clips.len()), "renderMs": t.elapsed().as_secs_f64() * 1000.0 }));
+    println!("{}", serde_json::json!({ "audioClips": audio.map_or(0, |a| a.clips.len()), "renderMs": t.elapsed().as_secs_f64() * 1000.0, "warnings": warn::all() }));
     Ok(())
 }
 
@@ -150,6 +153,7 @@ fn render(mut comp: gpu::Compositor, mut feed: Feed, export: &Export, out: &str,
             "layoutWaitMs": feed.wait.as_secs_f64() * 1000.0,
             "decodeWaitMs": stats.decode_wait.as_secs_f64() * 1000.0,
             "encodeWaitMs": stats.encode_wait.as_secs_f64() * 1000.0,
+            "warnings": warn::all(),
         })
     );
     Ok(())
@@ -189,7 +193,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
         }
         enc.finish(&cancel)
     });
-    let mut active: Vec<(Stream, Receiver<Vec<u8>>)> = Vec::new();
+    let mut active: Vec<(Stream, Receiver<anyhow::Result<Vec<u8>>>)> = Vec::new();
     let mut max_active = 0;
 
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
@@ -205,23 +209,10 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             let f = feed.frames - 1;
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
-                comp.add_source(&s.id, s.w, s.h, s.full_range);
-                let dargs = ffmpeg::decode_args(&format!("{}/{}", feed.root, s.file), s.src_start_sec, s.src_duration(fps), s.rate, &ffmpeg::sampling(fps, s.step), s.frames, s.w, s.h);
-                let (w, h, path) = (s.w, s.h, format!("{}/{}", feed.root, s.file));
+                comp.add_source(&s.id, s.w, s.h, &s.source);
+                let mut frames = ffmpeg::Frames::open(&format!("{}/{}", feed.root, s.file), &s, fps)?;
                 let (tx, rx) = sync_channel(4);
-                thread::spawn(move || {
-                    let mut dec = ffmpeg::Decoder::spawn(&dargs, w, h).expect("lanzar ffmpeg (NVDEC)");
-                    let mut any = false;
-                    while let Ok(Some(frame)) = dec.next_frame() {
-                        any = true;
-                        if tx.send(frame).is_err() {
-                            break;
-                        }
-                    }
-                    if let Some(frame) = (!any).then(|| ffmpeg::ending(&path, fps, w, h)).flatten() {
-                        let _ = tx.send(frame);
-                    }
-                });
+                thread::spawn(move || frames.try_for_each(|frame| tx.send(frame)));
                 active.push((s, rx));
             }
             // Libera los planos terminados (cierra su ffmpeg al soltar el receptor).
@@ -238,7 +229,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
                 let t = Instant::now();
                 // Si un plano da menos fotogramas de los previstos, se queda en el último.
                 if let Ok(frame) = rx.recv() {
-                    comp.upload(&s.id, &frame);
+                    comp.upload(&s.id, &frame?);
                 }
                 decode_wait += t.elapsed();
             }

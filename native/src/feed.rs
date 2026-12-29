@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::export::Export;
-use crate::ffmpeg;
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
 use crate::rasters::{needs, Gpu, Job, Key, Rasters};
+use crate::source::Source;
 
 /// Fotogramas de antelación con que se lanza el ffmpeg de un plano (oculta su arranque, ~0,3 s).
 const LOOKAHEAD: usize = 150;
@@ -138,7 +138,7 @@ struct Outlets {
     parts: Sender<anyhow::Result<Part>>,
     streams: Sender<Stream>,
     audio: Sender<Option<Audio>>,
-    full_range: HashMap<String, bool>,
+    sources: HashMap<(String, bool, bool), Arc<Source>>,
 }
 
 impl Outlets {
@@ -148,12 +148,13 @@ impl Outlets {
             return Err(Aborted.into());
         }
         for mut s in std::mem::take(&mut part.streams) {
-            s.full_range = match self.full_range.get(&s.file) {
-                Some(known) => *known,
+            let key = (s.file.clone(), s.opaque, s.raw);
+            s.source = match self.sources.get(&key) {
+                Some(known) => known.clone(),
                 None => {
-                    let full = ffmpeg::probe_full_range(&format!("{}/{}", self.root, s.file))?;
-                    self.full_range.insert(s.file.clone(), full);
-                    full
+                    let found = Arc::new(Source::open(&format!("{}/{}", self.root, s.file), s.opaque, s.raw)?);
+                    self.sources.insert(key, found.clone());
+                    found
                 }
             };
             let _ = self.streams.send(s);
@@ -206,7 +207,7 @@ impl Feed {
         let (parts, part_rx) = channel();
         let (stream_tx, streams) = channel();
         let (audio_tx, audio) = channel();
-        let mut to = Outlets { root: root.into(), parts, streams: stream_tx, audio: audio_tx, full_range: HashMap::new() };
+        let mut to = Outlets { root: root.into(), parts, streams: stream_tx, audio: audio_tx, sources: HashMap::new() };
         thread::spawn(move || {
             if let Err(e) = read(&mut to) {
                 let _ = to.parts.send(Err(e));
