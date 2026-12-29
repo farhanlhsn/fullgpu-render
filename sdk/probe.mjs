@@ -136,7 +136,7 @@ export function videoProblems(file, info, uses, { fps = 30, last = null } = {}) 
   const says = new Set();
   for (const { opaque, raw } of uses) {
     const alpha = !opaque && (ALPHA.test(pixels) || (/^vp[89]$/.test(codec) && tag === "1"));
-    const why = rgb ? "it is stored as RGB" : alpha ? "it has transparency" : track.height % 2 ? "the GPU gets the colors of an odd height wrong" : neverOnGpu(codec, pixels) ? "the GPU cannot decode it" : null;
+    const why = rgb ? "it is stored as RGB" : alpha ? "it has transparency" : track.height % 2 ? "the GPU gets the colors of an odd height wrong" : codec === "mpeg4" && track.has_b_frames > 0 ? "the GPU gets the B-frames of MPEG-4 wrong" : neverOnGpu(codec, pixels) ? "the GPU cannot decode it" : null;
     if (why) says.add(`${name} (${codec} ${pixels}) is decoded on the CPU, which is slower: ${why}`);
     const vivid = /^(smpte2084|arib-std-b67)$/.test(track.color_transfer) || track.color_primaries === "bt2020" || (!track.color_primaries && /^bt2020/.test(track.color_space));
     if (track.side_data_list?.some((d) => Number(d.dv_profile) === 5)) says.add(`${name} will show wrong colors: it is Dolby Vision profile 5, which is not supported: export it as HLG, HDR10 or SDR`);

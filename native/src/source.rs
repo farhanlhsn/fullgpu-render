@@ -96,6 +96,8 @@ pub struct Source {
     pub late: f64,
     /// NVDEC y scale_cuda (ffmpeg 9.1) descolocan el color de los vídeos de alto impar.
     pub odd: bool,
+    /// MPEG-4 (Xvid, DivX) con fotogramas B: NVDEC (driver de una RTX 5060) saca algunos mal, casi iguales al anterior.
+    pub crossed: bool,
     /// Dolby Vision de perfil 5: sus colores no son YUV y sin sus metadatos salen verdes y morados.
     pub dolby: bool,
 }
@@ -122,6 +124,7 @@ impl Default for Source {
             back: 0.0,
             late: 0.0,
             odd: false,
+            crossed: false,
             dolby: false,
         }
     }
@@ -200,6 +203,7 @@ impl Source {
             },
             late: if loose { start } else { 0.0 },
             odd: track["height"].as_u64().is_some_and(|h| h % 2 == 1),
+            crossed: codec == "mpeg4" && track["has_b_frames"].as_u64() > Some(0),
             dolby: side("dv_profile").and_then(number) == Some(5.0),
         })
     }
@@ -220,6 +224,7 @@ impl Source {
             Self { rgb: true, .. } => Some("it is stored as RGB"),
             Self { alpha: true, .. } => Some("it has transparency"),
             Self { odd: true, .. } => Some("the GPU gets the colors of an odd height wrong"),
+            Self { crossed: true, .. } => Some("the GPU gets the B-frames of MPEG-4 wrong"),
             _ => None,
         }
     }

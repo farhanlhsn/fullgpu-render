@@ -602,6 +602,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn los_fotogramas_b_de_mpeg4_salen_bien() {
+        let path = make("test-xvid.avi", &["testsrc2=s=640x360:r=30:d=2", "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-vtag", "xvid", "-bf", "2", "-q:v", "2"]);
+        let got = frames(&path, 1.0, 25, 640, 360);
+        let s = stream(1.0, 1.0, 25, 640, 360, Source::probe(&path).unwrap());
+        let mut cpu = Decoder::spawn(&decode_args(&path, &s, 30.0, false), frame_bytes(&s, false)).unwrap();
+        for (i, got) in got.iter().enumerate() {
+            let (got, cpu) = (got.as_ref().unwrap(), cpu.next_frame().unwrap().unwrap());
+            let far = got.iter().zip(&cpu).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+            assert!(far < 200, "el fotograma {i} tiene {far} valores de otro");
+        }
+        assert!(said("test-xvid.avi").contains("B-frames of MPEG-4"), "{}", said("test-xvid.avi"));
+    }
+
+    #[test]
     #[ignore = "necesita ffmpeg y una GPU NVIDIA"]
     fn cada_pixel_conserva_su_color_si_el_archivo_lo_tiene() {
         const W: usize = 256;
