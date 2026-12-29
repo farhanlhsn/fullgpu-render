@@ -232,6 +232,24 @@ export function videoOutput(options, out) {
   };
 }
 
+/** Lo que calculateMetadata() puede decir de la salida; lo que se pide al renderizar manda sobre ello. */
+const DEFAULTS = { defaultCodec: "codec", defaultPixelFormat: "pixelFormat", defaultProResProfile: "proResProfile", defaultVideoImageFormat: "imageFormat", defaultSampleRate: "sampleRate" };
+
+/** La salida con los valores por defecto de la composición (`info`) que valgan para el archivo pedido; los demás se avisan. */
+export function withDefaults(plan, options, out, info, warn) {
+  let known = options;
+  for (const [from, to] of Object.entries(DEFAULTS)) {
+    if (info[from] == null || options[to] != null) continue;
+    try {
+      const next = videoOutput({ ...known, [to]: info[from] }, out);
+      if (next.kind !== "audio") [plan, known] = [next, { ...known, [to]: info[from] }];
+    } catch (e) {
+      warn(`${from} from calculateMetadata() is ignored: ${e.message}`);
+    }
+  }
+  return plan;
+}
+
 /** El sonido de una salida: su códec, y si hace falta que dure lo mismo que el vídeo. */
 function soundOutput(o, codec, container) {
   const only = SOUND_ONLY[codec];

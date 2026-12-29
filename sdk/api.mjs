@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
 import { startEngine } from "./engine.mjs";
-import { videoOutput, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
+import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
@@ -94,9 +94,23 @@ export async function loadEntry(entry) {
   return { kind: "react", comps: await loadProject(file) };
 }
 
+/**
+ * El proyecto React cargado y el fotograma que se está calculando son del módulo, no de cada render: de uno en uno. Da la
+ * función que deja pasar al siguiente.
+ */
+let turn = Promise.resolve();
+async function takeTurn() {
+  const before = turn;
+  let release;
+  turn = new Promise((resolve) => (release = resolve));
+  await before;
+  return release;
+}
+
 /** Las composiciones de un punto de entrada: [{ id, width, height, fps, durationInFrames }]. */
 export async function getCompositions(entry) {
-  const { comps } = await loadEntry(entry);
+  const release = await takeTurn();
+  const { comps } = await loadEntry(entry).finally(release);
   return comps.map(({ id, width, height, fps, durationInFrames }) => ({ id, width, height, fps, durationInFrames }));
 }
 
@@ -209,8 +223,13 @@ async function run(options, plan, out, choose) {
   const engine = startEngine(await findBinary(), { mode: soundOnly ? "--audio" : "--stream", attended: true, onLog, onFrames: told.at });
   const abort = () => void engine.abort();
   signal?.addEventListener("abort", abort, { once: true });
+  let release = () => {};
   try {
+    if (!options.composition) release = await takeTurn();
+    signal?.throwIfAborted();
     const p = await prepare(options, { download: true });
+    if (!p.react) release();
+    if (plan.kind === "video" || plan.kind === "gif") plan = withDefaults(plan, options, out, p.info, (w) => p.warnings.add(w));
     let config;
     let spans;
     let every;
@@ -245,15 +264,17 @@ async function run(options, plan, out, choose) {
     };
     const whole = !options.frames && every === 1 && spans.length === 1 && !config.partial && spans[0][0] === 0 && spans[0][1] === p.comp.durationInFrames - 1;
     await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, ...(!whole && { frames: spans }) });
+    release();
     const compileMs = performance.now() - t0;
     const stats = await engine.finish();
     told.done();
-    return { p, config, compileMs, stats, totalMs: performance.now() - t0 };
+    return { p, plan, config, compileMs, stats, totalMs: performance.now() - t0 };
   } catch (e) {
     await engine.abort();
     signal?.throwIfAborted();
     throw e;
   } finally {
+    release();
     signal?.removeEventListener("abort", abort);
   }
 }
@@ -274,10 +295,10 @@ const numbers = (o) => ({ ...o, scale: o.scale == null ? 1 : Number(o.scale), ev
 export async function render(options) {
   const o = numbers({ ...options, compositionId: options.id ?? options.compositionId, mediaRoot: options.publicDir ?? options.mediaRoot });
   if (!o.out) throw new Error("render needs `out`, the output file");
-  const plan = videoOutput(o, o.out);
+  let plan = videoOutput(o, o.out);
   if (plan.kind !== "frames") guard([o.out, o.separateAudioTo].filter(Boolean), o.overwrite);
   let files;
-  const { p, config, compileMs, stats, totalMs } = await run(o, plan, o.out, ({ comp }) => {
+  const ran = await run(o, plan, o.out, ({ comp }) => {
     const total = comp.durationInFrames;
     const { spans, images } = o.frames == null ? { spans: [[0, total - 1]] } : parseFrames(o.frames, total);
     if (images && plan.kind !== "frames") throw new Error("a list of single frames is a set of images: add --sequence and an output folder (or use `fullgpu still --frame 0,45,90`)");
@@ -288,6 +309,8 @@ export async function render(options) {
     }
     return { spans, every, files };
   });
+  const { p, config, compileMs, stats, totalMs } = ran;
+  plan = ran.plan;
   return {
     out: o.out,
     composition: p.info.id,

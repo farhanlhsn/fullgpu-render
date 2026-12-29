@@ -1,7 +1,7 @@
 // Tests de las opciones de salida: qué se le pide al motor con cada combinación, y qué combinaciones se rechazan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { videoOutput, stillOutput, parseFrames, frameList, sequenceFiles, outputSize, jpegScale, nvencQuality, CODECS } from "./output.mjs";
+import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize, jpegScale, nvencQuality, CODECS } from "./output.mjs";
 
 const spec = (options, out, ctx = {}) => videoOutput(options, out).engine({ fps: 30, seconds: 2, transparent: "implicit", ...ctx });
 const opts = (s) => Object.fromEntries(s.video.options);
@@ -148,6 +148,16 @@ test("outputSize: el de siempre sin escala; con ella, hacia abajo y en pares si 
   assert.deepEqual(size(1280, 720, 1.5, true), [1920, 1080]);
   assert.deepEqual(size(101, 50, 0.5, true), [50, 24]);
   assert.deepEqual(size(101, 50, 0.5, false), [50, 25]);
+});
+
+test("withDefaults: lo que diga calculateMetadata vale si cabe en el archivo y no se ha pedido otra cosa", () => {
+  const said = [];
+  const of = (options, out, info) => withDefaults(videoOutput(options, out), options, out, info, (w) => said.push(w));
+  const alpha = of({}, "a.webm", { defaultCodec: "vp9", defaultPixelFormat: "yuva420p", defaultProResProfile: null });
+  assert.deepEqual([alpha.codec, alpha.pixelFormat("implicit"), said.length], ["vp9", "yuva420p", 0]);
+  assert.equal(of({ codec: "av1" }, "a.webm", { defaultCodec: "vp9" }).codec, "av1");
+  assert.equal(of({}, "a.mp4", { defaultCodec: "prores", defaultPixelFormat: "yuv444p" }).pixelFormat("implicit"), "yuv444p");
+  assert.match(said.join(), /^defaultCodec from calculateMetadata\(\) is ignored: prores cannot go in a \.mp4 file/);
 });
 
 test("cada códec tiene alguna extensión con la que sale", () => {

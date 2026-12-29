@@ -165,6 +165,12 @@ export function inspectFfmpeg(encoders, hwaccels) {
   return { nvenc: /\bh264_nvenc\b/.test(encoders), cuda: /^\s*cuda\s*$/m.test(hwaccels) };
 }
 
+/** Salidas opcionales que esta versión de ffmpeg no puede hacer. */
+export function missingOutputs(encoders) {
+  const needs = { h265: "hevc_nvenc", av1: "av1_nvenc", vp8: "libvpx", vp9: "libvpx-vp9", prores: "prores_ks", mp3: "libmp3lame", "webm sound": "libopus", webp: "libwebp" };
+  return Object.entries(needs).filter(([, e]) => !new RegExp(`\\s${e}\\s`).test(encoders)).map(([name, e]) => `${name} (${e})`);
+}
+
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
   const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
@@ -263,6 +269,8 @@ async function doctor() {
   add(!!ff, ff ? "ffmpeg found" : "ffmpeg not found", "Install ffmpeg and put it on the PATH");
   add(!!ff?.nvenc, "ffmpeg has h264_nvenc", "Use an ffmpeg build with NVENC (e.g. gyan.dev full on Windows)");
   add(!!ff?.cuda, "ffmpeg has CUDA decoding", "Use an ffmpeg build with CUDA hwaccel");
+  const without = enc ? missingOutputs(enc) : [];
+  if (ff) add(!without.length, without.length ? `ffmpeg cannot write: ${without.join(", ")}` : "ffmpeg has the encoders of every output format", "Only needed for those formats: use a full ffmpeg build", true);
   const bin = await findBinary({ download: false });
   add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
   const ok = checks.every((c) => c.ok || c.optional);

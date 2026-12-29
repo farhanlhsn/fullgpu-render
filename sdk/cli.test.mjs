@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resolve as resolvePath } from "node:path";
-import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine } from "./cli.mjs";
+import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
 
 test("parseArgs: render con composición, salida y carpeta de medios opcional", () => {
   assert.deepEqual(parseArgs(["render", "video.mjs", "out.mp4"]), { command: "render", entry: "video.mjs", compositionId: undefined, out: "out.mp4", mediaRoot: undefined, props: undefined, json: false });
@@ -52,6 +52,12 @@ test("inspectFfmpeg detecta NVENC y CUDA en la salida de ffmpeg", () => {
   const hwaccels = "Hardware acceleration methods:\ncuda\nd3d11va\n";
   assert.deepEqual(inspectFfmpeg(encoders, hwaccels), { nvenc: true, cuda: true });
   assert.deepEqual(inspectFfmpeg(" V..... libx264", "Hardware acceleration methods:\nvaapi\n"), { nvenc: false, cuda: false });
+});
+
+test("missingOutputs: los formatos que ese ffmpeg no puede hacer", () => {
+  const all = ["hevc_nvenc", "av1_nvenc", "libvpx", "libvpx-vp9", "prores_ks", "libmp3lame", "libopus", "libwebp"].map((e) => ` V....D ${e}   x`);
+  assert.deepEqual(missingOutputs(all.join("\n")), []);
+  assert.deepEqual(missingOutputs(all.filter((l) => !/libvpx |av1/.test(l)).join("\n")), ["av1 (av1_nvenc)", "vp8 (libvpx)"]);
 });
 
 test("parseArgs: proyecto React/Remotion con id de composición, props JSON y carpeta public", () => {
