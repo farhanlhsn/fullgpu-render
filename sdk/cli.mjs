@@ -109,6 +109,7 @@ export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") return { command: "help" };
   if (cmd === "--version" || cmd === "-v") return { command: "version" };
+  if (rest.includes("--help") || rest.includes("-h")) return { command: "help" };
   const json = rest.includes("--json");
   if (cmd === "doctor") return { command: "doctor", json };
   if (cmd === "studio" || cmd === "preview") return studioArgs(rest);

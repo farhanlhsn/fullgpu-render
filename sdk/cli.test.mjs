@@ -12,6 +12,7 @@ test("parseArgs: render con composición, salida y carpeta de medios opcional", 
   assert.equal(parseArgs(["--version"]).command, "version");
   assert.equal(parseArgs([]).command, "help");
   assert.equal(parseArgs(["--help"]).command, "help");
+  for (const cmd of ["render", "still", "studio", "compositions", "check", "doctor"]) assert.equal(parseArgs([cmd, "--help"]).command, "help", cmd);
   assert.throws(() => parseArgs(["render", "only-one.mjs"]), /output/);
   assert.throws(() => parseArgs(["render", "a", "b", "c", "d"]), /output/);
   assert.throws(() => parseArgs(["fly"]), /Unknown command/);
