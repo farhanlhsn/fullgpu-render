@@ -376,13 +376,21 @@ function join(t, b, warn) {
   t.lines = { down, flat };
   const half = (list) => ({ width: Math.max(0, ...list.map((e) => e?.width ?? 0)) / 2, style: "solid", color: "transparent" });
   const range = (from, n) => Array.from({ length: n }, (_, i) => from + i);
+  // Medido en Chrome: más allá de la última raya que alguien nombra (`reach`), el hueco a la derecha de una celda es el de las rayas de la
+  // fila de abajo, contando desde su izquierda. No se pinta, pero ocupa: lo típico es una fila marcada con un borde a la izquierda.
+  const styled = (e, side) => e != null && e[side].style !== "none";
+  const upTo = (e, from, to) => (styled(e, TOP) || styled(e, RIGHT) || styled(e, BOTTOM) ? to : styled(e, LEFT) ? from + 1 : 1);
+  const spans = (x) => t.columns.reduce((v, c, i) => (c.box === x || c.group === x ? [Math.min(v[0], i), i + 1] : v), [C, 0]);
+  const reach = Math.max(...[own, ...rows, ...groups.values()].map((e) => upTo(e, 0, C)), ...[...cols].map(([x, e]) => upTo(e, ...spans(x))),
+    ...cells.map((c) => (c.across > 1 || c.down > 1 || [TOP, RIGHT, BOTTOM, LEFT].some((side) => styled(c.border, side)) ? c.at + c.across : 1)));
+  const rightOf = (r, k) => (k <= reach || r >= R ? down[r]?.[k] : rightOf(r + 1, k - reach - 1));
   for (const { box, row, at, across, down: tall } of cells) {
     const [rs, ks] = [range(row.index, tall), range(at, across)];
-    box.border = [half(ks.map((k) => flat[row.index][k])), half(rs.map((r) => down[r][at + across])), half(ks.map((k) => flat[row.index + tall][k])), half(rs.map((r) => down[r][at]))];
+    box.border = [half(ks.map((k) => flat[row.index][k])), half(rs.map((r) => rightOf(r, at + across))), half(ks.map((k) => flat[row.index + tall][k])), half(rs.map((r) => down[r][at]))];
   }
   // Lo que recorta la tabla (`overflow: hidden`) cuenta desde su propio borde, y no desde el fundido.
   b.trim = own ? [own[3], own[0], own[1], own[2]].map((e) => e.width) : [0, 0, 0, 0];
-  b.border = [half(flat[0]), half(down.map((l) => l[C])), half(flat[R]), half(down.map((l) => l[0]))];
+  b.border = [half(flat[0]), half(down.map((_, r) => rightOf(r, C))), half(flat[R]), half(down.map((l) => l[0]))];
   for (const x of [b, ...t.cells.map((c) => c.box)]) {
     pull(x.style, BORDERS);
     x.joined = true;

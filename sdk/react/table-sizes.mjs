@@ -18,8 +18,8 @@ function portions(room, weights) {
 
 // ---------- Columnas ----------
 
-/** Ancho de unas columnas { min, max, percent, fixed } que miden juntas `room` (sin los huecos). */
-export function share(cols, room) {
+/** Ancho de unas columnas { min, max, percent, fixed } que miden juntas `room` (sin los huecos). `firm`: si lo que sobra ensancha también las que dicen su ancho en px. */
+export function share(cols, room, firm = true) {
   const part = (c) => (c.percent == null ? null : Math.max(c.min, (c.percent * room) / 100));
   // De la más estrecha a la más ancha: el mínimo, con los %, con los anchos en px y con todo su contenido.
   const guesses = [(c) => c.min, (c) => part(c) ?? c.min, (c) => part(c) ?? (c.fixed ? c.max : c.min), (c) => part(c) ?? c.max].map((f) => cols.map(f));
@@ -35,9 +35,9 @@ export function share(cols, room) {
   const options = [
     weigh((c) => c.percent == null && !c.fixed, (c) => c.max),
     weigh((c) => c.percent == null && !c.fixed, () => 1),
-    weigh((c) => c.percent == null, (c) => c.max),
+    ...(firm ? [weigh((c) => c.percent == null, (c) => c.max)] : []),
     weigh((c) => c.percent > 0, (c) => c.percent),
-    cols.map(() => 1),
+    ...(firm ? [cols.map(() => 1)] : []),
   ];
   const extra = portions(Math.max(0, room - totals[3]), options.find((w) => sum(w) > 0) ?? []);
   return guesses[3].map((v, k) => v + (extra[k] ?? 0));
@@ -82,10 +82,10 @@ function autoTracks(t, widths) {
         free.forEach((c, i) => (c.percent = (rest * weights[i]) / sum(weights)));
       }
     }
-    const [mins, maxs] = [share(cols, a.min - a.inside), !a.fixed && cols.every((c) => c.fixed && c.percent == null) ? [] : share(cols, a.max - a.inside)];
+    const [mins, maxs] = [share(cols, a.min - a.inside), share(cols, a.max - a.inside, a.fixed)];
     cols.forEach((c, i) => {
       c.min = Math.max(c.min, mins[i]);
-      c.max = Math.max(c.max, maxs[i] ?? 0, c.min);
+      c.max = Math.max(c.max, maxs[i], c.min);
     });
   }
   // Entre todas no pasan del 100 %.
