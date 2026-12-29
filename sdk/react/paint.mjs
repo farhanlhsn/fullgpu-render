@@ -47,7 +47,9 @@ const LOGICAL = { Block: ["Top", "Bottom"], Inline: ["Left", "Right"], BlockStar
 function shaded(css, dark) {
   const [r, g, b, a] = color(css);
   const far = (to) => (r - to) ** 2 + (g - to) ** 2 + (b - to) ** 2;
-  if (dark ? far(0) <= 3072 : far(255) <= 1200) return css; // ya es casi negro, o casi blanco
+  // Casi negro, lo aclara por los dos lados; y casi blanco, no lo aclara más.
+  if (far(0) <= 3072) return `rgba(${[r, g, b].map((c) => Math.min(255, Math.round(c) + (dark ? 84 : 168))).join(", ")}, ${a})`;
+  if (!dark && far(255) <= 1200) return css;
   const v = Math.max(r, g, b) / 255;
   const out = v ? [r, g, b].map((c) => Math.round(c * (dark ? Math.max(0, v - 0.33) : Math.min(1, v + 0.33)) / v)) : [84, 84, 84];
   return `rgba(${out.join(", ")}, ${a})`;
@@ -93,8 +95,9 @@ export function bordersOf(style, ts, warn = () => {}) {
     }
     if (look === "inset" || look === "outset") Object.assign(out, { style: "solid", color: shaded(out.color, (look === "inset") === (i === 0 || i === 3)) });
     else if (look === "groove" || look === "ridge") {
-      warn(`border ${look} is drawn as a solid line`);
-      out.style = "solid";
+      // La mitad de fuera, hundida, y la de dentro, en relieve (o al revés).
+      const dark = (look === "groove") === (i === 0 || i === 3);
+      Object.assign(out, { style: "solid", color: shaded(out.color, dark), inner: shaded(out.color, !dark) });
     }
     return out;
   });
@@ -106,6 +109,13 @@ export function borderNode(sides) {
   const one = (k) => (sides.every((s) => s[k] === sides[0][k]) ? sides[0][k] : sides.map((s) => s[k]));
   const out = { width: one("width"), color: one("color") };
   return sides.some((s) => s.width && s.style !== "solid") ? { ...out, style: one("style") } : out;
+}
+
+/** Las dos mitades de un borde groove o ridge, cada una como la quiere borderNode: la de fuera y la de dentro (null si no hay ninguno). */
+export function halves(sides) {
+  if (!sides?.some((s) => s.inner)) return [sides, null];
+  const split = sides.map((s) => [s, s.inner ? inPixels(s.width / 2, Math.ceil) : s.width]);
+  return [split.map(([{ inner, ...s }, width]) => ({ ...s, width })), split.map(([s, width]) => ({ ...s, width: s.width - width, color: s.inner ?? "transparent" }))];
 }
 
 /** outline -> { width, style, color, offset } o null. */
