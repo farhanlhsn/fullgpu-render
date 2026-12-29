@@ -103,6 +103,30 @@ pub fn probe_full_range(path: &str) -> anyhow::Result<bool> {
     Ok(s.contains("pc") || s.contains("yuvj"))
 }
 
+/// Segundos que dura un archivo.
+pub fn probe_duration(path: &str) -> anyhow::Result<f64> {
+    let out = Command::new("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path]).output()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| anyhow::anyhow!("could not read the duration of {path}"))
+}
+
+/// Último fotograma de un vídeo, para un plano que empieza cuando ya ha terminado: un render desde el principio se habría quedado en
+/// él. El sonido puede durar más que la imagen, así que se busca cada vez más atrás.
+pub fn ending(path: &str, fps: f64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let end = probe_duration(path).ok()?;
+    for back in [1.0, 10.0, f64::INFINITY] {
+        let at = (end - back).max(0.0);
+        let mut dec = Decoder::spawn(&decode_args(path, at, end - at + 1.0, 1.0, &sampling(fps, 1), i32::MAX as usize, w, h), w, h).ok()?;
+        let mut last = None;
+        while let Ok(Some(frame)) = dec.next_frame() {
+            last = Some(frame);
+        }
+        if last.is_some() || at == 0.0 {
+            return last;
+        }
+    }
+    None
+}
+
 pub struct Decoder {
     child: Child,
     out: ChildStdout,
@@ -230,6 +254,26 @@ mod tests {
         let center = (h / 2 * w + w / 2) as usize;
         let uv = (w * h + h / 4 * w + w / 2) as usize;
         assert_eq!([out.stdout[center], out.stdout[uv], out.stdout[uv + 1]], yuv);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_plano_que_empieza_tras_el_final_se_queda_en_el_ultimo_fotograma() {
+        // La imagen dura 1 s y el sonido 4: el último fotograma no está cerca del final del archivo.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-ending.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1", "-f", "lavfi", "-i", "sine=d=4", "-pix_fmt", "yuv420p", path])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let all = |start: f64| {
+            let mut dec = Decoder::spawn(&decode_args(path, start, 9.0, 1.0, "fps=30/1", 999, 320, 240), 320, 240).unwrap();
+            std::iter::from_fn(|| dec.next_frame().unwrap()).collect::<Vec<_>>()
+        };
+        let whole = all(0.0);
+        assert_eq!((whole.len(), all(2.0).len()), (30, 0), "tras el final, ffmpeg no da nada");
+        assert!(ending(path, 30.0, 320, 240).as_ref() == whole.last(), "no es el último");
+        assert!(ending("no-existe.mp4", 30.0, 320, 240).is_none());
     }
 
     #[test]

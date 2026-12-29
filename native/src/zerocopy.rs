@@ -291,26 +291,37 @@ struct Job {
 }
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
-    let (row, dur) = (padded_row(s.w), s.src_duration(fps));
+    let (row, dur, rate) = (padded_row(s.w), s.src_duration(fps), fps);
     let fps = ffmpeg::sampling(fps, s.step);
+    let ending = || {
+        if let Some(frame) = ffmpeg::ending(&path, rate, s.w, s.h) {
+            let _ = tx.send(Decoded::Bytes(frame));
+        }
+    };
     let mut dec = match Decoder::open(&cuda, &path, s.src_start_sec, dur, s.rate, &fps, s.w, s.h) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{path}: decoding through a pipe: {e:#}");
             let args = ffmpeg::decode_args(&path, s.src_start_sec, dur, s.rate, &fps, s.frames, s.w, s.h);
             let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h).expect("lanzar ffmpeg (NVDEC)");
+            let mut any = false;
             while let Ok(Some(frame)) = dec.next_frame() {
+                any = true;
                 if tx.send(Decoded::Bytes(frame)).is_err() {
                     break;
                 }
             }
+            if !any {
+                ending();
+            }
             return;
         }
     };
-    for _ in 0..s.frames {
+    for i in 0..s.frames {
         let Ok(slot) = free.recv() else { return };
         match dec.next(&bufs[slot], row) {
             Ok(true) if tx.send(Decoded::Shared(slot)).is_ok() => {}
+            Ok(false) if i == 0 => return ending(),
             Ok(_) => return,
             Err(e) => {
                 eprintln!("{path}: {e:#}");
