@@ -99,7 +99,7 @@ const isDark = ({ colorScheme = "" }) => /\bdark\b/.test(colorScheme) && !/\blig
 
 const LOOK = { edge: "#767676", field: "#ffffff", button: "#efefef", buttonEdge: "#767676", accent: "#0075ff", track: "#efefef", line: "rgba(118, 118, 118, 0.5)", pick: "#cecece", mark: "#ffffff", good: "#107c10", fair: "#ffb900", poor: "#d83b01" };
 const DARK = { ...LOOK, edge: "#858585", field: "#3b3b3b", button: "#6b6b6b", buttonEdge: "#6b6b6b", accent: "#99c8ff", track: "#3b3b3b", line: "#858585", pick: "#545454", mark: "#3b3b3b", good: "#74b374", fair: "#f2c812", poor: "#e98f6d" };
-const FADED = { ...LOOK, edge: "#d1d1d1", field: "#f8f8f8", accent: "#cbcbcb", track: "#fafafa", line: "#d2d2d2", mark: "#ededed" };
+const FADED = { ...LOOK, buttonEdge: FAINT, edge: "#d1d1d1", field: "#f8f8f8", accent: "#cbcbcb", track: "#fafafa", line: FAINT, mark: "#ededed" };
 const FADED_DARK = { ...DARK, edge: "#626262", field: "#3b3b3b", button: "#363636", buttonEdge: "#363636", accent: "#757575", line: "#626262" };
 
 const light = (rgb) => rgb.slice(0, 3).map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
@@ -135,7 +135,7 @@ function columns(ts, count, extra, warn, tag) {
   if (!WIDTHS[names[0]]) warn(`<${tag}> without a width in the font ${names[0]}: its default width is an estimate, give it one`);
   const [avg, max] = WIDTHS[names[0]] ?? WIDTHS[names.find((f) => WIDTHS[f])] ?? WIDTHS.sans;
   const one = Math.max(avg * ts.fontSize, Math.round(avg * ts.fontSize));
-  return Math.ceil(one * count + (extra ?? Math.max(0, Math.round(max * ts.fontSize) - one)) - 0.01);
+  return Math.ceil(one * count + (extra ?? Math.max(0, Math.round(max * ts.fontSize) - one)) - 0.05);
 }
 const whole = (v, spare) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : spare);
 
@@ -151,9 +151,8 @@ function centred(c, children) {
 }
 
 function button(c, children = c.n.children) {
-  const { style, look, disabled } = c;
-  if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.button, look.buttonEdge);
-  if (c.native && isDark(c.ts)) c.skin.backgroundColor = look.button;
+  const { style, look } = c;
+  if (c.native) c.skin = skin(look.button, look.buttonEdge);
   c.base = "content";
   if (/flex|grid/.test(style.display) && c.n.type === "button") return children;
   c.lay();
@@ -170,7 +169,7 @@ function single(c, children, { width, room = 0, hidden = [] } = {}) {
   const view = c.el({ display: "flex", alignItems: "center", flexGrow: 1, flexShrink: 1, minWidth: 0, overflow: "hidden", ...(!c.hugs && width != null && { width }) }, [line], "content");
   c.lay();
   c.base = "content";
-  return [...(hidden.length ? [c.el({ flexGrow: 1, flexShrink: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "center" }, [view, ...hidden.map((h) => c.el({ height: 0, overflow: "hidden", visibility: "hidden", whiteSpace: "pre", flexShrink: 0 }, h))], "content")] : [view]), ...(room ? [c.el({ width: room, flexShrink: 0 }, [])] : [])];
+  return [...(hidden.length ? [c.el({ flexGrow: 1, flexShrink: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "center", ...(c.high && { minHeight: c.high }) }, [view, ...hidden.map((h) => c.el({ height: 0, overflow: "hidden", visibility: "hidden", whiteSpace: "pre", flexShrink: 0 }, h))], "content")] : [view]), ...(room ? [c.el({ width: room, flexShrink: 0 }, [])] : [])];
 }
 
 function text(c) {
@@ -205,7 +204,7 @@ function textarea(c) {
   if (!/^none/.test(c.props.resize) && !c.hugs) {
     c.over = (w, h) => {
       const [r, b] = c.edges.map((v) => v ?? 0);
-      return [drawing(w - r - 11, h - b - 11, 10, 10, "10 10", `<path d="M1.5 8.5 8.5 1.5M5.5 8.5 8.5 5.5" stroke="${isDark(ts) ? "#b0b0b0" : "#666666"}" stroke-width="1" fill="none"/>`)];
+      return [drawing(w - r - 10.5, h - b - 10.5, 10, 10, "10 10", `<path d="M1.5 8.5 8.5 1.5M5.5 8.5 8.5 5.5" stroke="${isDark(ts) ? "#b0b0b0" : "#666666"}" stroke-width="1" fill="none"/>`)];
     };
   }
   c.lay();
@@ -264,11 +263,11 @@ function partOf({ min, max, step, value, defaultValue }) {
 }
 
 /** Una barra redondeada con su parte llena, como las pintan el deslizador, <progress> y <meter>. */
-function track(x, y, w, h, [from, to], fill, look, line = look.line, inset = 0) {
+function track(x, y, w, h, to, fill, look, { line = look.line, inset = 0, round = 0 } = {}) {
   const radius = h / 2;
-  const width = w * (to - from);
+  const width = w * to;
   const bar = rect(x, y, w, h, { radius, color: look.track });
-  const part = { type: "group", clip: { x: x + inset, y: y + inset, width: w - 2 * inset, height: h - 2 * inset, radius: Math.max(0, radius - inset) }, children: [rect(x + w * from, y, width, h, { color: fill })] };
+  const part = { type: "group", clip: { x: x + inset, y: y + inset, width: w - 2 * inset, height: h - 2 * inset, radius: Math.max(0, radius - inset) }, children: [rect(x, y, width, h, { color: fill, radius: round })] };
   return [bar, ...(width > 0 ? [part] : []), rect(x, y, w, h, { radius, color: "transparent", border: { width: 1, color: line } })];
 }
 
@@ -281,8 +280,8 @@ function range(c) {
   const knob = (x, y) => rect(x + 0.5, y + 0.5, 15, 15, { radius: 7.5, color: look.accent });
   if (!none) c.art = (w, h) => {
     const high = Math.min(8, h);
-    const x = 8 + at * (w - 16);
-    const bar = rail ? [] : track(1, (h - high) / 2, w - 2, high, [0, w > 2 ? (x - 1) / (w - 2) : 0], look.accent, look);
+    const x = 8 + css.toPixel(at * (w - 16)); // el tirador salta de píxel en píxel
+    const bar = rail ? [] : track(1, (h - high) / 2, w - 2, high, w > 2 ? (x - 1) / (w - 2) : 0, look.accent, look);
     return own || rail ? bar : [...bar, knob(x - 8, h / 2 - 8)];
   };
   const inside = [];
@@ -300,8 +299,8 @@ function range(c) {
 }
 
 function color(c) {
-  const { look, disabled } = c;
-  if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.button, look.buttonEdge);
+  const { look } = c;
+  if (c.native) c.skin = skin(look.button, look.buttonEdge);
   const value = String(c.n.props.value ?? c.n.props.defaultValue ?? "#000000");
   c.lay();
   c.base = 6;
@@ -316,10 +315,10 @@ function dated(type, value) {
   const [, y, m, d] = /(\d{4,})-(\d\d)(?:-(\d\d))?/.exec(value) ?? [];
   const [, hh, mm] = /(\d\d):(\d\d)/.exec(value) ?? [];
   const date = [[y ? m : "mm"], "/", [y ? d : "dd"], "/", [y ?? "yyyy"]];
-  const time = [[hh ? String(Number(hh) % 12 || 12).padStart(2, "0") : "--"], ":", [mm ?? "--"], "\u202f", [hh ? (hh < 12 ? "AM" : "PM") : "--"]];
+  const time = [[hh ? String(Number(hh) % 12 || 12).padStart(2, "0") : "--"], ":", [mm ?? "--"], [hh ? (hh < 12 ? "AM" : "PM") : "--", "calc(0.36em + 1px)"]];
   if (type === "time") return time;
   if (type === "month") return [[MONTHS[m - 1] ?? "---------"], " ", [y ?? "----"]];
-  if (type === "week") return [["Week"], " ", [/W(\d\d)/i.exec(value)?.[1] ?? "--"], ", ", [/^\d{4,}/.exec(value)?.[0] ?? "----"]];
+  if (type === "week") return ["Week ", [/W(\d\d)/i.exec(value)?.[1] ?? "--"], ", ", [/^\d{4,}/.exec(value)?.[0] ?? "----"]];
   return type === "datetime-local" ? [...date, ", ", ...time] : date;
 }
 const CALENDAR = '<path fill-rule="evenodd" d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM5 8v11h14V8z"/><path d="M6 1h2v3H6zM16 1h2v3h-2z"/>';
@@ -329,15 +328,17 @@ function date(c) {
   const type = typeOf(c.n);
   if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.field, look.edge);
   const value = String(props.value ?? props.defaultValue ?? "");
-  const write = (v) => dated(type, v).map((p) => (Array.isArray(p) ? { type: "span", props: { style: { paddingLeft: 1, paddingRight: 1 } }, children: [say(p[0])] } : say(p)));
+  const write = (v) => dated(type, v).map((p) => (Array.isArray(p) ? { type: "span", props: { style: { paddingLeft: p[1] ?? 1, paddingRight: 1 } }, children: [say(p[0])] } : say(p)));
   const size = ts.fontSize;
   const ink = isDark(ts) ? "#ffffff" : "#000000";
   if (!disabled) c.over = (w, h) => {
     const right = w - (c.edges[0] ?? 0) - (c.pads[0] ?? 0);
-    if (type === "time") return [drawing(right - 14.5, h / 2 - 6, 12, 12, "12 12", `<circle cx="6" cy="6" r="5.3" fill="none" stroke="${ink}" stroke-width="1.3"/><path d="M6 2.8V6.2L8.4 7.7" fill="none" stroke="${ink}" stroke-width="1.1"/>`)];
-    return [drawing(right - size - 1, h / 2 - size / 2, size, size, "24 24", `<g fill="${ink}">${CALENDAR}</g>`)];
+    if (type === "time") return [drawing(css.toPixel(right - 14.5), css.toPixel(h / 2 - 6), 12, 12, "12 12", `<circle cx="6" cy="6" r="5.45" fill="none" stroke="${ink}" stroke-width="1.1"/><path d="M6 3V6.2L8 7.5" fill="none" stroke="${ink}" stroke-width="0.9"/>`)];
+    return [drawing(css.toPixel(right - size - 1.5), css.toPixel(h / 2 - size / 2 + 0.1), size, size, "24 24", `<g fill="${ink}">${CALENDAR}</g>`)];
   };
-  return single(c, write(value), { room: type === "time" ? 1.2 * size + 12 : 2.35 * size + 2, hidden: [write("")] });
+  c.high = type === "time" ? 1.05 * size + 6 : size + 4;
+  const room = type === "time" ? 1.14 * size + 11 : (type === "datetime-local" ? 2.29 : 2.35) * size + 1;
+  return single(c, write(value), { room, hidden: [write("")] });
 }
 
 function file(c) {
@@ -348,7 +349,7 @@ function file(c) {
   for (const k of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "display"]) delete said[k];
   for (const [all, k] of [["background", "backgroundColor"], ["border", "border"], ["padding", "padding"]]) if (style[all] != null) delete said[k];
   const grip = c.el({ ...said, whiteSpace: "pre", flexShrink: 0, marginRight: 4, ...style, ...(/^none/.test(style.display) ? {} : { display: "block" }) }, [say(c.n.props.multiple ? "Choose Files" : "Choose File")]);
-  if (!Object.keys(style).some((k) => NAMES.test(k))) grip.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.button, look.buttonEdge);
+  if (!Object.keys(style).some((k) => NAMES.test(k))) grip.skin = skin(look.button, look.buttonEdge);
   c.lay();
   c.style.alignItems = "flex-start";
   c.base = "content";
@@ -385,7 +386,7 @@ function select(c) {
   const arrow = !c.none;
   if (arrow) c.over = (w, h) => {
     const ink = css.color(ts.color);
-    const [x, y] = [w - (c.edges[0] ?? 0) - 8 - 6, h / 2 - 6];
+    const [x, y] = [w - (c.edges[0] ?? 0) - 14, css.toPixel(h / 2 - 0.5) - 6];
     return [drawing(x, y, 12, 12, "12 12", `<path d="M2 4.05 6 8.05 10 4.05" fill="none" stroke="rgb(${ink.slice(0, 3).join(",")})" stroke-opacity="${ink[3]}" stroke-width="2"/>`)];
   };
   const shown = [say(picked[0]?.label || EMPTY)];
@@ -406,7 +407,7 @@ function list(c, options, picked) {
     const label = String(o.props.label ?? textOf(o.children)).replace(/\s+/g, " ").trim();
     return { ...o, props: { ...o.props, style: { ...(deep && { paddingLeft: 20 }), ...(o.props.disabled && { color: "#808080" }), ...own, ...(fill.has(o) && { background: look.pick }) } }, children: [say(label || EMPTY)] };
   };
-  const walk = (nodes, deep) => nodes.flatMap((k) => (k.type === "option" ? [row(k, deep)] : k.type === "optgroup" ? [{ ...k, children: [{ type: "option", props: { style: {} }, children: [say(k.props.label || EMPTY)] }, ...walk(k.children, true).map((o) => ({ ...o, props: { ...o.props, style: { fontWeight: c.ts.fontWeight, ...o.props.style } } }))] }] : k.type === "#text" ? [] : walk(k.children ?? [], deep)));
+  const walk = (nodes, deep) => nodes.flatMap((k) => (k.type === "option" ? [row(k, deep)] : k.type === "optgroup" ? [{ ...k, children: [{ type: "option", props: { style: { paddingBottom: 2 } }, children: [say(k.props.label || EMPTY)] }, ...walk(k.children, true).map((o) => ({ ...o, props: { ...o.props, style: { fontWeight: c.ts.fontWeight, ...o.props.style } } }))] }] : k.type === "#text" ? [] : walk(k.children ?? [], deep)));
   // Baja lo justo para que se vea lo elegido.
   const all = optionsOf(n.children);
   const last = picked.length ? all.indexOf(picked[0]) + 1 + new Set(all.slice(0, all.indexOf(picked[0]) + 1).map((o) => o.group).filter(Boolean)).size : 0;
@@ -414,7 +415,7 @@ function list(c, options, picked) {
   c.lay();
   c.style.overflow = "hidden";
   c.style.lineHeight = "normal";
-  const line = `max(1lh + 1px, 16px)`;
+  const line = `max(1lh + ${all.some((o) => o.group) ? 2 : 1}px, 16px)`;
   return [c.el({ flexGrow: 1, flexShrink: 1, minWidth: 0, height: `calc(${rows} * ${line})` }, [c.el(up ? { marginTop: `calc(-${up} * ${line})` } : {}, walk(n.children, false))])];
 }
 
@@ -426,7 +427,7 @@ function progress(c) {
   const at = value == null ? null : Math.min(1, Math.max(0, value / max));
   const [bar, fill] = [c.part("-webkit-progress-bar"), c.part("-webkit-progress-value")];
   if (c.native) {
-    c.art = (w, h) => track(0, h / 4, w, h / 2, at == null ? [0, 0.2] : [0, at], look.accent, look);
+    c.art = (w, h) => (at == null ? track(0, h / 4, w, h / 2, 0.2, look.accent, look, { round: h / 4 }) : track(0, h / 4, w, h / 2, at, look.accent, look));
     return [];
   }
   c.lay();
@@ -450,7 +451,7 @@ function meter(c) {
   const kind = ["good", "fair", "poor"][far];
   const at = max > min ? (value - min) / (max - min) : 0;
   if (c.native) {
-    c.art = (w, h) => track(0, h / 4, w, h / 2, [0, at], look[kind], look, isDark(c.ts) ? look.line : FAINT, 1);
+    c.art = (w, h) => track(0, h / 4, w, h / 2, at, look[kind], look, { line: isDark(c.ts) ? look.line : FAINT, inset: 1 });
     return [];
   }
   const fill = c.part({ good: "-webkit-meter-optimum-value", fair: "-webkit-meter-suboptimum-value", poor: "-webkit-meter-even-less-good-value" }[kind]);
@@ -530,9 +531,9 @@ function summary(c) {
   style.display = "block";
   const { display, ...mark } = c.part("-webkit-details-marker") ?? {};
   if (/^none/.test(display) || /^(""|''|none)$/.test(c.part("marker")?.content)) return n.children;
-  const path = way === "open" ? "M0 0H10.5L5.25 9z" : "M0 0 9 5.25 0 10.5z";
+  const path = way === "open" ? "M0 0.75H10.5L5.25 9.75z" : "M0 0 9 5.25 0 10.5z";
   const shape = { type: "path", props: { d: path, fill: "currentColor" }, children: [] };
-  return [{ type: "svg", props: { viewBox: "0 0 16.8 10.5", style: { width: "1.05em", height: "0.656em", verticalAlign: "0.05em", ...(c.part("marker")?.color && { color: c.part("marker").color }), ...mark } }, children: [shape], owner: n.owner }, ...n.children];
+  return [{ type: "svg", props: { viewBox: "0 0 16.8 10.5", style: { width: "1.05em", height: "0.656em", verticalAlign: "0.02em", ...(c.part("marker")?.color && { color: c.part("marker").color }), ...mark } }, children: [shape], owner: n.owner }, ...n.children];
 }
 
 const MAKE = {
