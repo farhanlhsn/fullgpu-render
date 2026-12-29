@@ -226,3 +226,26 @@ fn un_fotograma_con_capas_no_depende_de_los_que_se_pintaron_antes() {
         assert_eq!(off, 0, "fotograma {k}: valores distintos de los que da un motor recién abierto");
     }
 }
+
+#[test]
+#[ignore = "necesita una GPU NVIDIA"]
+fn un_video_encogido_por_una_matriz_hace_la_media_tambien_si_llega_en_rgba() {
+    use crate::source::Source;
+    // Rayas de un texel, blancas y negras: encogidas a la cuarta parte, gris. El centro de cada píxel cae en el de un texel, para
+    // que una sola lectura dé blanco o negro.
+    let (w, h) = (128, 64);
+    let lines = |on: u8, off: u8| (0..w * h).map(|i| if i % 2 == 0 { on } else { off }).collect::<Vec<u8>>();
+    let rgba: Vec<u8> = lines(255, 0).into_iter().flat_map(|v| [v, v, v, 255]).collect();
+    let nv12 = [lines(235, 16), vec![128; w * h / 2]].concat();
+    for (name, source, frame) in [("NV12", Source::default(), nv12), ("RGBA", Source { alpha: true, ..Default::default() }, rgba)] {
+        let mut c = white();
+        c.add_source("v", w as u32, h as u32, &source);
+        c.upload("v", &frame);
+        let video = r#"{"kind":"video","source":"v","quad":[0,32,128,64],"rect":[0,32,128,64],"radius":0,"softness":1,"opacity":1}"#;
+        let got = ink(&mut c, &grouped(&[0.25, 0.0, 0.0, 1.0, 48.125, 0.0], video));
+        for x in 50..78 {
+            let v = got[64 * N + x];
+            assert!((v - 0.5).abs() < 0.06, "{name}, x {x}: {v}");
+        }
+    }
+}

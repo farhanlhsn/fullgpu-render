@@ -8,14 +8,15 @@ use cosmic_text::{
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use resvg::tiny_skia;
 use resvg::usvg::{self, FontData, FontKey, FontResolver};
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::{Angle, Format, Transform, Vector};
+use unicode_script::{Script, UnicodeScript};
 
-use crate::fonts;
+use crate::{emoji, fontconfig, fonts};
 use crate::layout::{hex_color, Breaks, Decoration, Line, TextSpan, TextSpec};
 
 #[derive(Default)]
@@ -89,6 +90,10 @@ pub struct TextRasterizer {
     /// Cuántas entradas de `fonts::missing` hay ya en la base de fuentes, y cuáles van en negrita fingida.
     web: usize,
     bold: HashSet<fontdb::ID>,
+    /// Nombres con los que ya están en la base las fuentes de reserva de fontconfig, y su peso.
+    spare: HashMap<String, Weight>,
+    /// Las fuentes instaladas de cada lista CSS que se ha pedido, con su peso e inclinación (ver `chain`).
+    chains: HashMap<(String, u16, bool), Arc<[Link]>>,
     /// Glifos en negrita fingida, que cosmic-text no sabe hacer.
     thick: HashMap<CacheKey, Option<SwashImage>>,
     scaler: ScaleContext,
@@ -138,6 +143,13 @@ impl Fallback for Spare {
     fn script_fallback(&self, script: unicode_script::Script, locale: &str) -> &[&'static str] {
         PlatformFallback.script_fallback(script, locale)
     }
+}
+
+/// Una fuente instalada de una lista CSS.
+struct Link {
+    fam: Fam,
+    weight: Weight,
+    id: Option<fontdb::ID>,
 }
 
 /// Un trozo de texto con la fuente que le toca.
@@ -388,12 +400,12 @@ impl TextRasterizer {
     /// Las fuentes del sistema se buscan una vez por proceso.
     pub fn new() -> Self {
         let (locale, db) = found().clone();
-        Self { fonts: FontSystem::new_with_locale_and_db_and_fallback(locale, db, Spare::new()), cache: SwashCache::new(), web: 0, bold: HashSet::new(), thick: HashMap::new(), scaler: ScaleContext::new() }
+        Self { fonts: FontSystem::new_with_locale_and_db_and_fallback(locale, db, Spare::new()), cache: SwashCache::new(), web: 0, bold: HashSet::new(), spare: HashMap::new(), chains: HashMap::new(), thick: HashMap::new(), scaler: ScaleContext::new() }
     }
 
-    /// Fuentes del proyecto entre las que se elige para una lista CSS, y la que queda detrás de ellas; None si la primera que
-    /// vale de la lista es una instalada.
-    fn web_faces(&mut self, list: Option<&str>, weight: Option<u16>, italic: bool) -> Option<(Vec<(fonts::Pick, Fam)>, Fam, Weight)> {
+    /// Fuentes del proyecto entre las que se elige para una lista CSS, y la lista de las que quedan detrás de ellas; None si la
+    /// primera que vale de la lista es una instalada.
+    fn web_faces(&mut self, list: Option<&str>, weight: Option<u16>, italic: bool) -> Option<(Vec<(fonts::Pick, Fam)>, String)> {
         let list = list.filter(|_| fonts::any())?;
         let mut picks = vec![];
         let names = family_names(list);
@@ -412,7 +424,6 @@ impl TextRasterizer {
         if picks.is_empty() {
             return None;
         }
-        let (fam, w) = self.face(Some(rest.as_deref().unwrap_or("sans-serif")), weight, italic);
         let picks: Vec<_> = picks.into_iter().map(|p| { let name = fonts::alias(&p); (p, Fam::Name(name)) }).collect();
         for (info, bold) in fonts::missing(self.web) {
             let id = self.fonts.db_mut().push_face_info(info);
@@ -421,30 +432,139 @@ impl TextRasterizer {
                 self.bold.insert(id);
             }
         }
-        Some((picks, fam, w))
+        Some((picks, rest.unwrap_or("sans-serif".into())))
     }
 
-    /// Reparte un texto entre las fuentes del proyecto que pide, letra a letra: cada una va con la primera que la tiene. Vacío si
-    /// no pide ninguna.
-    fn split_faces(&mut self, text: &str, font: Option<&str>, weight: Option<u16>, italic: bool) -> Vec<FaceSpan> {
-        let Some((picks, fam, w)) = self.web_faces(font, weight, italic) else { return vec![] };
-        let mut out: Vec<FaceSpan> = vec![];
-        let mut now: Option<usize> = None; // la de la letra anterior; picks.len() es la que queda detrás
-        for (at, c) in text.char_indices() {
-            // Los espacios y las marcas siguen con la fuente de su letra.
-            let stays = c.is_whitespace() || c.is_control() || matches!(c as u32, 0x300..=0x36f | 0x200c..=0x200f | 0xfe00..=0xfe0f | 0x20d0..=0x20ff);
-            let next = match now {
-                Some(i) if stays && (i == picks.len() || c.is_whitespace() || c.is_control() || picks[i].0.covers(c)) => i,
-                _ => picks.iter().position(|(p, _)| p.covers(c)).unwrap_or(picks.len()),
-            };
-            if now != Some(next) || out.is_empty() {
-                let (fam, w) = picks.get(next).map_or_else(|| (fam.clone(), w), |(p, f)| (f.clone(), Weight(p.weight)));
-                out.push((at..at, fam, w));
-                now = Some(next);
+    /// Las fuentes instaladas de una lista CSS, en orden: la primera es la de `face`.
+    fn chain(&mut self, list: &str, weight: u16, italic: bool) -> Arc<[Link]> {
+        let key = (list.to_string(), weight, italic);
+        if let Some(chain) = self.chains.get(&key) {
+            return chain.clone();
+        }
+        let mut faces = vec![self.face(Some(list), Some(weight), italic)];
+        for name in family_names(list).into_iter().filter(|n| self.usable(n)) {
+            let face = self.face(Some(name), Some(weight), italic);
+            if !faces.contains(&face) {
+                faces.push(face);
             }
-            out.last_mut().unwrap().0.end = at + c.len_utf8();
+        }
+        let link = |(fam, weight): (Fam, Weight)| Link { id: self.id_of(&fam, weight, italic), fam, weight };
+        let chain: Arc<[Link]> = faces.into_iter().map(link).collect();
+        self.chains.insert(key, chain.clone());
+        chain
+    }
+
+    /// Si una fuente instalada tiene esos caracteres.
+    fn covers(&mut self, link: &Link, chars: &[char]) -> bool {
+        let font = link.id.and_then(|id| self.fonts.get_font(id, link.weight));
+        font.is_some_and(|f| chars.iter().all(|c| f.as_swash().charmap().map(*c) != 0))
+    }
+
+    /// La fuente de reserva de Chrome para esos caracteres, ya en la base de fuentes con un nombre solo suyo. None sin fontconfig.
+    /// `used`: las que ya han salido en este trozo de texto, que van antes que otra nueva.
+    fn spare(&mut self, chars: &[char], lang: &str, weight: u16, used: &mut Vec<&'static fontconfig::Face>) -> Option<(Fam, Weight)> {
+        let face = match used.iter().find(|f| f.covers(chars)) {
+            Some(face) => *face,
+            None => {
+                used.push(fontconfig::covering(chars, lang)?);
+                used[used.len() - 1]
+            }
+        };
+        let bold = weight >= 600 && !face.bold && !face.color;
+        let name = format!("{}s{}{}", fonts::OWN, face.id, if bold { "b" } else { "" });
+        if let Some(weight) = self.spare.get(&name) {
+            return Some((Fam::Name(name), *weight));
+        }
+        let db = self.fonts.db_mut();
+        let same = |f: &&fontdb::FaceInfo| face.is(f) && !f.families[0].0.starts_with(fonts::OWN);
+        let mut info = db.faces().find(same).cloned();
+        if info.is_none() {
+            // Está fuera de las carpetas que mira fontdb.
+            db.load_font_source(fontdb::Source::File(face.file.clone().into()));
+            info = db.faces().find(same).cloned();
+        }
+        let mut info = info?;
+        let english = fontdb::Language::English_UnitedStates;
+        info.families = vec![(name.clone(), english), (fonts::OWN.into(), english)];
+        let weight = info.weight;
+        let id = db.push_face_info(info);
+        if bold {
+            self.bold.insert(id);
+        }
+        self.spare.insert(name.clone(), weight);
+        Some((Fam::Name(name), weight))
+    }
+
+    /// Reparte un texto entre las fuentes de su lista, letra a letra: cada una va con la primera del proyecto que la tiene. Con `lang`
+    /// (los textos con medidas de CSS), como Chrome: cuentan también las instaladas y, si no la tiene ninguna, la que elige fontconfig
+    /// para ese idioma; sin él, de eso se encarga cosmic-text, que en negrita prefiere una negrita de verdad. Un emoji sale siempre en
+    /// color. Vacío si todo sale en la de `face`.
+    fn split_faces(&mut self, text: &str, font: Option<&str>, weight: Option<u16>, italic: bool, lang: Option<&str>) -> Vec<FaceSpan> {
+        let lang = lang.filter(|_| fontconfig::ready());
+        let web = self.web_faces(font, weight, italic);
+        let own = web.is_some();
+        let (picks, rest) = web.unwrap_or_else(|| (vec![], font.unwrap_or("Segoe UI").into()));
+        let wanted = weight.unwrap_or(600);
+        let chain = self.chain(&rest, wanted, italic);
+        let mut out: Vec<FaceSpan> = vec![];
+        let mut now: Option<(Fam, Weight)> = None; // la del trozo anterior
+        let (mut script, mut used) = (Script::Common, vec![]);
+        for emoji::Cluster { range, emoji } in emoji::clusters(text) {
+            let chars: Vec<char> = text[range.clone()].chars().filter(|c| !emoji::is_hidden(*c)).collect();
+            // Las de reserva se comparten mientras no cambie la escritura.
+            let own_script = chars.first().map_or(Script::Common, |c| c.script());
+            if !matches!(own_script, Script::Common | Script::Inherited) && own_script != script {
+                script = own_script;
+                used.clear();
+            }
+            // Los saltos y lo que no se ve siguen con la fuente de lo anterior. Los espacios, si no manda Chrome, también.
+            let blank = chars.is_empty() || (lang.is_none() && chars[0].is_whitespace());
+            let face = match now.clone().filter(|_| blank) {
+                Some(face) => face,
+                None => self.face_for(&chars, emoji && fontconfig::ready(), &picks, &chain, wanted, (lang, &mut used)),
+            };
+            match out.last_mut() {
+                Some(span) if now.as_ref() == Some(&face) => span.0.end = range.end,
+                _ => out.push((range, face.0.clone(), face.1)),
+            }
+            now = Some(face);
+        }
+        // Un texto normal no se trocea: toma el camino de siempre.
+        if !own && out.iter().all(|(_, fam, w)| *fam == chain[0].fam && *w == chain[0].weight) {
+            out.clear();
         }
         out
+    }
+
+    /// La fuente de un trozo que no se puede partir. `picks`: las del proyecto; `chain`: las instaladas.
+    fn face_for(&mut self, chars: &[char], emoji: bool, picks: &[(fonts::Pick, Fam)], chain: &[Link], weight: u16, (lang, used): (Option<&str>, &mut Vec<&'static fontconfig::Face>)) -> (Fam, Weight) {
+        let base = &chars[..chars.len().min(1)];
+        let web = |chars: &[char]| picks.iter().find(|(p, _)| chars.iter().all(|c| p.covers(*c)) && (!emoji || p.color())).map(|(p, f)| (f.clone(), Weight(p.weight)));
+        if let Some(face) = web(chars) {
+            return face;
+        }
+        // Un emoji sale en color aunque otra fuente de la lista tenga su dibujo en blanco y negro.
+        if let Some(face) = emoji.then(|| self.spare(base, fontconfig::EMOJI, weight, &mut vec![])).flatten() {
+            return face;
+        }
+        let of = |l: &Link| (l.fam.clone(), l.weight);
+        if chars.is_empty() || self.covers(&chain[0], chars) {
+            return of(&chain[0]);
+        }
+        let Some(lang) = lang else { return web(base).unwrap_or_else(|| of(&chain[0])) };
+        // Si ninguna tiene la letra con todas sus marcas, la que tenga la letra.
+        for part in [chars, base] {
+            if let Some(face) = web(part) {
+                return face;
+            }
+            if let Some(link) = chain.iter().find(|l| self.covers(l, part)) {
+                return of(link);
+            }
+            if let Some(face) = self.spare(part, lang, weight, used) {
+                return face;
+            }
+        }
+        of(&chain[0])
     }
 
     /// Peso que hay que pedir a cosmic-text para no salir de `family`: el exacto si existe; si no, el más cercano de esa
@@ -530,7 +650,7 @@ impl TextRasterizer {
 
     /// Buffer con el texto colocado (ancho natural o partido en `max_width`, con la alineación pedida) y el ancho de su caja.
     fn layout(&mut self, spec: &TextSpec, line_h: f32) -> (Buffer, f32) {
-        let faces = self.split_faces(&spec.text, spec.font.as_deref(), spec.weight, false);
+        let faces = self.split_faces(&spec.text, spec.font.as_deref(), spec.weight, false, None);
         let (fam, weight) = self.face(spec.font.as_deref(), spec.weight, false);
         let attrs = Attrs::new().family(fam.family()).weight(weight);
         let align = alignment(spec);
@@ -601,13 +721,17 @@ impl TextRasterizer {
 
     /// Fuente de la que salen las medidas de una lista CSS: la que tiene el espacio, como en Chrome.
     fn own_font(&mut self, font: Option<&str>, weight: Option<u16>, italic: bool) -> (Fam, Weight, Option<fontdb::ID>) {
-        let (fam, weight) = match self.split_faces(" ", font, weight, italic).pop() {
+        let (fam, weight) = match self.split_faces(" ", font, weight, italic, None).pop() {
             Some((_, fam, weight)) => (fam, weight),
             None => self.face(font, weight, italic),
         };
-        let style = if italic { Style::Italic } else { Style::Normal };
-        let id = self.fonts.db().query(&fontdb::Query { families: &[fam.family()], weight, stretch: fontdb::Stretch::Normal, style });
+        let id = self.id_of(&fam, weight, italic);
         (fam, weight, id)
+    }
+
+    fn id_of(&self, fam: &Fam, weight: Weight, italic: bool) -> Option<fontdb::ID> {
+        let style = if italic { Style::Italic } else { Style::Normal };
+        self.fonts.db().query(&fontdb::Query { families: &[fam.family()], weight, stretch: fontdb::Stretch::Normal, style })
     }
 
     /// Estilo de un tramo; sin tramo, el del texto base.
@@ -744,12 +868,13 @@ impl TextRasterizer {
             runs.push(self.run(spec, Some(s), color));
         }
 
+        let lang = |own: Option<&str>| spec.normal_line_height.then(|| own.or(spec.lang.as_deref()).unwrap_or("en").to_string());
         let mut faces: Vec<(FaceSpan, usize)> = vec![];
         for (range, i) in &parts {
             let span = i.checked_sub(1).map(|i| &spec.spans[i]);
             let font = span.and_then(|s| s.font.as_deref()).or(spec.font.as_deref());
             let wanted = span.and_then(|s| s.weight).or(spec.weight);
-            let split = self.split_faces(&text[range.clone()], font, wanted, runs[*i].italic);
+            let split = self.split_faces(&text[range.clone()], font, wanted, runs[*i].italic, lang(span.and_then(|s| s.lang.as_deref())).as_deref());
             faces.extend(split.into_iter().map(|(r, fam, w)| ((r.start + range.start..r.end + range.start, fam, w), *i)));
         }
 
@@ -788,7 +913,7 @@ impl TextRasterizer {
         }
         // Lo que no cabe: las líneas de más y, sin partir, las que se salen.
         let total = lines.len();
-        let dots = if spec.ellipsis || spec.max_lines.is_some() { self.split_faces("\u{2026}", spec.font.as_deref(), spec.weight, spec.italic) } else { vec![] };
+        let dots = if spec.ellipsis || spec.max_lines.is_some() { self.split_faces("\u{2026}", spec.font.as_deref(), spec.weight, spec.italic, lang(None).as_deref()) } else { vec![] };
         let limit = spec.max_lines.map_or(total, |m| m.max(1));
         let mut lines: Vec<(LayoutLine, Rc<str>)> = lines
             .into_iter()
@@ -1237,10 +1362,15 @@ impl FontResolver for TextRasterizer {
         if let Some(key) = self.web_key(font, |p| p.covers(c)).filter(|k| !used.contains(k)) {
             return Some(key);
         }
+        let db = self.fonts.db();
+        // La misma que en los demás textos, si se puede preguntar a fontconfig.
+        let lang = if emoji::clusters(c.encode_utf8(&mut [0; 4]))[0].emoji { fontconfig::EMOJI } else { "en" };
+        if let Some(i) = fontconfig::covering(&[c], lang).and_then(|face| db.faces().position(|f| face.is(f))) {
+            return Some(FontKey(i as u64)).filter(|k| !used.contains(k));
+        }
         type Found = HashMap<(char, FontKey), Option<FontKey>>;
         static FOUND: Mutex<Option<Found>> = Mutex::new(None);
         let first = *used.first()?;
-        let db = self.fonts.db();
         let search = || {
             // Detrás de una del proyecto, una recta y normal.
             let base = if first.0 >= WEB { (Style::Normal, false, 400) } else { db.faces().nth(first.0 as usize).map(|f| (f.style, f.monospaced, f.weight.0))? };
@@ -2104,6 +2234,58 @@ ii", 32.0) };
         let high = |t: &mut TextRasterizer, text: &str, font: &str| t.measure(&TextSpec { normal_line_height: true, ..with_font(text, font, 400) }).height;
         let (one, two, both) = (high(&mut t, "abc", &mono), high(&mut t, "DEF", "Arial"), high(&mut t, "abc DEF", "Mezcla, Arial"));
         assert!(both >= one.max(two), "{one} {two} {both}");
+    }
+
+    // ---------- Fuentes de reserva de Linux ----------
+
+    /// La fuente instalada de cada trozo de un texto: el nombre de su familia, si no es la primera de la lista.
+    #[cfg(target_os = "linux")]
+    fn spares(t: &mut TextRasterizer, text: &str, font: &str, weight: u16) -> Vec<(String, String)> {
+        let first = t.face(Some(font), Some(weight), false);
+        let split = t.split_faces(text, Some(font), Some(weight), false, Some("en"));
+        let name = |fam: &Fam, w: Weight| {
+            let id = t.id_of(fam, w, false).unwrap();
+            let source = t.fonts.db().face(id).unwrap();
+            let real = t.fonts.db().faces().find(|f| f.post_script_name == source.post_script_name && !f.families[0].0.starts_with('\u{1}'));
+            real.unwrap().families[0].0.clone()
+        };
+        split.iter().map(|(r, fam, w)| (text[r.clone()].to_string(), if (fam, *w) == (&first.0, first.1) { String::new() } else { name(fam, *w) })).collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lo_que_no_tiene_ninguna_fuente_de_la_lista_sale_con_la_de_fontconfig() {
+        let mut t = TextRasterizer::new();
+        let wanted = |chars: &str, lang: &str| fontconfig::covering(&chars.chars().collect::<Vec<_>>(), lang).map(|f| f.file.clone());
+        if !t.installed("Liberation Sans") || wanted("\u{627}", "en").is_none_or(|f| !f.ends_with("/DejaVuSans.ttf")) {
+            return; // este sistema elige otras
+        }
+        let of = |t: &mut TextRasterizer, text: &str| spares(t, text, "Liberation Sans", 400);
+        let part = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(of(&mut t, "Hola, qué tal"), [], "un texto normal no se trocea");
+        assert_eq!(of(&mut t, "Hi \u{645}\u{631}"), [part("Hi ", ""), part("\u{645}\u{631}", "DejaVu Sans")]);
+        // La lista se recorre letra a letra, antes que la reserva.
+        let list = spares(&mut t, "a\u{2708}", "Liberation Sans, DejaVu Sans Mono", 400);
+        assert_eq!(list, [part("a", ""), part("\u{2708}", "DejaVu Sans Mono")]);
+        // La caja de Chrome; con la Noto que elige cosmic-text eran 135.
+        let tall = t.measure(&TextSpec { font_size: 64.0, normal_line_height: true, ..with_font("\u{645}\u{631}\u{62d}\u{628}\u{627}", "Liberation Sans", 400) });
+        assert_eq!(tall.height, 74.0);
+        // Un texto del SDK sigue con la reserva de siempre.
+        assert_eq!(t.split_faces("Hi \u{645}\u{631}", Some("Liberation Sans"), Some(400), false, None).len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn un_emoji_sale_en_color_y_un_signo_que_no_lo_es_no() {
+        let mut t = TextRasterizer::new();
+        if fontconfig::covering(&['\u{1f600}'], fontconfig::EMOJI).is_none_or(|f| !f.color) {
+            return; // sin una fuente de emojis
+        }
+        let mut colored = |text: &str, weight: u16| picture(&mut t, &with_font(text, "DejaVu Sans, sans-serif", weight)).2.chunks(4).any(|p| p[3] > 200 && p[0].abs_diff(p[2]) > 60);
+        for (text, color) in [("\u{1f600}", true), ("\u{2764}\u{fe0f}", true), ("\u{2764}", false), ("\u{1f600}\u{fe0e}", false), ("1\u{fe0f}\u{20e3}", true), ("1", false)] {
+            assert_eq!(colored(text, 400), color, "{text:?}");
+        }
+        assert!(colored("\u{1f600}", 700), "la negrita fingida no lo borra");
     }
 
     // ---------- Las del proyecto en trazos, funciones, versalitas y puntos suspensivos ----------

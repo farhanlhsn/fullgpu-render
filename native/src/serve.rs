@@ -133,7 +133,7 @@ fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
 /// Lee peticiones hasta que se cierra stdin. Las texturas se piden aquí, así que varias peticiones seguidas se preparan a la vez.
 fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &AtomicU64, shots: &Sender<Shot>, replies: &Sender<Reply>) {
     let mut planner = Planner::new(root, 1.0, rasters, Arc::new(AtomicUsize::new(0)));
-    let mut ranges: HashMap<(String, Option<SystemTime>), bool> = HashMap::new();
+    let mut known: HashMap<(String, Option<SystemTime>, bool, bool), Arc<crate::source::Source>> = HashMap::new();
     for line in input.lines() {
         let Ok(line) = line else { return };
         let mut ask: Ask = match serde_json::from_str(&line) {
@@ -167,13 +167,13 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
             let mut streams = part.take_streams();
             for s in streams.iter_mut().chain(&mut ask.ahead) {
                 let path = format!("{root}/{}", s.file);
-                let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok());
-                s.full_range = match ranges.get(&key) {
-                    Some(known) => *known,
+                let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok(), s.opaque, s.raw);
+                s.source = match known.get(&key) {
+                    Some(found) => found.clone(),
                     None => {
-                        let full = ffmpeg::probe_full_range(&path)?;
-                        ranges.insert(key, full);
-                        full
+                        let found = Arc::new(crate::source::Source::open(&path, s.opaque, s.raw)?);
+                        known.insert(key, found.clone());
+                        found
                     }
                 };
             }
@@ -394,10 +394,10 @@ impl Painter {
 /// De dónde salen los fotogramas de un vídeo abierto.
 enum Source {
     /// Un ffmpeg aparte, leído en su hilo.
-    Pipe(Receiver<Vec<u8>>),
+    Pipe(Receiver<anyhow::Result<Vec<u8>>>),
     /// NVDEC en este proceso, a unos buffers que se turnan (los que retiene la GPU más uno).
     #[cfg(feature = "zerocopy")]
-    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize },
+    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize, row: u32 },
 }
 
 /// Un fotograma decodificado.
@@ -408,13 +408,13 @@ enum Picture {
 }
 
 impl Source {
-    fn next(&mut self, #[allow(unused)] w: u32) -> anyhow::Result<Option<Picture>> {
+    fn next(&mut self) -> anyhow::Result<Option<Picture>> {
         match self {
-            Self::Pipe(rx) => Ok(rx.recv().ok().map(Picture::Bytes)),
+            Self::Pipe(rx) => Ok(rx.recv().ok().transpose()?.map(Picture::Bytes)),
             #[cfg(feature = "zerocopy")]
-            Self::Shared { dec, bufs, turn } => {
+            Self::Shared { dec, bufs, turn, row } => {
                 *turn = (*turn + 1) % bufs.len();
-                Ok(dec.next(&bufs[*turn], padded_row(w))?.then(|| Picture::Shared(bufs[*turn].buf.clone())))
+                Ok(dec.next(&bufs[*turn], *row)?.then(|| Picture::Shared(bufs[*turn].buf.clone())))
             }
         }
     }
@@ -475,13 +475,14 @@ impl Videos {
             }
             let mut last = None;
             for _ in 0..=((at - tape.next) / tape.step).round().max(0.0) as usize {
-                match tape.source.next(tape.w)? {
+                match tape.source.next()? {
                     Some(p) => last = Some(p),
                     None => break, // si da menos fotogramas de los previstos, se queda en el último
                 }
             }
             if last.is_none() && tape.shown.is_none() {
-                last = self.ending(comp, s, fps)?;
+                // Un vídeo que ya ha terminado: su último fotograma, que es lo que se ve en el render.
+                last = ffmpeg::ending(&format!("{}/{}", self.root, s.file), s, fps, s.source.cpu_only().is_none()).map(Picture::Bytes);
             }
             let tape = self.tapes.get_mut(&s.id).expect("sigue abierto");
             (tape.next, tape.shown) = (at + tape.step, Some(at));
@@ -521,63 +522,39 @@ impl Videos {
 
     fn open(&mut self, comp: &mut Compositor, s: &Stream, scrub: bool, fps: f64, n: usize) -> anyhow::Result<()> {
         let at = s.src_start_sec;
-        let source = self.source(comp, s, at, scrub, fps)?;
+        let source = self.source(comp, s, scrub, fps)?;
         let exact = !(scrub && matches!(source, Source::Pipe(_)));
-        comp.add_source(&s.id, s.w, s.h, s.full_range);
+        comp.add_source(&s.id, s.w, s.h, &s.source);
         self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
         Ok(())
     }
 
-    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, at: f64, scrub: bool, fps: f64) -> anyhow::Result<Source> {
-        let (path, dur) = (format!("{}/{}", self.root, s.file), s.src_duration(fps));
-        let every = ffmpeg::sampling(fps, s.step);
+    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, scrub: bool, fps: f64) -> anyhow::Result<Source> {
+        let path = format!("{}/{}", self.root, s.file);
         #[cfg(feature = "zerocopy")]
-        if let Some(cuda) = &self.cuda {
-            match zerocopy::Decoder::open(cuda, &path, at, dur, s.rate, &every, s.w, s.h) {
+        if let Some(cuda) = self.cuda.as_ref().filter(|_| s.source.cpu_only().is_none()) {
+            match zerocopy::Decoder::open(cuda, &path, s, fps) {
                 Ok(dec) => {
-                    let size = (padded_row(s.w) * s.h * 3 / 2) as u64;
+                    let (w, h) = ffmpeg::stored_size(s);
+                    let row = padded_row(w);
+                    let size = (row * h * 3 / 2) as u64;
                     let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
-                    return Ok(Source::Shared { dec, bufs, turn: 0 });
+                    return Ok(Source::Shared { dec, bufs, turn: 0, row });
                 }
                 Err(e) if e.to_string().contains("no frames") => return Ok(Source::Pipe(channel().1)), // ya se ha acabado
                 Err(e) => eprintln!("{path}: decoding through a pipe: {e:#}"),
             }
         }
-        let args = if scrub { ffmpeg::quick_args(&path, at, s.w, s.h) } else { ffmpeg::decode_args(&path, at, dur, s.rate, &every, s.frames, s.w, s.h) };
-        let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h)?;
+        let dec = if scrub { ffmpeg::Frames::quick(&path, s, fps)? } else { ffmpeg::Frames::open(&path, s, fps)? };
         let (tx, rx) = sync_channel(4);
         thread::spawn(move || {
-            while let Ok(Some(frame)) = dec.next_frame() {
+            for frame in dec {
                 if tx.send(frame).is_err() {
                     break;
                 }
             }
         });
         Ok(Source::Pipe(rx))
-    }
-
-    /// Último fotograma de un vídeo que ya ha terminado en `s.src_start_sec`: es lo que se ve en el render.
-    fn ending(&self, comp: &Compositor, s: &Stream, fps: f64) -> anyhow::Result<Option<Picture>> {
-        let end = ffmpeg::probe_duration(&format!("{}/{}", self.root, s.file))?.min(s.src_start_sec);
-        for back in [0.1, 0.5, 2.0, 10.0] {
-            let at = (end - back).max(0.0);
-            let all = Stream { src_start_sec: at, frames: 1_000_000, ..s.clone() };
-            let mut source = self.source(comp, &all, at, false, fps)?;
-            let mut last = None;
-            while let Some(p) = source.next(s.w)? {
-                last = Some(p);
-            }
-            #[cfg(feature = "zerocopy")]
-            if let Some(Picture::Shared(buf)) = &last {
-                // El buffer se suelta con su fuente: se copia ya a la textura.
-                comp.fill(&s.id, buf);
-                return Ok(None);
-            }
-            if last.is_some() || at == 0.0 {
-                return Ok(last);
-            }
-        }
-        Ok(None)
     }
 
     /// Cierra los que llevan más tiempo sin usarse hasta que queden `n`.

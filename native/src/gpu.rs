@@ -1,6 +1,7 @@
 //! Compositor wgpu: sube NV12 decodificado por NVDEC, compone con shaders/compose.wgsl (el mismo shader que
 //! usa el navegador), convierte en la GPU a NV12 (o a otro formato: pixels.rs) y lo lee de vuelta con un anillo de buffers.
 
+use crate::develop::{Developer, Print};
 use crate::ffmpeg::{padded_row, strip_rows};
 use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Filter, Mask};
 use crate::matrix::Matrix;
@@ -8,6 +9,7 @@ use crate::paint::{self, Paint, PaintUniform};
 use crate::pixels::{Color, Part, Pixels, Plane};
 use crate::rasters::{Gpu, Key, Raster};
 use crate::sharp;
+use crate::source::Source;
 use crate::svg;
 use crate::text::TextImage;
 use std::cell::{OnceCell, RefCell};
@@ -377,11 +379,15 @@ const MAX_SIGMA: f32 = 6.0;
 const MIN_SIGMA: f32 = 0.05;
 
 struct SourceTex {
+    /// Tamaño al que se decodifica.
     w: u32,
     h: u32,
-    full_range: bool,
+    /// Qué hay en `y` y cómo lo lee fs_video: 0, NV12 de rango limitado; 1, de rango completo; 2, RGBA.
+    kind: f32,
     y: wgpu::Texture,
     uv: wgpu::Texture,
+    /// Si hay que revelarlo antes de componer.
+    print: Option<Print>,
 }
 
 struct Readback {
@@ -417,6 +423,8 @@ pub struct Compositor {
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
+    /// Se prepara cuando hace falta.
+    developer: Option<Developer>,
     /// Ampliación de toda la salida.
     pub scale: f32,
     /// Por id, con cada ampliación (sharp::step) que esté en uso.
@@ -583,6 +591,7 @@ impl Compositor {
             }),
             frame: Output { canvas: texture(&device, 2, 2, F::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING), planes: vec![], ring: vec![] },
             sources: HashMap::new(),
+            developer: None,
             scale: 1.0,
             texts: HashMap::new(),
             images: HashMap::new(),
@@ -659,12 +668,21 @@ impl Compositor {
         self.frame = Output::new(&self.device, w, h, canvas, pixels, plane);
     }
 
-    pub fn add_source(&mut self, name: &str, w: u32, h: u32, full_range: bool) {
+    /// `w` y `h`, el tamaño al que se ve; los fotogramas se suben como salen del decodificador (ffmpeg::stored_size).
+    pub fn add_source(&mut self, name: &str, w: u32, h: u32, source: &Source) {
         use wgpu::TextureFormat as F;
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let y = texture(&self.device, w, h, F::R8Unorm, usage);
-        let uv = texture(&self.device, w / 2, h / 2, F::Rg8Unorm, usage);
-        self.sources.insert(name.into(), SourceTex { w, h, full_range, y, uv });
+        let size = (w, h);
+        let (w, h) = if source.sideways() { (h, w) } else { (w, h) };
+        let rgba = source.rgba();
+        let y = texture(&self.device, w, h, if rgba { F::Rgba8Unorm } else { F::R8Unorm }, usage);
+        let uv = if rgba { texture(&self.device, 1, 1, F::Rg8Unorm, usage) } else { texture(&self.device, w / 2, h / 2, F::Rg8Unorm, usage) };
+        let print = (!source.plain()).then(|| {
+            let developer = self.developer.get_or_insert_with(|| Developer::new(&self.device));
+            developer.print(&self.device, source, size, &y, &uv)
+        });
+        let kind = if rgba || print.is_some() { 2.0 } else if source.full_range { 1.0 } else { 0.0 };
+        self.sources.insert(name.into(), SourceTex { w, h, kind, y, uv, print });
     }
 
     pub fn remove_source(&mut self, name: &str) {
@@ -724,21 +742,15 @@ impl Compositor {
         );
     }
 
-    /// Sube un fotograma NV12 (plano Y y plano UV entrelazado) de una fuente.
+    /// Sube un fotograma de una fuente: NV12 (plano Y y plano UV entrelazado) o RGBA.
     pub fn upload(&self, name: &str, nv12: &[u8]) {
         let s = &self.sources[name];
+        if s.y.format() == wgpu::TextureFormat::Rgba8Unorm {
+            return self.write(&s.y, nv12, s.w * 4, s.w, s.h);
+        }
         let y_len = (s.w * s.h) as usize;
         self.write(&s.y, &nv12[..y_len], s.w, s.w, s.h);
         self.write(&s.uv, &nv12[y_len..], s.w, s.w / 2, s.h / 2);
-    }
-
-    /// Copia ya un fotograma NV12 de la GPU (filas de `padded_row(w)` bytes) a la textura de una fuente.
-    #[cfg(feature = "zerocopy")]
-    pub fn fill(&self, name: &str, buffer: &wgpu::Buffer) {
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        self.copy_source(&mut enc, name, buffer);
-        self.queue.submit([enc.finish()]);
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     fn copy_source(&self, enc: &mut wgpu::CommandEncoder, name: &str, buffer: &wgpu::Buffer) {
@@ -870,8 +882,7 @@ impl Compositor {
                 }
                 Draw::Video { source, quad, rect, radius, softness, opacity, uv } => {
                     let (y_plane, uv_plane) = rec.videos[source.as_str()].clone();
-                    let full = if self.sources[source].full_range { 1.0 } else { 0.0 };
-                    let mut u = DrawUniform::new(*quad, *rect, [0.0; 4], [*radius, *softness, *opacity, full]);
+                    let mut u = DrawUniform::new(*quad, *rect, [0.0; 4], [*radius, *softness, *opacity, self.sources[source].kind]);
                     u.color2 = *uv;
                     let extra = [(1, samp.clone()), (4, wgpu::BindingResource::TextureView(&y_plane)), (5, wgpu::BindingResource::TextureView(&uv_plane))];
                     self.push(rec, &self.video, u, turn, to, &extra);
@@ -1302,7 +1313,10 @@ impl Compositor {
         let videos = self
             .sources
             .iter()
-            .map(|(k, s)| (k.as_str(), (s.y.create_view(&Default::default()), s.uv.create_view(&Default::default()))))
+            .map(|(k, s)| {
+                let y = s.print.as_ref().map_or_else(|| s.y.create_view(&Default::default()), |p| p.view.clone());
+                (k.as_str(), (y, s.uv.create_view(&Default::default())))
+            })
             .collect();
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
         let mut rec = Recording { videos, uniforms: Vec::new(), paints: Vec::new(), passes: vec![background], layers: HashMap::new(), used: HashMap::new(), chunks, paint_chunks };
@@ -1316,6 +1330,9 @@ impl Compositor {
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (name, buffer) in uploads {
             self.copy_source(&mut enc, name, buffer);
+        }
+        if let Some(developer) = &self.developer {
+            self.sources.values().filter_map(|s| s.print.as_ref()).for_each(|p| developer.run(&mut enc, p));
         }
         for p in passes.iter().filter(|p| p.clear.is_some() || !p.draws.is_empty()) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1693,7 +1710,7 @@ mod tests {
             }
         }
         nv12[w * h..].fill(128);
-        c.add_source("v", w as u32, h as u32, false);
+        c.add_source("v", w as u32, h as u32, &Source::default());
         c.upload("v", &nv12);
         let right_half = Draw::Video {
             source: "v".into(),
@@ -1707,6 +1724,37 @@ mod tests {
         c.render(&[right_half], 0);
         let out = c.read(0).unwrap();
         assert!(luma(&out, 64, 4, 16) > 220, "con uv solo se ve la mitad blanca: {}", luma(&out, 64, 4, 16));
+    }
+
+    /// Una fuente de 16x8 que llena el lienzo, en RGBA.
+    fn developed(source: &Source, frame: &[u8]) -> impl Fn(usize) -> [u8; 3] {
+        let mut c = Compositor::open().unwrap();
+        c.output(Pixels::Rgba, Color::Bt709);
+        c.resize(16, 8, "#ffffff");
+        c.add_source("v", 16, 8, source);
+        c.upload("v", frame);
+        let all = [0.0, 0.0, 16.0, 8.0];
+        c.render(&[Draw::Video { source: "v".into(), quad: all, rect: [0.0, -50.0, 16.0, 108.0], radius: 0.0, softness: 1.0, opacity: 1.0, uv: [0.0, 0.0, 1.0, 1.0] }], 0);
+        let out = c.read(0).unwrap();
+        move |x| out[(4 * 16 + x) * 4..][..3].try_into().unwrap()
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn revela_los_videos_tumbados_y_los_de_otros_colores() {
+        use crate::source::{Light, Matrix};
+        let near = |got: [u8; 3], want: [i32; 3], what: &str| assert!(got.iter().zip(want).all(|(g, w)| (*g as i32 - w).abs() <= 2), "{what}: {got:?}, se esperaba {want:?}");
+        // Guardado en vertical (8x16), arriba verde puro de BT.601 y abajo negro; de lado, el verde queda a la derecha.
+        let mut nv12 = [vec![145; 64], vec![16; 64]].concat();
+        nv12.extend([[54, 34].repeat(16), vec![128; 32]].concat());
+        let px = developed(&Source { turn: [0, 1, -1, 0], matrix: Matrix::Bt601, ..Default::default() }, &nv12);
+        near(px(2), [0, 0, 0], "izquierda");
+        near(px(13), [0, 255, 1], "derecha");
+        // El blanco de referencia de PQ (203 nits) se queda donde lo pone Chrome.
+        let gray = |y: u8| [vec![y; 128], vec![128; 64]].concat();
+        near(developed(&Source { light: Light::Pq, wide: true, matrix: Matrix::Bt2020, ..Default::default() }, &gray(143))(8), [186, 186, 186], "PQ");
+        // Con transparencia llega en RGBA premultiplicado.
+        near(developed(&Source { alpha: true, ..Default::default() }, &[128, 0, 0, 128].repeat(128))(8), [255, 127, 127], "rojo a la mitad sobre blanco");
     }
 
     #[test]
