@@ -98,18 +98,17 @@ npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --pro
 
 There is no browser involved. `react`, `remotion` and `@remotion/media` are mapped at bundle time (esbuild) to a small
 runtime that evaluates your components once per frame, lays the result out with flexbox
-([Yoga](https://github.com/facebook/yoga)), measures text with the same font engine that draws it, and hands the
+([Yoga](https://github.com/facebook/yoga)) and CSS grid, measures text with the same font engine that draws it, and hands the
 native engine a draw list.
 
 How close it gets, measured with SSIM against Remotion 4.0.539 stills of the same frames (1.0 = identical):
 
 | Project (unmodified) | Frames compared | SSIM vs Remotion |
 |---|---|---:|
-| [`remotion-baseline/src/index.tsx`](remotion-baseline/src/index.tsx): the benchmark scene, two videos in device frames, shadows, CJK title | 30, 450, 1350 | 0.987 – 0.989 |
-| [`examples/remotion-project`](examples/remotion-project/src/index.tsx): spring title, flex row of cards with borders and shadows, `Img`, `Series` captions | 12, 75, 130 | 0.989 – 0.992 |
+| [`remotion-baseline/src/index.tsx`](remotion-baseline/src/index.tsx): the benchmark scene, two videos in device frames, shadows, CJK title | 30, 450, 1350 | 0.997 |
+| [`examples/remotion-project`](examples/remotion-project/src/index.tsx): spring title, flex row of cards with borders and shadows, `Img`, `Series` captions | 12, 75, 130 | 0.995 |
 
-The remaining differences are anti-aliasing and font fallback: for CJK in a CSS font list, Chrome picks the next
-family in the list (Microsoft YaHei) while the engine uses its own fallback.
+Measured on Linux. The remaining differences are the anti-aliasing of the letters and rounded corners, and one level of color in gradients.
 
 **Supported:**
 - `remotion`: every export. `Sequence`, `Series`, `Loop`, `Freeze`, `Img`, `Video`, `Audio` (several at once, with volume curves, speed and loops),
@@ -130,7 +129,7 @@ npm install @remotion/rive @napi-rs/canvas                         # Rive
 npm install @remotion/effects webgpu @napi-rs/canvas               # effects
 ```
 
-**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, `<iframe>` and form elements.
+**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, `<table>`, `<iframe>` and form elements.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
 [`docs/llms-full.txt`](docs/llms-full.txt).
 

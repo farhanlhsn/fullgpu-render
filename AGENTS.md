@@ -28,12 +28,14 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/react/` | Remotion compatibility. Core: `project.mjs` (esbuild, which package maps to what), `runtime.mjs` (JSX + hooks), `remotion.mjs`, `react.mjs`, `layout.mjs` (Yoga → SDK nodes), `grid.mjs` + `cells.mjs` (CSS grid), `measure.mjs` |
 | `sdk/react/`, CSS | `values.mjs` (`calc()`, units), `css.mjs`, `paint.mjs`, `effects.mjs` (transforms), `lists.mjs`, `svg.mjs`; stylesheets: `stylesheet.mjs`, `styles.mjs`, `css-bundle.mjs`, `tailwind.mjs` |
 | `sdk/react/`, packages | One file per `@remotion/*` package that needs its own version (`transitions.mjs`, `lottie.mjs`, `gif.mjs`...); canvases: `canvases.mjs`, `three.mjs`, `skia.mjs`, `rive.mjs`, `image.mjs` (2D), `effect-chain.mjs` |
+| `sdk/bundle.mjs`, `browser/player/` | `fullgpu bundle` and the web player: `element.mjs` (`<fullgpu-player>`), `react.mjs` (`Player`), `core.mjs`, `draw.mjs` + `gpu.mjs` (the compositor in WebGPU), `text.mjs`, `media.mjs`. `sdk/platform.mjs` is what differs between Node and a browser (`platform.browser.mjs`) |
+| `sdk/serve.mjs`, `remote.mjs`, `job.mjs`, `media-rules.mjs` | Render server, its client (`renderOnServer`), one render in its own process, and what a request may read |
 | `sdk/studio/` | `fullgpu studio`: server, project thread (`worker.mjs`), props form, timeline, and the page in `ui/` |
 | `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `serve.rs` (`--serve`, the Studio), `layout.rs` (JSON schema), `feed.rs` (layout from a file or, in parts, from stdin) |
 | `native/src/`, pictures | `gpu.rs` (wgpu compositor), `paint.rs` (CSS boxes), `matrix.rs`, `text.rs` (cosmic-text), `fonts.rs`, `fontconfig.rs`, `emoji.rs`, `svg.rs` (resvg), `sharp.rs` (raster sizes), `rasters.rs` (which textures each frame needs) |
 | `native/src/`, media | `source.rs` (what an input video is), `develop.rs` (color, rotation, HDR), `ffmpeg.rs`, `zerocopy.rs` (feature), `audio.rs` (sound mixing), `export.rs` + `pixels.rs` (output formats) |
-| `shaders/` | WGSL. `compose.wgsl` is the compositor, `paint.wgsl` the CSS boxes, `effects.wgsl` filters and blends |
-| `browser/` | WebGPU + WebCodecs engine (same shaders) and its local server |
+| `shaders/` | WGSL, used by the engine and the player. `compose.wgsl` is the compositor, `paint.wgsl` the CSS boxes, `effects.wgsl` filters and blends, `transitions.wgsl` the shader transitions |
+| `browser/render.mjs`, `server.mjs` | WebGPU + WebCodecs engine of the benchmark (same shaders) and its local server |
 | `scene/`, `tools/bench.mjs` | Benchmark scene and measurement tooling |
 | `remotion-baseline/` | The same benchmark scene as a real Remotion project (reference and acceptance test) |
 | `examples/` | SDK examples and `examples/remotion-project` (rendered GIFs in `docs/examples/`) |
@@ -47,6 +49,7 @@ npm install
 npm test                                   # all JS tests (no GPU needed); a new test file has to be added to the `test` script
 npm run build                              # cargo build --release of the engine
 cd native && cargo test --release          # Rust tests; on a machine with an NVIDIA GPU add `-- --include-ignored --test-threads=1`
+npm run shaders                            # regenerate browser/player/shaders.mjs after changing shaders/
 npm run llms                               # regenerate docs/llms-full.txt after changing the CLI, the API or CSS support
 claude plugin validate .                   # after touching .claude-plugin/ or the skill
 npm run media                              # synthetic inputs in media/ (needs ffmpeg)

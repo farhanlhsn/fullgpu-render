@@ -243,11 +243,6 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `{ kind: "radial", center, radius, stops }`, `{ kind: "ellipse", center, radius }` or `{ kind: "polygon", points }`;
   `radius` is a number or `[rx, ry]`, and stops and points are at most 32. Both are in the children's coordinates and turn
   with them.
-- `transition({ effect, progress, x, y, width, height, opacity }, before, after)`: goes from one scene to another with a shader. `progress` is from `0` to `1`, and `before`
-  and `after` are nodes, or lists of them, in the same coordinates as the box. Both are drawn, and what falls outside the box is cut. Effects and their options:
-  `"dissolve"` (`lineWidth`, `spreadColor`, `hotColor`, `pow`, `intensity`), `"linearBlur"` (`intensity`), `"zoomBlur"` (`rotation`, in radians), `"ripple"` (`amplitude`, `speed`),
-  `"crosswarp"`, `"crossZoom"` (`strength`), `"dreamyZoom"` (`rotation`, `scale`), `"swap"` (`reflection`, `perspective`, `depth`),
-  `"bookFlip"` (`direction`: `"from-right"`, `"from-left"`, `"from-top"`, `"from-bottom"`) and `"filmBurn"` (`seed`).
   More options of `group`, which `rect`, `image`, `svg`, `video` and `text` take too:
   - Transforms: `scale` (a number or `[sx, sy]`), `skew: [x, y]` or a number (degrees), `rotateX`, `rotateY` (degrees), `z` and `perspective` (px), or `matrix`
     (6 or 16 numbers, as in CSS). `preserve3d: true` puts the children of a group in the same 3D space and paints them from back to front (a cube,
@@ -257,6 +252,11 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
     filter string.
   - `blend`: `"multiply"`, `"screen"`, `"overlay"`... (the CSS blend modes and `"plus-lighter"`), and `isolate: true` so that the children only blend with each
     other. An `opacity` below 1 multiplies into the children; add `isolate: true` to fade them together as one layer.
+- `transition({ effect, progress, x, y, width, height, opacity }, before, after)`: goes from one scene to another with a shader. `progress` is from `0` to `1`, and `before`
+  and `after` are nodes, or lists of them, in the same coordinates as the box. Both are drawn, and what falls outside the box is cut. Effects and their options:
+  `"dissolve"` (`lineWidth`, `spreadColor`, `hotColor`, `pow`, `intensity`), `"linearBlur"` (`intensity`), `"zoomBlur"` (`rotation`, in radians), `"ripple"` (`amplitude`, `speed`),
+  `"crosswarp"`, `"crossZoom"` (`strength`), `"dreamyZoom"` (`rotation`, `scale`), `"swap"` (`reflection`, `perspective`, `depth`),
+  `"bookFlip"` (`direction`: `"from-right"`, `"from-left"`, `"from-top"`, `"from-bottom"`) and `"filmBurn"` (`seed`).
 - `bitmap({ data, pixelWidth, pixelHeight, x, y, width, height, radius, opacity, key })`: RGBA pixels made in JavaScript, 4 bytes per pixel, in rows of
   `pixelWidth` (by default `width` x `height`). `data` is a `Uint8Array`, or a function, async or not, that returns it and is called only for the frames that are
   drawn. Pixels that do not change are sent once; with the same `key` as in the frame before, `data` is not even called. `premultiplied: true` if the

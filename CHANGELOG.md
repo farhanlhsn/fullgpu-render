@@ -108,6 +108,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 - A crash of the engine in the middle of a render (a lost GPU, a shader that does not compile) left the command waiting for ever. It ends with exit code 1 and the reason,
   and leaves no temporary files.
+- The code of a React project, bundled for each command, stayed in the system's temporary folder (up to 5 MB each time).
+- `--help` after a command prints the help.
 - A video shows the last picture of its file that has already started, like a browser. It used to be the nearest one, so some frames were one picture ahead.
 - Videos in Three.js textures, in canvases, with `effects` and inside `<Freeze>` look like the ones that the engine draws: BT.601, full range, HDR, rotated and
   mirrored files, pixels that are not square, transparency, and the same frame at any frame rate or speed. Damaged and cut-short files give the same warnings.

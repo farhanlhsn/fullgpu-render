@@ -131,8 +131,7 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 | `frame N is outside the composition` | Frames go from 0 to `durationInFrames - 1`. |
 | `Could not download the engine for vX (HTTP 404)` | No binaries for that version or no network: set `FULLGPU_BIN` to an engine binary. |
 | `text sizes are estimated ...` warning from `check` | The engine was not available; line breaks may differ. Use `still` to confirm. |
-| Centered lines are not centered | Use `<br>` or `whiteSpace: "pre"` for line breaks; a plain `
-` is a space, as in CSS. |
+| Centered lines are not centered | Use `<br>` or `whiteSpace: "pre"` for line breaks; a plain `\n` is a space, as in CSS. |
 | `doctor` fails on NVENC or CUDA | Install an ffmpeg build with NVENC and CUDA (on Windows: gyan.dev "full"). |
 | `font "X" is not installed and the project does not load it` warning | Declare the font (see section 5), or choose one that is installed. |
 | `... needs the npm package "webgpu"`, or `needs "three" in your project` | Run the `npm install` of the message in the project. |
