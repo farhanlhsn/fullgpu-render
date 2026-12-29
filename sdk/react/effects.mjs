@@ -92,6 +92,9 @@ export function placement(s, { L, T, W, H, from }, view, opts, warn) {
   return { place: { matrix, box: [0, 0, W, H], ...back, ...(deep && { preserve3d: true }) }, page, moved: true };
 }
 
+/** Lo mismo que `placement` para una caja que no se transforma. */
+export const unmoved = (L, T, W, H, from) => ({ place: { x: L + W / 2 - W / 2, y: T + H / 2 - H / 2, scale: 1, rotate: 0 }, page: [from[0] + L, from[1] + T], moved: false });
+
 /** La perspectiva que una caja pone a sus hijos: { d, x, y } (el punto de fuga, en sus coordenadas) o undefined. */
 export function viewOf(s, W, H, opts, warn) {
   if (!isSet(s.perspective)) return undefined;

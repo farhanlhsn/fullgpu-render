@@ -445,6 +445,7 @@ impl Source {
 struct Tape {
     w: u32,
     h: u32,
+    halve: u32,
     /// Segundos de fuente entre fotogramas.
     step: f64,
     source: Source,
@@ -546,7 +547,7 @@ impl Videos {
         let source = self.source(comp, s, scrub, fps)?;
         let exact = !(scrub && matches!(source, Source::Pipe(_)));
         comp.add_source(&s.id, s.w, s.h, &s.source);
-        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
+        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, halve: s.halve, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
         Ok(())
     }
 
@@ -592,7 +593,7 @@ impl Tape {
     /// Si este vídeo puede dar el fotograma de `s` sin volver a abrirse.
     fn reaches(&self, s: &Stream, ask: &Ask, fps: f64) -> bool {
         // En reproducción vale otro tamaño parecido: un vídeo que crece poco a poco no se abre en cada fotograma.
-        let size = (self.w, self.h) == (s.w, s.h) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
+        let size = (self.w, self.h, self.halve) == (s.w, s.h, s.halve) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
         if !size || (self.step - s.rate / fps).abs() > 1e-9 || !(self.exact || ask.scrub) {
             return false;
         }

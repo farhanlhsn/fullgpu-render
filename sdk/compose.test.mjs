@@ -130,9 +130,22 @@ test("video: flujo con inicio absoluto (dentro de una sequence), velocidad y rec
   const v = out.frames[5].draws.find((d) => d.kind === "video");
   assert.equal(v.source, s.id);
   assert.deepEqual(v.uv, [0, 0.25, 1, 0.75]);
-  // Decodifica a la resolución que se ve: 100 px de ancho visibles = toda la fuente a 100 px de ancho.
-  assert.deepEqual([s.w, s.h], [100, 200]);
   assert.equal(out.frames[2].draws.length, 0, "antes de su inicio no se dibuja");
+});
+
+test("un vídeo se decodifica a la resolución que se ve; por debajo de la mitad, partiéndolo por la mitad las veces que haga falta", async () => {
+  // Fuente de 1000x2000 vista entera a lo ancho.
+  const size = async (...widths) => {
+    const { streams: [s] } = await compile(comp(({ frame }) => video({ src: "v.mp4", x: 0, y: 0, width: widths[frame % widths.length], height: 100 })), { probe });
+    return [s.w, s.h, s.halve];
+  };
+  assert.deepEqual(await size(600), [600, 1200, undefined]);
+  assert.deepEqual(await size(500), [500, 1000, undefined]);
+  // La última mitad la hace el shader con varias lecturas, que así ve todo el color de la fuente.
+  assert.deepEqual(await size(400), [1000, 2000, undefined]);
+  assert.deepEqual(await size(240), [500, 1000, 1]);
+  assert.deepEqual(await size(100), [250, 500, 2]);
+  assert.deepEqual(await size(100, 600), [600, 1200, undefined], "manda la vez que se ve más grande");
 });
 
 test("video con fit fill no recorta", async () => {

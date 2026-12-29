@@ -212,31 +212,52 @@ fn fs_shape(v: VOut) -> @location(0) vec4f {
 
 @group(0) @binding(2) var img: texture_2d<f32>;
 
+// Nivel de una textura que toca leer donde un píxel del lienzo avanza `step` texels por donde menos: el normal hasta la mitad de su
+// tamaño y, por debajo, el más pequeño que aún tiene un texel por píxel, como en Chrome.
+fn level(step: f32) -> f32 {
+  return select(0.0, floor(log2(step) + 1e-3), step > 2.002);
+}
+
+fn level_at(texel: vec2f) -> f32 {
+  return level(min(length(dpdx(texel)), length(dpdy(texel))));
+}
+
+// Texels por píxel de pantalla, a lo ancho y a lo alto del quad, con una homografía. `size`: texels de la textura en todo el quad.
+fn texels(px: vec2f, size: vec2f) -> vec2f {
+  return vec2f(pixel(px, vec2f(1.0, 0.0)), pixel(px, vec2f(0.0, 1.0))) / max(d.quad.zw, vec2f(1e-3)) * size;
+}
+
 // Una transformación puede encoger mucho una textura en una dirección: cada píxel hace la media de los texels que le tocan
-// con varias lecturas. `size`: texels de la textura en todo el quad.
+// con varias lecturas. `size`: los de la textura (en el nivel que se lea) en todo el quad.
 fn taps(px: vec2f, size: vec2f) -> vec2i {
-  let texels = vec2f(pixel(px, vec2f(1.0, 0.0)), pixel(px, vec2f(0.0, 1.0))) / max(d.quad.zw, vec2f(1e-3)) * size;
-  return vec2i(clamp(ceil(texels - 0.5), vec2f(1.0), vec2f(16.0)));
+  return vec2i(clamp(ceil(texels(px, size) - 0.5), vec2f(1.0), vec2f(16.0)));
 }
 
 // Desplazamiento de la lectura `i` de las n.x * n.y, en uv del quad.
 fn tap(px: vec2f, n: vec2i, i: i32) -> vec2f {
-  let step = vec2f(pixel(px, vec2f(1.0, 0.0)), pixel(px, vec2f(0.0, 1.0))) / max(d.quad.zw, vec2f(1e-3));
+  let step = texels(px, vec2f(1.0));
   return ((vec2f(f32(i % n.x), f32(i / n.x)) + 0.5) / vec2f(n) - 0.5) * step;
 }
 
 // Texto o imagen ya rasterizados (premultiplicados) en una textura que cubre el quad; d.params.x redondea esquinas.
 @fragment
 fn fs_image(v: VOut) -> @location(0) vec4f {
+  let size = vec2f(textureDimensions(img));
+  var lod = level_at(v.uv * size);
+  var c: vec4f;
   if (d.mat[0].w == 1.0) {
-    let n = taps(v.px, vec2f(textureDimensions(img)));
-    var sum = vec4f(0.0);
+    // La misma regla que sin girar; las lecturas solo suman lo que en la otra dirección encoge de más.
+    let step = texels(v.px, size);
+    lod = min(level(min(step.x, step.y)), f32(textureNumLevels(img) - 1u));
+    let n = taps(v.px, size / exp2(lod));
     for (var i = 0; i < n.x * n.y; i++) {
-      sum += textureSampleLevel(img, samp, v.uv + tap(v.px, n, i), 0.0);
+      c += textureSampleLevel(img, samp, v.uv + tap(v.px, n, i), lod);
     }
-    return sum / f32(n.x * n.y) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+    c /= f32(n.x * n.y);
+  } else {
+    c = textureSampleLevel(img, samp, v.uv, lod);
   }
-  return textureSample(img, samp, v.uv) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  return c * d.params.z * coverage(v.px) * clip_coverage(v.pos);
 }
 
 // Coordenada de la fuente de vídeo dentro de la parte mostrada (d.color2), para recortar como object-fit: cover.

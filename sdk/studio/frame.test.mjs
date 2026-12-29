@@ -10,7 +10,7 @@ import { describeError } from "./errors.mjs";
 
 const probe = async () => ({ w: 1920, h: 1080 });
 const comp = composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => [
-  video({ src: "a.mp4", x: 0, y: 0, width: 320 + frame, height: 180, startFrom: 2, playbackRate: 1.5 }),
+  video({ src: "a.mp4", x: 0, y: 0, width: 960 + frame, height: 540, startFrom: 2, playbackRate: 1.5 }),
   frame > 10 && text({ text: "uno", x: 10, y: 10 }),
   group({ blur: 3 }, [text({ text: "dos", x: 10, y: 10 }), image({ src: "logo.png", x: 0, y: 0, width: 10, height: 10 })]),
 ]);
@@ -66,7 +66,7 @@ test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", a
   const whole = await compile(comp, { probe });
   const [s] = whole.streams;
   assert.equal(streamId(s, { frame: s.from, fps: 30, stamp: () => "1" }), (await packed(33)).streams[0].id);
-  assert.equal(s.w, 410, "en el layout entero ya se sabe el tamaño mayor");
+  assert.equal(s.w, 1050, "en el layout entero ya se sabe el tamaño mayor");
 });
 
 test("soundWindow deja los tramos que suenan entre dos instantes, empezando cerca", () => {

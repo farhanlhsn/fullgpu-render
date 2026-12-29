@@ -114,17 +114,17 @@ test("lo que no se entiende se avisa y no cuenta", () => {
 
 const measure = async (specs) =>
   specs.map((s) => {
-    // Letras de medio em: las palabras que no caben pasan a la línea siguiente, y una que no cabe sola se parte.
+    // Letras de medio em: las palabras que no caben pasan a la línea siguiente, y una que no cabe sola se sale.
     const text = s.text ?? s.spans.map((p) => p.text).join("");
     const w = (t) => t.length * s.fontSize * 0.5;
     let [lines, now, width] = [1, 0, 0];
     for (const word of text.split(" ")) {
       const next = now ? now + w(` ${word}`) : w(word);
-      if (s.maxWidth && next > s.maxWidth) [lines, now] = [lines + (now ? 1 : 0) + Math.ceil(w(word) / s.maxWidth) - 1, w(word)];
+      if (s.maxWidth && next > s.maxWidth) [lines, now] = [lines + (now ? 1 : 0), w(word)];
       else now = next;
       width = Math.max(width, now);
     }
-    return { width: Math.min(width, s.maxWidth ?? Infinity), lines, normalLineHeight: s.fontSize, height: lines * s.fontSize, baseline: (lines - 1) * s.fontSize + s.fontSize * 0.8 };
+    return { width, lines, normalLineHeight: s.fontSize, height: lines * s.fontSize, baseline: (lines - 1) * s.fontSize + s.fontSize * 0.8 };
   });
 
 /** Rectángulos "x y ancho alto" de los fondos que se pintan, en orden. */
@@ -166,6 +166,27 @@ test("rejillas dentro de otras, de un flex y de una línea; padding, borde y lo 
   assert.deepEqual(await rects(h("div", { style: { display: "inline-grid", position: "absolute", gridTemplateColumns: "auto auto", gap: 5, background: "#00ff00" } }, cell({}, "ab"), cell({}, "abcd"))), ["0 0 65 20", "0 0 20 20", "25 0 40 20"], "tan ancha como su contenido");
   const over = grid({ height: 100, padding: 10, border: "5px solid #000000" }, cell({ position: "absolute", right: 0, bottom: 0, width: 30, height: 20 }), cell({}));
   assert.deepEqual((await rects(over)).slice(1), ["115 65 170 70", "265 125 30 20"], "lo absoluto no ocupa celda, y va encima");
+});
+
+test("en una rejilla los márgenes no se funden, y un flex no aprieta a los suyos por debajo de su contenido", async () => {
+  const two = { gridTemplateColumns: "1fr 1fr" };
+  assert.deepEqual(await rects(grid(two, cell({}, cell({ height: 20, margin: "10px 0" })), cell({ margin: "5px 0" }))), ["100 50 100 40", "100 60 100 20", "200 55 100 30"]);
+  assert.deepEqual(await rects(grid({ ...two, margin: "10px 0", position: "static" }, cell({ height: 10, marginTop: 20 }))), ["0 30 100 10"]);
+  const row = (width) => grid({ gridTemplateColumns: `${width}px` }, cell({ display: "flex" }, cell({ width: 60, height: 10 }, "abcd"), cell({ flex: 1 }, "ab")));
+  assert.deepEqual(await rects(row(100)), ["100 50 100 20", "100 50 60 10", "160 50 40 20"]);
+  assert.deepEqual(await rects(row(50)), ["100 50 50 20", "100 50 40 10", "140 50 20 20"], "se sale");
+});
+
+test("lo absoluto de dentro de una celda se coloca en la caja que lo sujeta, aunque esté fuera de la rejilla", async () => {
+  const page = (style, ...kids) => rects(h("div", { style: { position: "absolute", left: 10, top: 10, width: 300, height: 200 } }, h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", padding: 20, ...style } }, cell({ height: 30 }), cell({ height: 30 }, ...kids))));
+  assert.deepEqual((await page({}, cell({ position: "absolute", inset: 0 }))).at(-1), "10 10 300 200");
+  assert.deepEqual((await page({ position: "relative" }, cell({ position: "absolute", inset: 5 }))).at(-1), "15 15 290 60");
+  assert.deepEqual((await page({}, cell({ position: "absolute", right: 0, width: "10%", height: 5 }))).at(-1), "280 30 30 5", "a lo alto se queda donde caería");
+  assert.deepEqual((await page({}, cell({ height: 12 }), cell({ position: "absolute", bottom: 0, height: 5, width: 7 }))).at(-1), "160 205 7 5");
+  // Y lo que es hijo de la propia rejilla, alineado como sus elementos.
+  const still = (style) => rects(h("div", { style: { position: "absolute", width: 200, height: 100, display: "grid", padding: 10, ...style } }, cell({ position: "absolute", width: 20, height: 20 })));
+  assert.deepEqual(await still({}), ["0 0 20 20"]);
+  assert.deepEqual(await still({ justifyItems: "center", alignItems: "end" }), ["90 80 20 20"]);
 });
 
 test("calc(), min() y vw en las pistas, los huecos y los elementos", async () => {

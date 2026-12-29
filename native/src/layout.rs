@@ -327,6 +327,9 @@ pub struct Stream {
     /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
     #[serde(default = "every_frame")]
     pub step: usize,
+    /// Cuántas veces hay que partir la fuente por la mitad para llegar a `w` x `h`; 0: se escala de golpe.
+    #[serde(default)]
+    pub halve: u32,
     /// Si se pinta sin su transparencia, en caso de tenerla.
     #[serde(default)]
     pub opaque: bool,
@@ -340,7 +343,7 @@ pub struct Stream {
 
 impl Default for Stream {
     fn default() -> Self {
-        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, opaque: false, raw: false, source: Default::default() }
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, halve: 0, opaque: false, raw: false, source: Default::default() }
     }
 }
 

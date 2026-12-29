@@ -99,7 +99,7 @@ export const setViewport = (w, h) => {
 
 /**
  * Un número con su unidad: { n } sin ella, { px, pct } de longitud, { deg } o { sec }. null si la unidad no se conoce. En `env`:
- * `fontSize` y `rootFontSize`; `ch`, lo que mide un "0" (null: no se sabe todavía); `width` y `height` de la composición, y `size`, lo que
+ * `fontSize` y `rootFontSize`; `ch`, lo que mide un "0" (null: no se sabe todavía); `lh` y `rlh`, una línea; `width` y `height` de la composición, y `size`, lo que
  * mide el 100 %, si se sabe.
  */
 function quantity(v, unit, env) {
@@ -113,6 +113,7 @@ function quantity(v, unit, env) {
   if (u === "rem") return { px: v * rootFontSize, pct: 0 };
   if (u === "ex") return { px: (v * fontSize) / 2, pct: 0 }; // lo que mide en casi todas las letras; Chrome lo lee de la fuente
   if (u === "ch") return ch == null ? null : { px: v * ch, pct: 0 };
+  if (u === "lh" || u === "rlh") return env[u] == null ? null : { px: v * env[u], pct: 0 }; // solo se saben con la letra medida
   if (u === "ms" || u === "s") return { sec: u === "s" ? v : v / 1000 };
   const of = u.match(/^[sld]?(vw|vh|vi|vb|vmin|vmax)$/)?.[1];
   if (!of) return null;
