@@ -21,7 +21,7 @@ async function fakeMeasure(specs) {
 }
 
 /** Lo que se pinta, en coordenadas absolutas. `css`: una hoja de estilos del proyecto. */
-async function draw(el, { css, warnings = [] } = {}) {
+async function draw(el, { css, warnings = [], measure = fakeMeasure } = {}) {
   const warn = (m) => warnings.push(m);
   let host = renderFrame(h("div", { style: { position: "absolute", left: 0, top: 0, width: 600, fontSize: 16 } }, el), { ...CONFIG, frame: 0 });
   let text;
@@ -34,7 +34,7 @@ async function draw(el, { css, warnings = [] } = {}) {
       else out.push({ ...n, x: nx, y: ny, opacity: no });
     }
   };
-  walk(await layoutFrame(host, { ...CONFIG, measure: fakeMeasure, warn, text }), 0, 0, 1);
+  walk(await layoutFrame(host, { ...CONFIG, measure, warn, text }), 0, 0, 1);
   return out;
 }
 const rects = (nodes) => nodes.filter((n) => n.type === "rect");
@@ -235,4 +235,15 @@ test("<input type=\"image\"> es una imagen, con su width; sin src, su alt", asyn
   const out = await draw(h("div", null, h("input", { type: "image", src: "/go.png", width: 60, height: "30" })));
   assert.deepEqual(out.filter((n) => n.type === "image").map(spot), [[0, 0, 60, 30]]);
   assert.deepEqual(words(await draw(h("input", { type: "image", alt: "Send" }))).map(text), ["Send"]);
+});
+
+test("el texto de un botón no se parte por lo que se pierde al contar en 1/64 px", async () => {
+  // Lo que mide un navegador de «Go now» a 13.33 px; el hueco de una caja, en cambio, lo trunca.
+  const measure = async (specs) => specs.map(({ maxWidth, spans }) => {
+    const box = spans?.find((s) => s.box)?.box;
+    const [w, height] = box ? [Math.floor(box[0] * 64) / 64, box[1]] : [45.9326171875, 15];
+    return maxWidth < w ? { width: 25, height: 30, lines: 2, normalLineHeight: 15 } : { width: w, height, lines: 1, normalLineHeight: 15, boxes: [[0, 0]] };
+  });
+  const out = await draw(h("div", { style: { position: "absolute", left: 20 } }, h("button", null, "Go now")), { measure });
+  assert.deepEqual(words(out).map((n) => n.maxWidth), [undefined]);
 });

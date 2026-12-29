@@ -1608,7 +1608,8 @@ function measureText(b, texts, maxWidth) {
   const natural = get(base);
   const lh = lineHeightPx(b.ts, natural.normalLineHeight);
   const how = maxWidth == null ? null : breaking(b);
-  const over = how != null && natural.width > maxWidth + 0.01;
+  // Los anchos se cuentan en 1/64 px: lo que falte de uno no es que no quepa.
+  const over = how != null && natural.width > maxWidth + 1 / 64;
   const wraps = over && (!nowrap(b.ts) || how.ellipsis);
   // Sin partirse también puede tener más líneas de la cuenta, por saltos explícitos.
   const cut = !wraps && how?.maxLines < natural.lines;
