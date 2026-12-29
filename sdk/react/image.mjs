@@ -94,6 +94,17 @@ function imageClass() {
   };
 }
 
+/** drawImage() no puede leer un lienzo de WebGPU. Se para antes de llegar a la clase nativa, que lo convertiría en uno de los suyos. */
+function guarded(ctx) {
+  if (!ctx || Object.hasOwn(ctx, "drawImage")) return ctx;
+  const native = ctx.drawImage;
+  ctx.drawImage = function drawImage(image, ...rest) {
+    if ((image?.gpu ?? image) instanceof GpuCanvas) throw Object.assign(new TypeError("drawImage() cannot draw a canvas painted with WebGPU here"), { gpuImage: true });
+    return native.call(this, image, ...rest);
+  };
+  return ctx;
+}
+
 const elements = new WeakSet();
 /** Un <canvas>: el lienzo 2D nativo con lo que le falta para pasar por un elemento. */
 export function createCanvas(width = 300, height = 150) {
@@ -106,6 +117,7 @@ export function createCanvas(width = 300, height = 150) {
     dataset: {},
     nodeName: "CANVAS",
     tagName: "CANVAS",
+    ownerDocument: globalThis.document,
     getContext(kind, options) {
       if (el.gpu) return el.gpu.getContext(kind);
       if (kind === "webgpu") return (el.gpu = new GpuCanvas(el.width, el.height, el)).getContext(kind);
@@ -113,7 +125,7 @@ export function createCanvas(width = 300, height = 150) {
         warn(`getContext("${kind}") is not supported: only "2d" and, with the npm package webgpu, "webgpu"`);
         return null;
       }
-      return native.call(el, kind, options);
+      return guarded(native.call(el, kind, options));
     },
     getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: el.width, bottom: el.height, width: el.width, height: el.height }),
     setAttribute: (k, v) => void ((k === "width" || k === "height") && (el[k] = Number(v))),
@@ -133,7 +145,7 @@ class OffscreenCanvas {
 }
 
 /** Copia de una imagen o de un lienzo que se puede pintar y que no cambia si cambia el original. */
-function bitmapOf(source, x = 0, y = 0, width = source.width, height = source.height, options = {}) {
+export function bitmapOf(source, x = 0, y = 0, width = source.width, height = source.height, options = {}) {
   const [w, h] = [options.resizeWidth ?? Math.abs(width), options.resizeHeight ?? Math.abs(height)];
   const copy = createCanvas(w, h);
   const ctx = copy.getContext("2d");

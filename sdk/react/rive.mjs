@@ -2,6 +2,7 @@
 // avanza lo que va de un fotograma a otro, así que cada uno sale siempre igual.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { activeEffects, Chain } from "./effects.mjs";
 import { cancelRender, track, warn } from "./env.mjs";
 import { useImperativeHandle, useLayoutEffect, useRef } from "./hooks.mjs";
 import { BLANK, createCanvas, openCanvas, pixelsOfImage, readSource } from "./image.mjs";
@@ -46,7 +47,7 @@ export function setup(init, dir) {
       return rive;
     }));
 
-  function RemotionRiveCanvas({ src, fit = "contain", alignment = "center", artboard, animation, onLoad, assetLoader, enableRiveAssetCdn = true, className, style, ref }) {
+  function RemotionRiveCanvas({ src, fit = "contain", alignment = "center", artboard, animation, onLoad, assetLoader, enableRiveAssetCdn = true, className, style, effects, effectsOutputSize, ref }) {
     if (!src) throw new Error("<RemotionRiveCanvas> needs a src");
     if (!FITS[fit]) throw new Error(`<RemotionRiveCanvas fit>: "${fit}" is not one of ${Object.keys(FITS).join(", ")}`);
     if (!ALIGNMENTS.includes(alignment)) throw new Error(`<RemotionRiveCanvas alignment>: "${alignment}" is not one of ${ALIGNMENTS.join(", ")}`);
@@ -64,7 +65,14 @@ export function setup(init, dir) {
       track(own.open(start, { src, artboard, animation, onLoad, assetLoader, enableRiveAssetCdn })).catch(fail);
       return () => own.dispose();
     }, [src, artboard, animation, assetLoader, enableRiveAssetCdn]);
-    const paint = () => player.current.paint({ width, height, time, fit, alignment });
+    const chain = useRef(null);
+    useLayoutEffect(() => () => chain.current?.dispose(), []);
+    const paint = () => {
+      const pixels = player.current.paint({ width, height, time, fit, alignment });
+      const active = activeEffects(effects);
+      if (!active.length || pixels === BLANK) return pixels;
+      return (chain.current ??= new Chain()).run({ source: { width, height, pixels }, effects: active, width: effectsOutputSize?.width ?? width, height: effectsOutputSize?.height ?? height, outputWidth: width, outputHeight: height });
+    };
     return h("canvas", { width, height, className, style: { width, height, ...style }, __media: { paint } });
   }
   return { RemotionRiveCanvas };

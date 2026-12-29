@@ -1,20 +1,27 @@
 // Sustituto de `@remotion/media`: Video y Audio con trimBefore/trimAfter, evaluados por el runtime propio. A diferencia de los de
 // `remotion`, al cambiar la velocidad cambia el tono salvo con preservePitch, y llevan props de tiempo (from, durationInFrames...).
-import { warn } from "./env.mjs";
-import { createElement as h } from "./runtime.mjs";
-import { media, timed } from "./remotion.mjs";
+import { activeEffects, EffectImage, EffectVideo } from "./effects.mjs";
+import { createElement as h, Fragment } from "./runtime.mjs";
+import { media, timed, timeline } from "./remotion.mjs";
 
 const OWN = ["trimBefore", "playbackRate", "loop", "loopBehavior"]; // los entiende media()
-const Media = ({ tag, ...props }) => media(tag, { preservePitch: false, ...props });
-const component = (tag, name) => (props) =>
+const Media = ({ tag, effects, effectsOutputSize, ...props }) => {
+  const el = media(tag, { preservePitch: false, ...props });
+  if (!activeEffects(effects).length) return el;
+  if (el?.type !== "video") return el && h(EffectImage, { ...el.props, fit: "contain", effects, effectsOutputSize }); // congelado: es una imagen
+  // La imagen pasa por sus efectos y el sonido sigue igual.
+  const { __media, src, ...rest } = el.props;
+  const { now, config } = timeline();
+  return h(Fragment, null, h("audio", { src, __media }), h(EffectVideo, { ...rest, src, media: __media, now, fps: config.fps, effects, effectsOutputSize }));
+};
+const component = (tag) => (props) =>
   timed(
     props,
     ({ style, effects, effectsOutputSize, ...rest }, crop) => {
-      if (effects?.length) warn(`effects on <${name}> are not supported yet: it is drawn without them`);
-      return h(Media, { ...rest, tag, ...((style || crop) && { style: { ...style, ...crop?.(style) } }) });
+      return h(Media, { ...rest, ...(tag === "video" && { effects, effectsOutputSize }), tag, ...((style || crop) && { style: { ...style, ...crop?.(style) } }) });
     },
     OWN,
   );
 
-export const Video = component("video", "Video");
-export const Audio = component("audio", "Audio");
+export const Video = component("video");
+export const Audio = component("audio");

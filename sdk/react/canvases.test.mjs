@@ -2,11 +2,15 @@
 // buscan aquí o en el proyecto de FULLGPU_TEST_PROJECT, y sin ellos se saltan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { bitmapStore } from "../bitmap.mjs";
 import { compile } from "../compose.mjs";
+import { createCurveSampler } from "./effects.mjs";
+import { resetEnv } from "./env.mjs";
+import { videoFrame } from "./frames.mjs";
 import { useProjectReact, useState } from "./hooks.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { findPackage, setProjectDir } from "./optional.mjs";
@@ -16,7 +20,7 @@ import { createElement as h, renderFrame } from "./runtime.mjs";
 const HOME = process.env.FULLGPU_TEST_PROJECT ?? process.cwd();
 const needs = (...names) => {
   setProjectDir(HOME);
-  const missing = names.filter((n) => !findPackage(n));
+  const missing = names.filter((n) => !findPackage(n) && !existsSync(join(HOME, "node_modules", n))); // los que solo son de ESM no se resuelven
   return { skip: missing.length ? `falta ${missing.join(", ")}` : false };
 };
 const measure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
@@ -43,7 +47,7 @@ async function project(code, files = {}) {
       }),
     );
     bitmaps.dispose();
-    return { frames, warnings };
+    return { frames, warnings: [...new Set(warnings)] };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -272,4 +276,77 @@ test("<RemotionRiveCanvas>: cada fotograma está en su segundo de la animación"
 test("<RemotionRiveCanvas>: una animación que no está o un archivo que no es de Rive anulan el render", needs(...RIVE), async () => {
   await assert.rejects(project(rive(`animation="nada"`), { "public/a.riv": riv() }), /a\.riv has no animation "nada"/);
   await assert.rejects(project(rive(""), { "public/a.riv": "hola" }), /is not a Rive file/);
+});
+
+test("la curva de curves() pasa por sus puntos, y entre ellos va por donde la de Remotion", () => {
+  const points = [[0, 0.1], [0.2, 0.8], [0.5, 0.3], [1, 0.9]];
+  const smooth = createCurveSampler(points, "smooth");
+  for (const [x, y] of points) assert.ok(Math.abs(smooth(x) - y) < 1e-3, `${x}`);
+  // Medidos en un fotograma de Remotion 4.0.552 (8 bits por canal).
+  for (const [x, y] of [[26 / 255, 0.694], [77 / 255, 0.631], [115 / 255, 0.353], [153 / 255, 0.286], [204 / 255, 0.51], [242 / 255, 0.796]]) assert.ok(Math.abs(smooth(x) - y) < 0.004, `${x}: ${smooth(x)} no es ${y}`);
+  const linear = createCurveSampler(points, "linear");
+  assert.ok(Math.abs(linear(0.1) - 0.45) < 1e-9 && Math.abs(linear(0.75) - 0.6) < 1e-9);
+  assert.deepEqual([createCurveSampler([[0.2, 0.3], [0.8, 0.6]])(0), createCurveSampler([[0.2, 0.3], [0.8, 0.6]])(1)], [0.3, 0.6]);
+});
+
+// Cambia el rojo por el azul en un lienzo 2D y apunta con qué medidas le llaman.
+const SWAP = `import { CanvasImage, createEffect, Img, Solid } from "remotion";
+const swap = createEffect({ type: "test/swap", label: "swap()", backend: "2d", calculateKey: () => "swap", schema: {},
+  validateParams: ({ amount }) => { if (amount < 0) throw new TypeError("amount must not be negative"); },
+  setup: () => ((globalThis.fxLog ??= []).push("setup"), {}), cleanup: () => {},
+  apply: ({ source, target, width, height, outputWidth, outputHeight }) => {
+    globalThis.fxLog.push([width, height, outputWidth, outputHeight]);
+    const ctx = target.getContext("2d");
+    ctx.clearRect(0, 0, width, height);
+    ctx.drawImage(source, 0, 0, width, height);
+    const px = ctx.getImageData(0, 0, width, height);
+    for (let i = 0; i < px.data.length; i += 4) [px.data[i], px.data[i + 2]] = [px.data[i + 2], px.data[i]];
+    ctx.putImageData(px, 0, 0);
+  } });`;
+
+test("createEffect(): un efecto 2D pinta sobre <Solid>, se prepara una vez, y apagado no hace nada", needs("@napi-rs/canvas"), async () => {
+  globalThis.fxLog = [];
+  const { frames, warnings } = await project(entry(`return <AbsoluteFill><Solid width={40} height={20} color="rgb(200, 100, 0)" effects={[swap()]} /><Solid width={40} height={20} color="red" effects={[swap({ disabled: true })]} /></AbsoluteFill>;`, SWAP));
+  assert.deepEqual(warnings, []);
+  for (const f of frames) {
+    assert.equal(f.length, 1); // el apagado es un color liso, sin mapa de bits
+    near(f[0].at(20, 10), [0, 100, 200, 255]);
+  }
+  assert.deepEqual(globalThis.fxLog.filter((l) => l === "setup"), ["setup"]);
+  const sized = await project(entry(`return <Solid width={40} height={20} pixelDensity={2} color="red" effects={[swap()]} effectsOutputSize={{ width: 10, height: 5 }} />;`, SWAP));
+  assert.deepEqual([globalThis.fxLog.at(-1), sized.frames[0][0].size, sized.frames[0][0].width], [[10, 5, 80, 40], [40, 20], 10]);
+  await assert.rejects(project(entry(`return <Solid width={4} height={4} effects={[swap({ amount: -1 })]} />;`, SWAP)), /amount must not be negative/);
+});
+
+test("un efecto que solo tiene versión de WebGL avisa, y la imagen sale sin él", needs("@napi-rs/canvas"), async () => {
+  const { frames, warnings } = await project(entry(`return <Solid width={40} height={20} color="red" effects={[gl()]} />;`, `import { createEffect, Solid } from "remotion"; const gl = createEffect({ type: "test/gl", label: "gl()", backend: "webgl2", calculateKey: () => "", validateParams() {}, setup() {}, apply() {}, cleanup() {}, schema: {} });`));
+  assert.deepEqual(warnings, ["the effect gl() is not drawn: it only has a WebGL version"]);
+  near(frames[0][0].at(20, 10), [255, 0, 0, 255]);
+});
+
+test("los efectos de @remotion/effects se encadenan en la GPU, también con uno 2D en medio", needs("@remotion/effects", "webgpu", "@napi-rs/canvas"), async () => {
+  const imports = `${SWAP} import { invert } from "@remotion/effects/invert"; import { grayscale } from "@remotion/effects/grayscale"; import { mirror } from "@remotion/effects/mirror"; import { tile } from "@remotion/effects/tile";`;
+  const solid = (effects) => `<Solid width={64} height={32} color="rgb(255, 128, 0)" effects={[${effects}]} />`;
+  const { frames, warnings } = await project(entry(`return <AbsoluteFill>${solid("invert()")}${solid("invert(), swap(), invert()")}${solid("grayscale()")}${solid("tile()")}</AbsoluteFill>;`, imports));
+  assert.deepEqual(warnings, []);
+  near(frames[2][0].at(32, 16), [0, 127, 255, 255]);
+  near(frames[2][1].at(32, 16), [0, 128, 255, 255]);
+  const [r, g, b] = frames[2][2].at(32, 16);
+  assert.ok(r === g && g === b && r > 100 && r < 200, `${[r, g, b]}`);
+  near(frames[2][3].at(32, 16), [255, 128, 0, 255]); // tile() lee la imagen en un lienzo 2D suyo
+});
+
+const ffmpeg = (...args) => spawnSync("ffmpeg", ["-v", "error", "-y", ...args]).status === 0;
+test("videoFrame() lee un vídeo pequeño sin etiquetas de color como BT.709, igual que el motor", { skip: ffmpeg("-version") ? false : "falta ffmpeg" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-video-"));
+  try {
+    const file = join(dir, "a.mkv");
+    // Y, U y V de un verde puro en BT.709; leídos como BT.601 el rojo y el verde cambian.
+    assert.ok(ffmpeg("-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=0.2,format=yuv420p,geq=lum=173:cb=42:cr=26", "-c:v", "ffv1", file));
+    resetEnv({ mediaRoot: dir });
+    const { data } = await videoFrame("a.mkv", 0, 1 / 30);
+    near([...data.subarray(0, 4)], [0, 255, 0, 255], 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

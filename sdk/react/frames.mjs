@@ -45,8 +45,8 @@ async function probe(file) {
   if (!s) throw new Error(`${file} has no video`);
   const turned = Math.abs(s.side_data_list?.find((d) => d.rotation != null)?.rotation ?? 0) % 180 === 90;
   const alpha = s.tags?.alpha_mode === "1" || s.tags?.ALPHA_MODE === "1";
-  // Sin etiqueta, un navegador supone BT.709 en alta definición y BT.601 por debajo.
-  const matrix = !s.color_space || s.color_space === "unknown" ? (s.height >= 720 ? "bt709" : "bt601") : "auto";
+  // Sin etiqueta es BT.709 con cualquier tamaño, como en Remotion y en los vídeos que lee el motor.
+  const matrix = !s.color_space || s.color_space === "unknown" ? "bt709" : "auto";
   return { width: turned ? s.height : s.width, height: turned ? s.width : s.height, matrix, decoder: alpha && { vp8: "libvpx", vp9: "libvpx-vp9" }[s.codec_name] };
 }
 

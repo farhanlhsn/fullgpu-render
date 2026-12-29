@@ -2,6 +2,8 @@
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
 import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
 import { useContext } from "./hooks.mjs";
+import { color as parseCss } from "./css.mjs";
+import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effects.mjs";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import * as env from "./env.mjs";
@@ -225,27 +227,30 @@ export function Freeze({ frame, active = true, children }) {
 
 // ---------- Imágenes, vídeo y sonido ----------
 
-/** Avisa de los efectos de Remotion (`effects`), que aún no se pintan. */
+/** Avisa de los efectos de Remotion (`effects`) donde aún no se pintan. */
 const noEffects = (effects, tag) => {
   if (effects?.length) warn(`effects on <${tag}> are not supported yet: it is drawn without them`);
 };
 
 export const Img = (props) =>
   timed(props, ({ src, effects, effectsOutputSize, onError, onImageError, onImageFrame, maxRetries, delayRenderRetries, delayRenderTimeoutInMilliseconds, crossOrigin, style, ...rest }, crop) => {
-    noEffects(effects, "Img");
     if (src == null) throw new Error("<Img> needs a src");
+    if (activeEffects(effects).length) {
+      const { objectFit: fit = rest.fit, ...look } = { ...style, ...crop?.(style) };
+      return h(EffectImage, { ...rest, src, fit, effects, effectsOutputSize, style: look });
+    }
     return h(LocalImg, { ...rest, src, style: crop ? { ...style, ...crop(style) } : style });
   });
 const LocalImg = ({ src, style, ...rest }) => h("img", { ...rest, ...(style && { style }), src: localMedia(src) });
 
 /** Una imagen en un <canvas>, para ponerle efectos: aquí, una imagen con su `fit`. */
 export const CanvasImage = ({ fit = "fill", width, height, style, ...rest }) =>
-  h(Img, { ...rest, style: { ...(width != null && { width }), ...(height != null && { height }), ...(fit !== "fill" && { objectFit: fit }), ...style } });
+  activeEffects(rest.effects).length ? h(Img, { ...rest, fit, width, height, style }) : h(Img, { ...rest, style: { ...(width != null && { width }), ...(height != null && { height }), ...(fit !== "fill" && { objectFit: fit }), ...style } });
 
 /** Rectángulo de un color. */
 export const Solid = (props) =>
   timed(props, ({ width, height, color = "transparent", effects, effectsOutputSize, pixelDensity, style, ref, ...rest }, crop) => {
-    noEffects(effects, "Solid");
+    if (activeEffects(effects).length) return h(EffectSolid, { ...rest, width, height, color, effects, effectsOutputSize, pixelDensity, style: { ...style, ...crop?.(style) } });
     return h("div", { ...rest, style: { width, height, backgroundColor: color, ...style, ...crop?.(style) } });
   });
 
@@ -373,6 +378,14 @@ export const Interactive = {
 export const Internals = {
   useUnsafeVideoConfig: () => (useContext(Timeline) ? useVideoConfig() : null),
   useMemoizedEffectDefinitions: (effects) => effects,
+  createEffect: (definition) => createEffect(definition),
+  createEffectImplementation: (implementation) => implementation,
+  createCurveSampler,
+  getEffectChainLink: () => null, // los efectos no se pasan texturas entre ellos: cada uno pinta en su lienzo
+  processColor(value) {
+    const [r, g, b, a] = parseCss(value);
+    return ((Math.round(a * 255) << 24) | (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b)) >>> 0;
+  },
   resolveSequenceDuration: ({ durationInFrames = Infinity, playbackRate = 1, loop }) => (loop ? Infinity : durationInFrames / playbackRate),
   usePremounting: ({ style }) => ({ effectivePremountFor: 0, effectivePostmountFor: 0, freezeFrame: 0, isPremountingOrPostmounting: false, premountingActive: false, postmountingActive: false, premountingStyle: style }),
   useVideoEnabled: () => true,
@@ -398,7 +411,14 @@ export const HtmlInCanvas = (props) => {
 export const isHtmlInCanvasSupported = () => false;
 export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = "HTML in canvas is not supported by fullgpu-render.";
 export const getHtmlInCanvasUnsupportedMessage = () => HTML_IN_CANVAS_UNSUPPORTED_MESSAGE;
-export const createEffect = (definition) => Object.assign((params = {}) => ({ definition, params }), { definition });
+/** Fábrica de un efecto para `effects`; sus parámetros se comprueban al crearlo. */
+export const createEffect = (definition) => {
+  const make = (params = {}) => {
+    definition.validateParams?.(params);
+    return { definition, params, effectKey: `${definition.type}-${definition.calculateKey?.(params) ?? ""}`, memoized: false };
+  };
+  return Object.assign(make, { definition });
+};
 export const createEffectImplementation = (implementation) => implementation;
 
 export const Experimental = {

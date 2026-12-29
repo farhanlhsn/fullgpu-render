@@ -55,6 +55,12 @@ function withImages(device) {
   queue.copyExternalImageToTexture = ({ source, origin = [0, 0], flipY = false }, to, size) => {
     const [x0, y0] = Array.isArray(origin) ? origin : [origin.x ?? 0, origin.y ?? 0];
     const [w, h] = Array.isArray(size) ? size : [size.width, size.height ?? 1];
+    const other = source?.gpu ?? source;
+    if (other instanceof GpuCanvas && other.context.device === device && other.context.texture?.format === to.texture.format && !flipY && to.premultipliedAlpha) {
+      const encoder = device.createCommandEncoder(); // de un lienzo a otro, sin salir de la GPU
+      encoder.copyTextureToTexture({ texture: other.context.texture, origin: [x0, y0] }, { texture: to.texture, mipLevel: to.mipLevel, origin: to.origin, aspect: to.aspect }, [w, h]);
+      return queue.submit([encoder.finish()]);
+    }
     const image = pixelsOfImage(source);
     if (!image) throw new Error(`a texture cannot be made from ${source?.constructor?.name ?? source}`);
     const out = new Uint8Array(w * h * 4);
@@ -104,6 +110,9 @@ export class GpuCanvas {
   }
   getContext(kind) {
     return kind === "webgpu" ? this.context : null;
+  }
+  get ownerDocument() {
+    return globalThis.document;
   }
   getRootNode() {
     return this;
