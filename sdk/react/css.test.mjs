@@ -1,7 +1,7 @@
 // Tests del traductor de estilos CSS (los valores que llegan en `style={{...}}` de un componente React).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { length, color, background, boxShadow, transform, angle, filter, font, fontWeight, border, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
+import { length, number, factor, resolve, Mixed, setViewport, color, transform, angle, filter, font, fontWeight, textShadow, textDecoration, clipPath, maskImage } from "./css.mjs";
 
 test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length(12), 12);
@@ -12,7 +12,37 @@ test("length: números y px, porcentajes, em/rem y auto", () => {
   assert.equal(length("1.5rem"), 24);
   assert.equal(length("auto"), "auto");
   assert.equal(length(undefined), undefined);
-  assert.throws(() => length("calc(100% - 10px)"), /calc/);
+  assert.throws(() => length("12foo"), /12foo/);
+});
+
+test("length: unidades absolutas y las del tamaño de la composición", () => {
+  setViewport(1000, 500);
+  assert.deepEqual(["10vw", "10vh", "10vmin", "10vmax", "1dvh"].map((v) => length(v)), [100, 50, 50, 100, 5]);
+  assert.deepEqual(["1in", "72pt", "1pc", "+3px", ".5px"].map((v) => length(v)), [96, 96, 16, 3, 0.5]);
+  assert.ok(Math.abs(length("2.54cm") - 96) < 1e-9 && Math.abs(length("25.4mm") - 96) < 1e-9);
+  setViewport(1920, 1080);
+});
+
+test("length: calc(), min(), max() y clamp(), con su precedencia y sus paréntesis", () => {
+  assert.equal(length("calc(10px + 2 * 3px)"), 16);
+  assert.equal(length("calc((10px + 2px) * 3 / 2)"), 18);
+  assert.equal(length("calc(2em - -4px)", { fontSize: 20 }), 44);
+  assert.equal(length("min(10vw, 50px)"), 50);
+  assert.equal(length("clamp(1rem, 5vw, 48px)"), 48);
+  assert.equal(length("calc(1px * max(2, 3) + abs(-1px))"), 4);
+  assert.equal(length("round(up, 13px, 5px)"), 15);
+  assert.ok(Math.abs(length("calc(100px * cos(60deg))") - 50) < 1e-9);
+  // Con porcentajes no se sabe hasta conocer la caja.
+  const l = length("calc(100% - 20px)");
+  assert.ok(l instanceof Mixed);
+  assert.deepEqual([resolve(l, 200), resolve(length("min(50%, 80px)"), 100), resolve(length("50%"), 60), resolve(7, 1)], [180, 50, 30, 7]);
+  assert.deepEqual(length("calc(100% / 4)"), { percent: 25 });
+  assert.equal(length("calc(infinity * 1px)"), 1e7);
+  assert.deepEqual([number("calc(1.5 / 1)"), number("2"), factor("150%"), number("x")], [1.5, 2, 1.5, NaN]);
+  assert.deepEqual([angle("calc(1turn / 4)"), angle("atan2(1px, 1px)")], [90, 45]);
+  assert.throws(() => length("calc(10px + 1deg)"), /not supported/);
+  assert.throws(() => length("calc(10px +)"), /not supported/);
+  assert.throws(() => length("calc(100% - 1foo)"), /not supported/);
 });
 
 test("color: hex, rgb(a), hsl(a) y nombres -> [r, g, b, a] (0..255, alfa 0..1)", () => {
@@ -21,23 +51,6 @@ test("color: hex, rgb(a), hsl(a) y nombres -> [r, g, b, a] (0..255, alfa 0..1)",
   assert.deepEqual(color("hsl(0, 100%, 50%)"), [255, 0, 0, 1]);
   assert.deepEqual(color("hsla(120 100% 25% / 0.5)"), [0, 128, 0, 0.5]);
   assert.deepEqual(color("transparent"), [0, 0, 0, 0]);
-});
-
-test("background: color sólido o linear-gradient de dos paradas con ángulo o dirección", () => {
-  assert.deepEqual(background("#112233"), { color: "#112233" });
-  assert.deepEqual(background("linear-gradient(135deg, #000 0%, #fff 100%)"), { gradient: { from: "#000", to: "#fff", angle: 135 } });
-  assert.deepEqual(background("linear-gradient(to right, rgba(0,0,0,0.5), red)"), { gradient: { from: "rgba(0,0,0,0.5)", to: "red", angle: 90 } });
-  assert.deepEqual(background("linear-gradient(#000, #fff)").gradient.angle, 180);
-  const multi = background("linear-gradient(90deg, red, green, blue)");
-  assert.deepEqual([multi.gradient.from, multi.gradient.to], ["red", "blue"]);
-  assert.equal(background("none"), null);
-});
-
-test("boxShadow: desplazamiento, desenfoque y color (la primera sombra si hay varias)", () => {
-  assert.deepEqual(boxShadow("0 40px 80px rgba(31,31,31,0.28)"), { x: 0, y: 40, blur: 80, spread: 0, color: "rgba(31,31,31,0.28)" });
-  assert.deepEqual(boxShadow("rgba(0,0,0,.5) 2px 4px 6px 1px, 0 0 2px red"), { x: 2, y: 4, blur: 6, spread: 1, color: "rgba(0,0,0,.5)" });
-  assert.equal(boxShadow("none"), null);
-  assert.throws(() => boxShadow("inset 0 0 4px red"), /inset/);
 });
 
 test("transform: compone translate (px y %), scale y rotate en orden", () => {
@@ -80,10 +93,9 @@ test("fontWeight acepta números y palabras clave", () => {
   assert.equal(fontWeight("300"), 300);
 });
 
-test("border: atajo con ancho, estilo y color", () => {
-  assert.deepEqual(border("2px solid #fff"), { width: 2, color: "#fff" });
-  assert.deepEqual(border("1px solid rgba(0, 0, 0, 0.1)"), { width: 1, color: "rgba(0, 0, 0, 0.1)" });
-  assert.equal(border("none"), null);
+test("clip-path inset con un radio por esquina", () => {
+  assert.equal(clipPath("inset(10px round 5px)", 100, 50).clip.radius, 5);
+  assert.deepEqual(clipPath("inset(0 round 10px 0 20% 0 / 5px)", 100, 50).clip.radius, [[10, 5], [0, 5], [20, 5], [0, 5]]);
 });
 
 test("textShadow: todas las sombras, con em y sin color si no lo dicen", () => {
@@ -127,6 +139,7 @@ test("maskImage: el alfa de un degradado lineal, con la línea de CSS y sus para
   assert.deepEqual(at("linear-gradient(90deg, black, red, transparent, black)").stops.map(([p]) => Math.round(p * 100)), [0, 33, 67, 100], "sin sitio: repartidas");
   assert.deepEqual(at("linear-gradient(90deg, black 50%, transparent 20%)").stops, [[0.5, 1], [0.5, 0]], "una parada no va antes que la anterior");
   assert.deepEqual(at("linear-gradient(90deg, black 10% 40%, transparent)").stops, [[0.1, 1], [0.4, 1], [1, 0]]);
+  assert.deepEqual(at("linear-gradient(to right in oklab, black, transparent)"), at("linear-gradient(90deg, black, transparent)"));
 });
 
 test("maskImage: degradado radial, con su forma, tamaño y centro", () => {

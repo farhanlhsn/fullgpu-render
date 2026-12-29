@@ -1,6 +1,7 @@
 // Runtime JSX propio: evalúa un árbol de elementos React para un fotograma concreto, de forma pura (sin estado entre
 // fotogramas, como Remotion cuando renderiza fotogramas sueltos en paralelo), y devuelve nodos anfitrión:
-//   { type: "div" | "img" | "video" | "audio" | ..., props, children, media? }  y  { type: "#text", text, children: [] }
+//   { type: "div" | "img" | "video" | "audio" | ..., props, children, media?, owner? }  y  { type: "#text", text, children: [] }
+// `owner`: el nombre del componente que lo ha escrito, para los avisos.
 // No hay DOM ni reconciliación: los hooks devuelven su valor inicial y los efectos no se ejecutan.
 const ELEMENT = Symbol.for("react.transitional.element");
 export const Fragment = Symbol.for("react.fragment");
@@ -10,7 +11,7 @@ const CONSUMER = Symbol.for("react.consumer");
 const MEMO = Symbol.for("react.memo");
 const FORWARD_REF = Symbol.for("react.forward_ref");
 
-const element = (type, props, key = null) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key) });
+const element = (type, props, key = null, owner = current?.name) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key), owner });
 
 export function createElement(type, config, ...children) {
   const { key, ...props } = config ?? {};
@@ -29,7 +30,7 @@ export function cloneElement(el, config, ...children) {
   const merged = { ...el.props, ...props };
   if (children.length === 1) merged.children = children[0];
   else if (children.length > 1) merged.children = children;
-  return element(el.type, merged, key);
+  return element(el.type, merged, key, el.owner);
 }
 
 export function createContext(defaultValue) {
@@ -86,9 +87,13 @@ export const useTransition = () => [false, (fn) => fn()];
 export const useDeferredValue = (v) => v;
 export const useSyncExternalStore = (_subscribe, getSnapshot) => getSnapshot();
 
-function call(fn, args, contexts) {
+const thin = new WeakSet();
+/** Componentes que no cuentan como autores de lo que pintan: el que cuenta es quien los usa (los de Remotion). */
+export const passThrough = (...components) => components.forEach((c) => thin.add(c));
+
+function call(fn, args, contexts, { type, owner }) {
   const prev = current;
-  current = { contexts };
+  current = { contexts, name: thin.has(type) ? owner : type.displayName || fn.name || owner };
   try {
     return fn(...args);
   } finally {
@@ -108,11 +113,12 @@ function evaluate(node, contexts) {
     const { children, __media, ...rest } = props;
     const host = { type, props: rest, children: evaluate(children, contexts) };
     if (__media) host.media = __media;
+    if (node.owner) host.owner = node.owner;
     return [host];
   }
   if (typeof type === "function") {
     if (type.prototype?.isReactComponent) throw new Error(`Class components are not supported (${type.name}): use a function component`);
-    return evaluate(call(type, [props], contexts), contexts);
+    return evaluate(call(type, [props], contexts, node), contexts);
   }
   switch (type?.$$typeof) {
     case CONTEXT: // React 19: <Context value={...}> es el Provider
@@ -125,10 +131,10 @@ function evaluate(node, contexts) {
       return evaluate(props.children(contexts.has(ctx) ? contexts.get(ctx) : ctx._default), contexts);
     }
     case MEMO:
-      return evaluate(element(type.type, props, node.key), contexts);
+      return evaluate({ ...node, type: type.type }, contexts);
     case FORWARD_REF: {
       const { ref = null, ...rest } = props;
-      return evaluate(call(type.render, [rest, ref], contexts), contexts);
+      return evaluate(call(type.render, [rest, ref], contexts, node), contexts);
     }
   }
   throw new Error(`Unsupported element type: ${String(type?.toString?.() ?? type)}`);

@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
 import { startEngine } from "./engine.mjs";
+import { describeFields, reviveDates } from "./studio/fields.mjs";
 import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -134,6 +135,7 @@ export async function textMeasurer({ download, warnings }) {
 /** Lo que decide calculateMetadata() de una composición React: { info, props }, las props que hay que darle al componente. */
 export async function withMetadata(from, props, signal = new AbortController().signal) {
   const info = { ...from };
+  props = reviveDates(props, info.defaultProps, describeFields(info.schema));
   if (!info.calculateMetadata) return { info, props };
   const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: signal, compositionId: info.id });
   Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
@@ -172,9 +174,10 @@ export async function prepare(args, { download, loadFonts = true }) {
   const { info, props } = await withMetadata(picked, args.props, args.signal);
   override(info, args);
   const { reactComposition } = await import("./react/project.mjs");
-  const { probeDuration } = await import("./compose.mjs");
+  const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), signal: args.signal, loadFonts });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(join(mediaRoot, src))), signal: args.signal, loadFonts });
   return { info, comp, mediaRoot, warnings, done, react: true };
 }
 

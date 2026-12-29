@@ -105,3 +105,12 @@ test("las fuentes van con el fotograma, y un texto tiene otro id si cambia la su
   for (const i of [0, 2]) assert.equal(new Set([none, some, edited, local].map((p) => p.ids[i])).size, 4, `el dibujo ${i} usa la fuente`);
   assert.equal(new Set([none, some, edited, local].map((p) => p.ids[1])).size, 1, "Arial no es de las suyas");
 });
+
+test("las imágenes de un relleno y las de detrás de un texto también se renombran", () => {
+  const paint = (image) => ({ kind: "paint", rect: [0, 0, 9, 9], image, text: { kind: "text", id: "t0", cx: 0, cy: 0, opacity: 1 } });
+  const layout = { scene: { width: 9, height: 9, fps: 30, texts: [{ id: "t0", text: "a" }] }, streams: [], audio: null, images: [{ id: "i0", file: "a.png" }], svgs: [{ id: "s0", svg: "<svg/>" }], frames: [{ draws: [paint("i0"), { kind: "group", draws: [{ kind: "paint", rect: [0, 0, 9, 9], svg: { id: "s0", scale: 1 } }] }] }] };
+  const out = JSON.parse(`{${packFrame(layout, { frame: 0, stamp: () => "1" }).json}}`);
+  const [a, { draws: [b] }] = out.frames[0].draws;
+  assert.deepEqual([a.image, a.text.id, b.svg.id], [out.images[0].id, out.scene.texts[0].id, out.svgs[0].id]);
+  assert.notEqual(a.image, "i0");
+});

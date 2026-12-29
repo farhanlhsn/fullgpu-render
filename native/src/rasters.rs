@@ -28,6 +28,9 @@ pub enum Key {
 pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
     fn walk(draws: &[Draw], base: f32, out: &mut Vec<Key>) {
         for d in draws {
+            if let Draw::Paint(p) = d {
+                walk(p.text.as_deref().map_or(&[], std::slice::from_ref), base, out);
+            }
             let key = match d {
                 Draw::Text { id, scale, .. } => Key::Text(id.clone(), sharp::step(*scale / base)),
                 Draw::Image { id, .. } => Key::Image(id.clone()),
@@ -36,6 +39,11 @@ pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
                     walk(draws, base, out);
                     continue;
                 }
+                Draw::Paint(p) => match (&p.image, &p.svg) {
+                    (Some(id), _) => Key::Image(id.clone()),
+                    (_, Some(s)) => Key::Svg(s.id.clone(), svg::step(s.scale)),
+                    _ => continue,
+                },
                 Draw::Shape { .. } | Draw::Video { .. } => continue,
             };
             if !out.contains(&key) {

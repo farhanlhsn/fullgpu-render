@@ -1,7 +1,7 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
 import { childName } from "../studio/timeline.mjs";
-import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, passThrough } from "./runtime.mjs";
 
 export { interpolate, spring, measureSpring, Easing, interpolateColors } from "../animation.mjs";
 
@@ -132,6 +132,7 @@ export const OffthreadVideo = Video;
 export const Html5Video = Video;
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
+passThrough(AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
 export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {

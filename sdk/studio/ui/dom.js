@@ -29,6 +29,7 @@ const ICONS = {
   sound: "M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11",
   mute: "M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5",
   grid: "M4 4h16v16H4zM4 12h16M12 4v16",
+  full: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
   theme: "M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18",
   help: "M9 9.2a3 3 0 1 1 4.4 2.7c-.9.5-1.4 1-1.4 2.1M12 17.5v.1M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z",
   list: "M4 6h16M4 12h16M4 18h16",
@@ -46,10 +47,13 @@ export function setIcon(button, name) {
   button.replaceChildren(svg);
 }
 
-/** 83 fotogramas a 30 por segundo: "0:02.76". */
-export function clock(frame, fps) {
-  const t = Math.floor((frame / fps) * 100 + 1e-6) / 100;
-  return `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, "0")}`;
+/** 83 fotogramas a 30 por segundo: "0:02.23", o sea dos segundos y 23 fotogramas. `short`: sin los fotogramas si no sobra ninguno. */
+export function clock(frame, fps, short = false) {
+  const two = (n) => String(n).padStart(2, "0");
+  const t = Math.floor(frame / fps + 1e-6);
+  const rest = Math.max(0, Math.round(frame - Math.ceil(t * fps - 1e-6)));
+  const minutes = Math.floor(t / 60);
+  return `${t < 3600 ? minutes : `${Math.floor(minutes / 60)}:${two(minutes % 60)}`}:${two(t % 60)}${short && !rest ? "" : `.${two(rest)}`}`;
 }
 
 /** Preferencias que se recuerdan en este navegador. */

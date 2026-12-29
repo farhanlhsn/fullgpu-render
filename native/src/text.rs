@@ -10,12 +10,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
+use resvg::tiny_skia;
 use resvg::usvg::{self, FontData, FontKey, FontResolver};
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::{Angle, Format, Transform, Vector};
 
 use crate::fonts;
-use crate::layout::{hex_color, Decoration, Line, TextSpan, TextSpec};
+use crate::layout::{hex_color, Breaks, Decoration, Line, TextSpan, TextSpec};
 
 #[derive(Default)]
 pub struct TextImage {
@@ -65,9 +66,9 @@ pub struct Measure {
     /// Alto de todas las líneas.
     pub height: f32,
     /// Línea base de la última línea, desde arriba, y esquina superior izquierda de cada hueco (TextSpan::hole), en
-    /// orden. Solo en textos con estilos.
+    /// orden (None: cae en lo que recortan los puntos suspensivos). Solo en textos con estilos.
     pub baseline: Option<f32>,
-    pub holes: Vec<[f32; 2]>,
+    pub holes: Vec<Option<[f32; 2]>>,
     /// Lo que ocupa en cada línea cada tramo con `pad`: [tramo, x inicial, x final (con sus huecos), línea base,
     /// ascendente y descendente de su fuente].
     pub parts: Vec<[f32; 6]>,
@@ -178,6 +179,12 @@ struct Run {
     /// Ver TextSpan::pad.
     pad: Option<[f32; 2]>,
     rules: Vec<Rule>,
+    /// Trazo por el contorno: grosor, color y si va debajo del relleno.
+    stroke: Option<(f32, [f32; 4], bool)>,
+    features: Vec<([u8; 4], u32)>,
+    word_spacing: f32,
+    /// Ver TextSpan::rise.
+    rise: f32,
 }
 
 /// Una línea de `text-decoration` con las medidas de Chrome, desde la línea base hacia abajo.
@@ -239,6 +246,18 @@ impl Row {
     }
 }
 
+/// Trozo de bytes de una línea, el tramo del que sale, y si ese tramo empieza y acaba ahí.
+type Part = (std::ops::Range<usize>, usize, [bool; 2]);
+
+/// Un párrafo con su forma, y los tramos de los que sale.
+struct Paragraph {
+    shape: ShapeLine,
+    text: Rc<str>,
+    parts: Vec<Part>,
+    /// Trozos que van con otra fuente que la de su tramo.
+    faces: Vec<(FaceSpan, usize)>,
+}
+
 /// Texto con estilos ya partido en líneas.
 struct Styled {
     runs: Vec<Run>,
@@ -247,6 +266,42 @@ struct Styled {
     width: f32,
     box_w: f32,
     height: f32,
+}
+
+/// Lo que hay que mover una línea que no cabe en `box_w`, y cuánto se sale: como en CSS, empieza en su borde y se sale por el final.
+fn spill(glyphs: &[LayoutGlyph], w: f32, box_w: f32, align: Align) -> Option<(f32, f32)> {
+    let over = w - box_w;
+    let first = glyphs.first().filter(|_| over > 0.5)?;
+    if first.level.is_rtl() {
+        return Some((box_w - glyphs.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max), over));
+    }
+    let shift = match align {
+        Align::Center => over / 2.0,
+        Align::Right | Align::End => over,
+        _ => 0.0,
+    };
+    Some((shift, over))
+}
+
+/// Las mismas líneas repartidas en el ancho más pequeño en el que no hacen falta más, colocadas en su caja de `width`.
+fn balanced(place: &dyn Fn(Option<f32>, Option<Align>) -> Vec<(LayoutLine, usize)>, count: usize, width: f32, align: Align) -> Vec<(LayoutLine, usize)> {
+    let (mut lo, mut hi) = (0.0, width);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if place(Some(mid), None).len() <= count {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let shift = match align {
+        Align::Center => (width - hi) / 2.0,
+        Align::Right | Align::End => width - hi,
+        _ => 0.0,
+    };
+    let mut lines = place(Some(hi), Some(align));
+    lines.iter_mut().flat_map(|(l, _)| &mut l.glyphs).for_each(|g| g.x += shift);
+    lines
 }
 
 /// Caja de una línea para una fuente: cuánto ocupa por encima y por debajo de la línea base, redondeado como Chrome.
@@ -278,6 +333,7 @@ fn alignment(spec: &TextSpec) -> Align {
     match spec.text_align.as_deref() {
         Some("left") | Some("start") => Align::Left,
         Some("right") | Some("end") => Align::Right,
+        Some("justify") => Align::Justified,
         _ => Align::Center,
     }
 }
@@ -294,6 +350,19 @@ fn generic(name: &str) -> Option<Fam> {
         "monospace" => Some(Fam::Monospace),
         _ => None,
     }
+}
+
+fn wrapping(breaks: Breaks) -> Wrap {
+    match breaks {
+        Breaks::WordOrGlyph => Wrap::WordOrGlyph,
+        Breaks::Word => Wrap::Word,
+        Breaks::Glyph => Wrap::Glyph,
+    }
+}
+
+/// Funciones OpenType de una lista de etiquetas; las que no tienen cuatro letras no existen.
+fn feature_list(tags: &std::collections::BTreeMap<String, u32>) -> Vec<([u8; 4], u32)> {
+    tags.iter().filter_map(|(k, v)| Some((k.as_bytes().try_into().ok()?, *v))).collect()
 }
 
 /// Sustitutas de una familia en Linux, por orden de preferencia: las mismas que elige Chrome (Liberation tiene las medidas
@@ -466,6 +535,7 @@ impl TextRasterizer {
         let attrs = Attrs::new().family(fam.family()).weight(weight);
         let align = alignment(spec);
         let mut buf = Buffer::new(&mut self.fonts, Metrics::new(spec.font_size, line_h));
+        buf.set_wrap(&mut self.fonts, wrapping(spec.wrap));
         let put = |buf: &mut Buffer, fonts: &mut FontSystem, align: Option<Align>| match faces.as_slice() {
             [] => buf.set_text(fonts, &spec.text, &attrs, Shaping::Advanced, align),
             _ => {
@@ -503,7 +573,19 @@ impl TextRasterizer {
 
     /// Lo que no sabe pintar el camino de siempre (`layout`), que se conserva tal cual para no mover los textos existentes.
     fn is_styled(spec: &TextSpec) -> bool {
-        spec.italic || spec.letter_spacing != 0.0 || spec.normal_line_height || !spec.spans.is_empty() || !spec.decorations.is_empty()
+        spec.italic
+            || spec.letter_spacing != 0.0
+            || spec.normal_line_height
+            || !spec.spans.is_empty()
+            || !spec.decorations.is_empty()
+            || spec.stroke.is_some()
+            || !spec.features.is_empty()
+            || spec.word_spacing != 0.0
+            || spec.indent != 0.0
+            || spec.max_lines.is_some()
+            || spec.ellipsis
+            || spec.balance
+            || spec.text_align.as_deref() == Some("justify")
     }
 
     /// Ascendente, descendente e interlineado de una fuente en px, redondeados uno a uno como Chrome.
@@ -517,6 +599,17 @@ impl TextRasterizer {
         }
     }
 
+    /// Fuente de la que salen las medidas de una lista CSS: la que tiene el espacio, como en Chrome.
+    fn own_font(&mut self, font: Option<&str>, weight: Option<u16>, italic: bool) -> (Fam, Weight, Option<fontdb::ID>) {
+        let (fam, weight) = match self.split_faces(" ", font, weight, italic).pop() {
+            Some((_, fam, weight)) => (fam, weight),
+            None => self.face(font, weight, italic),
+        };
+        let style = if italic { Style::Italic } else { Style::Normal };
+        let id = self.fonts.db().query(&fontdb::Query { families: &[fam.family()], weight, stretch: fontdb::Stretch::Normal, style });
+        (fam, weight, id)
+    }
+
     /// Estilo de un tramo; sin tramo, el del texto base.
     fn run(&mut self, spec: &TextSpec, span: Option<&TextSpan>, color: [f32; 4]) -> Run {
         let pick = |v: Option<f32>, base: f32| v.unwrap_or(base);
@@ -524,13 +617,7 @@ impl TextRasterizer {
         let italic = span.and_then(|s| s.italic).unwrap_or(spec.italic);
         let font = span.and_then(|s| s.font.as_deref()).or(spec.font.as_deref());
         let wanted = span.and_then(|s| s.weight).or(spec.weight);
-        // Las medidas son las de la fuente que tiene el espacio, como en Chrome.
-        let (fam, weight) = match self.split_faces(" ", font, wanted, italic).pop() {
-            Some((_, fam, weight)) => (fam, weight),
-            None => self.face(font, wanted, italic),
-        };
-        let style = if italic { Style::Italic } else { Style::Normal };
-        let id = self.fonts.db().query(&fontdb::Query { families: &[fam.family()], weight, stretch: fontdb::Stretch::Normal, style });
+        let (fam, weight, id) = self.own_font(font, wanted, italic);
         let metrics = self.font_metrics(id, weight, size);
         // Las líneas del texto siguen a su letra y a su color, también debajo de un tramo distinto.
         let own = span.map_or(&[][..], |s| &s.decorations);
@@ -544,7 +631,24 @@ impl TextRasterizer {
             // Sin altura propia se hereda la del texto; la de por defecto es un factor, así que va con el tamaño del tramo.
             None => Some(spec.line_height.unwrap_or_else(|| Self::line_height(&TextSpec { font_size: size, ..spec.clone() }))),
         };
-        Run { fam, weight, italic, size, letter_spacing: pick(span.and_then(|s| s.letter_spacing), spec.letter_spacing), color, line_height, metrics, hole: span.and_then(|s| s.hole), pad: span.and_then(|s| s.pad), rules }
+        let stroke = span.and_then(|s| s.stroke.as_ref()).or(spec.stroke.as_ref()).filter(|s| s.width > 0.0).map(|s| (s.width, hex_color(&s.color), s.under));
+        Run {
+            fam,
+            weight,
+            italic,
+            size,
+            letter_spacing: pick(span.and_then(|s| s.letter_spacing), spec.letter_spacing),
+            color,
+            line_height,
+            metrics,
+            hole: span.and_then(|s| s.hole),
+            pad: span.and_then(|s| s.pad),
+            rules,
+            stroke,
+            features: feature_list(span.and_then(|s| s.features.as_ref()).unwrap_or(&spec.features)),
+            word_spacing: pick(span.and_then(|s| s.word_spacing), spec.word_spacing),
+            rise: span.map_or(0.0, |s| s.rise),
+        }
     }
 
     /// Medidas de una línea de `text-decoration` como las de Chrome: el grosor por defecto es un décimo del tamaño de letra.
@@ -562,8 +666,9 @@ impl TextRasterizer {
     }
 
     /// Da forma a una línea (sin saltos) cuyos trozos de bytes llevan el estilo `runs[i]`. `ends`: si el tramo empieza y si
-    /// acaba en este trozo. `faces`: los trozos que van con otra fuente que la de su tramo.
-    fn shape(&mut self, line: &str, parts: &[(std::ops::Range<usize>, usize, [bool; 2])], faces: &[(FaceSpan, usize)], runs: &[Run]) -> ShapeLine {
+    /// acaba en este trozo. `faces`: los trozos que van con otra fuente que la de su tramo. `indent`: sangría delante de su primera
+    /// letra.
+    fn shape(&mut self, line: &str, parts: &[Part], faces: &[(FaceSpan, usize)], runs: &[Run], indent: f32) -> ShapeLine {
         let attrs = |i: usize| {
             let r = &runs[i];
             let mut features = FontFeatures::new();
@@ -572,6 +677,9 @@ impl TextRasterizer {
                 for tag in [b"liga", b"clig", b"dlig", b"hlig", b"calt"] {
                     features.disable(FeatureTag::new(tag));
                 }
+            }
+            for (tag, value) in &r.features {
+                features.set(FeatureTag::new(tag), *value);
             }
             let style = if r.italic { Style::Italic } else { Style::Normal };
             Attrs::new().family(r.fam.family()).weight(r.weight).style(style).metrics(Metrics::new(r.size, r.size)).metadata(i).font_features(features)
@@ -595,6 +703,13 @@ impl TextRasterizer {
                     word.glyphs[k].x_advance = if last_of_cluster { w / r.size } else { 0.0 };
                 } else if last_of_cluster && !line[start..].starts_with(is_cursive_script) {
                     word.glyphs[k].x_advance += r.letter_spacing / r.size;
+                }
+                if r.word_spacing != 0.0 && line[start..].starts_with([' ', '\u{a0}']) {
+                    word.glyphs[k].x_advance += r.word_spacing / r.size;
+                }
+                if indent != 0.0 && start == 0 && (k == 0 || word.glyphs[k - 1].start != start) {
+                    word.glyphs[k].x_offset += indent / r.size;
+                    word.glyphs[k].x_advance += indent / r.size;
                 }
                 let Some([left, right]) = r.pad else { continue };
                 let (end, i) = (word.glyphs[k].end, word.glyphs[k].metadata);
@@ -638,23 +753,25 @@ impl TextRasterizer {
             faces.extend(split.into_iter().map(|(r, fam, w)| ((r.start + range.start..r.end + range.start, fam, w), *i)));
         }
 
-        let mut shapes = vec![];
+        let mut paragraphs = vec![];
         let mut at = 0;
         // Todos los separadores de párrafo de Unicode: ShapeLine solo admite un párrafo.
         for line in text.split(['\n', '\r', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2029}']) {
             let end = at + line.len();
             let clip = |r: &std::ops::Range<usize>| r.start.clamp(at, end) - at..r.end.clamp(at, end) - at;
-            let inside: Vec<_> = parts.iter().map(|(r, i)| (clip(r), *i, [r.start >= at, r.end <= end])).filter(|(r, ..)| !r.is_empty()).collect();
+            let inside: Vec<Part> = parts.iter().map(|(r, i)| (clip(r), *i, [r.start >= at, r.end <= end])).filter(|(r, ..)| !r.is_empty()).collect();
             let faces: Vec<_> = faces.iter().map(|((r, fam, w), i)| ((clip(r), fam.clone(), *w), *i)).filter(|((r, ..), _)| !r.is_empty()).collect();
-            shapes.push((self.shape(line, &inside, &faces, &runs), Rc::<str>::from(line)));
+            let shape = self.shape(line, &inside, &faces, &runs, if at == 0 { spec.indent } else { 0.0 });
+            paragraphs.push(Paragraph { shape, text: line.into(), parts: inside, faces });
             at = end + text[end..].chars().next().map_or(0, char::len_utf8);
         }
 
-        let place = |width: Option<f32>, align: Option<Align>| -> Vec<(LayoutLine, Rc<str>)> {
-            let lines = |s: &ShapeLine| s.layout(spec.font_size, width, Wrap::WordOrGlyph, align, None, Hinting::default());
-            shapes.iter().flat_map(|(s, text)| lines(s).into_iter().map(|l| (l, text.clone()))).collect()
+        let wrap = if spec.ellipsis && spec.max_lines.is_none() { Wrap::None } else { wrapping(spec.wrap) };
+        let place = |width: Option<f32>, align: Option<Align>| -> Vec<(LayoutLine, usize)> {
+            let lines = |p: &Paragraph| p.shape.layout(spec.font_size, width, wrap, align, None, Hinting::default());
+            paragraphs.iter().enumerate().flat_map(|(i, p)| lines(p).into_iter().map(move |l| (l, i))).collect()
         };
-        let widest = |lines: &[(LayoutLine, Rc<str>)]| lines.iter().map(|(l, _)| l.w).fold(0.0f32, f32::max);
+        let widest = |lines: &[(LayoutLine, usize)]| lines.iter().map(|(l, _)| l.w).fold(0.0f32, f32::max);
         let align = alignment(spec);
         let mut lines = place(None, None);
         let mut box_w = widest(&lines);
@@ -662,11 +779,36 @@ impl TextRasterizer {
             Some(m) if box_w > m => {
                 lines = place(Some(m), Some(align));
                 box_w = m;
+                if spec.balance && (2..=6).contains(&lines.len()) {
+                    lines = balanced(&place, lines.len(), m, align);
+                }
             }
             _ if spec.text_align.is_some() && align != Align::Left && lines.len() > 1 => lines = place(Some(box_w + 0.01), Some(align)),
             _ => {}
         }
-        let width = widest(&lines);
+        // Lo que no cabe: las líneas de más y, sin partir, las que se salen.
+        let total = lines.len();
+        let dots = if spec.ellipsis || spec.max_lines.is_some() { self.split_faces("\u{2026}", spec.font.as_deref(), spec.weight, spec.italic) } else { vec![] };
+        let limit = spec.max_lines.map_or(total, |m| m.max(1));
+        let mut lines: Vec<(LayoutLine, Rc<str>)> = lines
+            .into_iter()
+            .take(limit)
+            .enumerate()
+            .map(|(n, (line, i))| {
+                let more = n + 1 == limit && total > limit;
+                if more || (spec.ellipsis && spec.max_width.is_some_and(|m| line.w > m + 0.01)) {
+                    let indent = if i == 0 { spec.indent } else { 0.0 };
+                    return self.ellipsis(&paragraphs[i], &line, &runs, (spec.font_size, indent, &dots), (box_w, if more { align } else { Align::Left }), more);
+                }
+                (line, paragraphs[i].text.clone())
+            })
+            .collect();
+        let width = lines.iter().map(|(l, _)| l.w).fold(0.0f32, f32::max);
+        for (line, _) in &mut lines {
+            if let Some((shift, _)) = spill(&line.glyphs, line.w, box_w, align) {
+                line.glyphs.iter_mut().for_each(|g| g.x += shift);
+            }
+        }
 
         let mut y = 0.0;
         let lines = lines
@@ -684,20 +826,60 @@ impl TextRasterizer {
                         boxes.push((baseline, h - baseline));
                         continue;
                     }
-                    boxes.push(line_box(r.metrics, r.line_height));
+                    let raised = |(above, below): (f32, f32)| (above + r.rise, below - r.rise);
+                    boxes.push(raised(line_box(r.metrics, r.line_height)));
                     if r.line_height.is_none() {
                         // `normal` cuenta también las fuentes de reserva que se usan de verdad.
-                        boxes.push(line_box(self.font_metrics(Some(g.font_id), r.weight, r.size), None));
+                        boxes.push(raised(line_box(self.font_metrics(Some(g.font_id), r.weight, r.size), None)));
                     }
                 }
                 let above = boxes.iter().map(|b| b.0).fold(f32::MIN, f32::max);
                 let below = boxes.iter().map(|b| b.1).fold(f32::MIN, f32::max);
                 let base = y + above;
                 y = base + below;
+                let base = spec.snap.map_or(base, |from| {
+                    y = (y * 64.0 + 0.01).floor() / 64.0; // Chrome cuenta en 1/64 de px
+                    (base + from).round()
+                });
                 Row { line, base, text }
             })
             .collect();
         Styled { runs, lines, width, box_w, height: y }
+    }
+
+    /// Una línea que no cabe, o tras la que hay más texto (`more`), recortada para que quepan en ella unos puntos suspensivos con la
+    /// letra del texto. `font`: tamaño, sangría y la fuente del proyecto que tiene los puntos; `fit`: ancho de la caja y alineación.
+    fn ellipsis(&mut self, p: &Paragraph, line: &LayoutLine, runs: &[Run], font: (f32, f32, &[FaceSpan]), fit: (f32, Align), more: bool) -> (LayoutLine, Rc<str>) {
+        let start = line.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+        let end = line.glyphs.iter().map(|g| g.end).max().unwrap_or(start);
+        let end = if more { start + p.text[start..end].trim_end().len() } else { end };
+        let mut cuts: Vec<usize> = line.glyphs.iter().map(|g| g.end).filter(|e| *e < end).chain([start, end]).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut cut = |e: usize| {
+            let text = format!("{}\u{2026}", &p.text[start..e]);
+            let inside = p.parts.iter().filter(|(r, ..)| r.start < e && r.end > start);
+            let mut parts: Vec<Part> = inside.map(|(r, i, [first, last])| (r.start.max(start) - start..r.end.min(e) - start, *i, [*first && r.start >= start, *last && r.end <= e])).collect();
+            let end = e - start;
+            parts.push((end..text.len(), 0, [true, true]));
+            let inside = p.faces.iter().filter(|((r, ..), _)| r.start < e && r.end > start);
+            let mut faces: Vec<_> = inside.map(|((r, fam, w), i)| ((r.start.max(start) - start..r.end.min(e) - start, fam.clone(), *w), *i)).collect();
+            faces.extend(font.2.iter().map(|(r, fam, w)| ((r.start + end..r.end + end, fam.clone(), *w), 0)));
+            let shape = self.shape(&text, &parts, &faces, runs, if start == 0 { font.1 } else { 0.0 });
+            let line = shape.layout(font.0, Some(fit.0), Wrap::None, Some(fit.1), None, Hinting::default()).swap_remove(0);
+            (line, Rc::<str>::from(text))
+        };
+        // El corte más largo que cabe.
+        let (mut lo, mut hi) = (0, cuts.len());
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if cut(cuts[mid]).0.w <= fit.0 + 0.01 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        cut(cuts[lo])
     }
 
     pub fn measure(&mut self, spec: &TextSpec) -> Measure {
@@ -705,13 +887,13 @@ impl TextRasterizer {
             let s = self.layout_styled(spec, [1.0; 4]);
             let normal_line_height = s.runs[0].metrics.iter().sum();
             let place = |i: usize, baseline: f32| s.lines.iter().find_map(|r| r.line.glyphs.iter().find(|g| g.metadata == i).map(|g| [g.x, r.base - baseline]));
-            let holes = s.runs.iter().enumerate().filter_map(|(i, r)| r.hole.map(|[_, _, b]| place(i, b).unwrap_or_default())).collect();
+            let holes = s.runs.iter().enumerate().filter_map(|(i, r)| r.hole.map(|[_, _, b]| place(i, b))).collect();
             let mut parts = vec![];
             for row in &s.lines {
                 for (i, r) in s.runs.iter().enumerate().filter(|(_, r)| r.pad.is_some()) {
                     let own = || row.visible().iter().filter(|g| g.metadata == i);
                     if let (Some(x0), Some(x1)) = (own().map(|g| g.x).reduce(f32::min), own().map(|g| g.x + g.w).reduce(f32::max)) {
-                        parts.push([i as f32 - 1.0, x0, x1, row.base, r.metrics[0], r.metrics[1]]);
+                        parts.push([i as f32 - 1.0, x0, x1, row.base - r.rise, r.metrics[0], r.metrics[1]]);
                     }
                 }
             }
@@ -812,6 +994,58 @@ impl TextRasterizer {
             .render(&mut scaler, key.glyph_id)
     }
 
+    /// Dibuja el trazo del contorno de un glifo (los emojis no tienen). Como en Chrome, las esquinas acaban en punta.
+    fn outline(&mut self, img: &mut TextImage, g: &LayoutGlyph, base: f32, pen: Pen, width: f32, color: [f32; 4]) {
+        use swash::zeno::Command;
+        let (key, x, y) = Self::place(g, base, pen);
+        let Some(commands) = self.cache.get_outline_commands(&mut self.fonts, key) else { return };
+        // La fracción de píxel de la posición del glifo va en su clave.
+        let at = |p: &swash::zeno::Vector| (p.x + key.x_bin.as_float(), -p.y - key.y_bin.as_float());
+        let mut path = tiny_skia::PathBuilder::new();
+        for c in commands {
+            match c {
+                Command::MoveTo(p) => path.move_to(at(p).0, at(p).1),
+                Command::LineTo(p) => path.line_to(at(p).0, at(p).1),
+                Command::QuadTo(c, p) => path.quad_to(at(c).0, at(c).1, at(p).0, at(p).1),
+                Command::CurveTo(a, b, p) => path.cubic_to(at(a).0, at(a).1, at(b).0, at(b).1, at(p).0, at(p).1),
+                Command::Close => path.close(),
+            }
+        }
+        let Some(path) = path.finish() else { return };
+        // Con la negrita fingida el trazo crece lo mismo que la letra.
+        let width = width + if self.bold.contains(&g.font_id) { g.font_size * bold_extra(g.font_size) } else { 0.0 };
+        let stroke = tiny_skia::Stroke { width: width * pen.k, miter_limit: 4.0, ..Default::default() };
+        let (b, m) = (path.bounds(), (2.0 * stroke.width).ceil() + 1.0);
+        let (left, top) = ((b.left() - m).floor(), (b.top() - m).floor());
+        let Some(mut ink) = tiny_skia::Pixmap::new((b.right() + m - left).ceil() as u32, (b.bottom() + m - top).ceil() as u32) else { return };
+        let paint = tiny_skia::Paint { anti_alias: true, ..Default::default() };
+        ink.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::from_translate(-left, -top), None);
+        let c = rgb(color);
+        for (i, px) in ink.pixels().iter().enumerate().filter(|(_, px)| px.alpha() > 0) {
+            let (px_x, px_y) = (i as u32 % ink.width(), i as u32 / ink.width());
+            img.blend(x + left as i32 + px_x as i32, y + top as i32 + px_y as i32, Color::rgba(c.r(), c.g(), c.b(), px.alpha()), color[3]);
+        }
+    }
+
+    /// Dibuja las letras de una línea: tramo a tramo, su relleno y su trazo.
+    fn letters(&mut self, img: &mut TextImage, row: &Row, runs: &[Run], pen: Pen) {
+        for glyphs in row.line.glyphs.chunk_by(|a, b| a.metadata == b.metadata) {
+            let r = &runs[glyphs[0].metadata];
+            if r.hole.is_some() {
+                continue;
+            }
+            let base = (row.base - r.rise).round();
+            let draw = |t: &mut Self, img: &mut TextImage, under: bool| {
+                if let Some((width, color, _)) = r.stroke.filter(|s| s.2 == under) {
+                    glyphs.iter().for_each(|g| t.outline(img, g, base, pen, width, color));
+                }
+            };
+            draw(self, img, true);
+            glyphs.iter().for_each(|g| self.stamp(img, g, base, pen, r.color));
+            draw(self, img, false);
+        }
+    }
+
     /// Principio y final de la tinta de un glifo entre dos filas de la imagen, si la hay.
     fn ink_between(&mut self, g: &LayoutGlyph, base: f32, pen: Pen, rows: std::ops::Range<i32>) -> Option<[f32; 2]> {
         let (key, x, y) = Self::place(g, base, pen);
@@ -856,7 +1090,9 @@ impl TextRasterizer {
         // Tinta fuera de la caja: la inclinación, lo que recorta un espaciado negativo, las letras más altas que su línea y
         // un subrayado muy separado.
         let below = most(&|r| r.rules.iter().map(|d| d.top + d.height).fold(0.0, f32::max));
-        let bleed = [most(&|r| if r.italic { r.size * 0.35 } else { 0.0 }) + most(&|r| -r.letter_spacing), vpad(most(&|r| r.size) as f32).max(below)];
+        let over = (s.width - s.box_w).max(0.0).ceil() as u32; // una palabra que no cabe
+        let stroke = most(&|r| r.stroke.map_or(0.0, |s| 2.0 * s.0)); // las puntas llegan a cuatro medios grosores
+        let bleed = [most(&|r| if r.italic { r.size * 0.35 } else { 0.0 }) + most(&|r| -r.letter_spacing) + stroke + over, vpad(most(&|r| r.size) as f32).max(below) + stroke];
         let mut img = Self::blank(s.box_w.ceil() as u32 + 2 * (PAD as u32 + bleed[0]), s.height.ceil() as u32 + 2 * bleed[1], bleed, k);
         let pen = Pen { pad: [PAD + bleed[0] as i32, bleed[1] as i32], k, flat: spec.flat };
         for row in &s.lines {
@@ -864,9 +1100,7 @@ impl TextRasterizer {
             for stroke in under {
                 self.draw_rule(&mut img, row, &s.runs, pen, stroke);
             }
-            for g in row.line.glyphs.iter().filter(|g| s.runs[g.metadata].hole.is_none()) {
-                self.stamp(&mut img, g, row.base.round(), pen, s.runs[g.metadata].color);
-            }
+            self.letters(&mut img, row, &s.runs, pen);
             for stroke in over {
                 self.draw_rule(&mut img, row, &s.runs, pen, stroke);
             }
@@ -882,11 +1116,19 @@ impl TextRasterizer {
         let top = if spec.line_height.is_some() { vpad(spec.font_size) } else { 0 };
         let (buf, box_w) = self.layout(spec, line_h);
         let lines = buf.layout_runs().count().max(1) as u32;
-        let mut img = Self::blank(box_w.ceil() as u32 + 2 * PAD as u32, (lines as f32 * line_h).ceil() as u32 + 2 * top, [0, 0], k);
-        let pen = Pen { pad: [PAD, top as i32], k, flat: spec.flat };
+        let align = alignment(spec);
+        let out = |r: &cosmic_text::LayoutRun| spill(r.glyphs, r.line_w, box_w, align).unwrap_or_default();
+        let over = buf.layout_runs().map(|r| out(&r).1).fold(0.0f32, f32::max).ceil() as u32;
+        let mut img = Self::blank(box_w.ceil() as u32 + 2 * (PAD as u32 + over), (lines as f32 * line_h).ceil() as u32 + 2 * top, [over, 0], k);
+        let pen = Pen { pad: [PAD + over as i32, top as i32], k, flat: spec.flat };
         for run in buf.layout_runs() {
+            let (shift, _) = out(&run);
             for g in run.glyphs {
-                self.stamp(&mut img, g, run.line_y, pen, color);
+                if shift == 0.0 {
+                    self.stamp(&mut img, g, run.line_y, pen, color);
+                } else {
+                    self.stamp(&mut img, &LayoutGlyph { x: g.x + shift, ..g.clone() }, run.line_y, pen, color);
+                }
             }
         }
         img
@@ -1443,7 +1685,7 @@ ii", 32.0) };
             let m = t.measure(&spec);
             assert!((m.width - size.0).abs() < 0.3 && (m.height - size.1).abs() < 0.3, "{name}: {}x{} en vez de {size:?}", m.width, m.height);
             assert_eq!(m.holes.len(), boxes.len(), "{name}");
-            for (got, want) in m.holes.iter().zip(&boxes) {
+            for (got, want) in m.holes.iter().flatten().zip(&boxes) {
                 assert!((got[0] - want[0]).abs() < 0.3 && (got[1] - want[1]).abs() < 0.3, "{name}: {:?} en vez de {boxes:?}", m.holes);
             }
         }
@@ -1539,6 +1781,24 @@ ii", 32.0) };
         let rows: Vec<i32> = (0..img.h).filter(|&y| alpha(&img, x, y) == 255).map(|y| y as i32 - img.bleed[1] as i32 - base).collect();
         assert_eq!(rows.len() as i32, rows[rows.len() - 1] - rows[0] + 1, "la línea no tiene cortes ni bordes a medias");
         (rows[0], rows[rows.len() - 1])
+    }
+
+    #[test]
+    fn con_snap_cada_linea_base_se_redondea_contando_desde_la_pagina() {
+        let mut t = TextRasterizer::new();
+        let mut bases = |line_height: f32, snap: Option<f32>| {
+            let spec = TextSpec { text: "a\na\na\na\na\na".into(), font_size: 17.0, line_height: Some(line_height), normal_line_height: true, snap, ..Default::default() };
+            let rows = t.layout_styled(&spec, [1.0; 4]).lines;
+            rows.iter().map(|r| r.base - rows[0].base).collect::<Vec<_>>()
+        };
+        // Las distancias de Chrome para líneas de 22,95 y 25,5 px en top: 0 y top: 0,6px.
+        assert_eq!(bases(22.95, Some(0.0)), [0.0, 23.0, 46.0, 69.0, 92.0, 115.0]);
+        assert_eq!(bases(22.95, Some(0.59375)), [0.0, 23.0, 45.0, 68.0, 91.0, 114.0]);
+        assert_eq!(bases(25.5, Some(0.0))[..4], [0.0, 26.0, 51.0, 77.0]);
+        assert_eq!(bases(25.5, Some(0.59375))[..4], [0.0, 25.0, 51.0, 76.0]);
+        // 5 líneas de 20,3 son 101,48 en sus unidades de 1/64, y no 101,5.
+        assert_eq!(bases(20.3, Some(0.0))[5], 101.0);
+        assert_eq!(bases(24.0, Some(0.0)), bases(24.0, None));
     }
 
     #[test]
@@ -1685,9 +1945,13 @@ ii", 32.0) };
 
     /// Registra como del proyecto una fuente instalada, con otros nombres, y devuelve su familia de verdad.
     fn borrowed(faces: &[(&str, u16, Option<&str>)], family: &str) -> String {
+        borrowed_face(faces, family, Weight::NORMAL, Style::Normal)
+    }
+
+    fn borrowed_face(faces: &[(&str, u16, Option<&str>)], family: &str, weight: Weight, style: Style) -> String {
         let t = TextRasterizer::new();
         let family = t.stand_in(family).map_or(family.to_string(), |f| match f { Fam::Name(n) => n, _ => unreachable!() });
-        let query = fontdb::Query { families: &[Family::Name(&family)], ..Default::default() };
+        let query = fontdb::Query { families: &[Family::Name(&family)], weight, style, ..Default::default() };
         let id = t.fonts.db().query(&query).expect("falta la fuente de la prueba");
         let bytes = t.fonts.db().with_face_data(id, |d, _| d.to_vec()).unwrap();
         let dir = std::env::temp_dir().join("fullgpu-fonts-test");
@@ -1738,6 +2002,25 @@ ii", 32.0) };
         let (thin, thick) = (ink(&mut t, 400), ink(&mut t, 700));
         assert!(thick > thin * 1.1 && thick < thin * 1.6, "{thin} {thick}");
         assert_eq!(ink(&mut t, 500), thin);
+    }
+
+    #[test]
+    fn una_fuente_que_ya_es_negrita_o_cursiva_no_se_finge_otra_vez() {
+        // Declaradas sin decir lo que son: Chrome mira también el archivo.
+        borrowed_face(&[("Ya Negrita", 400, None)], "Arial", Weight::BOLD, Style::Normal);
+        borrowed_face(&[("Ya Cursiva", 400, None)], "Arial", Weight::NORMAL, Style::Italic);
+        let mut t = TextRasterizer::new();
+        // Con espaciado todos van por el mismo camino; la imagen de una cursiva lleva más margen a los lados.
+        let mut ink = |font: &str, weight, italic| {
+            let img = t.raster_spec(&TextSpec { italic, letter_spacing: 1.0, ..with_font("HHII", font, weight) });
+            img.rgba.chunks(4 * img.w as usize).map(|row| row.chunks(4).map(|p| p[3]).skip_while(|a| *a == 0).collect::<Vec<_>>()).map(|mut row| {
+                row.truncate(row.iter().rposition(|a| *a > 0).map_or(0, |last| last + 1));
+                row
+            }).collect::<Vec<_>>()
+        };
+        assert!(ink("Ya Negrita", 700, false) == ink("Ya Negrita", 400, false), "negrita");
+        assert!(ink("Ya Cursiva", 400, true) == ink("Ya Cursiva", 400, false), "cursiva");
+        assert!(ink("Ya Negrita", 400, true) != ink("Ya Negrita", 400, false), "la que no es cursiva sí se inclina");
     }
 
     #[test]
@@ -1812,5 +2095,161 @@ ii", 32.0) };
         assert!((t.measure(&normal("Grande")).width - t.measure(&big).width).abs() < 0.5);
         let (a, b) = (ink_box(&picture(&mut t, &normal("Grande"))), ink_box(&picture(&mut t, &big)));
         assert!((0..2).all(|i| (a[i + 2] - a[i]).abs_diff(b[i + 2] - b[i]) <= 1), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn una_linea_con_letras_de_dos_fuentes_mide_lo_que_las_dos() {
+        let mono = borrowed(&[("Mezcla", 400, Some("U+20, U+61-7A"))], "Courier New");
+        let mut t = TextRasterizer::new();
+        let high = |t: &mut TextRasterizer, text: &str, font: &str| t.measure(&TextSpec { normal_line_height: true, ..with_font(text, font, 400) }).height;
+        let (one, two, both) = (high(&mut t, "abc", &mono), high(&mut t, "DEF", "Arial"), high(&mut t, "abc DEF", "Mezcla, Arial"));
+        assert!(both >= one.max(two), "{one} {two} {both}");
+    }
+
+    // ---------- Las del proyecto en trazos, funciones, versalitas y puntos suspensivos ----------
+
+    #[test]
+    fn los_puntos_suspensivos_van_con_la_fuente_del_proyecto_que_los_tiene() {
+        let real = borrowed(&[("Con Puntos", 400, None), ("Sin Puntos", 400, Some("U+0-7F"))], "Courier New");
+        let mut t = TextRasterizer::new();
+        let cut = |font: &str| TextSpec { ellipsis: true, max_width: Some(200.0), ..with_font("iiii MMMM iiii MMMM", font, 400) };
+        let same = picture(&mut t, &cut(&real));
+        assert!(picture(&mut t, &cut("Con Puntos")) == same);
+        assert!(picture(&mut t, &cut("Sin Puntos, Arial")) != same);
+        // La fuente de lo que se recorta no se mueve de sitio: aquí solo las mayúsculas son de Arial.
+        borrowed(&[("Solo Bajas", 400, Some("U+20, U+61-7A, U+2026"))], "Courier New");
+        let s = t.layout_styled(&cut("Solo Bajas, Arial"), [1.0; 4]);
+        let line = &s.lines[0];
+        let faces: Vec<_> = line.line.glyphs.iter().map(|g| (&line.text[g.start..g.end], g.font_id)).collect();
+        let of = |c: &str| faces.iter().find(|f| f.0 == c).unwrap().1;
+        assert!(of("i") == of("\u{2026}") && of("i") != of("M"), "{faces:?}");
+    }
+
+    #[test]
+    fn el_trazo_y_las_funciones_llegan_a_las_fuentes_del_proyecto() {
+        use crate::layout::Stroke;
+        let real = borrowed(&[("Con Trazo", 400, None)], "Arial");
+        let mut t = TextRasterizer::new();
+        let with = |font: &str, weight| TextSpec { stroke: Some(Stroke { width: 4.0, color: "#FF0000".into(), under: false }), features: [("kern".to_string(), 0)].into(), ..with_font("AVAV", font, weight) };
+        assert!(picture(&mut t, &with("Con Trazo", 400)) == picture(&mut t, &with(&real, 400)));
+        // Con la negrita fingida, el trazo rodea la letra ya engordada: la caja de la tinta crece lo mismo que sin trazo.
+        let wide = |b: [u32; 4]| b[2] - b[0];
+        let grown = |t: &mut TextRasterizer, stroke: bool| {
+            let of = |t: &mut TextRasterizer, w| { let s = with("Con Trazo", w); wide(ink_box(&picture(t, &if stroke { s } else { TextSpec { stroke: None, ..s } }))) };
+            of(t, 700) as i32 - of(t, 400) as i32
+        };
+        let (plain, stroked) = (grown(&mut t, false), grown(&mut t, true));
+        assert!(plain >= 1 && (plain - stroked).abs() <= 1, "{plain} {stroked}");
+    }
+
+    // ---------- Trazo, funciones de la fuente, espacios y recorte ----------
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn el_trazo_sigue_el_contorno_por_fuera_y_por_dentro_y_debajo_solo_se_ve_fuera() {
+        use crate::layout::Stroke;
+        let mut t = TextRasterizer::new();
+        if !has(&t, &["Liberation Sans"]) {
+            return;
+        }
+        let base = TextSpec { color: "#0000FF".into(), ..styled("I", "Liberation Sans", 100.0) };
+        let plain = t.raster_spec(&base);
+        let with = |t: &mut TextRasterizer, under| t.raster_spec(&TextSpec { stroke: Some(Stroke { width: 6.0, color: "#FF0000".into(), under }), ..base.clone() });
+        let (over, under) = (with(&mut t, false), with(&mut t, true));
+        let count = |img: &TextImage, c: usize| img.rgba.chunks(4).filter(|p| p[c] > 200 && p[3] > 200 && p[2 - c] < 50).count() as f32;
+        let (blue, blue_over) = (count(&plain, 2), count(&over, 2));
+        assert_eq!(count(&under, 2), blue, "el relleno queda entero encima del trazo");
+        assert!(blue_over < blue * 0.5, "medio trazo cae dentro de la letra: {blue_over} de {blue}");
+        // Alrededor de una I de unos 9 x 69 px, 3 px por fuera (sin contar los del borde, a medias).
+        assert!((300.0..530.0).contains(&count(&under, 0)), "{}", count(&under, 0));
+        assert_eq!(t.measure(&base).width, t.measure(&TextSpec { stroke: Some(Stroke { width: 6.0, color: "#FF0000".into(), under: true }), ..base.clone() }).width);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cifras_del_mismo_ancho_espacio_entre_palabras_y_sangria() {
+        let mut t = TextRasterizer::new();
+        if !has(&t, &["Inter", "Liberation Sans"]) {
+            return;
+        }
+        let tab = |text: &str| TextSpec { features: [("tnum".to_string(), 1)].into(), ..styled(text, "Inter", 50.0) };
+        assert!((t.measure(&tab("1111")).width - t.measure(&tab("8080")).width).abs() < 0.1);
+        assert!(t.measure(&styled("1111", "Inter", 50.0)).width < t.measure(&styled("8080", "Inter", 50.0)).width - 5.0);
+        let base = styled("uno dos tres", "Liberation Sans", 40.0);
+        let m = t.measure(&base).width;
+        assert!((t.measure(&TextSpec { word_spacing: 10.0, ..base.clone() }).width - m - 20.0).abs() < 0.1);
+        assert!((t.measure(&TextSpec { indent: 30.0, ..base.clone() }).width - m - 30.0).abs() < 0.1);
+        let img = t.raster_spec(&TextSpec { indent: 30.0, ..base });
+        assert!(ink_columns(&img, 0..img.h).0 >= 30 + PAD as u32);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lo_que_no_cabe_acaba_en_puntos_suspensivos() {
+        let mut t = TextRasterizer::new();
+        if !has(&t, &["Liberation Sans"]) {
+            return;
+        }
+        let base = TextSpec { max_width: Some(300.0), text_align: Some("left".into()), ..styled("uno dos tres cuatro cinco seis siete ocho nueve diez", "Liberation Sans", 40.0) };
+        let one = t.layout_styled(&TextSpec { ellipsis: true, ..base.clone() }, [1.0; 4]);
+        assert_eq!(one.lines.len(), 1);
+        assert!(one.lines[0].text.ends_with('…') && one.lines[0].text.starts_with("uno dos"), "{}", one.lines[0].text);
+        assert!(one.width <= 300.0 && one.width > 260.0, "{}", one.width);
+        assert_eq!(&*t.layout_styled(&TextSpec { ellipsis: true, max_width: Some(3000.0), ..base.clone() }, [1.0; 4]).lines[0].text, "uno dos tres cuatro cinco seis siete ocho nueve diez");
+        let free = t.layout_styled(&base, [1.0; 4]);
+        let two = t.layout_styled(&TextSpec { max_lines: Some(2), ..base.clone() }, [1.0; 4]);
+        assert_eq!(two.lines.len(), 2);
+        assert_eq!(two.height, free.height / free.lines.len() as f32 * 2.0);
+        assert!(two.lines[1].text.ends_with('…') && !two.lines[1].text.ends_with(" …"), "{}", two.lines[1].text);
+        assert!(!t.layout_styled(&TextSpec { max_lines: Some(9), ..base.clone() }, [1.0; 4]).lines.last().unwrap().text.ends_with('…'));
+        // Un hueco que cae en lo recortado no está en ninguna parte.
+        let hole = TextSpan { hole: Some([50.0, 20.0, 20.0]), ..span("\u{fffc}") };
+        let m = t.measure(&TextSpec { spans: vec![span("a "), hole.clone(), span(" uno dos tres cuatro cinco seis "), hole], ellipsis: true, ..base });
+        assert!(m.holes[0].is_some() && m.holes[1].is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn donde_se_parte_una_linea() {
+        use crate::layout::Breaks;
+        let mut t = TextRasterizer::new();
+        if !has(&t, &["Liberation Sans"]) {
+            return;
+        }
+        let long = |wrap| TextSpec { max_width: Some(100.0), wrap, ..spec("a extraordinariamente b", 40.0) };
+        for styled in [false, true] {
+            let mut m = |wrap| t.measure(&TextSpec { normal_line_height: styled, font: Some("Liberation Sans".into()), ..long(wrap) });
+            assert_eq!(m(Breaks::Word).lines, 3, "una palabra larga se sale entera");
+            assert!(m(Breaks::Word).width > 300.0);
+            assert!(m(Breaks::WordOrGlyph).lines > 4 && m(Breaks::WordOrGlyph).width <= 100.0);
+            assert!(m(Breaks::Glyph).lines <= m(Breaks::WordOrGlyph).lines);
+            // La que se sale empieza en el borde de su caja, aunque esté centrada, y no se corta en el de la imagen.
+            for align in ["left", "center", "right"] {
+                let img = t.raster_spec(&TextSpec { normal_line_height: styled, font: Some("Liberation Sans".into()), text_align: Some(align.into()), ..long(Breaks::Word) });
+                let (x0, x1) = ink_columns(&img, 0..img.h);
+                let left = PAD as u32 + img.bleed[0];
+                assert!(x0.abs_diff(left) <= 4 && x1 > left + 300 && x1 < img.w - 1, "{align}: {x0}..{x1} de {}, borde en {left}", img.w);
+            }
+        }
+        // Equilibrado: las mismas líneas, más cortas, y centradas en su caja.
+        let base = TextSpec { max_width: Some(500.0), text_align: Some("center".into()), ..styled("uno dos tres cuatro cinco", "Liberation Sans", 50.0) };
+        let (free, even) = (t.layout_styled(&base, [1.0; 4]), t.layout_styled(&TextSpec { balance: true, ..base.clone() }, [1.0; 4]));
+        assert_eq!(free.lines.len(), even.lines.len());
+        assert!(even.width < free.width - 20.0, "{} {}", even.width, free.width);
+        let first = &even.lines[0].line;
+        assert!((first.glyphs[0].x - (500.0 - first.w) / 2.0).abs() < 1.0, "centrada");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn un_tramo_elevado_sube_sus_letras_y_agranda_la_linea() {
+        let mut t = TextRasterizer::new();
+        if !has(&t, &["Liberation Sans"]) {
+            return;
+        }
+        let with = |rise| TextSpec { spans: vec![span("x"), TextSpan { rise, font_size: Some(30.0), ..span("2") }], ..styled("", "Liberation Sans", 40.0) };
+        let (flat, up) = (t.measure(&with(0.0)), t.measure(&with(20.0)));
+        assert!(up.height > flat.height && up.baseline.unwrap() > flat.baseline.unwrap());
+        assert_eq!(t.measure(&with(-2.0)).baseline, flat.baseline);
     }
 }
