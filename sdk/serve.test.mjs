@@ -53,7 +53,7 @@ test("los argumentos de serve: fuera de esta máquina hace falta un token", () =
   assert.equal(parseServeArgs(["--entry", "a=b", "--host", "0.0.0.0"], { FULLGPU_TOKEN: TOKEN }).token, TOKEN);
   assert.throws(() => parseServeArgs(["--entry", "a=b", "--token", "corto"]), /at least 16/);
   assert.throws(() => parseServeArgs([]), /--entry/);
-  assert.throws(() => parseServeArgs(["--entry", "../x=b"]), /<id>=<file>/);
+  assert.throws(() => parseServeArgs(["--entry", "../x=b"]), /<id>=<path>/);
   assert.throws(() => parseServeArgs(["--entry", "a=b", "--concurrency", "0"]), /at least 1/);
   assert.throws(() => parseServeArgs(["--entry", "a=b", "--open", "1"]), /Unknown option/);
 });
@@ -76,6 +76,12 @@ test("una petición solo puede nombrar proyectos permitidos y campos conocidos",
   bad([], /JSON object/);
 });
 
+test("un proyecto permitido también puede ser una carpeta de fullgpu bundle", (t) => {
+  const dir = folder(t);
+  writeFileSync(join(dir, "player.js"), "");
+  assert.deepEqual(readRequest({ entry: "web" }, { entries: { web: dir }, mediaRoot: "/m" }), { part: "all", bundle: dir, composition: undefined, props: undefined });
+});
+
 test("un render de principio a fin: cola, progreso, descarga por rangos y borrado", async (t) => {
   let go;
   const { run, seen } = fakeRun({ hold: new Promise((r) => (go = r)) });
@@ -92,7 +98,7 @@ test("un render de principio a fin: cola, progreso, descarga por rangos y borrad
   go();
   const end = await wait;
   assert.deepEqual([states[0], states.at(-1), end.progress, end.result.warnings], ["queued", "done", 1, ["w"]]);
-  assert.deepEqual(seen.find((s) => s.props), { part: "all", entry: "/p/index.tsx", mediaRoot: undefined, composition: undefined, props: { x: 1 }, task: "render", out: join(workDir, "renders", `${a.id}.mp4`) });
+  assert.deepEqual(seen.find((s) => s.props), { part: "all", entry: "/p/index.tsx", mediaRoot: undefined, composition: undefined, props: { x: 1 }, task: "render", confined: true, out: join(workDir, "renders", `${a.id}.mp4`) });
 
   const part = await fetch(`${url}/renders/${a.id}/file`, { headers: { Range: "bytes=0-4" } });
   assert.deepEqual([part.status, part.headers.get("content-range"), await part.text()], [206, "bytes 0-4/10", "video"]);

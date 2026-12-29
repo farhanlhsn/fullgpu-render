@@ -5,7 +5,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ffmpeg, gopSize, joinParts, renderPart, splitFrames } from "./chunks.mjs";
+import { confine, ffmpeg, gopSize, joinParts, renderPart, splitFrames } from "./chunks.mjs";
 
 const NO_FFMPEG = spawnSync("ffmpeg", ["-version"]).status !== 0 && "necesita ffmpeg";
 
@@ -24,6 +24,17 @@ test("los cortes caen en los fotogramas clave que tendría el vídeo entero", ()
 
 test("un tramo fuera de la composición se rechaza antes de abrir el motor", async () => {
   await assert.rejects(renderPart({ durationInFrames: 10 }, { exe: "/no/existe", out: "x.mp4", range: [5, 11] }), /frames 5-10 are outside the composition \(0-9\)/);
+});
+
+test("lo que pide otro no puede leer archivos de fuera de la carpeta de medios", async () => {
+  const svg = (href) => ({ svgs: [{ id: "s", svg: `<svg xmlns="http://www.w3.org/2000/svg"><image href=${href}/></svg>` }] });
+  const files = (file) => [{ images: [{ file }] }, { streams: [{ file }] }, { svgs: [{ file }] }, { audio: { file, clips: [] } }, { audio: { file: "a.mp3", clips: [{ file }] } }, svg(`"${file}"`), svg(`'${file}'`)];
+  for (const part of [...files("a/b.png"), ...files("a/../b.png"), svg('"#id"'), svg('"data:image/png;base64,AA&amp;"'), { frames: [] }]) confine(part, "/m");
+  for (const file of ["../b.png", "a/../../b.png", "/etc/x.png", "../m2/x.png"]) for (const part of files(file)) assert.throws(() => confine(part, "/m"), /outside the media folder/, JSON.stringify(part));
+  assert.throws(() => confine(svg('"&#47;etc/x.png"'), "/m"), /outside/);
+  assert.throws(() => confine({ svgs: [{ svg: '<!DOCTYPE svg [<!ENTITY a "x">]><svg/>' }] }, "/m"), /entities/);
+  const comp = { width: 64, height: 36, fps: 30, durationInFrames: 2, background: "#000000", render: () => [{ type: "video", src: "../x.mp4", x: 0, y: 0, width: 64, height: 36 }] };
+  await assert.rejects(renderPart(comp, { exe: process.execPath, out: join(tmpdir(), "no.mp4"), part: "audio", confined: true }), /outside the media folder/);
 });
 
 test("cancelar cierra un motor que no hace caso y no deja archivos", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async (t) => {

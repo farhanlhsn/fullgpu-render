@@ -1,7 +1,7 @@
 // Un trabajo de render en su propio proceso: lo que falle o se cuelgue en una composición no afecta a quien lo pide, y cancelarlo es
 // cerrar el proceso. startJob() lo lanza; al ejecutar este archivo con fork() es el propio trabajo.
 //
-// Trabajo: { task: "info" | "render", entry | bundle, composition, props, mediaRoot, range, part, out }. `entry` es un archivo como
+// Trabajo: { task: "info" | "render", entry | bundle, composition, props, mediaRoot, range, part, confined, out }. `entry` es un archivo como
 // los de `fullgpu render`; `bundle`, una carpeta hecha con `fullgpu bundle`.
 import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -12,7 +12,9 @@ const SELF = fileURLToPath(import.meta.url);
 
 /** Lanza un trabajo: { done, cancel() }. `done` da su resultado o falla con el motivo; cancelado, con un error de `name` "AbortError". */
 export function startJob(spec, { onProgress = () => {} } = {}) {
-  const child = fork(SELF, [], { stdio: ["ignore", "ignore", "pipe", "ipc"], serialization: "json" });
+  // El código de la composición no tiene por qué ver el token del servidor.
+  const { FULLGPU_TOKEN, ...env } = process.env;
+  const child = fork(SELF, [], { env, stdio: ["ignore", "ignore", "pipe", "ipc"], serialization: "json" });
   let [log, result, failure, canceled, killer] = ["", null, null, false, null];
   child.stderr.setEncoding("utf8").on("data", (d) => (log = (log + d).slice(-4000)));
   child.on("message", (m) => {
@@ -20,14 +22,15 @@ export function startJob(spec, { onProgress = () => {} } = {}) {
     else if (m.type === "done") result = m.result;
     else if (m.type === "error") failure = m.message;
   });
+  const tail = () => (log.trim() ? `: ${log.trim().slice(-1000)}` : "");
   const done = new Promise((ok, fail) => {
     child.on("error", fail);
     child.on("close", (code, signal) => {
       clearTimeout(killer);
       if (canceled) fail(Object.assign(new Error("the render was cancelled"), { name: "AbortError" }));
-      else if (failure != null) fail(new Error(failure));
+      else if (failure != null) fail(new Error(/engine exited/.test(failure) ? failure + tail() : failure));
       else if (result && code === 0) ok(result);
-      else fail(new Error(`the render process ended unexpectedly (${signal ?? `code ${code}`})${log.trim() ? `: ${log.trim().slice(-1000)}` : ""}`));
+      else fail(new Error(`the render process ended unexpectedly (${signal ?? `code ${code}`})${tail()}`));
     });
   });
   child.send(spec);
@@ -72,7 +75,7 @@ async function run(spec, { onProgress, signal }) {
     if (spec.task === "info") return info;
     const { findBinary } = await import("./cli.mjs");
     const { renderPart } = await import("./chunks.mjs");
-    const result = await renderPart(p.comp, { exe: await findBinary(), out: spec.out, mediaRoot: p.mediaRoot, measure: p.measure, range: spec.range, part: spec.part, onProgress, signal });
+    const result = await renderPart(p.comp, { exe: await findBinary(), out: spec.out, mediaRoot: p.mediaRoot, measure: p.measure, range: spec.range, part: spec.part, confined: spec.confined, onProgress, signal });
     return { ...info, ...result, warnings: [...warnings, ...(p.warnings ?? [])] };
   } finally {
     await p.done?.();

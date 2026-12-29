@@ -28,12 +28,13 @@ const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
 const PARTS = { all: ["mp4", "video/mp4"], video: ["mp4", "video/mp4"], audio: ["m4a", "audio/mp4"] };
 
-export const USAGE = `Usage: fullgpu serve --entry <id>=<file> [--entry <id>=<file> ...] [options]
+export const USAGE = `Usage: fullgpu serve --entry <id>=<path> [--entry <id>=<path> ...] [options]
 
 Renders on request over HTTP, so other machines can use this one's GPU (see renderOnServer in the docs).
 
 Options:
-  --entry <id>=<file>     a project this server may render, by id (repeatable)
+  --entry <id>=<path>     a project this server may render, by id (repeatable): an entry file like those of
+                          \`fullgpu render\`, or a folder made with \`fullgpu bundle\`
   --allow-bundles         also render folders made with \`fullgpu bundle\` that clients upload. Their code runs on this
                           machine: only for clients you trust
   --public-dir <dir>      media folder of the --entry projects (default: as in \`fullgpu render\`)
@@ -75,7 +76,7 @@ export function parseServeArgs(argv, env = {}) {
     if (v == null) throw new Error(a.startsWith("--") ? `${a} needs a value` : `Unexpected argument: ${a}`);
     if (a === "--entry") {
       const [, id, file] = /^([\w.-]+)=(.+)$/.exec(v) ?? [];
-      if (!id) throw new Error(`--entry takes <id>=<file> (got ${v})`);
+      if (!id) throw new Error(`--entry takes <id>=<path> (got ${v})`);
       args.entries[id] = resolve(file);
     } else if (a === "--public-dir" || a === "--media-root") args.mediaRoot = resolve(v);
     else if (a === "--port") args.port = count(a, v, 0);
@@ -88,7 +89,7 @@ export function parseServeArgs(argv, env = {}) {
     else if (a === "--work-dir") args.workDir = resolve(v);
     else throw new Error(`Unknown option: ${a}`);
   }
-  if (!Object.keys(args.entries).length && !args.allowBundles) throw new Error("serve needs at least one --entry <id>=<file> (or --allow-bundles)");
+  if (!Object.keys(args.entries).length && !args.allowBundles) throw new Error("serve needs at least one --entry <id>=<path> (or --allow-bundles)");
   if (!LOOPBACK.has(args.host) && !args.token) throw new Error(`listening on ${args.host} needs a token: set FULLGPU_TOKEN`);
   if (args.token != null && args.token.length < 16) throw new Error("the token must have at least 16 characters (for example: openssl rand -hex 32)");
   return args;
@@ -110,6 +111,8 @@ async function hashFile(file) {
   return hash.digest("hex");
 }
 
+const isBundle = (path) => existsSync(join(path, "player.js"));
+
 /** Lo que se pide a POST /renders o /compositions -> trabajo de job.mjs. Lo que no se conoce se rechaza: no se hace otra cosa en silencio. */
 export function readRequest(body, { entries, bundleDir, mediaRoot }) {
   if (typeof body !== "object" || body === null || Array.isArray(body)) refuse(400, "the body must be a JSON object");
@@ -119,7 +122,7 @@ export function readRequest(body, { entries, bundleDir, mediaRoot }) {
   const spec = { part };
   if (entry != null) {
     if (typeof entry !== "string" || !Object.hasOwn(entries, entry)) refuse(404, `this server has no entry "${entry}" (it has: ${Object.keys(entries).join(", ") || "none"})`);
-    Object.assign(spec, { entry: entries[entry], mediaRoot });
+    Object.assign(spec, isBundle(entries[entry]) ? { bundle: entries[entry] } : { entry: entries[entry], mediaRoot });
   } else {
     spec.bundle = bundleDir(bundle);
   }
@@ -168,7 +171,7 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
       const job = queue.shift();
       running++;
       Object.assign(job, { status: "rendering", startedAt: Date.now() });
-      job.task = run({ ...job.spec, task: "render", out: job.out }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
+      job.task = run({ ...job.spec, task: "render", confined: true, out: job.out }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
       job.task.done.then(
         (result) => Object.assign(job, { status: "done", frames: result.frames, total: result.frames, result: { ...result, bytes: statSync(job.out, { throwIfNoEntry: false })?.size ?? 0 } }),
         (e) => Object.assign(job, e.name === "AbortError" ? { status: "canceled" } : { status: "error", error: e.message }),
@@ -393,6 +396,8 @@ export async function main(argv) {
     args = parseServeArgs(argv, process.env);
     const gone = Object.entries(args.entries ?? {}).find(([, file]) => !existsSync(file));
     if (gone) throw new Error(`--entry ${gone[0]}: file not found: ${gone[1]}`);
+    const other = Object.entries(args.entries ?? {}).find(([, path]) => statSync(path).isDirectory() && !isBundle(path));
+    if (other) throw new Error(`--entry ${other[0]}: ${other[1]} is a folder without a player.js: give an entry file or a folder made with \`fullgpu bundle\``);
   } catch (e) {
     console.error(`${e.message}\n\n${USAGE}`);
     return 2;

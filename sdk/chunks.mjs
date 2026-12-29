@@ -1,10 +1,10 @@
 // Un vídeo por trozos: cada uno se renderiza por su cuenta (en otro proceso o en otra máquina) y luego se unen sin recodificar. El
 // sonido no se trocea: se mezcla una vez entero y se añade al final, así que no tiene cortes.
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { compile } from "./compose.mjs";
+import { join, resolve, sep } from "node:path";
+import { compile, probeSize } from "./compose.mjs";
 import { startEngine } from "./engine.mjs";
 
 /** Fotogramas de cada grupo de imágenes del motor (native/src: `2 * fps`). */
@@ -21,25 +21,56 @@ export function splitFrames([first, last], parts, gop = 1) {
   return cuts.slice(1).map((end, i) => [cuts[i], end]);
 }
 
+/** Archivos de medios que nombra un trozo de layout. Si el layout gana otro campo con archivos, va aquí. */
+const mediaFiles = (part) => [...(part.images ?? []), ...(part.streams ?? []), ...(part.svgs ?? []), ...(part.audio ? [part.audio, ...part.audio.clips] : [])].map((m) => m.file).filter((f) => f != null);
+
+/**
+ * Lanza un error si algo de un trozo de layout se leería de fuera de la carpeta de medios. Las rutas pueden venir de las props de quien
+ * pide el render, y un `../` o un SVG con <image href="/..."> enseñaría archivos de la máquina.
+ */
+export function confine(part, mediaRoot) {
+  const root = resolve(mediaRoot);
+  const check = (file) => {
+    if (!resolve(root, file).startsWith(root + sep)) throw new Error(`media outside the media folder: ${file}`);
+  };
+  mediaFiles(part).forEach(check);
+  for (const { svg } of part.svgs ?? []) {
+    if (svg == null) continue;
+    if (/<!ENTITY/i.test(svg)) throw new Error("SVG with entities is not allowed here");
+    for (const [, , href] of svg.matchAll(/\bhref\s*=\s*(["'])(.*?)\1/gs)) {
+      if (/^\s*(#|data:)/i.test(href)) continue;
+      // Con &#47; se escribe la misma barra sin que se vea.
+      check(href.includes("&") ? "/" : href.trim());
+    }
+  }
+}
+
 /** El sonido lo mezcla el motor, que siempre pinta algo: un vídeo negro del menor tamaño que admite NVENC, y se tira. */
 const SILENT_SCENE = { width: 160, height: 90 };
 
 /**
  * Renderiza una parte de una composición del SDK a `out`. `range`: [inicio, fin) de los fotogramas (todos si falta). `part`: "all",
- * "video" (sin sonido) o "audio" (un .m4a con el sonido de `range`; { audio: false } y ningún archivo si no suena nada). `exe`: el
- * motor. `onProgress(fotogramas, total)`; `signal`: un AbortSignal que lo cancela.
+ * "video" (sin sonido) o "audio" (un .m4a con el sonido de `range`; { audio: false } y ningún archivo si no suena nada). `confined`:
+ * los medios solo pueden estar en `mediaRoot` (ver confine). `exe`: el motor. `onProgress(fotogramas, total)`; `signal`: un AbortSignal que lo cancela.
  */
-export async function renderPart(comp, { exe, out, mediaRoot = ".", measure, probe, range = [0, comp.durationInFrames], part = "all", onProgress = () => {}, signal }) {
+export async function renderPart(comp, { exe, out, mediaRoot = ".", measure, probe, range = [0, comp.durationInFrames], part = "all", confined = false, onProgress = () => {}, signal }) {
   const t0 = performance.now();
   const total = range[1] - range[0];
   if (!(range[0] >= 0 && total > 0 && range[1] <= comp.durationInFrames)) throw new RangeError(`frames ${range[0]}-${range[1] - 1} are outside the composition (0-${comp.durationInFrames - 1})`);
-  const options = { mediaRoot, range, measure, ...(probe && { probe }) };
+  const guard = (p) => {
+    if (confined) confine(p, mediaRoot);
+    const missing = mediaFiles(p).find((f) => !existsSync(join(mediaRoot, f)));
+    if (missing) throw new Error(`missing media: ${missing} (looked in ${mediaRoot})`);
+  };
+  const size = probe ?? ((src) => probeSize(join(mediaRoot, src)));
+  const options = { mediaRoot, range, measure, probe: async (src) => (guard({ streams: [{ file: src }] }), size(src)) };
   const summary = ({ width, height, fps }, more) => ({ frames: total, width, height, fps, ...more, totalSeconds: Math.round(performance.now() - t0) / 1000 });
   if (part === "audio") {
     // Con qué volumen suena cada cosa solo se sabe al acabar: los fotogramas se calculan antes de abrir el motor.
     let [audio, sent] = [null, 0];
     const { scene } = await compile(comp, { ...options, sink: async (p) => {
       signal?.throwIfAborted();
+      guard(p);
       if (p.frames) onProgress((sent += p.frames.length), total);
       if (p.end) audio = p.audio;
     } });
@@ -51,6 +82,7 @@ export async function renderPart(comp, { exe, out, mediaRoot = ".", measure, pro
   return withEngine({ exe, out, signal }, async (engine) => {
     const { scene } = await compile(comp, { ...options, sink: async (p) => {
       signal?.throwIfAborted();
+      guard(p);
       if (p.scene) p = { ...p, root: resolve(mediaRoot), out: resolve(out) };
       if (p.end && part === "video") p = { ...p, audio: null };
       heard ||= p.audio != null;

@@ -12,6 +12,9 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { gopSize, joinParts, splitFrames } from "./chunks.mjs";
 
+// Para repartir un vídeo con otro sistema (una cola propia, un servicio sin servidor...): ver examples/cloud.
+export { gopSize, joinParts, splitFrames };
+
 /** Fallo de un servidor. `status`: su código HTTP, si contestó. `retry`: si otro servidor (o el mismo luego) podría hacerlo. */
 export class ServerError extends Error {
   constructor(message, { status, retry = false } = {}) {

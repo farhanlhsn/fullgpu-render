@@ -23,7 +23,7 @@ export const USAGE = `Usage:
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
                                                            features, missing media, draw limits
   fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
-  fullgpu serve --entry <id>=<file>                        render on request over HTTP, for other machines (serve --help)
+  fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
