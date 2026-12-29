@@ -46,6 +46,7 @@ Options:
   --max-queue <n>         renders waiting before new ones are refused (default 100)
   --max-upload <MB>       largest file of an uploaded bundle (default 1024)
   --keep <minutes>        how long finished videos can be downloaded (default 60)
+  --timeout <minutes>     a render that takes longer is stopped (default 60)
   --work-dir <dir>        where videos and bundles are kept (default: a temporary folder, deleted on exit)`;
 
 /** Un fallo con su código HTTP. */
@@ -60,7 +61,7 @@ const refuse = (status, message) => {
 };
 
 export function parseServeArgs(argv, env = {}) {
-  const args = { entries: {}, port: 7788, host: "127.0.0.1", token: env.FULLGPU_TOKEN || null, concurrency: 1, maxQueue: 100, maxUpload: 1024, keep: 60, allowBundles: false };
+  const args = { entries: {}, port: 7788, host: "127.0.0.1", token: env.FULLGPU_TOKEN || null, concurrency: 1, maxQueue: 100, maxUpload: 1024, keep: 60, timeout: 60, allowBundles: false };
   const count = (name, v, min) => {
     if (!(Number.isInteger(Number(v)) && v !== "" && Number(v) >= min)) throw new Error(`${name} takes a whole number of at least ${min} (got ${v})`);
     return Number(v);
@@ -86,6 +87,7 @@ export function parseServeArgs(argv, env = {}) {
     else if (a === "--max-queue") args.maxQueue = count(a, v, 1);
     else if (a === "--max-upload") args.maxUpload = count(a, v, 1);
     else if (a === "--keep") args.keep = count(a, v, 1);
+    else if (a === "--timeout") args.timeout = count(a, v, 1);
     else if (a === "--work-dir") args.workDir = resolve(v);
     else throw new Error(`Unknown option: ${a}`);
   }
@@ -140,7 +142,7 @@ export function readRequest(body, { entries, bundleDir, mediaRoot }) {
  * Crea el servidor sin abrir el puerto: { server, close() }. Las opciones son las de parseServeArgs; `run(trabajo, { onProgress })` hace
  * el render (startJob, o uno de mentira en los tests).
  */
-export function createRenderServer({ entries = {}, mediaRoot, token = null, concurrency = 1, maxQueue = 100, maxUpload = 1024, keep = 60, allowBundles = false, workDir, run = startJob, log = () => {} }) {
+export function createRenderServer({ entries = {}, mediaRoot, token = null, concurrency = 1, maxQueue = 100, maxUpload = 1024, keep = 60, timeout = 60, allowBundles = false, workDir, run = startJob, log = () => {} }) {
   const work = workDir ?? mkdtempSync(join(tmpdir(), "fullgpu-serve-"));
   const dirs = { renders: join(work, "renders"), bundles: join(work, "bundles"), uploads: join(work, "uploads") };
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
@@ -172,10 +174,15 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
       running++;
       Object.assign(job, { status: "rendering", startedAt: Date.now() });
       job.task = run({ ...job.spec, task: "render", confined: true, out: job.out }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
+      const late = setTimeout(() => {
+        job.error = `the render took more than ${timeout} minutes`;
+        job.task.cancel();
+      }, timeout * 60000).unref();
       job.task.done.then(
         (result) => Object.assign(job, { status: "done", frames: result.frames, total: result.frames, result: { ...result, bytes: statSync(job.out, { throwIfNoEntry: false })?.size ?? 0 } }),
-        (e) => Object.assign(job, e.name === "AbortError" ? { status: "canceled" } : { status: "error", error: e.message }),
+        (e) => Object.assign(job, e.name === "AbortError" && !job.error ? { status: "canceled" } : { status: "error", error: job.error ?? e.message }),
       ).then(() => {
+        clearTimeout(late);
         running--;
         job.finishedAt = Date.now();
         if (job.status !== "done") rmSync(job.out, { force: true });

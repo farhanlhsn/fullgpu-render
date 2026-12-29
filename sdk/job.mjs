@@ -40,7 +40,7 @@ export function startJob(spec, { onProgress = () => {} } = {}) {
       if (canceled) return;
       canceled = true;
       if (child.connected) child.send({ cancel: true });
-      killer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      killer = setTimeout(() => child.kill("SIGKILL"), 2000);
     },
   };
 }

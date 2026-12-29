@@ -1,0 +1,9 @@
+.git
+.github
+**/node_modules
+**/target
+out
+media
+remotion-baseline
+docs
+.chrome-profile

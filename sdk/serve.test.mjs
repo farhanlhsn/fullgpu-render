@@ -121,6 +121,13 @@ test("se cancela lo que espera y lo que está en marcha, y un fallo se cuenta", 
   assert.deepEqual([end.status, end.error, end.file], ["error", "missing media: a.mp4", undefined]);
 });
 
+test("un render que no acaba se para solo y deja sitio al siguiente", async (t) => {
+  const { api } = await serving(t, { run: fakeRun({ hold: new Promise(() => {}) }).run, timeout: 0.001 });
+  const { id } = await api.submit({ entry: "promo" });
+  const end = await api.wait(id);
+  assert.deepEqual([end.status, end.error], ["error", "the render took more than 0.001 minutes"]);
+});
+
 test("rechaza lo que no debe entrar", async (t) => {
   const { url, port, api } = await serving(t, { run: fakeRun({ hold: new Promise(() => {}) }).run, maxQueue: 1 });
   const post = (headers, body = "{}") => fetch(`${url}/renders`, { method: "POST", headers, body }).then((r) => r.status);
