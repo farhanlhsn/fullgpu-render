@@ -11,6 +11,7 @@ import { isForeign, resolveMedia } from "./assets.mjs";
 import { resetEnv, setWarn, warn as note, watchRejections } from "./env.mjs";
 import { createElement, getCompositions, Root, setRoot } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
+import "./stubs.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -30,9 +31,12 @@ const SHIMS = {
   "@remotion/motion-blur": "motion-blur.mjs",
   "@remotion/preload": "preload.mjs",
   "@remotion/transitions": "transitions.mjs",
+  "@remotion/gsap": "stubs.mjs",
+  "@remotion/light-leaks": "stubs.mjs",
+  "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
 
@@ -61,11 +65,14 @@ const shims = {
       if (own) return { path: pathToFileURL(join(HERE, own)).href, external: true };
       if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
+      if (name === "@remotion/effects") return { path: name, namespace: "fullgpu-effects" };
       if (!name || BUNDLED.has(name) || a.pluginData === "real") return null;
       if (SERVER.test(a.path)) return { errors: [{ text: `${name} is not supported by fullgpu-render: it runs on a server or in the terminal, not in a composition` }] };
       if (!a.importer.includes("node_modules")) note(`${name} is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else`);
       return null;
     });
+    // Los efectos que nombra el proyecto existen, pero no hacen nada (stubs.mjs).
+    b.onLoad({ filter: /./, namespace: "fullgpu-effects" }, () => ({ contents: `module.exports = Object.create(globalThis[Symbol.for("fullgpu.effects")]);`, loader: "js" }));
     b.onResolve({ filter: /^file:/, namespace: "fullgpu" }, (a) => ({ path: a.path, external: true }));
     b.onLoad({ filter: /./, namespace: "fullgpu" }, async ({ path, pluginData: { importer, resolveDir } }) => {
       const { own, needs, make } = HYBRIDS[path];

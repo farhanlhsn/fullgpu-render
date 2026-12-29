@@ -216,3 +216,13 @@ test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las
   assert.deepEqual(warnings, []);
   await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
 });
+
+test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el proyecto: avisan de lo que falta", async () => {
+  const index = root(
+    `const ref = useGsapTimeline(() => {}); return <div ref={ref}><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
+    `import { useGsapTimeline } from "@remotion/gsap"; import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
+  );
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index }));
+  assert.equal(scene.texts[0].text, "hola");
+  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is not supported", "effects on <Solid> are not s", "useGsapTimeline() is not sup"]);
+});
