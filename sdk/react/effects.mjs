@@ -15,8 +15,9 @@ const isLayer = (s) => Number(s.opacity ?? 1) < 1 || ["filter", "clipPath", "mas
 
 /** transform-origin o perspective-origin en una caja de w x h -> [x, y, z]. */
 export function origin(v, w, h, opts) {
+  if (v == null) return [w / 2, h / 2, 0];
   const words = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
-  const parts = css.splitTop(v == null ? "50% 50%" : String(v), " ");
+  const parts = css.splitTop(String(v), " ");
   const first = parts[0];
   if (parts.length === 1) parts.push("50%");
   if (["top", "bottom"].includes(first) || ["left", "right"].includes(parts[1])) [parts[0], parts[1]] = [parts[1], parts[0]];

@@ -171,9 +171,12 @@ class TextCache {
 
 // ---------- 1. Árbol de cajas: estilos normalizados, herencia de texto y textos en línea juntados ----------
 
-const KEYWORDS = /^(inherit|initial|unset|revert|revert-layer)$/;
+const KEYWORDS = new Set(["inherit", "initial", "unset", "revert", "revert-layer"]);
 
-const UNSIGNED = /^((min|max)?(width|height|InlineSize|BlockSize)|inlineSize|blockSize|padding\w*|(grid)?(row|column)?gap)$/i;
+// Lo que CSS no admite en negativo.
+const UNSIGNED = new Set(["width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight", "gap", "rowGap", "columnGap", "gridGap", "gridRowGap", "gridColumnGap",
+  "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", ...Object.keys(LOGICAL).filter((k) => /^padding|Size$/.test(k))]);
+const isNegative = (v) => (typeof v === "number" ? v < 0 : v[0] === "-" && parseFloat(v) < 0);
 
 /** `ua`: los estilos del navegador para esa etiqueta; `parent`: el estilo de la caja que lo contiene, para lo que dice "inherit". */
 function normalize(style = {}, ua, parent = {}, warn = () => {}) {
@@ -184,15 +187,16 @@ function normalize(style = {}, ua, parent = {}, warn = () => {}) {
   }
   if (style.textDecoration != null) delete out.textDecorationLine;
   if (style.border != null) delete out.borderColor;
-  for (const [k, v] of Object.entries(style)) {
+  for (const k in style) {
+    const v = style[k];
     // Como React: un booleano no es nada, y un número imposible se avisa.
     if (v == null || v === "" || typeof v === "boolean") continue;
     if (typeof v === "number" && !Number.isFinite(v)) {
       warn(`style.${k}: ${v} is not a valid value`);
       continue;
     }
-    if (UNSIGNED.test(k) && /^-[\d.]/.test(v) && parseFloat(v) < 0) continue; // CSS no admite tamaños negativos: como si no se dijera
-    if (typeof v === "string" && KEYWORDS.test(v)) {
+    if (UNSIGNED.has(k) && isNegative(v)) continue; // como si no se dijera
+    if (KEYWORDS.has(v)) {
       // Lo que se hereda solo ya lo hace al no decirlo.
       if (v === "revert" || v === "revert-layer") continue;
       delete out[k];
@@ -628,6 +632,7 @@ config.setPointScaleFactor(0); // sin redondeo a píxel entero, como el layout f
  * `space`: es un margen o un padding, que mientras no se sabe cuentan sin su %; un tamaño es entonces `auto`.
  */
 function putLength(b, v, axis, put, late, space = false) {
+  if (typeof v === "number") return put(v);
   const l = css.length(v, b.ts);
   if (l instanceof css.Mixed) late.push({ b, l, axis, put, space });
   else put(typeof l === "object" ? `${l.percent}%` : l);
@@ -685,13 +690,15 @@ const EDGES = { Top: Edge.Top, Right: Edge.Right, Bottom: Edge.Bottom, Left: Edg
 /** margin/padding: atajo de 1-4 valores y longhands (los lógicos ya son de un lado: ver normalize). */
 function boxSides(style, prop) {
   const sides = {};
-  if (style[prop] != null) {
-    const [Top, Right, Bottom, Left] = css.four(style[prop]);
+  const all = style[prop];
+  if (all != null) {
+    const [Top, Right, Bottom, Left] = typeof all === "number" ? [all, all, all, all] : css.four(all);
     Object.assign(sides, { Top, Right, Bottom, Left });
   }
-  for (const s of Object.keys(EDGES)) if (style[prop + s] != null) sides[s] = style[prop + s];
+  for (const [s, name] of SIDE_NAMES[prop]) if (style[name] != null) sides[s] = style[name];
   return sides;
 }
+const SIDE_NAMES = Object.fromEntries(["margin", "padding"].map((prop) => [prop, ["Top", "Right", "Bottom", "Left"].map((s) => [s, prop + s])]));
 
 /** Lados del borde de una caja (ver bordersOf); se leen una vez. */
 function borderOf(b, warn) {
@@ -702,6 +709,8 @@ const borderWidths = (b, warn) => Object.fromEntries(Object.keys(EDGES).map((sid
 
 /** Eje principal de la caja flex que contiene a otra. */
 const along = (b) => (/^column/.test(b.parent?.style.flexDirection) ? 1 : 0);
+
+const SIZES = [["width", "setWidth", 0], ["height", "setHeight", 1], ["minWidth", "setMinWidth", 0], ["minHeight", "setMinHeight", 1], ["maxWidth", "setMaxWidth", 0], ["maxHeight", "setMaxHeight", 1]];
 
 function applyStyle(node, b, warn, late) {
   const s = b.style;
@@ -731,17 +740,18 @@ function applyStyle(node, b, warn, late) {
   for (const side of ["top", "right", "bottom", "left"]) {
     if (s[side] != null) set(side, () => putLength(b, s[side], side === "top" || side === "bottom" ? 1 : 0, (v) => node.setPosition(EDGES[side[0].toUpperCase() + side.slice(1)], v), late));
   }
-  for (const [prop, fn] of [["width", "setWidth"], ["height", "setHeight"], ["minWidth", "setMinWidth"], ["minHeight", "setMinHeight"], ["maxWidth", "setMaxWidth"], ["maxHeight", "setMaxHeight"]]) {
+  for (const [prop, fn, axis] of SIZES) {
     const v = s[prop];
     if (v == null || (v === "none" || v === "auto") && prop.startsWith("m")) continue;
-    if (prop === "width" && /^(-webkit-)?(fit|max|min)-content$/.test(v)) {
+    const content = typeof v === "string" && /^(-webkit-)?(fit|max|min)-content$/.test(v);
+    if (prop === "width" && content) {
       // Tan ancha como lo que lleva dentro: en una columna, sin estirarse.
       if (v === "min-content") warn("width min-content is laid out like fit-content");
       if (s.alignSelf == null && !(b.parentFlex && !/^column/.test(b.parent?.style.flexDirection))) node.setAlignSelf(Align.FlexStart);
       continue;
     }
-    if (/^(-webkit-)?(fit|max|min)-content$/.test(v)) continue;
-    set(prop, () => putLength(b, v, /Height|height/.test(prop) ? 1 : 0, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late));
+    if (content) continue;
+    set(prop, () => putLength(b, v, axis, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late));
   }
   for (const [side, v] of Object.entries(boxSides(s, "margin"))) {
     set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : putLength(b, v, 0, (l) => node.setMargin(EDGES[side], l), late, true)));
@@ -1106,12 +1116,19 @@ function layerOf(s, parent, warn) {
 }
 
 const PAINTS = /^(background|border|boxShadow|outline)/;
-const paints = (b) => b.text != null || b.marker != null || /^(img|video|svg)$/.test(b.tag) || Object.keys(b.style).some((k) => PAINTS.test(k));
+const MEDIA = new Set(["img", "video", "svg"]);
+function paints(b) {
+  if (b.text != null || b.marker != null || MEDIA.has(b.tag)) return true;
+  for (const k in b.style) if (PAINTS.test(k)) return true;
+  return false;
+}
 
 /** Si lo que hay en un contexto de apilado no se pinta en el orden del árbol. Lo normal es que sí, y entonces no se mueve nada. */
 function shuffled(root) {
   let last = [-Infinity, 0];
   let turn = 0;
+  const layered = (b) => b.children.some((c) => c.layer || layered(c));
+  if (!layered(root)) return false;
   const visit = (b, owner) => {
     for (const c of b.children) {
       if (c.kind === "audio") continue;
