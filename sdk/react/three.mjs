@@ -50,11 +50,11 @@ export function setup(kit) {
     passThrough(Canvas);
     return Canvas;
   };
-  return { ThreeCanvas: canvas(false), ThreeWebGPUCanvas: canvas(true), ...videoTextures(kit.THREE) };
+  return { ThreeCanvas: canvas(false), ThreeWebGPUCanvas: canvas(true), ...videoTextures(kit) };
 }
 
 /** Texturas con el fotograma de un vídeo que toca en cada momento. Son null hasta que llega el primero, y el render lo espera. */
-function videoTextures({ Texture, SRGBColorSpace }) {
+function videoTextures({ fiber, THREE: { Texture, SRGBColorSpace } }) {
   const useFrames = (get, deps) => {
     const [texture] = useState(() => Object.assign(new Texture(), { colorSpace: SRGBColorSpace, generateMipmaps: false, minFilter: LINEAR }));
     const [ready, setReady] = useState(false);
@@ -67,7 +67,7 @@ function videoTextures({ Texture, SRGBColorSpace }) {
           if (texture.image?.width !== width || texture.image?.height !== height) texture.dispose(); // la de la GPU no cambia de tamaño
           texture.image = videoImage(pixels);
           texture.needsUpdate = true;
-          setReady(true);
+          fiber.flushSync(() => setReady(true)); // si no, la escena puede cambiar cuando ya se ha pintado
         }),
       ).catch(fail);
     }, deps);
