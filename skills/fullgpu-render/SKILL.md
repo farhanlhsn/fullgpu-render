@@ -97,7 +97,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Set `fontFamily` (React) or `font` (SDK) to fonts installed on the machine, with a fallback list. React text without
   a family renders in Times New Roman, as in a browser.
 - Give `<Video>` and `<Img>` a size. `<Video>` defaults to `objectFit: "contain"`; use `cover` for screens.
-- Audio: one source file per video. A `<Video>`'s own sound is not mixed: add an `<Audio>` with the same file.
+- Audio: any number of `<Audio>` files play together, with `volume` (a number, or a function of the frame for fades),
+  `playbackRate` and `loop`. A `<Video>` plays its own sound: pass `muted` if you do not want it, and do not add an `<Audio>`
+  with the same file on top. In the SDK, `video()` is silent unless you pass `volume`.
 - No 3D transforms, SVG, filters other than `blur()`, masks or text shadows yet. Use `scale`, `translate`,
   `rotate`, `filter: blur()`, opacity, gradients, rounded boxes, borders and shadows instead.
 - At most 512 draws per frame; `check` reports `maxDraws`.

@@ -9,7 +9,7 @@ import {
   AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video as OldVideo, OffthreadVideo, Audio, staticFile,
   Composition, Folder, registerRoot, useCurrentFrame, useVideoConfig, interpolate, spring,
 } from "./remotion.mjs";
-import { Video } from "./media.mjs";
+import { Video, Audio as MediaAudio } from "./media.mjs";
 import { renderFrame, getCompositions } from "./runtime.mjs";
 
 const CONFIG = { id: "T", width: 1920, height: 1080, fps: 30, durationInFrames: 300 };
@@ -119,7 +119,7 @@ test("Video de @remotion/media dentro de una Sequence: inicio absoluto, trimBefo
   assert.deepEqual(at(tree, 29), []);
   const [v] = find(at(tree, 40), "video");
   assert.equal(v.props.src, "clip.mp4");
-  assert.deepEqual(v.media, { start: 30, end: 90, startFromSec: 0.5, rate: 2, muted: true, volume: 1 });
+  assert.deepEqual(v.media, { start: 30, end: 90, startFromSec: 0.5, rate: 2, preservePitch: false, muted: true, volume: 1 });
   assert.deepEqual(v.props.style, { width: "100%" });
 });
 
@@ -132,7 +132,40 @@ test("Video y OffthreadVideo de remotion aceptan startFrom (fotogramas); Img y A
   const [img] = find(at(h(Img, { src: staticFile("logo.png"), style: { width: 10 } }), 0), "img");
   assert.equal(img.props.src, "logo.png");
   const [a] = find(at(h(Sequence, { from: 3 }, h(Audio, { src: "voz.mp3", volume: 0.5 })), 5), "audio");
-  assert.deepEqual(a.media, { start: 3, end: 300, startFromSec: 0, rate: 1, muted: false, volume: 0.5 });
+  assert.deepEqual(a.media, { start: 3, end: 300, startFromSec: 0, rate: 1, preservePitch: true, muted: false, volume: 0.5 });
+});
+
+/** Nodo de audio de un elemento en un fotograma, con archivos de 2 s. */
+const heard = (el, frame, sourceDuration = () => 2) => find(renderFrame(el, { ...CONFIG, frame, sourceDuration }), "audio")[0]?.media;
+
+test("volume como función: recibe los fotogramas desde que el sonido empieza a oírse", () => {
+  const el = h(MediaAudio, { src: "a.mp3", trimBefore: 60, volume: (f) => f / 100 });
+  assert.equal(heard(el, 30).volume, 0.3, "el recorte no cuenta");
+  assert.equal(heard(h(Sequence, { from: 20 }, el), 30).volume, 0.1);
+  // Un tramo que empieza antes de que se vea: el fotograma 0 del volumen es el primero que se oye.
+  assert.equal(heard(h(Sequence, { from: -40 }, el), 30).volume, 0.3);
+  assert.equal(heard(h(Sequence, { from: 50 }, h(Sequence, { from: -10 }, el)), 60).volume, 0.1);
+  assert.equal(heard(h(MediaAudio, { src: "a.mp3", volume: () => -2 }), 0).volume, 0, "nunca es negativo");
+});
+
+test("la velocidad conserva el tono en remotion y no en @remotion/media, salvo que se pida", () => {
+  const pitch = (C, props) => heard(h(C, { src: "a.mp3", playbackRate: 2, ...props }), 0).preservePitch;
+  assert.deepEqual([pitch(Audio), pitch(MediaAudio)], [true, false]);
+  assert.deepEqual([pitch(Audio, { preservePitch: false }), pitch(MediaAudio, { preservePitch: true })], [false, true]);
+});
+
+test("loop repite el archivo (o su recorte) y el volumen empieza de nuevo en cada vuelta", () => {
+  const part = ({ start, end, startFromSec, volume }) => [start, end, startFromSec, volume];
+  const whole = h(Sequence, { from: 10 }, h(MediaAudio, { src: "a.mp3", loop: true, volume: (f) => f / 100 }));
+  assert.deepEqual(part(heard(whole, 20)), [10, 70, 0, 0.1]);
+  assert.deepEqual(part(heard(whole, 75)), [70, 130, 0, 0.05]);
+  assert.deepEqual(part(heard(whole, 295)), [250, 300, 0, 0.45], "la última vuelta se corta con la composición");
+  // Recortado y al doble de velocidad: (45 - 15) / 2 = 15 fotogramas por vuelta, sin leer el archivo.
+  const cut = { src: "a.mp3", loop: true, trimBefore: 15, trimAfter: 45, playbackRate: 2 };
+  assert.deepEqual(part(heard(h(Audio, cut), 40, null)), [30, 45, 0.5, 1]);
+  const extend = h(Audio, { ...cut, volume: (f) => f / 100, loopVolumeCurveBehavior: "extend" });
+  assert.equal(heard(extend, 40).volume, 0.4);
+  assert.equal(heard(h(Audio, { src: "a.mp3", loop: true }), 100, null).unknownLoop, true, "sin saber cuánto dura no se repite");
 });
 
 test("staticFile quita la barra inicial y codifica nada: la ruta se resuelve desde la carpeta de medios", () => {

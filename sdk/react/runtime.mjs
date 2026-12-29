@@ -134,15 +134,16 @@ function evaluate(node, contexts) {
   throw new Error(`Unsupported element type: ${String(type?.toString?.() ?? type)}`);
 }
 
-/** Línea de tiempo vista por un componente: fotograma local, inicio y fin absolutos del tramo y su duración. */
+/** Línea de tiempo vista por un componente: fotograma local, inicio y fin absolutos del tramo, el primero que se ve (`first`) y su duración. */
 export const Timeline = createContext(null);
 const Collector = createContext(null);
 export const CompositionCollector = Collector;
 
-export function renderFrame(el, { frame, id, width, height, fps, durationInFrames, defaultProps = {}, props }) {
+/** `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. */
+export function renderFrame(el, { frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration }) {
   const config = { id, width, height, fps, durationInFrames, defaultProps, props: props ?? defaultProps };
   idCounter = 0;
-  const timeline = { frame, start: 0, end: durationInFrames, duration: durationInFrames, config };
+  const timeline = { frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration };
   return evaluate(el, new Map([[Timeline, timeline]]));
 }
 

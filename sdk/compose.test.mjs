@@ -161,8 +161,91 @@ test("audio: clips en segundos absolutos (dentro de sequence) del mismo archivo"
   assert.equal(out.frames[7].draws.length, 0, "el audio no dibuja nada");
 });
 
-test("audio de dos archivos distintos todavía no está soportado", async () => {
-  await assert.rejects(compile(comp(() => [audio({ src: "a.mp3" }), audio({ src: "b.mp3" })]), { probe }), /un solo archivo/);
+/** Tramos de audio de una composición de 30 fotogramas a 30 fps. */
+const sound = async (render, opts = {}) => (await compile(comp(render, { durationInFrames: 30 }), { probe, ...opts })).audio;
+
+test("audio de varios archivos: cada tramo dice el suyo si no es el primero", async () => {
+  const a = await sound(() => [audio({ src: "a.mp3" }), audio({ src: "b.wav", from: 15 }), audio({ src: "a.mp3", from: 20 })]);
+  assert.equal(a.file, "a.mp3");
+  assert.deepEqual(a.clips.map((c) => [c.file, c.fromSec]), [[undefined, 0], ["b.wav", 0.5], [undefined, 20 / 30]]);
+});
+
+test("audio: volumen fijo, velocidad y tono; lo normal no se escribe", async () => {
+  const a = await sound(() => [
+    audio({ src: "a.mp3", volume: 0.4, playbackRate: 1.5, preservePitch: false }),
+    audio({ src: "b.mp3", volume: 1, playbackRate: 1, preservePitch: true }),
+    audio({ src: "c.mp3", volume: 0 }),
+  ]);
+  assert.deepEqual(a.clips, [
+    { fromSec: 0, srcStartSec: 0, durationSec: 1, rate: 1.5, preservePitch: false, volume: 0.4 },
+    { file: "b.mp3", fromSec: 0, srcStartSec: 0, durationSec: 1 },
+  ]);
+  assert.equal(await sound(() => audio({ src: "c.mp3", volume: 0 })), null, "lo que nunca suena no se mezcla");
+});
+
+test("audio: un volumen que cambia en cada fotograma viaja como puntos unidos por rectas", async () => {
+  // Sube de 0 a 1 en 10 fotogramas, se queda y baja desde el 20: bastan las esquinas.
+  const level = (f) => Math.min(1, f / 10, (30 - f) / 10);
+  const { clips } = await sound(({ frame }) => audio({ src: "a.mp3", volume: level(frame) }));
+  assert.deepEqual(clips[0].volume, [[0, 0], [0.33333, 1], [0.66667, 1], [0.96667, 0.1]]);
+  // En una curva, cada fotograma queda a menos de una milésima de su volumen, con menos puntos que fotogramas.
+  const wave = (f) => 0.5 + 0.5 * Math.sin(f / 60);
+  const long = await compile(comp(({ frame }) => audio({ src: "a.mp3", volume: wave(frame) }), { durationInFrames: 600 }), { probe });
+  const points = long.audio.clips[0].volume;
+  assert.ok(points.length < 120, `${points.length} puntos`);
+  for (let f = 0; f < 600; f++) {
+    const i = Math.max(1, points.findIndex(([t]) => t >= f / 30 - 1e-4));
+    const [[t0, v0], [t1, v1]] = [points[i - 1], points[i]];
+    const got = v0 + ((v1 - v0) * (f / 30 - t0)) / (t1 - t0);
+    assert.ok(Math.abs(got - wave(f)) < 1e-3, `fotograma ${f}: ${got} y no ${wave(f)}`);
+  }
+});
+
+test("audio: los puntos del volumen se cuentan desde el inicio del tramo, y un valor que no es número se rechaza", async () => {
+  const { clips } = await sound(() => sequence({ from: 12 }, (f) => audio({ src: "a.mp3", volume: Math.min(1, f / 6) })));
+  assert.deepEqual(clips[0].volume, [[0, 0], [0.2, 1], [0.56667, 1]]);
+  await assert.rejects(sound(() => audio({ src: "a.mp3", volume: NaN })), /volume of a\.mp3 must be a number \(got NaN in frame 0\)/);
+  assert.equal(await sound(() => audio({ src: "a.mp3", volume: -1 })), null, "un volumen negativo es silencio");
+});
+
+test("video: con volume se mezcla su propio sonido, sincronizado con la imagen; sin volume sigue mudo", async () => {
+  const box = { src: "v.mp4", x: 0, y: 0, width: 10, height: 10 };
+  assert.equal(await sound(() => video(box)), null);
+  const a = await sound(() => video({ ...box, from: 6, durationInFrames: 12, startFrom: 2, playbackRate: 1.5, volume: 0.5 }));
+  assert.deepEqual(a, { file: "v.mp4", clips: [{ fromSec: 0.2, srcStartSec: 2, durationSec: 0.4, rate: 1.5, volume: 0.5 }] });
+  const both = await sound(() => [video({ ...box, volume: 1 }), audio({ src: "v.mp4" })]);
+  assert.equal(both.clips.length, 2, "un vídeo y un audio del mismo archivo son dos sonidos");
+});
+
+test("audio con whileShown (React): suena solo mientras el nodo está en el árbol", async () => {
+  const shown = (frames) => ({ frame }) => frames.includes(frame) && audio({ src: "a.mp3", playbackRate: 2, volume: 1, whileShown: true });
+  const { clips } = await sound(shown([12, 13, 14]));
+  // Como en Remotion, montarlo tarde no retrasa el sonido: entra por donde iría.
+  assert.deepEqual(clips, [{ fromSec: 0.4, srcStartSec: 0.8, durationSec: 0.1, rate: 2 }]);
+  const gap = await sound(shown([0, 1, 2, 10, 11, 12]));
+  assert.deepEqual(gap.clips[0].volume, [[0, 1], [0.06667, 1], [0.1, 0], [0.3, 0], [0.33333, 1], [0.4, 1]]);
+});
+
+test("vídeo y audio que empiezan antes del fotograma 0 entran ya empezados", async () => {
+  const at = { from: -15 };
+  const render = () => [
+    video({ src: "v.mp4", x: 0, y: 0, width: 10, height: 10, startFrom: 1, playbackRate: 2, volume: 1, ...at }),
+    audio({ src: "a.mp3", startFrom: 1, durationInSeconds: 1.5, ...at }),
+  ];
+  const out = await compile(comp(render, { durationInFrames: 30 }), { probe });
+  assert.deepEqual(out.streams.map((s) => [s.from, s.frames, s.srcStartSec]), [[0, 30, 2]]);
+  assert.deepEqual(out.audio.clips.map((c) => [c.fromSec, c.srcStartSec, c.durationSec]), [[0, 2, 1], [0, 1.5, 1]]);
+});
+
+test("video: una duración o un inicio con decimales llegan al motor en fotogramas enteros", async () => {
+  const at = (props) => async () => {
+    const { streams, frames } = await compile(comp(() => video({ src: "v.mp4", x: 0, y: 0, width: 10, height: 10, ...props }), { durationInFrames: 30 }), { probe });
+    return [streams[0].from, streams[0].frames, streams[0].srcStartSec, frames.filter((f) => f.draws.length).length];
+  };
+  assert.deepEqual(await at({ from: 3, durationInFrames: 7.2 })(), [3, 8, 0, 8]);
+  const [from, n, start, drawn] = await at({ from: 4.5, durationInFrames: 9 })();
+  assert.deepEqual([from, n, drawn], [5, 9, 9]);
+  close(start, 0.5 / 30);
 });
 
 test("ignora hijos falsy como React ('', 0, false, null, undefined)", async () => {
@@ -216,6 +299,13 @@ test("compile con range: solo esos fotogramas, con vídeo y audio reajustados al
   close(clip.fromSec, 0);
   close(clip.srcStartSec, 1.5);
   close(clip.durationSec, 2);
+  // La velocidad y el volumen también se reajustan.
+  const fading = composition({ width: 200, height: 100, fps: 30, durationInFrames: 100 }, ({ frame }) =>
+    audio({ src: "a.mp3", from: 10, playbackRate: 2, volume: Math.min(1, frame / 60) }),
+  );
+  const [cut] = (await compile(fading, { probe, range: [30, 100] })).audio.clips;
+  close(cut.srcStartSec, (20 / 30) * 2);
+  assert.deepEqual(cut.volume, [[0, 0.5], [1, 1], [2.3, 1]]);
   const early = await compile(c, { probe, range: [0, 5] });
   assert.deepEqual(early.streams, [], "un vídeo que empieza después del tramo no se decodifica");
 });

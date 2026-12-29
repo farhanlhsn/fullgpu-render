@@ -614,11 +614,10 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }) {
 
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
-  if (!media.muted && media.volume !== 0) warn("the audio track of <Video> is not mixed yet: pass muted and add an <Audio> with the same file");
   const fit = b.style.objectFit ?? "contain";
   if (!["cover", "fill", "contain"].includes(fit)) warn(`objectFit ${fit} is not supported`);
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, fit, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate };
+  return { type: "video", src: props.src, x, y, width: w, height: h, radius, fit, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, warn) {
@@ -627,10 +626,20 @@ function imageNode(b, [x, y, w, h], radius, warn) {
   return { type: "image", src: b.host.props.src, x, y, width: w, height: h, radius };
 }
 
+/** Sonido de un <Audio> o un <Video> en este fotograma: solo se oye en los fotogramas en los que está. */
+function sound(b, warn) {
+  const { media, props } = b.host;
+  const tag = b.host.type === "video" ? "Video" : "Audio";
+  if (media.unknownLoop) warn(`<${tag} loop> plays once: the duration of ${props.src} could not be read`);
+  if (media.muted) return null;
+  if ((props.toneFrequency ?? 1) !== 1) warn(`<${tag} toneFrequency> is not supported yet: the pitch does not change`);
+  if (props.audioStreamIndex) warn(`<${tag} audioStreamIndex> is not supported yet: the first audio track plays`);
+  return { volume: media.volume, preservePitch: media.preservePitch, whileShown: true };
+}
+
 function audioNode(b, { fps, warn }) {
   const { media, props } = b.host;
-  if (media.muted) return [];
-  if (media.volume !== 1) warn("<Audio volume> is not supported yet: audio plays at full volume");
-  if (media.rate !== 1) warn("<Audio playbackRate> is not supported yet");
-  return [{ type: "audio", src: props.src, from: media.start, startFrom: media.startFromSec, durationInSeconds: (media.end - media.start) / fps }];
+  const heard = sound(b, warn);
+  if (!heard) return [];
+  return [{ type: "audio", src: props.src, from: media.start, startFrom: media.startFromSec, durationInSeconds: (media.end - media.start) / fps, playbackRate: media.rate, ...heard }];
 }

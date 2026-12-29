@@ -121,9 +121,12 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
 - `image({ src, x, y, width, height, radius, opacity })`: PNG, JPEG or WebP, stretched to the box.
 - `video({ src, x, y, width, height, radius, from, durationInFrames, startFrom, playbackRate, fit, opacity })`:
   `from` is the start frame (relative to the enclosing `sequence`), `startFrom` is the offset into the file in
-  **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. The
-  clip's own audio is not mixed.
-- `audio({ src, from, startFrom, durationInSeconds })`: `startFrom` in seconds. All clips must come from **one file**.
+  **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. It
+  is silent unless you pass `volume` (`1` plays the file's own sound as it is); a file without sound is fine.
+- `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
+  number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
+  `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
+  straight line. `playbackRate` keeps the pitch unless `preservePitch: false`.
 - `group({ x, y, scale, rotate, opacity, blur }, children)`: translates, scales, rotates (degrees, clockwise; both from
   the group origin) and fades a subtree. `blur` is the radius in px of CSS `filter: blur()`: the children are blurred
   together as one layer. `rect`, `image`, `video` and `text` also take `rotate` (around their center; `text` around its
@@ -146,7 +149,7 @@ npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --pro
 `react`, `react/jsx-runtime`, `remotion` and `@remotion/media` are replaced at bundle time (esbuild) by fullgpu-render's
 own modules. Other packages bundle normally; other `@remotion/*` packages and `react-dom` are rejected with a clear error.
 
-Exports of `remotion`: `AbsoluteFill`, `Audio`, `Composition`, `Easing`, `Folder`, `Freeze`, `Html5Audio`, `Html5Video`, `Img`, `Loop`, `OffthreadVideo`, `Sequence`, `Series`, `Still`, `Video`, `cancelRender`, `continueRender`, `delayRender`, `getInputProps`, `getRemotionEnvironment`, `interpolate`, `interpolateColors`, `measureSpring`, `prefetch`, `random`, `registerRoot`, `spring`, `staticFile`, `useCurrentFrame`, `useCurrentScale`, `useVideoConfig`.
+Exports of `remotion`: `AbsoluteFill`, `Audio`, `Composition`, `Easing`, `Folder`, `Freeze`, `Html5Audio`, `Html5Video`, `Img`, `Loop`, `OffthreadVideo`, `Sequence`, `Series`, `Still`, `Video`, `cancelRender`, `continueRender`, `delayRender`, `getInputProps`, `getRemotionEnvironment`, `interpolate`, `interpolateColors`, `measureSpring`, `media`, `prefetch`, `random`, `registerRoot`, `spring`, `staticFile`, `useCurrentFrame`, `useCurrentScale`, `useVideoConfig`.
 
 Exports of `react`: `Children`, `Fragment`, `StrictMode`, `Suspense`, `cloneElement`, `createContext`, `createElement`, `createRef`, `forwardRef`, `isValidElement`, `memo`, `startTransition`, `useCallback`, `useContext`, `useDebugValue`, `useDeferredValue`, `useEffect`, `useId`, `useImperativeHandle`, `useInsertionEffect`, `useLayoutEffect`, `useMemo`, `useReducer`, `useRef`, `useState`, `useSyncExternalStore`, `useTransition`, `version`.
 
@@ -157,8 +160,12 @@ Semantics to keep in mind:
 - `delayRender`/`continueRender` are accepted and do nothing: load data in `calculateMetadata` instead (it is awaited).
 - `<Video>`/`<OffthreadVideo>`/`@remotion/media` `<Video>`: `trimBefore`/`trimAfter` (or `startFrom`/`endAt`) in
   frames, `playbackRate`, `objectFit` (`cover`, `contain` (the default), `fill`), `muted`. Give it a size, for example
-  `style={{ width: "100%", height: "100%" }}`. Its audio track is not mixed: add an `<Audio>` with the same file.
-- `<Audio>`: one source file per video; `volume` and `playbackRate` are ignored (with a warning).
+  `style={{ width: "100%", height: "100%" }}`. Its sound is mixed unless it is `muted`.
+- `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
+  `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the
+  first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
+  keeps the pitch in `remotion`'s components and changes it in `@remotion/media`'s; set `preservePitch` to choose.
+  A sound plays only on the frames where its component is mounted. Mono files play at full level on both channels.
 - `<Img>`: stretched to its box (`objectFit` other than `fill` is ignored).
 - `<Sequence>` wraps children in an `AbsoluteFill` unless `layout="none"`, like Remotion, and `useCurrentFrame()`
   inside it starts at 0 at the sequence's `from`. `useVideoConfig().durationInFrames` is the sequence's duration.
@@ -200,7 +207,7 @@ Style properties the layout reads: `alignContent`, `alignItems`, `alignSelf`, `a
 Not supported yet (reported as warnings by `check` and skipped): SVG, `<canvas>`, 3D transforms (`rotateX/Y`,
 `perspective`), `skew`, filters other than `blur()`, `backdropFilter`, masks,
 `clipPath`, `mixBlendMode`, `textShadow`, `textDecoration`, boxes inside a line of text, `zIndex`
-ordering (paint order is tree order), the audio of `<Video>`, audio volume, more than one audio file.
+ordering (paint order is tree order), `toneFrequency`, `audioStreamIndex`.
 
 ## Limits and pitfalls
 

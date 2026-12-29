@@ -26,9 +26,15 @@ export const rect = (props) => ({ type: "rect", ...props });
 export const text = (props) => ({ type: "text", ...props });
 /** Imagen: { src, x, y, width, height, radius, opacity } */
 export const image = (props) => ({ type: "image", ...props });
-/** Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill", opacity } */
+/**
+ * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
+ * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio.
+ */
 export const video = (props) => ({ type: "video", ...props });
-/** Audio: { src, from, startFrom (s), durationInSeconds }. Por ahora todos los clips deben salir del mismo archivo. */
+/**
+ * Audio: { src, from, startFrom (s), durationInSeconds, volume, playbackRate, preservePitch }. volume (1 = el del archivo) se lee
+ * en cada fotograma: interpolate(frame, ...) hace un fundido. preservePitch: false cambia el tono con la velocidad, como una cinta.
+ */
 export const audio = (props) => ({ type: "audio", ...props });
 /**
  * Grupo: desplaza ({ x, y }), escala y gira desde su origen ({ scale, rotate: grados en sentido horario }) y multiplica la
@@ -131,12 +137,81 @@ async function splitText(node, measure) {
   });
   return group({ x, y, scale, opacity }, [{ ...line, x: 0, y: 0 }, ...drawn]);
 }
+
+const round5 = (v) => Math.round(v * 1e5) / 1e5;
+
+/** Quita de una curva [[t, v], ...] los puntos que sobran: uniendo los demás con rectas, ninguno se aleja más de `eps`. */
+function simplify(points, eps = 5e-4) {
+  const out = [points[0]];
+  let [lo, hi] = [-Infinity, Infinity];
+  for (let i = 1; i < points.length; i++) {
+    const slope = (v) => (v - out.at(-1)[1]) / (points[i][0] - out.at(-1)[0]);
+    const v = points[i][1];
+    if (slope(v) < lo || slope(v) > hi) {
+      out.push(points[i - 1]);
+      [lo, hi] = [-Infinity, Infinity];
+    }
+    [lo, hi] = [Math.max(lo, slope(v - eps)), Math.min(hi, slope(v + eps))];
+  }
+  return points.length > 1 ? [...out, points.at(-1)] : out;
+}
+
+/**
+ * Tramo de audio del motor (con su `src`) a partir de un sonido y del volumen que tuvo en cada fotograma; null si no se oye.
+ * `first` es el fotograma que será el 0 de la salida.
+ */
+function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels }, { first, fps }) {
+  let [fromSec, srcStartSec, durationSec] = [from / fps, startFrom, seconds];
+  const shown = [...levels.keys()];
+  if (whileShown) {
+    const late = shown[0] / fps - fromSec;
+    // Menos de un fotograma no es tarde: el tramo empieza entre dos (las vueltas de un loop).
+    if (late > (1 - 1e-6) / fps) [fromSec, srcStartSec, durationSec] = [fromSec + late, round5(srcStartSec + late * rate), durationSec - late];
+    const cut = (shown.at(-1) + 1) / fps - fromSec;
+    if (cut < durationSec - 1e-9) durationSec = round5(cut);
+  }
+  fromSec -= first / fps;
+  if (fromSec < 0) {
+    srcStartSec -= fromSec * rate;
+    durationSec += fromSec;
+    fromSec = 0;
+  }
+  if (durationSec <= 0) return null;
+
+  // Volumen por fotograma. Uno en el que no salió el nodo es silencio con whileShown; si no, sigue como estaba.
+  const start = Math.round((fromSec + first / fps) * fps * 1e6) / 1e6;
+  const points = [];
+  let level = levels.get(shown[0]);
+  for (let f = shown[0]; f <= shown.at(-1); f++) {
+    level = levels.get(f) ?? (whileShown ? 0 : level);
+    if (f > start - 1 && f < start + durationSec * fps) points.push([round5((f - start) / fps), round5(level)]);
+  }
+  const fixed = points.every(([, v]) => v === points[0][1]);
+  if (fixed && level === 0) return null;
+  const clip = { src, fromSec, srcStartSec, durationSec };
+  if (rate !== 1) clip.rate = rate;
+  if (rate !== 1 && !preservePitch) clip.preservePitch = false;
+  if (!fixed) clip.volume = simplify(points);
+  else if (level !== 1) clip.volume = level;
+  return clip;
+}
+
 const even = (v) => Math.max(2, Math.ceil(v / 2) * 2);
 
 export function probeSize(file) {
   const out = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", file]);
   const [w, h] = String(out).trim().split("x").map(Number);
   return { w, h };
+}
+
+/** Segundos que dura un vídeo o un audio; null si ffprobe no lo sabe leer. */
+export function probeDuration(file) {
+  try {
+    const out = execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", file], { stdio: ["ignore", "pipe", "ignore"] });
+    return Number.parseFloat(String(out)) || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -180,6 +255,17 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       images.push({ id: `img${images.length}`, file: src });
     }
     return imageIds.get(src);
+  };
+
+  /** Anota que un sonido está en este fotograma y con qué volumen. */
+  const hear = (key, node, ctx, props) => {
+    const volume = node.volume ?? 1;
+    if (!Number.isFinite(volume)) throw new Error(`the volume of ${node.src} must be a number (got ${volume} in frame ${ctx.start + ctx.frame})`);
+    if (!clips.has(key)) {
+      const { src, preservePitch = true, whileShown = false } = node;
+      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, levels: new Map(), ...props });
+    }
+    clips.get(key).levels.set(ctx.start + ctx.frame, Math.max(0, volume));
   };
 
   const measured = new Map();
@@ -290,11 +376,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       }
       case "audio": {
         const from = ctx.start + (node.from ?? 0);
-        const startFrom = node.startFrom ?? 0;
-        const key = `${node.src}|${from}|${startFrom}`;
-        if (!clips.has(key)) {
-          clips.set(key, { src: node.src, fromSec: from / fps, srcStartSec: startFrom, durationSec: node.durationInSeconds ?? (ctx.end - from) / fps });
-        }
+        hear(`audio|${node.src}|${from}|${node.startFrom ?? 0}`, node, ctx, { from, seconds: node.durationInSeconds ?? (ctx.end - from) / fps });
         return;
       }
       case "image": {
@@ -306,10 +388,11 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const from = ctx.start + (node.from ?? 0);
         const frames = node.durationInFrames ?? ctx.end - from;
         const absFrame = ctx.start + ctx.frame;
-        if (absFrame < from || absFrame >= from + frames) return;
+        if (absFrame < from || absFrame >= from + frames - 1e-6) return;
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
         const key = node.id ?? `${node.src}|${from}|${startFrom}|${rate}`;
+        if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, last, durationInFrames) - from) / fps });
         if (!sizes.has(node.src)) sizes.set(node.src, await probe(node.src));
         const src = sizes.get(node.src);
         let r = box(node);
@@ -342,32 +425,19 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     }
   }
 
-  if (first > 0) {
-    for (const s of streams.values()) {
-      const skip = first - s.from;
-      if (skip > 0) {
-        s.srcStartSec += (skip / fps) * s.rate;
-        s.frames -= skip;
-        s.from = 0;
-      } else s.from = -skip;
-    }
-    for (const [key, c] of clips) {
-      c.fromSec -= first / fps;
-      if (c.fromSec < 0) {
-        c.srcStartSec -= c.fromSec;
-        c.durationSec += c.fromSec;
-        c.fromSec = 0;
-      }
-      if (c.durationSec <= 0) clips.delete(key);
-    }
+  // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
+  for (const s of streams.values()) {
+    const start = Math.max(first, Math.ceil(s.from));
+    const end = Math.ceil(s.from + s.frames - 1e-6);
+    if (start > s.from) s.srcStartSec += ((start - s.from) / fps) * s.rate;
+    [s.from, s.frames] = [start - first, end - start];
   }
-
-  const files = new Set([...clips.values()].map((c) => c.src));
-  if (files.size > 1) throw new Error(`el motor mezcla audio de un solo archivo por ahora (hay ${files.size})`);
+  const sounds = [...clips.values()].map((c) => soundClip(c, { first, fps })).filter(Boolean);
+  const file = sounds[0]?.src;
   return {
     scene: { width, height, fps, background: hex(background), texts },
     streams: [...streams.values()].map(({ srcW, srcH, ...s }) => s),
-    audio: files.size ? { file: [...files][0], clips: [...clips.values()].map(({ src, ...c }) => c) } : null,
+    audio: file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null,
     images,
     frames,
   };

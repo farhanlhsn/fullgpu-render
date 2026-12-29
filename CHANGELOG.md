@@ -19,6 +19,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Words that move on their own inside a paragraph. In React components, `display: "inline-block"` and `"inline-flex"`
   children are boxes in the line of text, placed like in Chrome, with their own `transform`, `filter`, `opacity`, margins,
   padding, background and border. In the SDK, a piece of a text takes `x`, `y`, `scale`, `rotate` and `blur`.
+- Audio: any number of files at once, `volume` (a number or a function in React components, a value per frame in the SDK) for
+  fades and ducking, `playbackRate` with or without `preservePitch`, `loop`, `loopVolumeCurveBehavior`, and the sound of
+  `<Video>`. In the SDK, `video()` plays its sound when it has a `volume`.
+- Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.
 - Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
   `letterSpacing`, `normalLineHeight` and `spans` (a span with `box` reserves room for something drawn apart; `--measure`
   returns where it ends up). Existing layouts render the same.
@@ -26,9 +30,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Changed
 - React components: styles on inline children, which used to be ignored with a warning, are now drawn (`<strong>` is
   bold, `<em>` is italic). An inline child with `display: block` or `flex`, or positioned absolutely, is its own box, and `display: none` hides it.
+- React components: a `<Video>` without `muted` is now heard. If you added an `<Audio>` with the same file to get its sound,
+  remove it or mute the video.
+- The engine mixes the sound itself instead of building an ffmpeg filter graph, so many clips no longer slow it down (260 clips
+  over 10 minutes: 50 s before, 5 s now). The audio track is always 48 kHz stereo and is padded with silence up to the end
+  of the last clip.
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- A video that starts before frame 0 (`<Sequence from={-15}>`) or whose length is not a whole number of frames
+  (`trimAfter` with a `playbackRate`) no longer makes the engine reject the layout.
 - Text enlarged with `scale` (above 1.25x) is drawn at that size instead of stretching its normal raster, so it is as
   sharp as in Chrome. The extra rasters use at most 512 MB of GPU memory; the engine warns when they do not fit.
 - Colors: the raw NV12 sent to ffmpeg is now tagged as limited-range BT.709. Newer ffmpeg versions converted the untagged

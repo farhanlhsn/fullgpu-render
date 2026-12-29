@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createElement as h } from "./react.mjs";
-import { AbsoluteFill, Sequence, Video, Audio, Img } from "./remotion.mjs";
+import { AbsoluteFill, Sequence, Video, Audio, Img, useCurrentFrame } from "./remotion.mjs";
 import { renderFrame } from "./runtime.mjs";
 import { layoutFrame } from "./layout.mjs";
 import { compile } from "../compose.mjs";
@@ -324,11 +324,11 @@ test("vídeo recortado por un padre con overflow hidden y radio, con su tramo y 
   );
 });
 
-test("vídeo sin objectFit usa contain (el valor por defecto de <video>) y avisa si tiene sonido", async () => {
+test("vídeo sin objectFit usa contain (el valor por defecto de <video>)", async () => {
   const warnings = [];
   const [v] = await draw(h(Video, { src: "a.mp4", style: { width: 640, height: 360 } }), { warnings });
   assert.equal(v.fit, "contain");
-  assert.ok(warnings.some((w) => /audio/.test(w)), warnings.join("\n"));
+  assert.deepEqual(warnings, []);
 });
 
 test("audio e imagen", async () => {
@@ -336,6 +336,56 @@ test("audio e imagen", async () => {
   const [a, img] = await draw(el, { frame: 20 });
   assert.deepEqual([a.type, a.src, a.from, a.startFrom, a.durationInSeconds], ["audio", "voz.mp3", 15, 1, 285 / 30]);
   assert.deepEqual([img.type, img.src, img.x, img.y, img.width, img.height, img.radius], ["image", "logo.png", 5, 6, 70, 80, 8]);
+});
+
+/** Audio del layout compilado de un componente, como lo recibe el motor. */
+async function mix(render, warnings = []) {
+  const Scene = () => render(useCurrentFrame());
+  const frame = async ({ frame }) => layoutFrame(renderFrame(h(Scene), { ...CONFIG, frame, sourceDuration: () => 4 }), { ...CONFIG, measure: fakeMeasure, warn: (m) => warnings.push(m) });
+  return (await compile({ ...CONFIG, background: "#000000", render: frame }, { probe: async () => ({ w: 640, h: 360 }) })).audio;
+}
+const box = { style: { width: 640, height: 360 } };
+
+test("<Audio> y <Video> con sonido se mezclan con su volumen y su velocidad", async () => {
+  const warnings = [];
+  const { file, clips } = await mix(() => [
+    h(Audio, { key: 1, src: "musica.mp3", volume: (f) => Math.min(1, f / 30) }),
+    h(Sequence, { key: 2, from: 60, durationInFrames: 30 }, h(Video, { src: "charla.mp4", trimBefore: 30, playbackRate: 1.5, volume: 0.8, ...box })),
+    h(Video, { key: 3, src: "mudo.mp4", muted: true, ...box }),
+    h(Audio, { key: 4, src: "callado.mp3", muted: true }),
+  ], warnings);
+  assert.equal(file, "musica.mp3");
+  assert.deepEqual(clips, [
+    { fromSec: 0, srcStartSec: 0, durationSec: 10, volume: [[0, 0], [1, 1], [9.96667, 1]] },
+    { file: "charla.mp4", fromSec: 2, srcStartSec: 1, durationSec: 1, rate: 1.5, volume: 0.8 },
+  ]);
+  assert.deepEqual(warnings, []);
+});
+
+test("un <Audio> que solo está en algunos fotogramas suena solo en ellos, y uno que se silencia calla", async () => {
+  const some = await mix((f) => f >= 90 && f < 120 && h(Audio, { src: "a.mp3" }));
+  assert.deepEqual(some.clips, [{ fromSec: 3, srcStartSec: 3, durationSec: 1 }]);
+  const { clips } = await mix((f) => h(Audio, { src: "a.mp3", muted: f >= 90 && f < 120 }));
+  assert.deepEqual(clips[0].volume, [[0, 1], [2.96667, 1], [3, 0], [3.96667, 0], [4, 1], [9.96667, 1]]);
+});
+
+test("loop: cada vuelta es un tramo, pegado al anterior aunque no caiga en un fotograma entero", async () => {
+  const { clips } = await mix(() => h(Audio, { src: "a.mp3", loop: true, playbackRate: 1.7 }));
+  assert.equal(clips.length, Math.ceil((10 * 1.7) / 4));
+  for (const [i, c] of clips.entries()) {
+    assert.ok(Math.abs(c.fromSec - (i * 4) / 1.7) < 1e-6, `vuelta ${i} en ${c.fromSec}`);
+    assert.equal(c.srcStartSec, 0);
+    assert.ok(c.volume === undefined);
+  }
+});
+
+test("avisa de lo que no hace del sonido", async () => {
+  const warnings = [];
+  await draw([h(Audio, { key: 1, src: "a.mp3", toneFrequency: 1.2 }), h(Audio, { key: 2, src: "a.mp3", loop: true }), h(Video, { key: 3, src: "a.mp4", audioStreamIndex: 1, ...box })], { warnings });
+  assert.equal(warnings.length, 3, warnings.join("\n"));
+  assert.match(warnings[0], /toneFrequency/);
+  assert.match(warnings[1], /loop.*a\.mp3/);
+  assert.match(warnings[2], /audioStreamIndex/);
 });
 
 /** Dibujos de un elemento compilados para el motor, sin aplanar los grupos. */

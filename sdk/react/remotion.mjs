@@ -42,7 +42,7 @@ export function Sequence({ from = 0, durationInFrames = Infinity, layout = "abso
   const frame = t.frame - from;
   if (frame < 0 || frame >= durationInFrames) return null;
   const start = t.start + from;
-  const value = { ...t, frame, start, end: Math.min(t.end, start + durationInFrames), duration: Number.isFinite(durationInFrames) ? durationInFrames : t.duration };
+  const value = { ...t, frame, start, first: Math.max(t.first, start), end: Math.min(t.end, start + durationInFrames), duration: Number.isFinite(durationInFrames) ? durationInFrames : t.duration };
   return withTimeline(value, layout, style, children, rest);
 }
 
@@ -69,7 +69,7 @@ export function Loop({ durationInFrames, times = Infinity, layout = "absolute-fi
   const iteration = Math.floor(t.frame / durationInFrames);
   if (t.frame < 0 || iteration >= times) return null;
   const start = t.start + iteration * durationInFrames;
-  const value = { ...t, frame: t.frame % durationInFrames, start, end: Math.min(t.end, start + durationInFrames), duration: durationInFrames };
+  const value = { ...t, frame: t.frame % durationInFrames, start, first: Math.max(t.first, start), end: Math.min(t.end, start + durationInFrames), duration: durationInFrames };
   return withTimeline(value, layout, style, children);
 }
 
@@ -81,16 +81,34 @@ export function Freeze({ frame, active = true, children }) {
 
 export const Img = ({ src, ...rest }) => h("img", { ...rest, src: mediaSrc(src) });
 
+/** Volumen (número o función del fotograma) en el fotograma `frame` del sonido. */
+function volumeAt(volume, frame) {
+  const v = typeof volume === "function" ? volume(frame) : volume;
+  if (!Number.isFinite(v)) throw new TypeError(`volume must be a number or a function that returns one (got ${v} for frame ${frame})`);
+  return Math.max(0, v);
+}
+
 /** Nodo anfitrión de vídeo o audio con su tramo absoluto y el punto de inicio en la fuente. */
-function media(tag, { src, trimBefore, trimAfter, startFrom, endAt, playbackRate = 1, muted = tag === "video" ? false : false, volume = 1, loop, ...rest }) {
+export function media(tag, props) {
+  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
   const t = timeline();
   const { fps } = t.config;
   const before = trimBefore ?? startFrom ?? 0;
   const after = trimAfter ?? endAt;
-  const end = after == null ? t.end : Math.min(t.end, t.start + (after - before) / playbackRate);
+  const file = mediaSrc(src);
+  // Con loop, cada vuelta es un tramo propio, como con <Loop>; su duración puede no ser un número entero de fotogramas.
+  const source = loop ? (after ?? (t.sourceDuration?.(file) ?? NaN) * fps) : after;
+  const length = source == null || Number.isNaN(source) ? Infinity : (source - before) / playbackRate;
+  const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor(t.frame / length + 1e-9) : 0;
+  const start = t.start + (turn ? turn * length : 0);
+  const end = Math.min(t.end, start + length);
   if (t.start + t.frame >= end) return null;
-  const __media = { start: t.start, end, startFromSec: before / fps, rate: playbackRate, muted, volume };
-  return h(tag, { ...rest, src: mediaSrc(src), __media });
+  // El volumen cuenta desde el primer fotograma que se oye del tramo, no desde un `from` negativo.
+  const heard = t.start + t.frame - t.first;
+  const inTurn = turn && loopVolumeCurveBehavior === "repeat" ? t.start + t.frame - start : heard;
+  const __media = { start, end, startFromSec: before / fps, rate: playbackRate, preservePitch, muted, volume: volumeAt(volume, Math.min(heard, inTurn)) };
+  if (loop && length === Infinity) __media.unknownLoop = true;
+  return h(tag, { ...rest, src: file, __media });
 }
 
 export const Video = (props) => media("video", props);

@@ -8,6 +8,8 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProject, reactComposition } from "./project.mjs";
 import { startMeasurer } from "./measure.mjs";
+import { createElement } from "./react.mjs";
+import { Audio } from "./remotion.mjs";
 import { compile } from "../compose.mjs";
 
 const fakeMeasure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
@@ -57,6 +59,15 @@ test("loadProject empaqueta un proyecto TSX de Remotion y devuelve sus composici
   assert.equal(out.streams[0].file, "clip.mp4");
   assert.equal(out.streams[0].from, 5);
   assert.deepEqual([...warnings], []);
+});
+
+test("reactComposition pregunta una sola vez cuánto dura cada archivo con loop", async () => {
+  const asked = [];
+  const component = () => [createElement(Audio, { key: 1, src: "a.mp3", loop: true }), createElement(Audio, { key: 2, src: "b.mp3" })];
+  const comp = reactComposition({ id: "L", component, width: 320, height: 180, fps: 30, durationInFrames: 90 }, { measure: fakeMeasure, sourceDuration: (src) => (asked.push(src), 1) });
+  const { audio } = await compile(comp);
+  assert.deepEqual(asked, ["a.mp3"]);
+  assert.deepEqual(audio.clips.map((c) => [c.file ?? audio.file, c.fromSec]), [["a.mp3", 0], ["b.mp3", 0], ["a.mp3", 1], ["a.mp3", 2]]);
 });
 
 test("loadProject explica qué paquete de Remotion no está soportado", async () => {

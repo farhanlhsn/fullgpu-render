@@ -144,7 +144,7 @@ export function pickComposition(comps, id) {
 
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.audio ? [layout.audio.file] : [])];
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
   const missing = [...new Set(files)].filter((f) => !exists(join(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   let maxDraws = 0;
@@ -234,8 +234,9 @@ async function prepare(args, { download }) {
     if (meta?.props) props = meta.props;
   }
   const { reactComposition } = await import("./react/project.mjs");
+  const { probeDuration } = await import("./compose.mjs");
   const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg) });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)) });
   return { info, comp, mediaRoot, warnings, done };
 }
 

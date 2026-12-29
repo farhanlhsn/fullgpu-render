@@ -110,7 +110,8 @@ The remaining differences are anti-aliasing and font fallback: for CJK in a CSS 
 family in the list (Microsoft YaHei) while the engine uses its own fallback.
 
 **Supported:** `AbsoluteFill`, `Sequence`, `Series`, `Loop`, `Freeze`, `Img`, `Video` / `OffthreadVideo` and
-`@remotion/media` `Video` (`trimBefore`, `trimAfter`, `playbackRate`, `objectFit`), `Audio` from one file,
+`@remotion/media` `Video` (`trimBefore`, `trimAfter`, `playbackRate`, `objectFit`, and its sound),
+`Audio` (several files at once), with `volume` as a number or a function, `playbackRate`, `preservePitch`, `loop` and `muted`,
 `staticFile`, `Composition` with `defaultProps` and `calculateMetadata`, `useCurrentFrame`, `useVideoConfig`,
 `interpolate`, `spring`, `Easing`, `interpolateColors`, `random`; React hooks, context, `memo`, `forwardRef`.
 CSS: block and flex layout (direction, wrap, justify, align, gap, grow/shrink/basis), absolute positioning, margin,
@@ -121,7 +122,7 @@ weight, size, italic, `letterSpacing`, line height, `textAlign`, `textTransform`
 fill the box.
 
 **Not yet:** SVG, `<canvas>`, 3D transforms, filters other than `blur()`, `backdropFilter`, masks, `textShadow`, underlines, `padding` or
-`background` on a plain inline `<span>` (use `display: "inline-block"`), `verticalAlign`, the audio track of a `<Video>`, `volume`, more than one audio file, and other `@remotion/*` packages.
+`background` on a plain inline `<span>` (use `display: "inline-block"`), `verticalAlign`, `toneFrequency`, and other `@remotion/*` packages.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes.
 
 ## What it improves
@@ -170,7 +171,8 @@ regions, voice-over) took **~10 min** in Remotion and **43 s** in the native eng
   - ffmpeg NVDEC with GPU scaling (`scale_cuda`) per clip;
   - wgpu composition, then RGB→NV12 on the GPU, so only 1.5 bytes per pixel are read back;
   - a 3-slot readback ring feeding ffmpeg NVENC;
-  - voice-over clips mixed in parallel and muxed without re-encoding.
+  - sound mixed in parallel with the picture: ffmpeg decodes each file once, the engine adds the clips up with their volume
+    curves, and the result is muxed without re-encoding the video.
 - **Text without a browser:** [cosmic-text](https://github.com/pop-os/cosmic-text) (rustybuzz shaping, bidi, system
   font fallback, centered wrapping).
 
@@ -270,7 +272,8 @@ sequences, from the SDK or from Remotion components. It does not run arbitrary H
 - [x] Rotation and blur
 - [x] Italic, letter spacing and per-word text styles
 - [x] Words that move on their own inside a paragraph
-- [ ] SVG, the audio track of `<Video>`
+- [x] Audio: several files, volume and fades, speed, loops, the sound of `<Video>`
+- [ ] SVG
 - [ ] Masks and blend modes
 - [ ] Streaming draw lists from Node to Rust and parallel segment rendering
 - [ ] Zero-copy decode/encode (CUDA/D3D12↔Vulkan external memory)
