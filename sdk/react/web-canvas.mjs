@@ -160,17 +160,21 @@ function painted(picture) {
 }
 
 const videos = new Media((src) => src, (message) => warn(message));
-const recent = new Map(); // src y ritmo -> { time, frame }
+const recent = new Map(); // de lo que se pide a su canvas
+const RECENT = 8;
 /** El fotograma de un vídeo en el segundo `time`, en un <canvas>. Lo demás, como en frames.mjs. */
-export function videoFrame(src, time, { rate = 1, fps, transparent = true, toneMapped = true }) {
-  const key = [src, rate / fps, transparent, toneMapped].join("|");
-  if (recent.get(key)?.time === time) return recent.get(key).frame;
+export function videoFrame(src, time, { transparent = true }) {
+  const key = [src, time, transparent].join("|");
+  if (recent.has(key)) return recent.get(key);
   const frame = track((async () => {
-    const picture = await videos.reader(key, toFile(src), { opaque: !transparent }).picture(Math.max(0, time) + 1e-4);
+    const t = Math.max(0, time);
+    videos.tidy(2000);
+    const picture = await videos.assign([{ src: toFile(src), t, opaque: !transparent }])[0].picture(t);
     if (!picture) throw new Error(`could not read a frame of ${src} at ${time.toFixed(2)} s`);
     return painted(picture);
   })());
-  recent.set(key, { time, frame });
+  recent.set(key, frame);
+  if (recent.size > RECENT) recent.delete(recent.keys().next().value);
   return frame;
 }
 

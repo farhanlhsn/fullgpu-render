@@ -4,11 +4,15 @@ import { ALL_FORMATS, AudioBufferSink, Input, UrlSource, VideoSampleSink } from 
 
 /** Un salto hacia delante mayor que esto (s) busca el fotograma clave en vez de decodificar todo lo de en medio. */
 const JUMP = 2;
+/** Lo que puede separar (s) el momento que toca del último que dio un lector para que siga siendo el mismo plano a otra velocidad. */
+const NEAR = 1;
+/** Hacia atrás se decodifica de golpe este trozo (s) y se guardan sus últimos fotogramas: volver a abrir en cada uno sería mucho más. */
+const BACK = { seconds: 0.5, frames: 16 };
 
 export class Media {
   /** `resolve(src)`: URL de un medio. `warn(mensaje)`: oye lo que no se va a ver como en el vídeo. */
   constructor(resolve, warn = () => {}) {
-    Object.assign(this, { resolve, warn, files: new Map(), readers: new Map(), sounds: new Map() });
+    Object.assign(this, { resolve, warn, files: new Map(), readers: new Map(), sounds: new Map(), made: 0 });
   }
 
   /** Pistas y medidas de un archivo: { video, audio, w, h, duration }. Se lee una vez. */
@@ -34,16 +38,35 @@ export class Media {
     return { w, h };
   }
 
-  /** Lector de un plano: `key` lo distingue de otros planos del mismo archivo. `opaque`: sin su transparencia. */
-  reader(key, src, { opaque = false } = {}) {
-    if (!this.readers.has(key)) this.readers.set(key, new FrameReader(src, this.info(src), { opaque, warn: this.warn }));
-    return this.readers.get(key);
+  /**
+   * Los lectores de los vídeos de un fotograma, `shots`: { key, src, t, opaque }, con el segundo de la fuente que se ve y sin su
+   * transparencia si es `opaque`. `key` es la misma en todos los fotogramas de un plano, o null si no se sabe. El que no tiene lector con
+   * su `key` sigue con el que iba cerca: es un vídeo que cambia de velocidad.
+   */
+  assign(shots) {
+    const taken = new Set();
+    const out = shots.map(({ key }) => (key != null && this.readers.get(key)) || null);
+    out.forEach((r) => taken.add(r));
+    return shots.map(({ key, src, t, opaque = false }, i) => {
+      let reader = out[i];
+      if (!reader) {
+        const close = [...this.readers.values()].filter((r) => !taken.has(r) && r.src === src && r.opaque === opaque && Math.abs(r.last - t) <= NEAR);
+        [reader] = close.sort((a, b) => Math.abs(a.last - t) - Math.abs(b.last - t));
+        if (reader) this.readers.delete(reader.key);
+        reader ??= new FrameReader(src, this.info(src), { opaque, warn: this.warn });
+        reader.key = key ?? this.made++;
+        this.readers.set(reader.key, reader);
+        taken.add(reader);
+      }
+      return Object.assign(reader, { last: t, used: performance.now() });
+    });
   }
 
-  /** Cierra los lectores que no están en `keys`: cada uno tiene abierto un decodificador. */
-  keep(keys) {
+  /** Cierra los lectores que llevan `ms` sin usarse: cada uno tiene abierto un decodificador. */
+  tidy(ms) {
+    const now = performance.now();
     for (const [key, reader] of this.readers) {
-      if (keys.has(key)) continue;
+      if (now - reader.used <= ms) continue;
       reader.close();
       this.readers.delete(key);
     }
@@ -56,7 +79,7 @@ export class Media {
   }
 
   close() {
-    this.keep(new Set());
+    this.tidy(-1);
     this.files.clear();
     this.sounds.clear();
   }
@@ -65,14 +88,14 @@ export class Media {
 /** Cómo se llama un archivo en los avisos. */
 const nameOf = (src) => (/^[a-z][\w+.-]*:/i.test(src) ? src.replace(/[?#].*$/s, "").split("/").at(-1) : src);
 
-/** Fotogramas de un vídeo por su instante. Pedidos en orden se decodifican una sola vez; un salto atrás vuelve a empezar. */
+/** Fotogramas de un vídeo por su instante. Pedidos en orden, hacia delante o hacia atrás, se decodifican una vez o poco más. */
 class FrameReader {
   constructor(src, info, look) {
-    Object.assign(this, { src, info, ...look, tail: Promise.resolve(), closed: false, current: null, next: null, samples: null });
+    Object.assign(this, { src, info, ...look, tail: Promise.resolve(), closed: false, current: null, next: null, samples: null, kept: [], back: false });
   }
 
   /**
-   * El último fotograma que empieza en `t` o antes (el primero, si no lo hay): { frame, turn, mirror, alpha }, un VideoFrame que cierra
+   * El último fotograma que ya ha empezado en `t` (el primero, si no lo hay), como en el motor (source.mjs): { frame, turn, mirror, alpha }, un VideoFrame que cierra
    * quien lo pide, los cuartos de vuelta en sentido horario con que se enseña, si luego se refleja y si tiene transparencia.
    */
   at(t) {
@@ -99,16 +122,27 @@ class FrameReader {
 
   async seek(t) {
     if (this.closed) return null;
-    if (!this.samples || t < this.from - 1e-6 || (this.current && t > this.current.timestamp + JUMP && this.next)) await this.open(t);
+    t += this.slack ??= await this.rounding();
+    if (this.kept.length && t >= this.kept[0].timestamp && t <= this.top) return this.shot(this.kept.findLast((s) => s.timestamp <= t));
+    const back = t < this.from - 1e-6;
+    // Un paso atrás puede ser alguien que busca un sitio; dos seguidos, un vídeo que va hacia atrás.
+    if (back && this.back && this.from - t < NEAR) return this.rewind(t);
+    this.back = back;
+    if (!this.samples || back || (this.current && t > this.current.timestamp + JUMP && this.next)) await this.open(t);
     while (this.next && (this.next.timestamp <= t + 1e-6 || !this.current)) {
       this.current?.close();
       this.current = this.next;
       this.next = (await this.samples.next()).value ?? null;
     }
     this.from = this.current?.timestamp ?? t;
-    if (this.closed || !this.current) return null;
-    const { rotation, flip } = this.current;
-    let frame = this.current.toVideoFrame();
+    return this.current ? this.shot(this.current) : null;
+  }
+
+  /** Lo que da at() de un fotograma decodificado. */
+  shot(sample) {
+    if (this.closed) return null;
+    const { rotation, flip } = sample;
+    let frame = sample.toVideoFrame();
     let alpha = /A/.test(frame.format ?? "");
     if (alpha && this.opaque) {
       const whole = frame;
@@ -119,7 +153,26 @@ class FrameReader {
     return { frame, turn: rotation / 90, mirror: flip, alpha };
   }
 
-  async open(t) {
+  /** Lo que se desvía un fotograma puntual por el redondeo de los tiempos del archivo (timing() en source.mjs). */
+  async rounding() {
+    const tick = 1 / ((await this.info).video?.timeResolution ?? Infinity);
+    return (tick > 0.002 ? 0 : tick > 0.0005 ? tick : tick * 0.6) + 1e-6;
+  }
+
+  /** Decodifica lo que hay justo antes de `t`, que es lo siguiente que se pedirá, y lo guarda. */
+  async rewind(t) {
+    const samples = await this.open(t - BACK.seconds, t + 1e-6, true);
+    for await (const sample of samples) {
+      this.kept.push(sample);
+      if (this.kept.length > BACK.frames) this.kept.shift().close();
+    }
+    this.samples = null;
+    [this.top, this.from] = [t, this.kept[0]?.timestamp ?? t];
+    return this.kept.length ? this.shot(this.kept.at(-1)) : null;
+  }
+
+  /** Empieza a leer en el segundo `t`. `held`: se van a guardar muchos fotogramas, y los del decodificador de la GPU son pocos. */
+  async open(t, until, held = false) {
     this.drop();
     const { video } = await this.info;
     if (!video) throw new Error(`${this.src} has no video track`);
@@ -128,16 +181,18 @@ class FrameReader {
     const hdr = transfer === "pq" || transfer === "hlg";
     if (hdr || primaries === "bt2020" || matrix === "bt2020-ncl") this.warn(`${nameOf(this.src)} ${hdr ? "is HDR" : "has BT.2020 colors"}: the browser converts its colors in its own way, so they are not exactly the ones of the render`);
     // Quien junta la transparencia, que llega como otro vídeo, necesita los fotogramas en la memoria.
-    const how = (await video.canBeTransparent()) ? { hardwareAcceleration: "prefer-software" } : {};
-    this.samples = new VideoSampleSink(video, how).samples(Math.max(await video.getFirstTimestamp(), t));
-    this.next = (await this.samples.next()).value ?? null;
+    const how = (await video.canBeTransparent()) || (held && (await video.getCodec()) !== "hevc") ? { hardwareAcceleration: "prefer-software" } : {};
+    this.samples = new VideoSampleSink(video, how).samples(Math.max(await video.getFirstTimestamp(), t), until);
+    if (!held) this.next = (await this.samples.next()).value ?? null;
+    return this.samples;
   }
 
   drop() {
     this.current?.close();
     this.next?.close();
     this.samples?.return();
-    Object.assign(this, { current: null, next: null, samples: null });
+    for (const sample of this.kept) sample.close();
+    Object.assign(this, { current: null, next: null, samples: null, kept: [] });
   }
 
   close() {

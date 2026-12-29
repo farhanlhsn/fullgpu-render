@@ -103,7 +103,7 @@ export async function videoStill(url, at, { transparent = true, warn } = {}) {
   return addPicture(`${at.toFixed(4)} ${transparent} ${url}`, async () => {
     const own = new Media((src) => src, warn);
     try {
-      return await own.reader("still", url, { opaque: !transparent }).picture(at + 1e-3);
+      return await own.assign([{ src: url, t: at, opaque: !transparent }])[0].picture(at);
     } finally {
       own.close();
     }

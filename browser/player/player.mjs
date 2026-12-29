@@ -215,12 +215,11 @@ export class Player extends EventTarget {
     const layout = await this.compile(frame, size, painted);
     const { fps } = this.comp;
     const videos = new Map();
-    const loads = layout.streams.map(async (s) => {
-      const key = [s.file, s.rate, Math.round((s.srcStartSec - (frame / fps) * s.rate) * 1000), s.opaque, turn].join("|");
-      this.used.set(key, performance.now());
+    // De los que cambian de velocidad (`times`) no se sabe de dónde vienen: ver assign().
+    const readers = this.media.assign(layout.streams.map(({ file, rate, srcStartSec: t, times, opaque }) => ({ key: times ? null : [file, rate, Math.round((t - (frame / fps) * rate) * 1000), opaque, turn].join("|"), src: file, t, opaque })));
+    const loads = layout.streams.map(async (s, i) => {
       try {
-        // El fotograma que toca es el último que empieza antes de la mitad de este, como redondea el filtro fps de ffmpeg.
-        const shot = await this.media.reader(key, s.file, s).at(s.srcStartSec + s.rate / (2 * fps) - 1e-4);
+        const shot = await readers[i].at(s.srcStartSec);
         if (shot) videos.set(s.id, { ...shot, width: shot.frame.displayWidth, height: shot.frame.displayHeight });
       } catch (e) {
         this.problem(e);
@@ -486,9 +485,7 @@ export class Player extends EventTarget {
 
   /** Cierra los decodificadores de los planos que ya han pasado. */
   tidy() {
-    const now = performance.now();
-    for (const [key, t] of this.used) if (now - t > 2000) this.used.delete(key);
-    this.media.keep(new Set(this.used.keys()));
+    this.media.tidy(2000);
   }
 
   /** Una pestaña escondida no pinta: se para sin dejar de estar en marcha, y sigue al volver. */
