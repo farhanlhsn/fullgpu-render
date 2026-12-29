@@ -38,16 +38,17 @@ export function splitSpans(spans, every, parts, gop = 1) {
 /** Archivos de medios que nombra un trozo de layout. Si el layout gana otro campo con archivos, va aquí. */
 export const mediaFiles = (part) => [...(part.images ?? []), ...(part.streams ?? []), ...(part.svgs ?? []), ...(part.audio ? [part.audio, ...part.audio.clips] : [])].map((m) => m.file).filter((f) => f != null);
 
+/** Lanza un error si un archivo no está entre `allowed` (carpetas y archivos). `name`: cómo se le llama en el error. */
+export function checkInside(file, allowed, name = file) {
+  if (!allowed.some((path) => file === resolve(path) || file.startsWith(resolve(path) + sep))) throw new Error(`media outside the media folder: ${name}`);
+}
+
 /**
  * Lanza un error si algo de un trozo de layout se leería de fuera de la carpeta de medios. Las rutas pueden venir de las props de quien
- * pide el render, y un `../` o un SVG con <image href="/..."> enseñaría archivos de la máquina. `also`: otras carpetas que valen.
+ * pide el render, y un `../` o un SVG con <image href="/..."> enseñaría archivos de la máquina. `also`: otras carpetas y archivos que valen.
  */
 export function confine(part, mediaRoot, also = []) {
-  const root = resolve(mediaRoot);
-  const allowed = [root, ...also.map((dir) => resolve(dir))];
-  const check = (file) => {
-    if (!allowed.some((dir) => resolve(root, file).startsWith(dir + sep))) throw new Error(`media outside the media folder: ${file}`);
-  };
+  const check = (file) => checkInside(resolve(mediaRoot, file), [mediaRoot, ...also], file);
   mediaFiles(part).forEach(check);
   for (const { svg } of part.svgs ?? []) {
     if (svg == null) continue;

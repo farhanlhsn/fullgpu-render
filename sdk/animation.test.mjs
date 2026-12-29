@@ -110,3 +110,38 @@ test("coincide con interpolateColors de Remotion", oracle, () => {
     assert.equal(interpolateColors(x, [0, 10], ["#ff6600", "rgba(0, 128, 255, 0.4)"]), R.interpolateColors(x, [0, 10], ["#ff6600", "rgba(0, 128, 255, 0.4)"]));
   }
 });
+
+test("interpolate: un solo valor, posterize, área perceptual y vueltas enteras", () => {
+  assert.equal(interpolate(5, [1], [7]), 7);
+  assert.deepEqual([0, 2, 3, 6.5, -1].map((x) => interpolate(x, [0, 10], [0, 10], { posterize: 3 })), [0, 0, 3, 6, -3]);
+  assert.equal(interpolate(0.5, [0, 1], [0, -1], { output: "perceptual-scale" }), -Math.sqrt(0.5));
+  assert.deepEqual([35, 30, 60, 65].map((x) => interpolate(x, [0, 10, 30], [0, 100, 200], { extrapolateRight: "wrap" })), [50, 200, 0, 50]);
+  assert.throws(() => interpolate(1, [0, 1], [0, 1], { posterize: 0 }), /posterize/);
+  assert.throws(() => interpolate(1, [0, 1, 2], [0, 1, 2], { easing: [Easing.linear] }), /one function per segment/);
+});
+
+test("interpolate: valores de CSS, listas, textos y booleanos", () => {
+  const half = (a, b, options) => interpolate(0.5, [0, 1], [a, b], options);
+  assert.equal(half("1", "2 3"), "1.5 2");
+  assert.equal(half("0px", "100px 50%"), "50px 25%");
+  assert.equal(half("0deg", "90deg"), "45deg");
+  assert.equal(half("left top", "right bottom"), "50% 50%");
+  assert.equal(half(400, "bold", { outputType: "font-weight" }), 550);
+  assert.deepEqual(half([0, 0.5], [1, 0.5]), [0.5, 0.5]);
+  const step = { easing: Easing.step1 };
+  assert.deepEqual([0, 49, 50, 120].map((x) => interpolate(x, [0, 50], ["a", "b"], step)), ["a", "a", "b", "b"]);
+  assert.deepEqual([59, 60].map((x) => interpolate(x, [0, 60], [false, true], step)), [false, true]);
+  assert.throws(() => half("0deg", "1turn"), /different units/);
+  assert.throws(() => half("0", "100px"), /scale value with a translate/);
+  assert.throws(() => half("a", "b"), /Easing.step1/);
+});
+
+test("Easing.spring: el muelle a 30 fps ocupa el tramo, y con allowTail sigue después (valores de Remotion)", () => {
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
+  near(Easing.spring()(0.25), 0.9735341838620929);
+  near(Easing.spring({ damping: 200 })(0.5), 0.8954193748557836);
+  assert.equal(Easing.spring()(1), 1);
+  const tail = { easing: Easing.spring({ allowTail: true }), extrapolateRight: "clamp" };
+  near(interpolate(11, [0, 10], [0, 1], tail), 1.0033455110781433);
+  near(interpolate(11, [0, 10, 30], [0, 100, 0], { easing: [Easing.spring({ allowTail: true }), Easing.linear] }), 95.33455110781433);
+});

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compileWith, prepare } from "./api.mjs";
 import { bundle, bundleForWeb, examplePage, parseBundleArgs } from "./bundle.mjs";
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
@@ -72,4 +73,36 @@ test("una composición que no existe se dice con las que hay", async (t) => {
   const dir = folder(t);
   writeFileSync(join(dir, "index.tsx"), TSX);
   await assert.rejects(bundle({ entry: join(dir, "index.tsx"), ids: ["Nope"], out: join(dir, "web"), mediaRoot: dir }), /No composition "Nope" \(found: Promo, Other\)/);
+});
+
+test("un paquete con datos, medios importados y un eval() dentro se renderiza en Node igual que su proyecto", async (t) => {
+  const dir = folder(t);
+  writeFileSync(join(dir, "public/data.json"), '{"title":"Hola"}');
+  writeFileSync(join(dir, "photo.png"), PNG);
+  writeFileSync(join(dir, "one.cjs"), 'module.exports = eval("1");'); // como lottie-web
+  writeFileSync(join(dir, "index.tsx"), `
+import { useEffect, useState } from "react";
+import { registerRoot, Composition, AbsoluteFill, Img, continueRender, delayRender, staticFile } from "remotion";
+import { measureText } from "@remotion/layout-utils";
+import photo from "./photo.png";
+import one from "./one.cjs";
+const Promo = () => {
+  const [data, setData] = useState<any>(null);
+  const [handle] = useState(() => delayRender());
+  useEffect(() => { fetch(staticFile("data.json")).then((r) => r.json()).then((d) => (setData(d), continueRender(handle))); }, []);
+  if (!data) return null;
+  const { width } = measureText({ text: data.title, fontFamily: "Arial", fontSize: 20 });
+  return <AbsoluteFill><Img src={photo} style={{ width, height: 20 * one }} /><p>{data.title}</p></AbsoluteFill>;
+};
+registerRoot(() => <Composition id="Promo" component={Promo} width={64} height={36} fps={30} durationInFrames={3} />);`);
+  const web = join(dir, "web");
+  const { result } = await bundle({ entry: join(dir, "index.tsx"), ids: [], out: web, mediaRoot: join(dir, "public"), minify: true });
+  assert.deepEqual(result.assets.map((a) => a.replace(/-[0-9a-f]{8}\./, "-*.")), ["data.json", "imported/photo-*.png"]);
+  const layout = async (args) => {
+    const p = await prepare(args, { download: false });
+    const { images, frames, texts } = await compileWith(p);
+    assert.equal(images.length, 1);
+    return JSON.stringify({ frames, texts }).replaceAll(images[0].id, "photo");
+  };
+  assert.equal(await layout({ entry: web }), await layout({ entry: join(dir, "index.tsx"), mediaRoot: join(dir, "public") }));
 });

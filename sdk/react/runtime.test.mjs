@@ -1,16 +1,17 @@
 // Tests de la capa React: el runtime JSX propio y los módulos compatibles con `remotion` y `@remotion/media`.
-// Cada fotograma se evalúa de forma pura (como Remotion renderizando fotogramas sueltos en paralelo) y sale un árbol
-// de nodos anfitrión: { type: "div" | "img" | "video" | "audio" | "#text", props, children }.
+// De cada fotograma sale un árbol de nodos anfitrión: { type: "div" | "img" | "video" | "audio" | "#text", props, children }.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import React, { createElement as h, Fragment, useMemo, useState, useRef, useCallback, createContext, useContext, memo, forwardRef } from "./react.mjs";
+import React, { createElement as h, Fragment, useMemo, useState, useRef, useCallback, createContext, useContext, memo, forwardRef, useEffect, lazy, use, Component } from "./react.mjs";
 import { jsx, jsxs } from "./jsx-runtime.mjs";
 import {
   AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video as OldVideo, OffthreadVideo, Audio, staticFile,
   Composition, Folder, registerRoot, useCurrentFrame, useVideoConfig, interpolate, spring,
+  delayRender, continueRender, cancelRender, Interactive, Solid, CanvasImage,
 } from "./remotion.mjs";
 import { Video, Audio as MediaAudio } from "./media.mjs";
-import { renderFrame, getCompositions } from "./runtime.mjs";
+import { renderFrame, getCompositions, Root } from "./runtime.mjs";
+import { resetEnv, setWarn, statics } from "./env.mjs";
 
 const CONFIG = { id: "T", width: 1920, height: 1080, fps: 30, durationInFrames: 300 };
 const at = (el, frame) => renderFrame(el, { ...CONFIG, frame });
@@ -202,8 +203,147 @@ test("random() es determinista y coincide con el de Remotion", async (t) => {
   for (const seed of ["fondo", "particula-12", 0, 1, 42, 3.5]) assert.equal(random(seed), R.random(seed), `semilla ${seed}`);
 });
 
+// ---------- Estado, efectos y esperas ----------
+
+let remotionExports = null;
+try {
+  remotionExports = Object.keys(await import("../../remotion-baseline/node_modules/remotion/dist/esm/index.mjs"));
+} catch {
+  // sin Remotion no se puede comparar
+}
+const config = { width: 100, height: 50, fps: 30, durationInFrames: 10 };
+const textOf = (host) => texts(host).join("");
+/** Texto de cada fotograma de un componente que sigue montado. */
+async function play(component, frames = [0, 1, 2]) {
+  resetEnv();
+  const warnings = [];
+  setWarn((m) => warnings.push(m));
+  const root = new Root();
+  const out = [];
+  for (const frame of frames) out.push(textOf(await root.render(h(component), { ...config, frame })));
+  root.unmount();
+  return Object.assign(out, { warnings });
+}
+
+test("Root: useState, useRef y useMemo se conservan entre fotogramas; los efectos corren al cambiar sus dependencias", async () => {
+  const log = [];
+  const C = () => {
+    const frame = useCurrentFrame();
+    const [half, setHalf] = useState(0);
+    const passes = useRef(0);
+    const made = useMemo(() => log.push("memo"), []);
+    useEffect(() => {
+      setHalf(Math.floor(frame / 2));
+      log.push(`efecto ${Math.floor(frame / 2)}`);
+      return () => log.push("limpia");
+    }, [Math.floor(frame / 2)]);
+    passes.current++;
+    return `${half}:${made} `;
+  };
+  assert.deepEqual([...(await play(C, [0, 1, 2, 3]))], ["0:1 ", "0:1 ", "1:1 ", "1:1 "]);
+  assert.deepEqual(log, ["memo", "efecto 0", "limpia", "efecto 1", "limpia"]);
+});
+
+test("Root: al dejar de estar, un componente se desmonta y vuelve con el estado inicial", async () => {
+  const log = [];
+  const Child = () => {
+    const [born] = useState(useCurrentFrame());
+    useEffect(() => (log.push(`monta ${born}`), () => log.push(`desmonta ${born}`)), []);
+    return String(born);
+  };
+  const C = () => (useCurrentFrame() % 2 ? null : h(Child));
+  assert.deepEqual([...(await play(C, [0, 1, 2]))], ["0", "", "2"]);
+  assert.deepEqual(log, ["monta 0", "desmonta 0", "monta 2", "desmonta 2"]);
+});
+
+test("Root: espera a delayRender(), avisa si un efecto falla y explica un delayRender() que no se cierra", async () => {
+  const Data = () => {
+    const [v, setV] = useState("");
+    useEffect(() => {
+      const id = delayRender();
+      setTimeout(() => (setV("listo"), continueRender(id)), 5);
+    }, []);
+    return v;
+  };
+  assert.deepEqual([...(await play(Data, [0, 1]))], ["listo", "listo"]);
+
+  const Dom = () => (useEffect(() => void globalThis.document.title, []), "ok");
+  const dom = await play(Dom, [0, 1]);
+  assert.deepEqual([...dom], ["ok", "ok"]);
+  assert.equal(dom.warnings.length, 1);
+  assert.match(dom.warnings[0], /an effect of <Dom> failed, there is no browser DOM here/);
+
+  const Never = () => (useState(() => delayRender("Loading font", { timeoutInMilliseconds: 20 })), "x");
+  await assert.rejects(play(Never), /delayRender\(\) "Loading font" was not cleared with continueRender\(\) after 0.02 s/);
+  const Cancel = () => (useEffect(() => void setTimeout(() => { try { cancelRender(new Error("sin red")); } catch {} }, 1), []), useState(() => delayRender()), "x");
+  await assert.rejects(play(Cancel), /sin red/);
+});
+
+test("Root: un cambio de estado en cada pasada es un error, no un bucle", async () => {
+  const C = () => {
+    const [n, set] = useState(0);
+    useEffect(() => set(n + 1));
+    return String(n);
+  };
+  await assert.rejects(play(C), /Too many re-renders/);
+});
+
+test("use() y lazy() esperan a su promesa; las clases con estado y los límites de error funcionan", async () => {
+  const data = new Promise((r) => setTimeout(() => r("dato"), 5));
+  const Lazy = lazy(async () => ({ default: ({ x }) => `${x}${use(data)}` }));
+  assert.deepEqual([...(await play(() => h(Lazy, { x: "un " }), [0]))], ["un dato"]);
+
+  class Boundary extends Component {
+    state = { error: null };
+    static getDerivedStateFromError = (error) => ({ error });
+    render() {
+      return this.state.error ? `roto: ${this.state.error.message}` : this.props.children;
+    }
+  }
+  const Bad = () => {
+    throw new Error("ay");
+  };
+  assert.deepEqual([...(await play(() => h(Boundary, null, h(Bad)), [0]))], ["roto: ay"]);
+});
+
+test("Sequence: velocidad, recorte, bucle y congelado cambian el fotograma de los hijos como en Remotion", () => {
+  const F = () => String(useCurrentFrame());
+  const at = (props, frame) => textOf(renderFrame(h(Sequence, { layout: "none", ...props }, h(F)), { ...config, durationInFrames: 100, frame }));
+  assert.equal(at({ from: 10, playbackRate: 2 }, 15), "10");
+  assert.equal(at({ from: 10, trimBefore: 5 }, 15), "10");
+  assert.equal(at({ from: 0, durationInFrames: 10, playbackRate: 2 }, 5), "");
+  assert.deepEqual([0, 9, 10, 25].map((f) => at({ durationInFrames: 10, loop: true }, f)), ["0", "9", "0", "5"]);
+  assert.equal(at({ freeze: 7 }, 3), "7");
+  assert.equal(at({ hidden: true }, 3), "");
+  assert.equal(at({ playbackRate: (f) => (f < 5 ? 1 : 3) }, 7), "11");
+  assert.equal(textOf(renderFrame(h(Loop, { durationInFrames: 4, layout: "none" }, h(() => JSON.stringify(Loop.useLoop()))), { ...config, frame: 9 })), '{"iteration":2,"durationInFrames":4}');
+});
+
+test("un vídeo dentro de una Sequence con velocidad o recorte suena y se ve desde donde toca", () => {
+  const clip = (props, video, frame) => renderFrame(h(Sequence, { layout: "none", ...props }, h(Video, { src: "a.mp4", ...video })), { ...config, durationInFrames: 100, frame })[0]?.media;
+  const pick = (m) => m && [m.start, m.end, m.startFromSec, m.rate];
+  assert.deepEqual(pick(clip({ from: 10, playbackRate: 2 }, { playbackRate: 1.5 }, 20)), [10, 100, 0, 3]);
+  assert.deepEqual(pick(clip({ from: 10, trimBefore: 15 }, {}, 20)), [10, 100, 0.5, 1]);
+  assert.deepEqual(pick(clip({ from: 10, durationInFrames: 30, playbackRate: 2 }, {}, 20)), [10, 25, 0, 2]);
+  assert.deepEqual(pick(clip({ from: 0, durationInFrames: 30, loop: true }, {}, 40)), [30, 60, 0, 1]);
+});
+
+test("Interactive, Solid, CanvasImage e Img: props de tiempo y de recorte", () => {
+  const show = (el, frame = 0) => renderFrame(el, { ...config, frame })[0];
+  assert.deepEqual(show(h(Interactive.Div, { from: 5, name: "x", style: { color: "red" } }, "a"), 4), undefined);
+  assert.deepEqual(show(h(Interactive.Div, { from: 5, name: "x", style: { color: "red" } }, "a"), 5).props, { style: { color: "red" } });
+  assert.deepEqual(show(h(Solid, { width: 10, height: 20, color: "red" })).props.style, { width: 10, height: 20, backgroundColor: "red" });
+  assert.deepEqual(show(h(Img, { src: "/a.png", cropLeft: 0.25, style: { borderRadius: 4 } })).props, { src: "a.png", style: { borderRadius: 4, clipPath: "inset(0% 0% 0% 25% round 4px)" } });
+  assert.deepEqual(show(h(CanvasImage, { src: "a.png", width: 5, height: 6, fit: "cover" })).props.style, { width: 5, height: 6, objectFit: "cover" });
+});
+
+test("todo lo que exporta remotion está", { skip: remotionExports ? false : "Remotion no instalado (cd remotion-baseline && npm install)" }, async () => {
+  const own = await import("./remotion.mjs");
+  assert.deepEqual(remotionExports.filter((k) => !(k in own)), []);
+});
+
 // Lo que hace el React de una página, que es el que ven sus componentes dentro del reproductor web.
-test("acepta elementos, contextos, lazy() y Suspense de un React de verdad", async () => {
+test("acepta elementos, contextos, clases, lazy() y Suspense de un React de verdad", async () => {
   const el = (type, props) => ({ $$typeof: Symbol.for("react.element"), type, props: props ?? {}, key: null });
   const old = { $$typeof: Symbol.for("react.context"), _currentValue: "de fuera" };
   old.Provider = { $$typeof: Symbol.for("react.provider"), _context: old };
@@ -215,8 +355,42 @@ test("acepta elementos, contextos, lazy() y Suspense de un React de verdad", asy
 
   let ready;
   const lazy = { $$typeof: Symbol.for("react.lazy"), _payload: {}, _init: () => { if (ready) return ready; throw Promise.resolve().then(() => (ready = () => "tarde")); } };
-  let wait;
-  assert.throws(() => renderFrame(el(lazy), page), (p) => (wait = p, typeof p.then === "function"));
-  await wait;
-  assert.equal(renderFrame(el(lazy), page)[0].text, "tarde");
+  assert.equal((await new Root().render(el(lazy), page))[0].text, "tarde");
+
+  // La Component de React deja los cambios de estado a su `updater`.
+  function Base(props) {
+    this.props = props;
+    this.updater = null;
+  }
+  Object.assign(Base.prototype, { isReactComponent: {}, setState(update, done) { this.updater.enqueueSetState(this, update, done, "setState"); } });
+  class Counter extends Base {
+    state = { n: 1 };
+    componentDidMount() {
+      this.setState({ n: 2 });
+    }
+    render() {
+      return `n${this.state.n}`;
+    }
+  }
+  assert.equal((await new Root().render(el(Counter), page))[0].text, "n2");
+});
+
+test("una composición que se cierra mientras espera deja de esperar", async () => {
+  const root = new Root();
+  const Wait = () => (useState(() => delayRender("nadie lo quita")), "x");
+  const frame = root.render(h(Wait), { width: 10, height: 10, fps: 30, durationInFrames: 1, frame: 0 });
+  setTimeout(() => root.unmount(), 20);
+  assert.deepEqual(await frame, []);
+  resetEnv({});
+});
+
+test("staticFile() da el nombre, o la URL entera donde fetch() es el de la página", () => {
+  resetEnv({ mediaRoot: "/medios" });
+  assert.equal(staticFile("/a b.json"), "a b.json");
+  statics.urls = true;
+  try {
+    assert.equal(staticFile("a.json"), "/medios/a.json"); // en Node, una "URL" es una ruta
+  } finally {
+    statics.urls = false;
+  }
 });

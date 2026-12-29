@@ -1,6 +1,7 @@
 // Texturas de textos, imágenes y SVG, hechas cuando un fotograma las pide y soltadas las que llevan más tiempo sin usarse
 // (como native/src/rasters.rs). Todo se identifica por su contenido: los ids del layout cambian de un fotograma a otro, porque
 // el reproductor compila cada uno por separado.
+import { findPicture } from "./pictures.mjs";
 
 /** Bytes de GPU para texturas. Un fotograma que necesita más los tiene igualmente. */
 const BUDGET = 256 << 20;
@@ -123,10 +124,12 @@ export class Textures {
   }
 
   async loadImage(src) {
-    const blob = await (await this.fetch(src, "the image")).blob();
-    const bitmap = await createImageBitmap(blob, { premultiplyAlpha: "premultiply" }).catch(() => {
+    const picture = await findPicture(src)?.();
+    const source = picture ?? (await (await this.fetch(src, "the image")).blob());
+    const bitmap = await createImageBitmap(source, { premultiplyAlpha: "premultiply" }).catch(() => {
       throw new Error(`could not decode the image ${src}`);
     });
+    picture?.close();
     const { maxSide } = this.renderer;
     if (Math.max(bitmap.width, bitmap.height) > maxSide) throw new Error(`the image ${src} is larger than ${maxSide} px`);
     const out = this.renderer.upload(bitmap);

@@ -206,8 +206,9 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, s.full_range);
-                let dargs = ffmpeg::decode_args(&format!("{}/{}", feed.root, s.file), s.src_start_sec, s.src_duration(fps), s.rate, &ffmpeg::sampling(fps, s.step), s.frames, s.w, s.h);
-                let (w, h, path) = (s.w, s.h, format!("{}/{}", feed.root, s.file));
+                let path = ffmpeg::media_path(&feed.root, &s.file);
+                let dargs = ffmpeg::decode_args(&path, s.src_start_sec, s.src_duration(fps), s.rate, &ffmpeg::sampling(fps, s.step), s.frames, s.w, s.h);
+                let (w, h) = (s.w, s.h);
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || {
                     let mut dec = ffmpeg::Decoder::spawn(&dargs, w, h).expect("lanzar ffmpeg (NVDEC)");

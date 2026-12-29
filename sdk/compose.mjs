@@ -5,7 +5,7 @@
 //     rect({ x: 0, y: 0, width: 1920, height: 1080, gradient: { from: "#0b1020", to: "#1d3a8a", angle: 135 } }),
 //     text({ text: "Hola", x: 960, y: 540, size: 120, opacity: interpolate(frame, [0, 20], [0, 1]) }),
 //   ]);
-import { ffprobe, decodeBase64 } from "#platform";
+import { dataFile, decodeBase64, download, ffprobe, fromRoot, isData, isRemote, mediaPath } from "#platform";
 import { parseColor } from "./animation.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
@@ -354,11 +354,11 @@ function oneClip(a, b) {
  * `frames: [[inicio, fin], ...]` (con el fin incluido) compila varios tramos, uno detrás de otro, y `every: n`, uno de cada n
  * fotogramas: el vídeo dura lo mismo, a 1/n de los fps. `scale` amplía el lienzo y lo que se pinta en él (los textos y los SVG se
  * rasterizan a ese tamaño), con el tamaño de salida en `size` si no es el redondeo hacia abajo. `alpha: true` conserva un fondo
- * transparente. `signal` (AbortSignal) lo deja a medias. `media(src)`, si está, da el archivo que se lee en lugar de cada `src`.
+ * transparente. `signal` (AbortSignal) lo deja a medias.
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(`${mediaRoot}/${src}`), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, media, sink, signal } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   const texts = [];
   const textIds = new Map();
@@ -482,7 +482,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
   async function walk(node, ctx, draws) {
     if (!node) return; // como React: "", 0, false, null y undefined no pintan nada
-    if (media && node.src != null) node = { ...node, src: await media(node.src) };
+    // Una URL se descarga (una vez) y una data: URL se escribe: el motor lee archivos.
+    if (isRemote(node.src) || isData(node.src)) node = { ...node, src: fromRoot(mediaRoot, isData(node.src) ? dataFile(node.src) : await download(node.src)) };
     if (Array.isArray(node)) {
       for (const n of node) await walk(n, ctx, draws);
       return;

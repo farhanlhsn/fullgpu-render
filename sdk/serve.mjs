@@ -191,13 +191,15 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
   };
   const finished = (job) => ["done", "error", "canceled"].includes(job.status);
 
+  const remote = (trusted) => ({ trusted, allow: allowRemoteMedia, maxBytes: maxUpload * 1e6 });
+
   function next() {
     while (running < concurrency && queue.length) {
       const job = queue.shift();
       running++;
       Object.assign(job, { status: "rendering", startedAt: Date.now() });
       const { trusted, container, ...spec } = job.spec;
-      job.task = run({ ...spec, out: job.out, remote: { trusted, allow: allowRemoteMedia, maxBytes: maxUpload * 1e6 } }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
+      job.task = run({ ...spec, out: job.out, remote: remote(trusted) }, { onProgress: (frames, total) => (Object.assign(job, { frames, total }), tell(job)) });
       const late = setTimeout(() => {
         job.error = `the render took more than ${timeout} minutes`;
         job.task.cancel();
@@ -357,8 +359,8 @@ export function createRenderServer({ entries = {}, mediaRoot, token = null, conc
 
     if (what === "entries" && at.length === 1 && method === "GET") return json(200, { entries: Object.keys(entries), bundles: allowBundles });
     if (what === "compositions" && at.length === 1 && method === "POST") {
-      const { entry, mediaRoot, composition, props, options: { width, height, fps, duration } } = readRequest(await readJson(req), known);
-      const spec = { entry, mediaRoot, composition, props, options: { width, height, fps, duration } };
+      const { trusted, entry, mediaRoot, composition, props, options: { width, height, fps, duration } } = readRequest(await readJson(req), known);
+      const spec = { entry, mediaRoot, composition, props, options: { width, height, fps, duration }, remote: remote(trusted) };
       const key = JSON.stringify(spec);
       if (!infos.has(key)) {
         if (infos.size >= 100) infos.clear();

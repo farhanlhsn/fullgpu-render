@@ -2,8 +2,9 @@
 // la composición, sin dependencias), assets/ con los medios que usa y un index.html de muestra. No necesita GPU ni el motor.
 import { build } from "esbuild";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { givenMedia, mediaCache, mediaPath, setRules } from "./media-cache.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const PLAYER = join(ROOT, "browser/player");
@@ -54,12 +55,15 @@ export function parseBundleArgs(argv) {
 
 const quoted = (path) => JSON.stringify(path.split(sep).join("/"));
 
-/** Módulo que une el reproductor con la composición. `kind`: "sdk" o "react"; `ids`: cuáles entran (vacío: todas). */
-export function entryModule({ file, kind, ids }) {
+/**
+ * Módulo que une el reproductor con la composición. `kind`: "sdk" o "react" (entonces `file` es PROJECT, su código ya empaquetado);
+ * `ids`: cuáles entran (vacío: todas).
+ */
+function entryModule({ file, kind, ids }) {
   const at = (name) => quoted(join(PLAYER, name));
   const own = kind === "sdk"
     ? [`import { sdkEntry } from ${at("compositions.mjs")};`, `import comp from ${quoted(file)};`, `const all = [sdkEntry(comp, ${JSON.stringify(basename(file, extname(file)))})];`]
-    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(file)};`, "const all = getCompositions().map(reactEntry);"];
+    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(join(ROOT, "sdk/react/stubs.mjs"))};`, `import ${JSON.stringify(PROJECT)};`, "const all = getCompositions().map(reactEntry);"];
   return [
     `import { registerCompositions } from ${at("compositions.mjs")};`,
     ...own,
@@ -72,9 +76,25 @@ export function entryModule({ file, kind, ids }) {
   ].join("\n");
 }
 
-/** Empaqueta para el navegador y devuelve los avisos de esbuild. */
+const PROJECT = "fullgpu-project";
+
+/** Empaqueta para el navegador: { warnings, bytes, assets }, con los medios que importa el código (ver webProject en project.mjs). */
 export async function bundleForWeb({ file, kind, ids = [], outfile, minify = true }) {
-  const { reactShims } = await import("./react/project.mjs");
+  const notes = [];
+  const [plugins, assets] = [[nodeModules], []];
+  if (kind === "react") {
+    const { webProject } = await import("./react/project.mjs");
+    const project = await webProject(file, { plugins: [nodeModules], note: (w) => notes.push(w) });
+    assets.push(...project.assets);
+    plugins.unshift(project.own, {
+      name: "fullgpu-project",
+      setup(b) {
+        b.onResolve({ filter: new RegExp(`^${PROJECT}$`) }, () => ({ path: PROJECT, namespace: PROJECT }));
+        // Con un eval() dentro (lottie-web lo trae) y sin exportar nada, esbuild lo tomaría por CommonJS, que no admite await.
+        b.onLoad({ filter: /./, namespace: PROJECT }, () => ({ contents: `${project.code}\nexport {};`, resolveDir: ROOT, loader: "js" }));
+      },
+    });
+  }
   const { warnings, metafile } = await build({
     stdin: { contents: entryModule({ file, kind, ids }), resolveDir: ROOT, sourcefile: "fullgpu-bundle.mjs" },
     outfile,
@@ -86,12 +106,12 @@ export async function bundleForWeb({ file, kind, ids = [], outfile, minify = tru
     jsx: "automatic",
     legalComments: "linked",
     define: { "process.env.NODE_ENV": '"production"' },
-    plugins: [...(kind === "react" ? [reactShims({ external: false })] : []), nodeModules],
+    plugins,
     loader: { ".css": "empty" },
     logLevel: "silent",
     metafile: true,
   });
-  return { warnings: warnings.map((w) => w.text), bytes: Object.entries(metafile.outputs).find(([f]) => f.endsWith(".js"))[1].bytes };
+  return { assets, warnings: [...new Set([...notes, ...warnings.map((w) => w.text)])], bytes: Object.entries(metafile.outputs).find(([f]) => f.endsWith(".js"))[1].bytes };
 }
 
 /** Un módulo de Node no existe en la web: se dice quién lo pide. */
@@ -102,30 +122,38 @@ const nodeModules = {
   },
 };
 
-/** Medios que usa una composición en todos sus fotogramas. Los textos se estiman: su tamaño no cambia qué archivos salen. */
-async function usedFiles(info, { kind, mediaRoot, props, estimateText }) {
+/**
+ * Archivos que usa una composición en todos sus fotogramas: los que pinta y los que abren sus componentes. Los textos se estiman: su
+ * tamaño no cambia qué archivos salen. Lo que en la página se lee de otro sitio (una URL) o se decodifica allí no cuenta.
+ */
+async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
   const { compile, probeSize, probeDuration } = await import("./compose.mjs");
-  const at = (src) => join(mediaRoot, src);
+  const at = (src) => mediaPath(mediaRoot, src);
   let comp = info.comp;
   let own = info;
+  const env = await import("./react/env.mjs");
   if (kind === "react") {
+    env.enter({ measurer: estimateText });
     if (info.calculateMetadata) {
       const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: info.id });
       own = { ...info, ...Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")) };
       props = meta?.props ?? props;
     }
     const { reactComposition } = await import("./react/project.mjs");
-    comp = reactComposition(own, { props, measure: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null) });
+    comp = reactComposition(own, { props, warn, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null) });
   }
-  const layout = await compile(comp, { mediaRoot, measure: estimateText, probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
+  const layout = await compile(comp, { mediaRoot, measure: async (specs) => estimateText(specs), probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
   const hrefs = (layout.svgs ?? []).flatMap((v) => [...(v.svg ?? "").matchAll(/<image\b[^>]*?\shref=["']([^"']+)["']/g)].map((m) => m[1]));
-  return [
+  comp.close?.();
+  const drawn = [
     ...layout.streams.map((s) => s.file),
     ...(layout.images ?? []).map((i) => i.file),
     ...(layout.svgs ?? []).flatMap((v) => v.file ?? []),
     ...hrefs,
     ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).map((c) => c.file)] : []),
-  ].filter((f) => f && !/^([a-z][\w+.-]*:|\/\/)/i.test(f));
+  ].filter((f) => f && !/^data:/i.test(f));
+  const cached = givenMedia();
+  return [...drawn.map((f) => resolve(at(f))), ...(kind === "react" ? env.filesRead() : [])].filter((f) => !cached.some((c) => f === c || f.startsWith(c + sep)));
 }
 
 const escaped = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -153,39 +181,52 @@ ${comps.map((c) => `<section>
 `;
 
 export async function bundle(args) {
-  const { loadEntry, defaultMediaRoot, estimateText } = await import("./api.mjs");
-  const { kind, comps } = await loadEntry(args.entry);
+  const { loadEntry, mediaRootFor, estimateText } = await import("./api.mjs");
+  const { kind, comps } = await loadEntry(args.entry, { mediaRoot: args.mediaRoot, props: args.props });
   const missing = args.ids.filter((id) => !comps.some((c) => c.id === id));
   if (missing.length) throw new Error(`No composition "${missing[0]}" (found: ${comps.map((c) => c.id).join(", ") || "none"})`);
   const chosen = comps.filter((c) => !args.ids.length || args.ids.includes(c.id));
   if (!chosen.length) throw new Error("The entry registers no composition");
 
   const out = resolve(args.out);
-  const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  const mediaRoot = mediaRootFor(args, kind);
   if ((mediaRoot + sep).startsWith(join(out, "assets") + sep)) throw new Error(`--out ${args.out} would replace the media folder ${mediaRoot}`);
   mkdirSync(out, { recursive: true });
-  const { warnings, bytes } = await bundleForWeb({ file: resolve(args.entry), kind, ids: args.ids, outfile: join(out, "player.js"), minify: args.minify });
+  const note = (w) => warnings.includes(w) || warnings.push(w);
+  const { warnings, bytes, assets: imported } = await bundleForWeb({ file: resolve(args.entry), kind, ids: args.ids, outfile: join(out, "player.js"), minify: args.minify });
 
   const assets = join(out, "assets");
+  const copy = (from, name) => {
+    mkdirSync(dirname(join(assets, name)), { recursive: true });
+    copyFileSync(from, join(assets, name));
+  };
   let files = [];
   if (args.allAssets) cpSync(mediaRoot, assets, { recursive: true, filter: (from) => !resolve(from).startsWith(out) && basename(from) !== "node_modules" && basename(from) !== ".git" });
   else {
+    // Un archivo de internet que no llega no impide hacer el paquete: lo pide cada página.
+    setRules({
+      download: (url, cached) => cached().catch((e) => (note(`${e.message}: the page will load it by itself`), join(mediaCache(), "missing"))),
+      file() {},
+      fetch: (...a) => fetch(...a),
+    });
     const used = new Set();
-    for (const info of chosen) for (const f of await usedFiles(info, { kind, mediaRoot, props: args.props, estimateText })) used.add(f);
-    files = [...used].sort();
-    for (const f of files) {
-      const [from, to] = [resolve(mediaRoot, f), resolve(assets, f)];
-      if (!to.startsWith(assets + sep)) {
-        warnings.push(`${f} is outside the media folder: copy it by hand`);
-        continue;
-      }
-      if (!existsSync(from)) {
-        warnings.push(`missing media: ${f} (looked in ${mediaRoot})`);
-        continue;
-      }
-      mkdirSync(dirname(to), { recursive: true });
-      copyFileSync(from, to);
+    try {
+      for (const info of chosen) for (const f of await usedFiles(info, { kind, mediaRoot, props: args.props, estimateText, warn: note })) used.add(f);
+    } finally {
+      setRules(null);
     }
+    for (const a of imported) used.delete(a.file);
+    for (const from of [...used].sort()) {
+      const f = relative(mediaRoot, from).split(sep).join("/");
+      files.push(f);
+      if (!from.startsWith(mediaRoot + sep)) note(`${f} is outside the media folder: copy it by hand`);
+      else if (!existsSync(from)) note(`missing media: ${f} (looked in ${mediaRoot})`);
+      else copy(from, f);
+    }
+  }
+  for (const { file, name } of imported) {
+    copy(file, name);
+    files.push(name);
   }
   // La página de muestra no pisa una que haya escrito otro.
   const page = join(out, "index.html");

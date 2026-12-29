@@ -1,34 +1,29 @@
 // <Player> de React con las props y los métodos del de @remotion/player, sobre <fullgpu-player>. La página pone su React, y en su
-// empaquetador `remotion` tiene que apuntar a `fullgpu-render/remotion` (y `@remotion/media` a `fullgpu-render/media`).
+// empaquetador `remotion` tiene que apuntar a `fullgpu-render/remotion`, y `@remotion/media` a `fullgpu-render/media`; igual con `gif`,
+// `layout-utils`, `motion-blur`, `preload` y `transitions`.
 //
 //   <Player component={Promo} inputProps={{ title }} durationInFrames={150} fps={30} compositionWidth={1920} compositionHeight={1080}
 //     controls loop ref={player} style={{ width: "100%" }} />
 //
-// La composición no se monta en la página: cada fotograma se evalúa con el runtime propio, sin estado entre fotogramas, como al
-// renderizar. Los contextos de fuera del Player no llegan dentro: lo que necesite va en inputProps.
+// La composición no se monta en la página: la evalúa el runtime propio, con su estado y sus efectos, como al renderizar. Los contextos de
+// fuera del Player no llegan dentro: lo que necesite va en inputProps.
 import * as React from "react";
+import { explain } from "../../sdk/react/composition.mjs";
+import { statics } from "../../sdk/react/env.mjs";
 import * as runtime from "../../sdk/react/react.mjs";
 import "./element.mjs";
 import { reactEntry } from "./react-composition.mjs";
 
 const { createElement, forwardRef, useEffect, useMemo, useRef } = React;
 
+statics.urls = true;
+
 /** Los hooks que un componente pide al React de la página, contestados por el runtime propio. */
 const HOOKS = {
-  ...Object.fromEntries(Object.entries(runtime).filter(([name]) => /^use[A-Z]/.test(name))),
+  ...Object.fromEntries(Object.entries(runtime).filter(([name]) => /^use($|[A-Z])/.test(name))),
   readContext: runtime.useContext,
-  useMemoCache: (size) => new Array(size).fill(Symbol.for("react.memo_cache_sentinel")),
-  useOptimistic: (value) => [value, () => {}],
-  useActionState: (_action, state) => [state, () => {}, false],
-  useEffectEvent: (fn) => fn,
+  useMemoCache: (size) => runtime.useMemo(() => new Array(size).fill(Symbol.for("react.memo_cache_sentinel")), []),
   getCacheForType: (create) => create(),
-  use(v) {
-    if (typeof v?.then !== "function") return runtime.useContext(v);
-    if (v.status === "fulfilled") return v.value;
-    if (v.status === "rejected") throw v.reason;
-    v.status = "pending";
-    throw v.then((value) => Object.assign(v, { status: "fulfilled", value }), (reason) => Object.assign(v, { status: "rejected", reason }));
-  },
 };
 
 /** Ejecuta `fn` con los hooks del React de la página cambiados por los nuestros, y luego los deja como estaban. */
@@ -46,22 +41,15 @@ function withHooks(fn) {
   }
 }
 
-const explain = (e) => {
+const explainHost = (e) => {
   if (e instanceof Error && /useCurrentFrame|useVideoConfig|remotion/i.test(e.message)) e.message += ". In a page with fullgpu-render/player, the bundler must resolve `remotion` to `fullgpu-render/remotion`";
-  throw e;
+  return e;
 };
 
 /** Una composición con componentes del React de la página como entrada de compositions.mjs. */
 export function hostEntry(info) {
   const entry = reactEntry(info);
-  return {
-    ...entry,
-    async open(help) {
-      const comp = await entry.open(help);
-      // render() evalúa los componentes antes de su primer await: basta con cambiar los hooks mientras se la llama.
-      return { ...comp, render: (at) => withHooks(() => comp.render(at)).catch(explain) };
-    },
-  };
+  return { ...entry, open: (help) => entry.open({ ...help, around: withHooks, explained: (e) => explainHost(explain(e)) }) };
 }
 
 const same = (a, b) => a === b || (a && b && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => Object.is(a[k], b[k])));

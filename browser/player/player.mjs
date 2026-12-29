@@ -34,7 +34,7 @@ export class Player extends EventTarget {
   constructor(canvas, { base = document.baseURI, resolution = "auto", volume = 1, muted = false, loop = false, playbackRate = 1, initialFrame = 0, inFrame = null, outFrame = null, moveToBeginningWhenEnded = true } = {}) {
     super();
     Object.assign(this, { canvas, base, resolution, loop, playbackRate, inFrame, outFrame, moveToBeginningWhenEnded });
-    Object.assign(this, { comp: null, playing: false, frame: initialFrame, run: null, wanted: null, busy: false, box: null, seen: new Set(), durations: new Map(), used: new Map(), destroyed: false });
+    Object.assign(this, { comp: null, playing: false, frame: initialFrame, run: null, wanted: null, busy: false, box: null, seen: new Set(), durations: new Map(), used: new Map(), destroyed: false, scouted: null });
     this.warn = (message) => {
       if (this.seen.has(message)) return;
       this.seen.add(message);
@@ -104,15 +104,23 @@ export class Player extends EventTarget {
   async open() {
     const { entry, props } = this;
     const measure = (specs) => this.text.measure(specs);
-    const comp = await entry.open({ props, measure, warn: this.warn, sourceDuration: (src) => this.duration(src) });
-    if (entry !== this.entry || props !== this.props || this.destroyed) return;
-    Object.assign(this, { comp, measure });
+    const measureNow = (specs, options) => this.text.measureNow(specs, options);
+    const comp = await entry.open({ props, measure, measureNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src) });
+    if (entry !== this.entry || props !== this.props || this.destroyed) return comp.close?.();
+    this.closeComposition();
+    // Lo que se mira por adelantado va en una copia: en la misma, los componentes se montarían y desmontarían una y otra vez.
+    Object.assign(this, { comp, scouted: comp.again?.() ?? comp, measure });
     this.frame = clamp(this.frame, this.first, this.last);
     const { width, height, fps, durationInFrames } = comp;
     this.emit("loadedmetadata", { width, height, fps, durationInFrames });
     await this.show(this.frame);
     // Con el vídeo parado se adelanta el primer segundo, para que arranque sin esperas.
     for (const ahead of [1, Math.round(SCOUT * fps)]) this.scout(this.where(ahead, this.frame), () => this.comp === comp);
+  }
+
+  closeComposition() {
+    this.comp?.close?.();
+    this.scouted?.close?.();
   }
 
   /** Otras props para la misma composición, sin mover el fotograma. */
@@ -161,8 +169,7 @@ export class Player extends EventTarget {
   }
 
   /** Layout de un solo fotograma al tamaño pedido. Escalar la escena entera con un group vale para todo lo que el SDK sepa hacer. */
-  async compile(frame, { width, height, scale }) {
-    const { comp } = this;
+  async compile(frame, { width, height, scale }, comp = this.comp) {
     const sized = scale === 1 ? comp : { ...comp, width, height, render: async (at) => group({ scale }, await comp.render({ ...at, width: comp.width, height: comp.height })) };
     for (;;) {
       try {
@@ -386,7 +393,7 @@ export class Player extends EventTarget {
     try {
       const { renderer, textures } = await this.openGpu();
       const size = this.size(renderer.maxSide);
-      const layout = await this.compile(at.frame, size);
+      const layout = await this.compile(at.frame, size, this.scouted);
       if (!wanted()) return;
       const sounds = this.mixer.context ? (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })) : [];
       await Promise.all([textures.prepare(layout, size.scale), this.mixer.prepare(sounds, this.playbackRate), ...layout.streams.map((s) => this.media.info(s.file))]);
@@ -506,6 +513,7 @@ export class Player extends EventTarget {
     this.destroyed = true;
     this.playing = false;
     this.halt();
+    this.closeComposition();
     document.fonts?.removeEventListener?.("loadingdone", this.onFonts);
     document.removeEventListener("visibilitychange", this.onVisible);
     for (const name of ["pointerdown", "keydown"]) document.removeEventListener(name, this.onGesture, { capture: true });

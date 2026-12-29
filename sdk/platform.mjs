@@ -1,9 +1,70 @@
 // Lo que el SDK pide a la máquina en la que corre. Este archivo es el de Node; en un navegador, los empaquetadores toman
-// platform.browser.mjs (ver "imports" en package.json), así que compose.mjs y sdk/react/ no importan nada de node:.
+// platform.browser.mjs (ver "imports" en package.json), así que compose.mjs y sdk/react/ no importan nada de node:. Los dos
+// exportan lo mismo.
 import { execFileSync } from "node:child_process";
+import { readdirSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkFile } from "./media-cache.mjs";
+
+export { animation, dataFile, download, fetchUrl, fromRoot, isData, isRemote, mediaPath, videoStill } from "./media-cache.mjs";
+export { audioInfo, decodeAudio, pictureInfo, readText } from "./media-info.mjs";
 
 /** Salida de ffprobe con esos argumentos. */
 export const ffprobe = (args, options) => String(execFileSync("ffprobe", ["-v", "error", ...args], options));
 
 /** Texto UTF-8 guardado en base64. */
 export const decodeBase64 = (data) => Buffer.from(data, "base64").toString("utf8");
+
+/** Deja pasar todo lo que ya está resuelto: promesas encadenadas, varios setState seguidos. */
+export const tick = () => new Promise((r) => setImmediate(r));
+
+/** `fn(error)` con cada promesa rechazada que nadie captura. */
+export const onRejection = (fn) => void process.on("unhandledRejection", fn);
+
+/** Carpeta de los medios, como se guarda para buscar en ella. */
+export const rootOf = (dir) => resolve(dir);
+
+/** Archivo de un `src`: una ruta desde la carpeta de los medios (o ya completa, dentro de ella) o una URL file:. */
+export function toFile(root, src) {
+  const s = String(src);
+  if (/^file:/i.test(s)) return checkFile(fileURLToPath(s));
+  return checkFile(isAbsolute(s) && s.startsWith(root) ? s : resolve(root, s.replace(/^\/+/, "")));
+}
+
+/** Lo que hay en la carpeta de los medios: [{ name, size, mtimeMs }]. */
+export function listFiles(root) {
+  const walk = (dir) =>
+    readdirSync(join(root, dir), { withFileTypes: true }).flatMap((e) => {
+      const name = dir ? `${dir}/${e.name}` : e.name;
+      if (e.name.startsWith(".")) return [];
+      if (e.isDirectory()) return walk(name);
+      const { size, mtimeMs } = statSync(join(root, name));
+      return [{ name, size, mtimeMs }];
+    });
+  try {
+    return walk("");
+  } catch {
+    return []; // no hay carpeta de medios
+  }
+}
+
+const TYPES = { json: "application/json", txt: "text/plain", srt: "text/plain", vtt: "text/vtt", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", mp3: "audio/mpeg", wav: "audio/wav", mp4: "video/mp4", webm: "video/webm" };
+
+/** fetch() de un archivo del disco, con su `Range` si lo pide (así leen mediabunny y @remotion/media-parser). `name`: cómo lo llama quien lo pide. */
+export async function fetchFile(file, name, init) {
+  let data;
+  try {
+    data = await readFile(file);
+  } catch {
+    return new Response(`not found: ${name}`, { status: 404, statusText: "Not Found" });
+  }
+  const type = TYPES[file.split(".").pop().toLowerCase()] ?? "application/octet-stream";
+  const common = { "content-type": type, "accept-ranges": "bytes" };
+  const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(new Headers(init?.headers).get("range") ?? "") ?? [];
+  if (from == null) return new Response(data, { headers: { ...common, "content-length": String(data.length) } });
+  const [a, b] = [Number(from), Math.min(to ? Number(to) : Infinity, data.length - 1)];
+  if (a >= data.length) return new Response(null, { status: 416, headers: { "content-range": `bytes */${data.length}` } });
+  return new Response(data.subarray(a, b + 1), { status: 206, headers: { ...common, "content-length": String(b - a + 1), "content-range": `bytes ${a}-${b}/${data.length}` } });
+}

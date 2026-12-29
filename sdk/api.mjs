@@ -1,11 +1,12 @@
 // API para renderizar desde JavaScript (`import { render, still, getCompositions } from "fullgpu-render"`); la CLI está hecha
 // con ella. No escribe en stdout ni cierra el proceso: devuelve el resultado o lanza el error.
-import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, realpathSync, chmodSync } from "node:fs";
 import { resolve, dirname, join, basename, extname } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
 import { startEngine } from "./engine.mjs";
+import { mediaPath } from "./media-cache.mjs";
 import { videoOutput, withDefaults, partOf, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -63,6 +64,15 @@ export function defaultMediaRoot({ mediaRoot, react, cwd, exists }) {
   return resolve(cwd);
 }
 
+/**
+ * La de un punto de entrada (`kind`: ver loadEntry). Es su ruta real: con enlaces simbólicos, "../" desde ella no llegaría a la caché
+ * de medios.
+ */
+export function mediaRootFor({ entry, mediaRoot }, kind) {
+  const dir = kind === "bundle" && !mediaRoot ? join(resolve(entry), "assets") : defaultMediaRoot({ mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  return existsSync(dir) ? realpathSync(dir) : dir;
+}
+
 /** La composición pedida, o la única si no se indica id. */
 export function pickComposition(comps, id) {
   const ids = comps.map((c) => c.id).join(", ") || "none";
@@ -83,13 +93,17 @@ export const isBundle = (path) => existsSync(join(path, "player.js"));
 /**
  * Composiciones de un punto de entrada: una composición del SDK (.mjs), un proyecto Remotion empaquetado o una carpeta de
  * `fullgpu bundle`, cuyo player.js también se puede importar en Node y trae las entradas ya hechas (browser/player/compositions.mjs).
+ * `mediaRoot` y `props`: los de quien lo pide, que un proyecto puede mirar al cargarse. `onCode`: ver loadProject en react/project.mjs.
  */
-export async function loadEntry(entry) {
+export async function loadEntry(entry, { mediaRoot, props, onCode = () => {} } = {}) {
   const file = resolve(entry);
   if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
   if (isBundle(file)) {
     const code = join(file, "player.js");
-    return { kind: "bundle", comps: (await import(pathToFileURL(code).href)).compositions, code };
+    onCode({ code, assets: [] });
+    // Su platform.browser.mjs usa esto en lugar de lo del navegador.
+    globalThis[Symbol.for("fullgpu.platform")] = await import("./platform.mjs");
+    return { kind: "bundle", comps: (await import(pathToFileURL(code).href)).compositions };
   }
   if (/\.m?js$/.test(file)) {
     let mod = null;
@@ -101,8 +115,7 @@ export async function loadEntry(entry) {
     if (mod?.default?.render) return sdkEntry(mod.default, basename(file, extname(file)));
   }
   const { loadProject } = await import("./react/project.mjs");
-  const comps = await loadProject(file);
-  return { kind: "react", comps, code: comps.code };
+  return { kind: "react", comps: await loadProject(file, { mediaRoot: mediaRootFor({ entry, mediaRoot }, "react"), inputProps: props, onCode }) };
 }
 
 /**
@@ -118,14 +131,14 @@ async function takeTurn() {
   return release;
 }
 
-/** Las composiciones de un punto de entrada: [{ id, width, height, fps, durationInFrames }]. */
-export async function getCompositions(entry) {
+/** Las composiciones de un punto de entrada: [{ id, width, height, fps, durationInFrames }]. `publicDir` y `props`, como en render(). */
+export async function getCompositions(entry, { publicDir, props } = {}) {
   const release = await takeTurn();
-  const { comps } = await loadEntry(entry).finally(release);
+  const { comps } = await loadEntry(entry, { mediaRoot: publicDir, props }).finally(release);
   return comps.map(({ id, width, height, fps, durationInFrames }) => ({ id, width, height, fps, durationInFrames }));
 }
 
-export const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+export const estimateText = (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
 export async function textMeasurer({ download, warnings }) {
@@ -135,7 +148,7 @@ export async function textMeasurer({ download, warnings }) {
   } catch (e) {
     if (download) throw e;
     warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
-    return { measure: estimateText, close: async () => {} };
+    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, close: async () => {} };
   }
   const { startMeasurer } = await import("./react/measure.mjs");
   return startMeasurer(exe);
@@ -157,21 +170,31 @@ function override(info, args) {
  */
 export async function prepare(args, { download }) {
   const { probeDuration } = await import("./compose.mjs");
-  const { kind, comps, code } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry);
+  const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args);
   const info = { ...pickComposition(comps, args.compositionId) };
-  const mediaRoot = kind === "bundle" && !args.mediaRoot ? join(resolve(args.entry), "assets") : defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  const mediaRoot = mediaRootFor(args, kind);
   const warnings = new Set();
-  const react = { warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)) };
+  const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)) };
+  /** Cierra el medidor al acabar, o ya si falla `fn(medidor)`, que da la composición. */
+  const measured = async (fn) => {
+    const { measure, measureNow, close } = await textMeasurer({ download, warnings });
+    try {
+      const comp = await fn({ measure, measureNow });
+      return { comp, measure, done: async () => (comp.close?.(), await close()) };
+    } catch (e) {
+      await close();
+      throw e;
+    }
+  };
   if (kind === "bundle") {
-    const { measure, close: done } = await textMeasurer({ download, warnings });
-    let comp = await info.open({ ...react, props: args.props, measure, override: (own) => override(own, args) });
+    let { comp, measure, done } = await measured((m) => info.open({ ...react, ...m, props: args.props, override: (own) => override(own, args) }));
     if (comp.info) Object.assign(info, comp.info);
     else {
       override(info, args);
       const { width, height, fps, durationInFrames } = info;
       comp = { ...comp, width, height, fps, durationInFrames };
     }
-    return { info, comp, mediaRoot, warnings, measure, done, react: info.kind === "react", code };
+    return { info, comp, mediaRoot, warnings, measure, done, react: info.kind === "react" };
   }
   if (kind === "sdk") {
     override(info, args);
@@ -182,23 +205,24 @@ export async function prepare(args, { download }) {
     return { info, comp: { ...info.comp, width, height, fps, durationInFrames }, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
   }
 
-  let props = args.props;
-  if (info.calculateMetadata) {
-    const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: args.signal ?? new AbortController().signal, compositionId: info.id });
+  const { reactComposition } = await import("./react/project.mjs");
+  const { enter } = await import("./react/env.mjs");
+  const { comp, done } = await measured(async (m) => {
+    enter({ measurer: m.measureNow }); // calculateMetadata también puede medir textos
+    let { props } = args;
+    const meta = await info.calculateMetadata?.({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: args.signal ?? new AbortController().signal, compositionId: info.id });
     Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
     if (meta?.props) props = meta.props;
-  }
-  override(info, args);
-  const { reactComposition } = await import("./react/project.mjs");
-  const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { ...react, props, measure });
-  return { info, comp, mediaRoot, warnings, done, react: true, code };
+    override(info, args);
+    return reactComposition(info, { ...react, ...m, props });
+  });
+  return { info, comp, mediaRoot, warnings, done, react: true };
 }
 
 export async function compileWith(p, { tolerant, keepOpen, ...opts } = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, ...opts });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(mediaPath(p.mediaRoot, src)) ? probeSize(mediaPath(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, ...opts });
   } finally {
     if (!keepOpen) await p.done();
   }
@@ -233,11 +257,11 @@ function progress(onProgress) {
 
 /**
  * Lo común de render y still: abre el motor, compila y pinta. `plan` es la salida (output.mjs) y `choose(p)` da, con la
- * composición ya cargada, { spans, every, files }. Para renders por encargo (job.mjs), `options.media(src, p)` da el archivo que se lee
- * en lugar de cada `src`, e `options.inspect(parte)` ve cada parte del layout antes que el motor y puede negarse con un error.
+ * composición ya cargada, { spans, every, files }. Para renders por encargo (job.mjs), `options.inspect(parte)` ve cada parte del
+ * layout antes que el motor y puede negarse con un error, y `options.onCode` es el de loadEntry().
  */
 async function run(options, plan, out, choose) {
-  const { signal, onProgress, onLog = () => {}, media, inspect } = options;
+  const { signal, onProgress, onLog = () => {}, inspect } = options;
   signal?.throwIfAborted();
   const t0 = performance.now();
   if (!options.composition && !existsSync(resolve(options.entry ?? ""))) throw new Error(`Entry file not found: ${options.entry}`);
@@ -291,9 +315,9 @@ async function run(options, plan, out, choose) {
       return part.end && engine.write({ audio: part.audio, end: true });
     };
     const { probeSize } = await import("./compose.mjs");
-    const probe = async (src) => (inspect({ streams: [{ file: src }] }, p.mediaRoot), probeSize(join(p.mediaRoot, src)));
+    const probe = async (src) => (inspect({ streams: [{ file: src }] }, p.mediaRoot), probeSize(mediaPath(p.mediaRoot, src)));
     const whole = !options.frames && every === 1 && spans.length === 1 && !config.partial && spans[0][0] === 0 && spans[0][1] === p.comp.durationInFrames - 1;
-    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, ...(media && { media: (src) => media(src, p) }), ...(inspect && { probe }), ...(!whole && { frames: spans }) });
+    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, ...(inspect && { probe }), ...(!whole && { frames: spans }) });
     release();
     const compileMs = performance.now() - t0;
     if (silent) await engine.abort();

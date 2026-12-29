@@ -73,11 +73,13 @@ const TYPES = {
 };
 const EXTENSIONS = new Set([...Object.values(TYPES), ".jpeg", ".m4v", ".oga", ".opus"]);
 
+export const tooBig = (url, maxBytes) => refused(url, `is larger than ${Math.round(maxBytes / 1e6)} MB`);
+
 /**
- * Un archivo descargado que haría leer otros: una lista de reproducción, que ffmpeg reconoce por su contenido se llame como se llame, o
+ * Lanza un error con un archivo descargado que haría leer otros: una lista de reproducción, que ffmpeg reconoce por su contenido se llame como se llame, o
  * un SVG con imágenes enlazadas. Las listas son texto y ningún formato de imagen, vídeo o sonido empieza por 32 letras.
  */
-function checkContent(file, url) {
+export function checkContent(file, url) {
   const head = Buffer.alloc(32);
   const fd = openSync(file, "r");
   const start = head.subarray(0, readSync(fd, head));
@@ -96,7 +98,7 @@ export async function downloadMedia(url, dir, { maxBytes = 1e9, signal, get = fe
   const type = TYPES[String(res.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase()];
   const named = extname(new URL(url).pathname).toLowerCase();
   const file = join(dir, createHash("sha256").update(url).digest("hex").slice(0, 24) + (type ?? (EXTENSIONS.has(named) ? named : "")));
-  await save(res, file, { maxBytes, signal, tooBig: () => refused(url, `is larger than ${Math.round(maxBytes / 1e6)} MB`) });
+  await save(res, file, { maxBytes, signal, tooBig: () => tooBig(url, maxBytes) });
   try {
     checkContent(file, url);
   } catch (e) {
@@ -106,7 +108,8 @@ export async function downloadMedia(url, dir, { maxBytes = 1e9, signal, get = fe
   return file;
 }
 
-export const isRemote = (src) => /^https?:/i.test(src);
-
 /** Si una URL está escrita tal cual, entre comillas, en el código de un proyecto. */
 export const isWritten = (url, code) => ['"', "'", "`"].some((q) => code.includes(q + url + q));
+
+/** Si en el código de un proyecto sale un sitio ("https://api.example.com"), con lo que sea detrás de la barra. */
+export const namesSite = (origin, code) => code.split(origin).slice(1).some((rest) => !/^[\w.:@-]/.test(rest));

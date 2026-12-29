@@ -114,13 +114,21 @@ async function readSound(src, track, duration, context) {
   if (!(await track.canDecode())) throw new Error(`this browser cannot decode the sound of ${src} (${await track.getCodecParameterString()})`);
   const { sampleRate, numberOfChannels } = track;
   const out = context.createBuffer(Math.min(2, numberOfChannels), Math.max(1, Math.ceil(duration * sampleRate)), sampleRate);
-  for await (const { buffer, timestamp } of new AudioBufferSink(track).buffers()) {
-    const at = Math.round(timestamp * sampleRate);
-    for (let c = 0; c < out.numberOfChannels; c++) {
-      const heard = at < 0 ? buffer.getChannelData(c).subarray(-at) : buffer.getChannelData(c);
-      const room = out.length - Math.max(0, at);
-      if (room > 0 && heard.length) out.copyToChannel(heard.length > room ? heard.subarray(0, room) : heard, c, Math.max(0, at));
-    }
-  }
+  await fillSamples(track, Array.from({ length: out.numberOfChannels }, (_, c) => out.getChannelData(c)));
   return out;
+}
+
+/** Escribe en `waves`, un Float32Array por canal, las muestras de una pista desde el segundo `from`. `channels`: qué canales son. */
+export async function fillSamples(track, waves, { from = 0, channels = waves.map((_, c) => c) } = {}) {
+  const { sampleRate } = track;
+  const { length } = waves[0];
+  for await (const { buffer, timestamp } of new AudioBufferSink(track).buffers(from, from + length / sampleRate)) {
+    const at = Math.round((timestamp - from) * sampleRate);
+    const room = length - Math.max(0, at);
+    if (room <= 0) continue;
+    channels.forEach((c, i) => {
+      const heard = buffer.getChannelData(c).subarray(Math.max(0, -at));
+      waves[i].set(heard.length > room ? heard.subarray(0, room) : heard, Math.max(0, at));
+    });
+  }
 }

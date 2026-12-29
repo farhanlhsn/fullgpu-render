@@ -61,7 +61,7 @@ fn length(sources: &[Source]) -> usize {
 /// Mezcla el audio de un layout en `out`, con el códec y la duración de `sound`; false si no hay nada que suene (vídeos sin
 /// pista de sonido) y no se ha pedido silencio. `extra`: más argumentos de salida.
 pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &[String], cancel: &Cancel) -> anyhow::Result<bool> {
-    let sources = audio.map_or(Ok(vec![]), |a| sources(a, |file| probe_channels(&format!("{root}/{file}"))))?;
+    let sources = audio.map_or(Ok(vec![]), |a| sources(a, |file| probe_channels(&ffmpeg::media_path(root, file))))?;
     let heard = length(&sources);
     if heard == 0 && !sound.silence {
         return Ok(false);
@@ -155,7 +155,7 @@ impl Source<'_> {
         if indexed {
             args.extend(["-ss".into(), self.seek.to_string()]);
         }
-        args.extend(["-i".into(), format!("{root}/{}", self.file)]);
+        args.extend(["-i".into(), crate::ffmpeg::media_path(root, &self.file)]);
         args.extend(strings(&["-map", "0:a:0", "-af", &f.join(","), "-f", "f32le", "-"]));
         args
     }

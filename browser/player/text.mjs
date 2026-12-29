@@ -126,6 +126,7 @@ export class TextEngine {
   clear() {
     this.known = new Map();
     this.placed = new Map();
+    this.waited = new Set();
   }
 
   destroy() {
@@ -133,11 +134,11 @@ export class TextEngine {
     this.host = null;
   }
 
-  /** Espera a las fuentes web que usan unos textos (las de la página que aún no se han descargado). */
-  async ready(specs) {
+  /** Las fuentes web que usan unos textos y la página aún no ha descargado: las pide y da una promesa por cada una. */
+  loads(specs) {
     const { fonts } = this.document;
-    if (!fonts?.size) return;
     const loads = [];
+    if (!fonts?.size) return loads;
     for (const spec of specs) {
       for (const s of [spec, ...(spec.spans ?? [])]) {
         const font = `${(s.italic ?? spec.italic) ? "italic " : ""}${s.weight ?? spec.weight ?? 600} 16px ${familyOf(s.font ?? spec.font)}`;
@@ -148,12 +149,32 @@ export class TextEngine {
         }
       }
     }
-    // Una fuente que no llega no para el vídeo: se usa la siguiente de la lista.
+    return loads;
+  }
+
+  /** Espera a las fuentes de unos textos. Una que no llega no para el vídeo: se usa la siguiente de la lista. */
+  async ready(specs) {
+    const loads = this.loads(specs);
     if (loads.length) await Promise.allSettled(loads);
   }
 
   async measure(specs) {
     await this.ready(specs);
+    return specs.map((spec) => this.measureOne(spec));
+  }
+
+  /**
+   * Lo mismo sin promesas, para measureText() y compañía. Con `wait`, si falta una fuente lanza la espera (como Suspense) la primera vez que
+   * se mide con ella.
+   */
+  measureNow(specs, { wait = false } = {}) {
+    const key = JSON.stringify(specs);
+    if (wait && !this.waited.has(key)) {
+      if (this.waited.size > 2000) this.waited.clear();
+      this.waited.add(key);
+      const loads = this.loads(specs);
+      if (loads.length) throw Promise.allSettled(loads);
+    }
     return specs.map((spec) => this.measureOne(spec));
   }
 
