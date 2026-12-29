@@ -156,6 +156,10 @@ class TextCache {
   }
   static guess = (spec) => ({ width: spec.text.length * spec.fontSize * 0.55, lines: 1, normalLineHeight: spec.fontSize * 1.2 });
   static key = (s) => JSON.stringify(s);
+  /** Si ya está medido (get da mientras tanto una estimación). */
+  knows(spec) {
+    return this.cache.has(TextCache.key(spec));
+  }
   get(spec) {
     const k = TextCache.key(spec);
     if (this.cache.has(k)) return this.cache.get(k);
@@ -689,9 +693,10 @@ function flowOf(b) {
 /** Si el alto de una caja se sabe sin mirar lo que lleva dentro; si no, los % de sus hijos no valen (como `auto`). */
 function hasHeight(b) {
   const { style: s, parent, parentFlex } = b;
-  if (!parent) return true;
+  // Sin padre: la raíz, o una caja en línea, que solo lo sabe si lo dice.
+  if (!parent) return b.tag.startsWith("#") || (s.height != null && s.height !== "auto" && !isHug(s.height) && !/%/.test(s.height));
   if (s.aspectRatio != null && s.aspectRatio !== "auto") return true;
-  if (s.height != null && s.height !== "auto") return !/%/.test(s.height) || hasHeight(holder(b));
+  if (s.height != null && s.height !== "auto" && !isHug(s.height)) return !/%/.test(s.height) || hasHeight(holder(b));
   if (isOut(s)) return s.top != null && s.bottom != null;
   if (!parentFlex) return false;
   // Lo que mide un hijo de un flex después de repartir el sitio (o de estirarlo) ya vale para los % de los suyos.
@@ -889,13 +894,13 @@ function keepInside(b, texts, late) {
   } });
 }
 
-const isHug = (v) => /^(-webkit-)?(fit|max|min)-content$/.test(v);
+const isHug = (v) => typeof v === "string" && /^(-webkit-)?(fit|max|min)-content$/.test(v);
 
 /** Medidas que se piden por lo que lleva dentro la caja (min-content, max-content, fit-content): se ponen después de calcular. */
 function hug(b, texts, late) {
   const { style: s, node } = b;
+  if (!(isHug(s.width) || isHug(s.minWidth) || isHug(s.maxWidth) || isHug(s.minHeight) || isHug(s.maxHeight))) return;
   const asked = [["width", 0], ["minWidth", 0], ["maxWidth", 0], ["minHeight", 1], ["maxHeight", 1]].filter(([k]) => isHug(s[k]));
-  if (!asked.length) return;
   const known = [null, null];
   late.push({ b, check() {
     let moved = false;
@@ -1281,11 +1286,14 @@ function settle(b, texts, late) {
   }
   const [mt, mb] = ["Top", "Bottom"].map((k) => sizeAt(m[k], c.ts) ?? 0);
   let gap = [0, 0];
+  // Con el alto ya dicho, el hueco de debajo no mueve nada.
+  const firm = hasHeight(b);
   const put = (height) => {
     const h = height + mt + mb;
     const { up, down } = strut(b, texts);
     const above = raised(Object.assign(c, { outer: b.ts }), h, h, texts);
     const next = [Math.max(up, above) - above, Math.max(down, h - above) - (h - above)];
+    if (firm) next[1] = 0;
     if (next.every((v, i) => Math.abs(v - gap[i]) < 0.01)) return false;
     gap = next;
     node.setMargin(Edge.Top, mt + gap[0]);
@@ -1347,8 +1355,13 @@ function roomForMarker(node, b, texts) {
 
 /** Alto de una línea `normal` con la letra de una caja, y dónde queda en ella su línea base. */
 function fontBox({ ts }, texts) {
-  const { height, baseline, normalLineHeight } = texts.get(measureSpec({ text: "x", size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, italic: ts.fontStyle === "italic", lineHeight: "normal" }));
-  return { height: height ?? normalLineHeight, baseline: Math.round(baseline ?? ts.fontSize * 0.9) };
+  const key = `font ${ts.fontSize} ${ts.fontWeight} ${ts.fontStyle} ${ts.fontFamily}`;
+  if (texts.cache.has(key)) return texts.cache.get(key);
+  const spec = measureSpec({ text: "x", size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, italic: ts.fontStyle === "italic", lineHeight: "normal" });
+  const { height, baseline, normalLineHeight } = texts.get(spec);
+  const out = { height: height ?? normalLineHeight, baseline: Math.round(baseline ?? ts.fontSize * 0.9) };
+  if (texts.knows(spec)) texts.cache.set(key, out);
+  return out;
 }
 
 /** Lo que pinta la marca de un elemento de lista cuyo contenido empieza en (x, y). */
@@ -1383,8 +1396,14 @@ function markerNodes(b, [x, y, W], texts, opts) {
 
 /** Lo que miden `ch`, `lh` y `rlh` sale de la letra: solo se mide si alguien los usa. */
 function measureUnits(b, texts) {
-  b.units ??= Object.values(b.style).flatMap((v) => (typeof v === "string" ? (v.match(/(?<=[\d.])(ch|r?lh)\b/g) ?? []) : []));
-  if (!b.units.length) return;
+  if (b.units === undefined) {
+    b.units = null;
+    for (const k in b.style) {
+      const v = b.style[k];
+      if (typeof v === "string" && /[\d.](ch|r?lh)\b/.test(v)) b.units = (b.units ?? []).concat(v.match(/(?<=[\d.])(ch|r?lh)\b/g));
+    }
+  }
+  if (!b.units) return;
   const { ts } = b;
   if (b.units.includes("ch")) ts.ch = texts.get(measureSpec(textProps({ ts, text: "0" }))).width;
   // Como Chrome, que redondea lo que mide una línea normal.
