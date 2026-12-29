@@ -12,6 +12,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { drawCount } from "./compose.mjs";
 import { startEngine } from "./engine.mjs";
 import { bitmapStore } from "./bitmap.mjs";
+import { mediaPath } from "./media-cache.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
@@ -147,7 +148,7 @@ export function pickComposition(comps, id) {
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
 export function checkLayout(layout, { exists, mediaRoot }) {
   const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).filter((i) => !i.raw).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
-  const missing = [...new Set(files)].filter((f) => !exists(join(mediaRoot, f)));
+  const missing = [...new Set(files)].filter((f) => !exists(mediaPath(mediaRoot, f)));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   let maxDraws = 0;
   let worst = 0;
@@ -158,6 +159,9 @@ export function checkLayout(layout, { exists, mediaRoot }) {
   if (maxDraws > MAX_DRAWS) errors.push(`${maxDraws} draws in frame ${worst}: the engine draws at most ${MAX_DRAWS} per frame`);
   return { missing, maxDraws, errors };
 }
+
+// Con enlaces simbólicos, "../" desde la carpeta de los medios no llegaría a la caché: se usa su ruta real.
+const mediaRootFor = (args, react) => real(defaultMediaRoot({ mediaRoot: args.mediaRoot, react, cwd: process.cwd(), exists: existsSync }));
 
 const version = () => JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
 
@@ -178,7 +182,7 @@ async function findBinary({ download = true } = {}) {
 }
 
 /** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. */
-async function loadEntry(entry) {
+async function loadEntry({ entry, mediaRoot, props }) {
   const file = resolve(entry);
   if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
   if (/\.m?js$/.test(file)) {
@@ -194,7 +198,7 @@ async function loadEntry(entry) {
     }
   }
   const { loadProject } = await import("./react/project.mjs");
-  return { kind: "react", comps: await loadProject(file) };
+  return { kind: "react", comps: await loadProject(file, { mediaRoot: mediaRootFor({ mediaRoot }, true), inputProps: props }) };
 }
 
 const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
@@ -218,9 +222,9 @@ async function textMeasurer({ download, warnings }) {
  * con los textos estimados en lugar de fallar.
  */
 async function prepare(args, { download }) {
-  const { kind, comps } = await loadEntry(args.entry);
+  const { kind, comps } = await loadEntry(args);
   const info = pickComposition(comps, args.compositionId);
-  const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
+  const mediaRoot = mediaRootFor(args, kind === "react");
   const warnings = new Set();
   if (kind === "sdk") {
     // Las composiciones del SDK casi nunca miden textos: el medidor solo arranca si hace falta.
@@ -237,15 +241,19 @@ async function prepare(args, { download }) {
   }
   const { reactComposition } = await import("./react/project.mjs");
   const { probeDuration } = await import("./compose.mjs");
-  const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)) });
+  const { measure, close } = await textMeasurer({ download, warnings });
+  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)) });
+  const done = async () => {
+    comp.close();
+    await close();
+  };
   return { info, comp, mediaRoot, warnings, done };
 }
 
 async function compileWith(p, opts = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { sink: opts.sink, bitmaps: opts.bitmaps, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
+    return await compile(p.comp, { sink: opts.sink, bitmaps: opts.bitmaps, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(mediaPath(p.mediaRoot, src)) ? probeSize(mediaPath(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
   } finally {
     if (!opts.keepOpen) await p.done();
   }
@@ -322,7 +330,7 @@ async function still(args) {
 }
 
 async function compositions(args) {
-  const { comps } = await loadEntry(args.entry);
+  const { comps } = await loadEntry(args);
   const list = comps.map(({ id, width, height, fps, durationInFrames }) => ({ id, width, height, fps, durationInFrames }));
   return { result: { compositions: list }, text: list.map((c) => `${c.id}  ${c.width}x${c.height}  ${c.fps} fps  ${c.durationInFrames} frames`).join("\n") };
 }

@@ -84,7 +84,7 @@ impl Outlets {
             s.full_range = match self.full_range.get(&s.file) {
                 Some(known) => *known,
                 None => {
-                    let full = ffmpeg::probe_full_range(&format!("{}/{}", self.root, s.file))?;
+                    let full = ffmpeg::probe_full_range(&ffmpeg::media_path(&self.root, &s.file))?;
                     self.full_range.insert(s.file.clone(), full);
                     full
                 }
@@ -235,7 +235,11 @@ impl Planner {
     fn plan(&mut self, part: Part, mut send: impl FnMut(Step) -> bool) -> anyhow::Result<bool> {
         self.count.fetch_add(part.texts.len(), Ordering::Relaxed);
         self.texts.extend(part.texts.into_iter().map(|t| (t.id.clone(), Arc::new(t))));
+<<<<<<< HEAD
         self.images.extend(part.images.into_iter().map(|i| (i.id.clone(), i)));
+=======
+        self.images.extend(part.images.into_iter().map(|i| (i.id, ffmpeg::media_path(&self.root, &i.file))));
+>>>>>>> wt/packages
         self.svgs.extend(part.svgs.into_iter().map(|s| (s.id.clone(), Arc::new(s))));
         for frame in part.frames {
             let needs = needs(&frame.draws);

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProject, reactComposition } from "./project.mjs";
 import { startMeasurer } from "./measure.mjs";
@@ -70,10 +70,78 @@ test("reactComposition pregunta una sola vez cuánto dura cada archivo con loop"
   assert.deepEqual(audio.clips.map((c) => [c.file ?? audio.file, c.fromSec]), [["a.mp3", 0], ["b.mp3", 0], ["a.mp3", 1], ["a.mp3", 2]]);
 });
 
-test("loadProject explica qué paquete de Remotion no está soportado", async () => {
+/** Proyecto temporal con estos archivos; `index.jsx` es la entrada. Devuelve sus composiciones y su carpeta. */
+async function project(files, options) {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
-  writeFileSync(join(dir, "index.tsx"), `import { LightLeak } from "@remotion/light-leaks";\nconsole.log(LightLeak);`);
-  await assert.rejects(loadProject(join(dir, "index.tsx")), /@remotion\/light-leaks is not supported/);
+  for (const [name, code] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), code);
+  }
+  return { dir, comps: await loadProject(join(dir, "index.jsx"), { mediaRoot: join(dir, "public"), ...options }) };
+}
+const pkg = (name, code) => ({ [`node_modules/${name}/package.json`]: JSON.stringify({ name, type: "module", main: "index.js" }), [`node_modules/${name}/index.js`]: code });
+const root = (body, more = "") => `import React, { useEffect, useState } from "react";
+  import { Composition, registerRoot, useCurrentFrame, staticFile, delayRender, continueRender, getInputProps } from "remotion";
+  ${more}
+  const Main = (props) => { const frame = useCurrentFrame(); ${body} };
+  registerRoot(() => <Composition id="A" component={Main} width={100} height={50} fps={30} durationInFrames={3} />);`;
+const compiled = async ({ comps }, options) => {
+  const warnings = [];
+  const out = await compile(reactComposition(comps[0], { measure: fakeMeasure, warn: (m) => warnings.push(m), ...options }), { probe: async () => ({ w: 10, h: 10 }) });
+  return { ...out, warnings };
+};
+
+test("loadProject empaqueta con un aviso un paquete de Remotion que no conoce, y rechaza los del servidor", async () => {
+  const p = await project({
+    "index.jsx": root(`return <Thing />;`, `import { Thing } from "@remotion/thing";`),
+    ...pkg("@remotion/thing", `import { createElement } from "react"; export const Thing = () => createElement("div", { style: { width: 5, height: 5, backgroundColor: "red" } });`),
+  });
+  const { warnings, frames } = await compiled(p);
+  assert.equal(frames[0].draws.length, 1);
+  assert.deepEqual(warnings, ["@remotion/thing is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else"]);
+  await assert.rejects(project({ "index.jsx": `import { renderMedia } from "@remotion/renderer";` }), /@remotion\/renderer is not supported.*server/);
+});
+
+test("un error dice en qué componente y de qué paquete o archivo sale", async () => {
+  const boom = pkg("@remotion/thing", `export const Thing = () => { throw new Error("no canvas"); };`);
+  const p = await project({ "index.jsx": root(`return <Thing />;`, `import { Thing } from "@remotion/thing";`), ...boom });
+  await assert.rejects(compiled(p), /no canvas \(in <Thing>, from @remotion\/thing\)/);
+  await assert.rejects(project({ "index.jsx": `import "@remotion/thing";`, ...pkg("@remotion/thing", `document.title = 1;`) }), /document is not defined \(from @remotion\/thing\)/);
+  await assert.rejects(compiled(await project({ "index.jsx": root(`return props.a.b;`) })), /reading 'b'\) \(in <Main>, from .*index\.jsx\)/);
+});
+
+test("fetch() y delayRender(): los datos están en todos los fotogramas y se piden una vez", async () => {
+  const p = await project(
+    {
+      "public/data.json": `{"words":["uno","dos","tres"]}`,
+      "index.jsx": root(
+        `const [data, setData] = useState(null);
+         const [handle] = useState(() => delayRender("datos"));
+         useEffect(() => { globalThis.asked = (globalThis.asked ?? 0) + 1; fetch(staticFile("data.json")).then((r) => r.json()).then((d) => { setData(d); continueRender(handle); }); }, []);
+         return <div>{data ? data.words[frame] + getInputProps().end : "cargando"}</div>;`,
+      ),
+    },
+    { inputProps: { end: "!" } },
+  );
+  const { scene, warnings } = await compiled(p);
+  assert.deepEqual(scene.texts.map((t) => t.text), ["uno!", "dos!", "tres!"]);
+  assert.equal(globalThis.asked, 1);
+  assert.deepEqual(warnings, []);
+});
+
+test("import de un archivo de medios: da su ruta, también fuera de la carpeta de los medios", async () => {
+  const p = await project({ "src/a.png": "", "index.jsx": root(`return <img src={a} style={{ width: 5, height: 5 }} />;`, `import a from "./src/a.png";`) });
+  const { images } = await compiled(p);
+  assert.deepEqual(images.map((i) => i.file), ["../src/a.png"]);
+});
+
+test("lazyComponent se carga antes del primer fotograma", async () => {
+  const p = await project({
+    "Scene.jsx": `import React from "react"; export default ({ text }) => <div>{text}</div>;`,
+    "index.jsx": `import { Composition, registerRoot } from "remotion";
+      registerRoot(() => <Composition id="A" lazyComponent={() => import("./Scene.jsx")} defaultProps={{ text: "hola" }} width={100} height={50} fps={30} durationInFrames={2} />);`,
+  });
+  assert.deepEqual((await compiled(p)).scene.texts.map((t) => t.text), ["hola"]);
 });
 
 const exe = resolve(fileURLToPath(import.meta.url), "../../../native/target/release/fullgpu-render" + (process.platform === "win32" ? ".exe" : ""));
