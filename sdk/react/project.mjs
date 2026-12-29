@@ -108,6 +108,7 @@ const projectBuild = (entry, plugins) => ({
   entryPoints: [resolve(entry)],
   bundle: true,
   format: "esm",
+  charset: "utf8", // las URL quedan como están escritas: un servidor las busca en el código (mediaRules en job.mjs)
   jsx: "automatic",
   plugins,
   inject: [join(HERE, "globals.mjs")],

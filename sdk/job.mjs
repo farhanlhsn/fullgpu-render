@@ -8,11 +8,10 @@ import { fork } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { checkInside, confine, mediaFiles } from "./chunks.mjs";
 import { givenMedia, mediaPath, setRules } from "./media-cache.mjs";
-import { checkContent, downloadMedia, fetchPublic, isWritten, namesSite, tooBig } from "./remote-media.mjs";
+import { checkContent, downloadMedia, guardedFetch, isWritten, namesSite, tooBig } from "./remote-media.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -55,9 +54,9 @@ export function startJob(spec, { onProgress = () => {} } = {}) {
  * (`trusted`) valen siempre: lo son todas si el encargo no trae props, y si las trae, las que están tal cual en el código. Las demás las
  * ha podido elegir el cliente, así que hace falta `allow`, y aun así solo pueden llevar a internet; se guardan en `dir`, que se borra al
  * acabar, y ni miran ni tocan la caché. Los archivos solo se leen de la carpeta de medios, de lo que importa el código y de lo que ya se
- * ha descargado. `project`: { mediaRoot, code, assets }, que se completa al cargarlo (onCode).
+ * ha descargado. `project`: { mediaRoot, code, assets }, que se completa al cargarlo (onCode). `net`: { isAllowed, lookup }, para los tests.
  */
-export function mediaRules({ trusted = false, allow = false, maxBytes }, { props, dir, signal, project }) {
+export function mediaRules({ trusted = false, allow = false, maxBytes }, { props, dir, signal, project, net }) {
   const chosen = props != null && Object.keys(props).length > 0;
   let code = null;
   const written = () => (code ??= project.code == null ? "" : readFileSync(project.code, "utf8"));
@@ -78,15 +77,26 @@ export function mediaRules({ trusted = false, allow = false, maxBytes }, { props
       return downloadMedia(url, dir, { maxBytes, signal });
     },
     file: (file) => checkInside(file, files(), relative(project.mediaRoot, file)), // sin decir dónde está la carpeta
-    /** El código puede completar una dirección con las props: si el sitio es de los suyos, vale. */
+    /**
+     * El código puede completar una dirección con las props: si el sitio es de los suyos, vale, pero solo si está en internet. Con las de
+     * esta máquina y su red el cliente llegaría a otras rutas del mismo programa: tienen que estar enteras en el código. Las redirecciones
+     * pasan por lo mismo, salvo que una dirección escrita entera puede llevar a cualquier sitio de internet: el cliente no la elige.
+     */
     async fetch(input, init) {
-      const url = new URL(input.url ?? input);
-      if (!/^https?:$/.test(url.protocol) || isOwn(url.href) || (trusted && namesSite(url.origin, written()))) return fetch(input, init);
-      if (!allow) throw refuse(url.href);
-      const { method = "GET" } = init ?? input;
-      if (method.toUpperCase() !== "GET") throw new Error(`this server only reads from addresses chosen in a request: ${method} ${url.href}`);
-      const res = await fetchPublic(url.href, { signal });
-      return new Response(Readable.toWeb(res), { headers: { "content-type": res.headers["content-type"] ?? "application/octet-stream" } });
+      const asked = String(input.url ?? input);
+      if (!/^https?:/i.test(asked) || (trusted && !chosen)) return fetch(input, init);
+      const isWhole = (url) => isWritten(url, written()) || isWritten(url.replace(/\/$/, ""), written());
+      const permit = (url, { method, from }) => {
+        if (trusted && (isWhole(url.href) || (!from && isWritten(asked, written())))) return "any";
+        if (trusted && (namesSite(url.origin, written()) || (from && isWhole(from.href)))) return "public";
+        if (!allow) throw refuse(url.href);
+        if (method !== "GET") throw new Error(`this server only reads from addresses chosen in a request: ${method} ${url.href}`);
+        return "public";
+      };
+      return guardedFetch(input, init, { ...net, permit, signal }).catch((e) => {
+        if (trusted && /a public address$/.test(e.message)) e.message += ": to read from a private address, the entry's code must have the whole URL";
+        throw e;
+      });
     },
   };
 }

@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { extname, join } from "node:path";
+import { Readable } from "node:stream";
 import { save } from "./save.mjs";
 
 const list = (family, ranges) => {
@@ -29,15 +30,13 @@ export function isPublicAddress(address, own = Object.values(networkInterfaces()
   return isIP(address) === 6 && GLOBAL6.check(address, "ipv6") && !RESERVED6.check(address, "ipv6");
 }
 
-const refused = (url, why) => new Error(`remote media refused: ${url} ${why}`);
+export const refused = (url, why) => new Error(`remote media refused: ${url} ${why}`);
 
 /**
- * GET de una URL que solo se conecta a direcciones de internet. Se comprueba la dirección con la que se conecta de verdad (si se
- * resolviera el nombre antes por separado, podría cambiar entre medias) y otra vez en cada redirección. Da la respuesta (http.IncomingMessage).
- * `isAllowed` y `lookup` son para los tests.
+ * Una petición, sin seguir redirecciones, que solo se conecta a direcciones que pasan `isAllowed`. Se comprueba la dirección con la que se
+ * conecta de verdad: si se resolviera el nombre antes por separado, podría cambiar entre medias. Da la respuesta (http.IncomingMessage).
  */
-export async function fetchPublic(address, { signal, redirects = 5, isAllowed = isPublicAddress, lookup = resolveName } = {}) {
-  const url = new URL(address);
+async function request(url, { method = "GET", headers, body, signal, isAllowed = isPublicAddress, lookup = resolveName }) {
   if (!/^https?:$/.test(url.protocol)) throw refused(url.href, "is not http or https");
   const host = url.hostname.replace(/^\[|\]$/g, "");
   // Con una IP escrita no hay nada que resolver y Node no llama a `lookup`.
@@ -47,23 +46,67 @@ export async function fetchPublic(address, { signal, redirects = 5, isAllowed = 
     if (!found.length || !found.every((a) => isAllowed(a.address))) return done(refused(url.href, "does not lead to a public address"));
     return options.all ? done(null, found) : done(null, found[0].address, found[0].family);
   });
-  const res = await new Promise((ok, fail) => {
-    const { get } = url.protocol === "https:" ? https : http;
+  return new Promise((ok, fail) => {
     // Sin agente compartido: una conexión ya abierta no volvería a pasar por `lookup`.
-    get(url, { agent: false, lookup: guarded, signal, timeout: 30000, headers: { "User-Agent": "fullgpu-render", Accept: "*/*" } }, ok)
+    (url.protocol === "https:" ? https : http).request(url, { method, agent: false, lookup: guarded, signal, timeout: 30000, headers: { "user-agent": "fullgpu-render", accept: "*/*", ...headers } }, ok)
       .on("timeout", function () { this.destroy(new Error("no answer in 30 s")); })
-      .on("error", (e) => fail(/^remote media refused/.test(e.message) ? e : new Error(`could not download ${url.href}: ${e.message}`)));
+      .on("error", (e) => fail(/^remote media refused/.test(e.message) ? e : new Error(`could not download ${url.href}: ${e.message}`)))
+      .end(body);
   });
-  if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+}
+
+/** Adónde lleva una respuesta que es una redirección, o null. */
+const redirection = (res, url) => ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location ? new URL(res.headers.location, url) : null);
+
+/** GET de una URL que solo se conecta a direcciones de internet, también en cada redirección. `isAllowed` y `lookup` son para los tests. */
+export async function fetchPublic(address, { signal, redirects = 5, isAllowed, lookup } = {}) {
+  const url = new URL(address);
+  const res = await request(url, { signal, isAllowed, lookup });
+  const next = redirection(res, url);
+  if (next) {
     res.resume();
     if (redirects <= 0) throw refused(address, "redirects too many times");
-    return fetchPublic(new URL(res.headers.location, url), { signal, redirects: redirects - 1, isAllowed, lookup });
+    return fetchPublic(next, { signal, redirects: redirects - 1, isAllowed, lookup });
   }
   if (res.statusCode !== 200) {
     res.resume();
     throw new Error(`could not download ${url.href} (HTTP ${res.statusCode})`);
   }
   return res;
+}
+
+/**
+ * fetch() con permiso para cada salto: `permit(url, { method, from })` se llama con la dirección pedida y con la de cada redirección (`from`
+ * es la anterior), y lanza un error o dice si puede llevar a cualquier dirección ("any") o solo a las de internet ("public").
+ */
+export async function guardedFetch(input, init, { permit, signal, isAllowed, lookup }) {
+  const asked = new Request(input, init);
+  let { method } = asked;
+  let body = asked.body ? Buffer.from(await asked.arrayBuffer()) : null;
+  const headers = { ...Object.fromEntries(asked.headers), "accept-encoding": "identity" };
+  const stop = AbortSignal.any([asked.signal, signal].filter(Boolean));
+  let [url, from] = [new URL(asked.url), null];
+  for (let hops = 0; ; hops++) {
+    const reach = permit(url, { method, from });
+    const length = body ? { "content-length": String(body.length) } : null;
+    const res = await request(url, { method, headers: { ...headers, ...length }, body, signal: stop, lookup, isAllowed: reach === "any" ? () => true : isAllowed });
+    const next = asked.redirect === "manual" ? null : redirection(res, url);
+    if (!next) {
+      const empty = method === "HEAD" || [204, 205, 304].includes(res.statusCode);
+      if (empty) res.resume();
+      const answer = new Response(empty ? null : Readable.toWeb(res), { status: res.statusCode, statusText: res.statusMessage, headers: Object.entries(res.headersDistinct).flatMap(([k, all]) => all.map((v) => [k, v])) });
+      return Object.defineProperties(answer, { url: { value: url.href }, redirected: { value: hops > 0 } });
+    }
+    res.resume();
+    if (asked.redirect === "error" || hops >= 20) throw refused(asked.url, asked.redirect === "error" ? "redirects" : "redirects too many times");
+    if (res.statusCode === 303 ? method !== "HEAD" : res.statusCode < 303 && method === "POST") {
+      [method, body] = ["GET", null];
+      for (const k of Object.keys(headers)) if (/^content-/.test(k)) delete headers[k];
+    }
+    // Las credenciales son para el sitio al que se le dieron.
+    if (next.origin !== url.origin) for (const k of ["authorization", "cookie", "proxy-authorization"]) delete headers[k];
+    [from, url] = [url, next];
+  }
 }
 
 const TYPES = {

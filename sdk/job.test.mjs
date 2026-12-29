@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mediaRules, startJob } from "./job.mjs";
@@ -72,16 +73,74 @@ test("un componente solo abre archivos de la carpeta de medios y los que importa
   for (const bad of ["/etc/passwd", join(dir, "publico/a.json"), join(dir, "src/otro.png")]) assert.throws(() => file(bad), (e) => /outside the media folder/.test(e.message) && !e.message.includes(dir));
 });
 
-test("fetch() del código: sus propios sitios sí; los que elige el cliente, como los medios", async (t) => {
-  const { fetch: real } = globalThis;
-  t.after(() => (globalThis.fetch = real));
-  globalThis.fetch = async (url) => `leído ${url}`;
-  const code = entry("api", 'fetch(`https://api.invalid/items/${id}`); fetch("http://localhost:3000/x");');
-  const ask = (how, url, init) => rulesFor(how, { x: 1 }, { code }).fetch(url, init);
-  assert.equal(await ask({ trusted: true }, "https://api.invalid/items/7"), "leído https://api.invalid/items/7");
-  assert.equal(await ask({ trusted: true }, "data:,x"), "leído data:,x");
-  for (const url of ["https://other.invalid/", "http://localhost:300/x", "http://169.254.169.254/latest"]) await assert.rejects(ask({ trusted: true }, url), DENIED, url);
-  await assert.rejects(ask({ trusted: true, allow: true }, "http://169.254.169.254/latest"), /not a public address/);
-  await assert.rejects(ask({ trusted: true, allow: true }, "https://other.invalid/", { method: "POST" }), /only reads/);
-  await assert.rejects(ask({}, "https://api.invalid/items/7"), DENIED, "un paquete subido no es de quien lleva el servidor");
+/** Un servidor local y `ask(how, url, init)`, que pide como un encargo con props. Los nombres llevan a él, y `isPublic` dice si es internet. */
+async function api(t, code, { isPublic, names = {} }) {
+  const hits = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    hits.push(`${req.method} ${req.headers.host.split(":")[0]}${req.url}`);
+    const to = /^\/go\?(.*)/.exec(req.url)?.[1];
+    if (to) return res.writeHead(302, { Location: decodeURIComponent(to) }).end();
+    res.writeHead(req.url === "/none" ? 404 : 200, { "Content-Type": "application/json" }).end(JSON.stringify({ url: req.url, method: req.method, body, key: req.headers.authorization ?? null }));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const { port } = server.address();
+  let resolved = 0;
+  const net = {
+    lookup: (name, options, done) => (resolved++, done(null, [{ address: names[name] ?? "127.0.0.1", family: 4 }])),
+    isAllowed: (a) => isPublic && a === "127.0.0.1",
+  };
+  const file = entry(`api-${port}`, code.replaceAll("PORT", port));
+  const ask = (how, url, init) => mediaRules(how, { props: { x: 1 }, dir: join(dir, "m"), project: { mediaRoot: join(dir, "public"), code: file }, net }).fetch(url.replace("PORT", port), init);
+  return { hits, ask, port, lookups: () => resolved };
+}
+const OWNER = { trusted: true };
+const MUST_BE_WHOLE = /public address: to read from a private address, the entry's code must have the whole URL/;
+
+test("fetch() del código a un sitio suyo de internet: cualquier ruta y método; los que elige el cliente, no", async (t) => {
+  const s = await api(t, "fetch(`http://api.example:PORT/items/${id}`)", { isPublic: true });
+  const res = await s.ask(OWNER, "http://api.example:PORT/items/7", { method: "POST", body: "hola", headers: { Authorization: "k" } });
+  assert.deepEqual([res.status, res.ok, res.headers.get("content-type"), await res.json()], [200, true, "application/json", { url: "/items/7", method: "POST", body: "hola", key: "k" }]);
+  assert.equal((await s.ask(OWNER, "http://api.example:PORT/none")).status, 404, "un 404 es una respuesta, como en fetch()");
+  assert.equal(await (await s.ask(OWNER, "data:,x")).text(), "x");
+  const before = s.hits.length;
+  for (const url of ["http://other.example:PORT/", "http://api.example:1/x", "http://169.254.169.254/latest", "http://api.example.evil.example:PORT/"]) await assert.rejects(s.ask(OWNER, url), DENIED, url);
+  await assert.rejects(s.ask({}, "http://api.example:PORT/items/7"), DENIED, "un paquete subido no es de quien lleva el servidor");
+  await assert.rejects(s.ask({ trusted: true, allow: true }, "http://other.example:PORT/", { method: "POST" }), /only reads/);
+  assert.equal(s.hits.length, before, "ni se ha conectado");
+  assert.equal((await s.ask({ allow: true }, "http://other.example:PORT/")).status, 200);
+});
+
+test("fetch() del código a una dirección privada: solo si la URL entera está en el código", async (t) => {
+  const s = await api(t, 'fetch(`http://inside.example:PORT/items/${id}`); fetch("http://inside.example:PORT/list?all=1"); fetch("http://127.0.0.1:PORT"); fetch(`http://localhost:PORT/${a}`);', { isPublic: false });
+  assert.equal((await (await s.ask(OWNER, "http://inside.example:PORT/list?all=1")).json()).url, "/list?all=1");
+  assert.equal((await s.ask(OWNER, "http://127.0.0.1:PORT")).status, 200, "sin la barra del final, como está escrita");
+  const before = s.hits.length;
+  for (const url of ["http://inside.example:PORT/items/7", "http://inside.example:PORT/list?all=2", "http://inside.example:PORT/list", "http://127.0.0.1:PORT/admin", "http://localhost:PORT/x"]) {
+    for (const how of [OWNER, { trusted: true, allow: true }]) await assert.rejects(s.ask(how, url), MUST_BE_WHOLE, url);
+  }
+  assert.equal(s.hits.length, before, "ni se ha conectado");
+});
+
+test("fetch() del código: cada redirección y la dirección de verdad pasan por lo mismo", async (t) => {
+  const code = "fetch(`http://api.example:PORT/${id}`); fetch(`http://inside.example:PORT/${id}`); fetch('http://inside.example:PORT/open'); fetch('http://api.example:PORT/go?http://cdn.example:PORT/a');";
+  const s = await api(t, code, { isPublic: true, names: { "inside.example": "127.0.0.2" } });
+  const go = (to) => s.ask(OWNER, `http://api.example:PORT/go?${encodeURIComponent(to.replace("PORT", s.port))}`, { headers: { Authorization: "k" } });
+  const ok = await go("/items/1");
+  assert.deepEqual([ok.redirected, new URL(ok.url).pathname, (await ok.json()).key], [true, "/items/1", "k"]);
+  const before = s.hits.length;
+  await assert.rejects(go("http://inside.example:PORT/admin"), MUST_BE_WHOLE);
+  await assert.rejects(go("http://169.254.169.254/latest"), DENIED);
+  await assert.rejects(go("http://other.example:PORT/a"), DENIED, "un sitio que el código no nombra");
+  await assert.rejects(go("http://inside.example:PORT/open"), /could not download/, "entera en el código, se intenta (ahí no hay nadie)");
+  await assert.rejects(go("file:///etc/passwd"), DENIED);
+  assert.ok(s.hits.slice(before).every((h) => h.startsWith("GET api.example/go")), String(s.hits.slice(before)));
+  // Una dirección escrita entera la ha elegido quien lleva el servidor: puede seguir hasta otro sitio de internet, sin las credenciales.
+  const far = await s.ask(OWNER, `http://api.example:PORT/go?http://cdn.example:${s.port}/a`, { headers: { Authorization: "k" } });
+  assert.deepEqual([new URL(far.url).hostname, (await far.json()).key], ["cdn.example", null]);
+  const count = s.lookups();
+  await s.ask(OWNER, "http://api.example:PORT/once");
+  assert.equal(s.lookups(), count + 1, "el nombre se resuelve una vez, al conectar: no puede cambiar después de mirarlo");
 });
