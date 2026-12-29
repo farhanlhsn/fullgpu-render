@@ -363,6 +363,29 @@ export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 4
   assert.ok(!existsSync(bitmaps.dir));
 });
 
+test("la página de un <iframe> la pide al servidor, que la guarda de una carga a otra, y su archivo se vigila", async (t) => {
+  writeFileSync(join(dir, "public", "pagina.html"), "<p>hola");
+  const entry = write("iframe.tsx", `
+import { Composition, IFrame, registerRoot, staticFile, useCurrentFrame } from "remotion";
+const Scene = () => <IFrame src={staticFile("pagina.html") + "?frame=" + useCurrentFrame()} style={{ border: 0 }} />;
+registerRoot(() => <Composition id="A" component={Scene} durationInFrames={4} fps={10} width={300} height={150} />);`);
+  const asked = [];
+  const capture = async (spec) => {
+    asked.push(spec.src);
+    if (/=2$/.test(spec.src)) throw new Error("se ha cerrado");
+    return { data: new Uint8Array(300 * 150 * 4).fill(asked.length), width: 300, height: 150, notes: ["se mueve"] };
+  };
+  const c = await open(entry, t, { bitmaps: { dir: join(dir, "px-iframe"), bytes: 1e7 }, capture });
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "A" });
+  const ask = async (frame) => readFileSync(maps(await c.call("frame", { sel, frame }))[0].file);
+  assert.deepEqual([(await ask(0))[0], (await ask(1)).length, (await ask(0))[0]], [1, 300 * 150 * 4, 1]);
+  assert.deepEqual(asked, ["pagina.html?frame=0", "pagina.html?frame=1"].map((s) => asked[0].replace(/pagina.*/, s)));
+  await c.until((e) => e.event === "media" && e.files.includes(join(dir, "public", "pagina.html")));
+  await c.until((e) => JSON.stringify(e).includes("<iframe>: se mueve"));
+  await assert.rejects(c.call("frame", { sel, frame: 2 }), /se ha cerrado/);
+});
+
 test("cancelRender() y un delayRender() que nadie acaba son errores de su fotograma, y esperar no es un bucle sin fin", async (t) => {
   const entry = write("espera.tsx", `
 import { useEffect, useState } from "react";

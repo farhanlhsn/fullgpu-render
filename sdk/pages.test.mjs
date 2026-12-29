@@ -276,6 +276,28 @@ test("después de un rato sin fotos se cierra el navegador, y otra lo vuelve a a
   assert.equal(started.length, 2);
 });
 
+test("forget(): lo que ha cambiado en los archivos se vuelve a leer, sin lanzar otro navegador", withChrome, async () => {
+  let launched = 0;
+  const cam = camera({ launch: (...args) => (launched++, launchChrome(...args)) });
+  const write = (color) => writeFileSync(join(root, "sub/live.css"), `body { background: rgb(${color}) }`);
+  writeFileSync(join(root, "live.html"), '<!doctype html><link rel="stylesheet" href="sub/live.css">');
+  write("1, 0, 0");
+  assert.deepEqual(at(await shoot({ src: "live.html" }, cam), 5, 5), [1, 0, 0, 255]);
+  write("2, 0, 0");
+  assert.deepEqual(at(await shoot({ src: "live.html" }, cam), 5, 5), [1, 0, 0, 255]);
+  cam.forget();
+  const [a, b] = await Promise.all([shoot({ src: "live.html" }, cam), shoot({ src: "live.html", width: 30 }, cam)]);
+  assert.deepEqual([at(a, 5, 5), at(b, 25, 5)], [[2, 0, 0, 255], [2, 0, 0, 255]]);
+  assert.equal(launched, 1);
+  // Un navegador que no estaba se vuelve a buscar.
+  let there = null;
+  const late = camera({ find: () => there });
+  assert.match((await shoot({ srcDoc: "a" }, late)).notes[0], /no browser was found/);
+  there = CHROME;
+  late.forget();
+  assert.deepEqual((await shoot({ srcDoc: "a" }, late)).notes, []);
+});
+
 test("si el navegador recarga la página de fuera a medias, se vuelve a hacer (Helium lo hace al poco de arrancar)", withChrome, async () => {
   let reloads = 0;
   const launch = async (exe, options) => {

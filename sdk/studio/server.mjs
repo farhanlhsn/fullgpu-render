@@ -97,6 +97,11 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     return keys.map((k) => measured.get(k) ?? results[fresh.length + news.indexOf(k)]);
   }
 
+  // ---------- Páginas de los <iframe>: un navegador para todo el Studio, que no se busca hasta la primera ----------
+
+  let camera = null;
+  const capture = (spec) => (camera ??= import("../pages.mjs").then((m) => m.pageCamera({ mediaRoot: mediaRoot("react"), idle: 60_000 }))).then((c) => c.capture(spec));
+
   // ---------- Proyecto ----------
 
   let root = mediaRoot(/\.mjs$/.test(file) ? "sdk" : "react");
@@ -148,8 +153,9 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
     const t0 = performance.now();
     const own = [];
     const roots = { sdk: mediaRoot("sdk"), react: mediaRoot("react") };
+    camera?.then((c) => c.forget());
     const compiler = (mine.compiler = startCompiler({
-      entry: file, mediaRoot: roots, props, measure, exe, bitmaps: { dir: join(pixels.path, String(loads++)), bytes: PIXELS }, ...(patience && { patience }),
+      entry: file, mediaRoot: roots, props, measure, exe, bitmaps: { dir: join(pixels.path, String(loads++)), bytes: PIXELS }, capture, ...(patience && { patience }),
       on(e) {
         if (e.event === "inputs") {
           own.push(...e.files);
@@ -402,7 +408,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot,
         const jobs = renders.filter((r) => r.child);
         for (const r of jobs) r.child.kill("SIGINT");
         const quick = (p) => Promise.race([p, new Promise((r) => setTimeout(r, 2000))]);
-        await Promise.all([loading?.compiler?.close(), project?.compiler.close(), frames.close(), ...[...rulers.values()].map((r) => r.measurer && quick(r.measurer.close())), ...jobs.map((r) => quick(new Promise((ok) => r.child?.once("close", ok) ?? ok())))]);
+        await Promise.all([loading?.compiler?.close(), project?.compiler.close(), frames.close(), camera?.then((c) => c.close()), ...[...rulers.values()].map((r) => r.measurer && quick(r.measurer.close())), ...jobs.map((r) => quick(new Promise((ok) => r.child?.once("close", ok) ?? ok())))]);
         pixels.remove();
       })()),
   };

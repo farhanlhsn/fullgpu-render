@@ -148,7 +148,7 @@ const call = (fn, ...args) => `(${fn})(${args.map((a) => JSON.stringify(a)).join
 const nameOf = ({ src, srcDoc }) => (srcDoc != null ? "the page in srcDoc" : /^data:/i.test(src) ? "the page in a data: URL" : /^blob:/i.test(src) ? "the page in a blob: URL" : String(src).replace(/[?#].*$/, "").slice(0, 200));
 
 /**
- * { capture(spec), close() }. `spec`: { src o srcDoc, width, height (px de CSS), scale (la de la salida), zoom (lo que la amplía un transform),
+ * { capture(spec), forget(), close() }. `spec`: { src o srcDoc, width, height (px de CSS), scale (la de la salida), zoom (lo que la amplía un transform),
  * attributes (los del elemento), colorScheme, timeout, retries }; da { data (RGBA), width, height, notes }, sin `data` si no hay nada que
  * pintar. `notes` son avisos. La misma página no se carga dos veces mientras siga abierta.
  *
@@ -233,21 +233,25 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
   function start(scale) {
     const opening = (async () => {
       const chrome = await launch(exe, { flags: [...FLAGS, `--force-device-scale-factor=${scale}`, ...(request ? CLOSED : WEBGL)] });
-      const own = { chrome, tabs: [], waiting: [], landed: new Map() };
+      const own = { chrome, tabs: [], waiting: [], landed: new Map(), handle: opening };
       chrome.closed.then(() => {
-        if (browser === opening) browser = null;
+        if (browser === own.handle) browser = null;
         for (const t of own.tabs) t.fail(new Error("the browser closed unexpectedly"));
       });
       if (shut) await chrome.close();
-      const { send } = chrome;
-      const { browserContextId } = await send("Target.createBrowserContext"); // como una ventana de incógnito: sin extensiones
-      own.context = browserContextId;
       chrome.listen((m) => m.method === "Fetch.requestPaused" && void answer(own, m).catch(() => {})); // la página ya no está
-      await Promise.all([send("Fetch.enable", { patterns: [{ urlPattern: request ? "*" : `${HOME}*` }] }), send("Browser.setDownloadBehavior", { behavior: "deny", browserContextId })]);
+      await Promise.all([chrome.send("Fetch.enable", { patterns: [{ urlPattern: request ? "*" : `${HOME}*` }] }), window(own)]);
       return own;
     })();
     opening.catch(() => browser === opening && (browser = null));
     return opening;
+  }
+
+  /** Como una ventana de incógnito: sin extensiones y con su propia caché. */
+  async function window(own) {
+    const { browserContextId } = await own.chrome.send("Target.createBrowserContext");
+    own.context = browserContextId;
+    await own.chrome.send("Browser.setDownloadBehavior", { behavior: "deny", browserContextId });
   }
 
   /** Contesta a una petición del navegador que se ha quedado esperando. */
@@ -572,7 +576,7 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
       if (!entry) {
         entry = { shot: picture(spec), bytes: 0 };
         entry.shot.then(({ data }) => {
-          if (!shots.has(key)) return;
+          if (shots.get(key) !== entry) return;
           total += entry.bytes = data?.length ?? 0;
           for (const [k, old] of shots) {
             if (total <= keep) break;
@@ -580,11 +584,30 @@ export function pageCamera({ mediaRoot = ".", find = findChrome, launch = launch
             total -= old.bytes;
             shots.delete(k);
           }
-        }, () => shots.delete(key));
+        }, () => shots.get(key) === entry && shots.delete(key));
       }
       shots.delete(key);
       shots.set(key, entry);
       return entry.shot;
+    },
+    /** Los archivos pueden haber cambiado: ni las fotos ni las páginas de antes valen. */
+    forget() {
+      shots.clear();
+      total = 0;
+      restless.clear();
+      if (exe === null) exe = undefined; // puede que ya lo haya
+      const before = browser;
+      if (!before) return;
+      const next = before.then(async (own) => {
+        const { context } = own;
+        own.handle = next;
+        for (const t of own.tabs.splice(0)) t.fail(new Error("its files have changed"));
+        await window(own);
+        await own.chrome.send("Target.disposeBrowserContext", { browserContextId: context }).catch(() => {});
+        return own;
+      });
+      next.catch(() => browser === next && (browser = null));
+      browser = next;
     },
     /** Cierra el navegador; las fotos que faltaban fallan. */
     close() {

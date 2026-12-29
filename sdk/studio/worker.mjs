@@ -3,7 +3,7 @@
 //
 // Recibe { id, do, ... } y contesta { id, ok } o { id, error }. Por su cuenta manda { event, ... }: "inputs" (archivos de los que
 // sale el proyecto), "media" (los que usan sus fotogramas), "ready", "failed", "tracks", "pass" (repaso de toda la composición: avisos,
-// sonido) y "measure" (textos por medir).
+// sonido), "measure" (textos por medir) y "capture" (páginas de <iframe> por fotografiar).
 import { existsSync, rmSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -24,7 +24,7 @@ import { alongTimes, packFrame, ramps, soundWindow, streamId } from "./frame.mjs
 import { sdkTracks, tracks } from "./timeline.mjs";
 
 process.setSourceMapsEnabled(true);
-const { entry, props: inputProps, mediaRoot: roots, exe, bitmaps: keep, patience } = workerData;
+const { entry, props: inputProps, mediaRoot: roots, exe, bitmaps: keep, pages: camera, patience } = workerData;
 const MAX_DRAWS = 512; // gpu.rs
 const KEEP = 600; // fotogramas calculados que se guardan por composición
 const AHEAD = 45; // los que se calculan por delante mientras se reproduce
@@ -38,11 +38,20 @@ const tick = () => new Promise((r) => setImmediate(r));
 
 let asked = 0;
 const measuring = new Map();
-const ask = (specs, fonts) =>
+const request = (m) =>
   new Promise((ok, bad) => {
     measuring.set(++asked, { ok, bad });
-    post({ event: "measure", ask: asked, specs, fonts });
+    post({ ...m, ask: asked });
   });
+const ask = (specs, fonts) => request({ event: "measure", specs, fonts });
+// Las páginas de los <iframe> también: el navegador es suyo, y sigue abierto entre recargas.
+const pages = camera && {
+  capture(spec) {
+    const file = spec.srcDoc == null && !/^([a-z][\w+.-]*:|\/\/)/i.test(spec.src) && pathOf(spec.src.replace(/[?#].*$/, ""));
+    if (file && existsSync(file)) post({ event: "media", files: [file] });
+    return request({ event: "capture", spec });
+  },
+};
 
 /** `measure` para los textos de un FontBook. Con cada petición van todas las fuentes que hay que conocer: quien mide puede ser nuevo. */
 function ruler(book) {
@@ -166,7 +175,7 @@ async function select({ comp: id, props }) {
   const measure = ruler(book);
   if (kind === "sdk") for (const f of info.comp.fonts ?? []) book.add(f);
   // Dos copias: los componentes guardan su estado de un fotograma al siguiente, y el repaso va por su cuenta.
-  const react = kind === "react" && reactComposition(info, { props: own, mediaRoot, measure, ...meters, warn, sourceDuration, sourceSize: sizeOf, sourceAhead, fonts: book });
+  const react = kind === "react" && reactComposition(info, { props: own, mediaRoot, measure, ...meters, pages, warn, sourceDuration, sourceSize: sizeOf, sourceAhead, fonts: book });
   const make = (track) => {
     if (react) return inTurn(track ? react.again({ track }) : react);
     const c = { ...info.comp, fonts: book, measure: book.wrap(measure) };
