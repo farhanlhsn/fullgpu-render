@@ -2,15 +2,18 @@
 // apuntan a los módulos propios), se leen sus composiciones y se compila al formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadProject, reactComposition } from "./project.mjs";
 import { startMeasurer } from "./measure.mjs";
 import { createElement } from "./react.mjs";
 import { Audio } from "./remotion.mjs";
 import { compile } from "../compose.mjs";
+import { sizeReader } from "../media-size.mjs";
 
 const fakeMeasure = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.5, lines: 1, normalLineHeight: s.fontSize * 1.25 }));
 
@@ -70,13 +73,108 @@ test("reactComposition pregunta una sola vez cuánto dura cada archivo con loop"
   assert.deepEqual(audio.clips.map((c) => [c.file ?? audio.file, c.fromSec]), [["a.mp3", 0], ["b.mp3", 0], ["a.mp3", 1], ["a.mp3", 2]]);
 });
 
-test("loadProject explica qué paquete de Remotion no está soportado", async () => {
+/** Proyecto temporal con estos archivos; `index.jsx` es la entrada. Devuelve sus composiciones y su carpeta. */
+async function project(files, options) {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-project-"));
-  writeFileSync(join(dir, "index.tsx"), `import { LightLeak } from "@remotion/light-leaks";\nconsole.log(LightLeak);`);
-  await assert.rejects(loadProject(join(dir, "index.tsx")), /@remotion\/light-leaks is not supported/);
+  for (const [name, code] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), code);
+  }
+  return { dir, comps: await loadProject(join(dir, "index.jsx"), { mediaRoot: join(dir, "public"), ...options }) };
+}
+const pkg = (name, code) => ({ [`node_modules/${name}/package.json`]: JSON.stringify({ name, type: "module", main: "index.js" }), [`node_modules/${name}/index.js`]: code });
+const root = (body, more = "") => `import React, { useEffect, useState } from "react";
+  import { Composition, registerRoot, useCurrentFrame, staticFile, delayRender, continueRender, getInputProps } from "remotion";
+  ${more}
+  const Main = (props) => { const frame = useCurrentFrame(); ${body} };
+  registerRoot(() => <Composition id="A" component={Main} width={100} height={50} fps={30} durationInFrames={3} />);`;
+const compiled = async ({ comps }, options) => {
+  const warnings = [];
+  const out = await compile(reactComposition(comps[0], { measure: fakeMeasure, warn: (m) => warnings.push(m), ...options }), { probe: async () => ({ w: 10, h: 10 }) });
+  return { ...out, warnings };
+};
+
+test("loadProject empaqueta con un aviso un paquete de Remotion que no conoce, y rechaza los del servidor", async () => {
+  const p = await project({
+    "index.jsx": root(`return <Thing />;`, `import { Thing } from "@remotion/thing";`),
+    ...pkg("@remotion/thing", `import { createElement } from "react"; export const Thing = () => createElement("div", { style: { width: 5, height: 5, backgroundColor: "red" } });`),
+  });
+  const { warnings, frames } = await compiled(p);
+  assert.equal(frames[0].draws.length, 1);
+  assert.deepEqual(warnings, ["@remotion/thing is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else"]);
+  await assert.rejects(project({ "index.jsx": `import { renderMedia } from "@remotion/renderer";` }), /@remotion\/renderer is not supported.*server/);
+});
+
+test("un error dice en qué componente y de qué paquete o archivo sale", async () => {
+  const boom = pkg("@remotion/thing", `export const Thing = () => { throw new Error("no canvas"); };`);
+  const p = await project({ "index.jsx": root(`return <Thing />;`, `import { Thing } from "@remotion/thing";`), ...boom });
+  await assert.rejects(compiled(p), /no canvas \(in <Thing>, from @remotion\/thing\)/);
+  await assert.rejects(project({ "index.jsx": `import "@remotion/thing";`, ...pkg("@remotion/thing", `document.title = 1;`) }), /document is not defined \(from @remotion\/thing\)/);
+  await assert.rejects(compiled(await project({ "index.jsx": root(`return props.a.b;`) })), /reading 'b'\) \(in <Main>, from .*index\.jsx\)/);
+});
+
+test("fetch() y delayRender(): los datos están en todos los fotogramas y se piden una vez", async () => {
+  const p = await project(
+    {
+      "public/data.json": `{"words":["uno","dos","tres"]}`,
+      "index.jsx": root(
+        `const [data, setData] = useState(null);
+         const [handle] = useState(() => delayRender("datos"));
+         useEffect(() => { globalThis.asked = (globalThis.asked ?? 0) + 1; fetch(staticFile("data.json")).then((r) => r.json()).then((d) => { setData(d); continueRender(handle); }); }, []);
+         return <div>{data ? data.words[frame] + getInputProps().end : "cargando"}</div>;`,
+      ),
+    },
+    { inputProps: { end: "!" } },
+  );
+  const { scene, warnings } = await compiled(p);
+  assert.deepEqual(scene.texts.map((t) => t.text), ["uno!", "dos!", "tres!"]);
+  assert.equal(globalThis.asked, 1);
+  assert.deepEqual(warnings, []);
+});
+
+test("import de un archivo de medios: da su ruta, también fuera de la carpeta de los medios", async () => {
+  const p = await project({ "src/a.png": "", "index.jsx": root(`return <img src={a} style={{ width: 5, height: 5 }} />;`, `import a from "./src/a.png";`) });
+  const { images } = await compiled(p);
+  assert.deepEqual(images.map((i) => i.file), ["../src/a.png"]);
+});
+
+test("lazyComponent se carga antes del primer fotograma", async () => {
+  const p = await project({
+    "Scene.jsx": `import React from "react"; export default ({ text }) => <div>{text}</div>;`,
+    "index.jsx": `import { Composition, registerRoot } from "remotion";
+      registerRoot(() => <Composition id="A" lazyComponent={() => import("./Scene.jsx")} defaultProps={{ text: "hola" }} width={100} height={50} fps={30} durationInFrames={2} />);`,
+  });
+  assert.deepEqual((await compiled(p)).scene.texts.map((t) => t.text), ["hola"]);
 });
 
 const exe = resolve(fileURLToPath(import.meta.url), "../../../native/target/release/fullgpu-render" + (process.platform === "win32" ? ".exe" : ""));
+test("un fondo url() puede ser un import, una data: URL o algo por descargar, y guarda su proporción", async () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DAwPAfAAcAAf9+CLHQAAAAAElFTkSuQmCC", "base64"); // 2x1
+  const server = createServer((_, res) => res.end(png)).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = mkdtempSync(join(tmpdir(), "fullgpu-cache-"));
+  try {
+    const p = await project({
+      "src/a b.png": png,
+      "index.jsx": root(
+        `const box = (style) => <div style={{ width: 40, height: 40, ...style }} />;
+         return <>{box({ background: \`red url("\${a}") no-repeat 0 0 / 20px auto\` })}{box({ backgroundImage: \`linear-gradient(red, blue), url(http://127.0.0.1:${server.address().port}/a.png?x=1)\`, backgroundSize: "cover" })}{box({ backgroundImage: "url(data:image/png;base64,${png.toString("base64")})" })}</>;`,
+        `import a from "./src/a b.png";`,
+      ),
+    });
+    const { images, frames } = await compiled(p, { sourceSize: sizeReader(join(p.dir, "public")) });
+    assert.ok(images.length >= 2 && images.every((i) => !/^(https?|file|data):/.test(i.file)), JSON.stringify(images));
+    assert.equal(images[0].file, "../src/a b.png");
+    const tiles = JSON.stringify(frames[0]);
+    assert.ok(tiles.includes("20,10"), tiles);
+  } finally {
+    server.close();
+    if (cache == null) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = cache;
+  }
+});
+
 test("startMeasurer mide con el motor (una petición por texto, en orden)", { skip: existsSync(exe) ? false : "motor no compilado (npm run build)" }, async () => {
   const m = startMeasurer(exe);
   try {
@@ -124,4 +222,51 @@ test("loadProject empaqueta @remotion/paths y @remotion/shapes del proyecto, con
   const { svgs, frames } = await compile(reactComposition(info, { measure: fakeMeasure, warn: assert.fail }));
   assert.deepEqual(svgs.map((s) => [s.svg.match(/<circle.*?>/)[0], s.overflow]), [['<circle r="5" stroke-dasharray="3">', true], ['<circle r="9">', true]]);
   assert.deepEqual([9, 10, 14, 15].map((f) => frames[f].draws.length), [1, 2, 2, 1]);
+});
+
+test("<HtmlInCanvas> dice qué es y qué sale en su lugar, y su contenido se pinta como HTML", async () => {
+  const index = root(
+    `const off = { ...wave({}), params: { disabled: true } };
+     return <><HtmlInCanvas width={40} height={20} effects={[wave({}), off]}><p>uno</p></HtmlInCanvas><HtmlInCanvas width={40} height={20} onPaint={() => {}}><p>dos</p></HtmlInCanvas><HtmlInCanvas width={40} height={20} effects={[off]}><p>tres</p></HtmlInCanvas></>;`,
+    `import { createEffect, HtmlInCanvas } from "remotion"; const wave = createEffect({ type: "x/wave", label: "wave()", backend: "2d" });`,
+  );
+  const { scene, warnings: all } = await compiled(await project({ "index.jsx": index }));
+  assert.deepEqual(scene.texts.map((t) => t.text), ["uno", "dos", "tres"]);
+  const warnings = [...new Set(all)]; // uno por fotograma: la CLI los junta
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /^<HtmlInCanvas> paints HTML into a <canvas> so that shaders can read it, which is not supported: its content is drawn as normal HTML, without its effects \(wave\(\)\)\. /);
+  assert.match(warnings[1], /^<HtmlInCanvas> .* drawn as normal HTML, and its onPaint is not called$/);
+});
+
+test("@remotion/lottie usa el lottie-web del proyecto, y sin él dice cómo instalarlo", async () => {
+  const index = root(`return <Lottie animationData={{ fr: 30, ip: 0, op: 3, w: 10, h: 10 }} style={{ width: 20, height: 20 }} />;`, `import { Lottie } from "@remotion/lottie";`);
+  const player = `
+    (typeof document !== "undefined") && (typeof navigator !== "undefined") && (module.exports = { loadAnimation: ({ container }) => {
+      const svg = document.createElementNS("", "svg");
+      return { addEventListener: (name, fn) => name === "DOMLoaded" && setTimeout(fn), setupAnimation: () => container.appendChild(svg), goToAndStop: (f) => (svg.textContent = "f" + f) };
+    } });`;
+  const web = { "node_modules/lottie-web/package.json": JSON.stringify({ name: "lottie-web", main: "build/player/lottie.js" }), "node_modules/lottie-web/build/player/lottie.js": player };
+  const { warnings, svgs } = await compiled(await project({ "index.jsx": index, ...web }));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(svgs.map((s) => s.svg.replace(/^<svg [^>]*>|<\/svg>$/g, "")), ["f0", "f1", "f2"]);
+  await assert.rejects(compiled(await project({ "index.jsx": index })), /needs the lottie-web package: npm install lottie-web \(in <Animation>/);
+});
+
+test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las lecturas propias", async () => {
+  const index = root(`return <p>{[visualizeAudio(), typeof getAudioData, getAudioData === fake].join(" ")}</p>;`, `import { visualizeAudio, getAudioData, fake } from "@remotion/media-utils"; import { preloadAudio } from "@remotion/preload"; preloadAudio("a.mp3")();`);
+  const p = await project({ "index.jsx": index, ...pkg("@remotion/media-utils", `export const visualizeAudio = () => "suyo"; export const getAudioData = () => {}; export const fake = getAudioData;`) });
+  const { scene, warnings } = await compiled(p);
+  assert.equal(scene.texts[0].text, "suyo function false");
+  assert.deepEqual(warnings, []);
+  await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
+});
+
+test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el proyecto: avisan de lo que falta", async () => {
+  const index = root(
+    `const ref = useGsapTimeline(() => {}); return <div ref={ref}><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,
+    `import { useGsapTimeline } from "@remotion/gsap"; import { LightLeak } from "@remotion/light-leaks"; import { blur } from "@remotion/effects/blur"; import { starburst } from "@remotion/effects/starburst"; import { Solid } from "remotion";`,
+  );
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index }));
+  assert.equal(scene.texts[0].text, "hola");
+  assert.deepEqual([...new Set(warnings.map((w) => w.slice(0, 28)))].sort(), ["<LightLeak> is not supported", "the effect blur() needs the ", "the effect starburst() needs", "useGsapTimeline() is not sup"]);
 });

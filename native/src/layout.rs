@@ -33,6 +33,28 @@ pub struct Layout {
 pub struct ImageSpec {
     pub id: String,
     pub file: String,
+    /// `file` son píxeles RGBA de 8 bits sin cabecera (los que calcula JS en cada fotograma), no un formato de imagen.
+    #[serde(default)]
+    pub raw: Option<RawSpec>,
+    /// El archivo es solo para el motor, que lo borra al leerlo: así quien lo escribe sabe que puede seguir. Solo vale
+    /// para fotogramas seguidos: la textura se suelta en cuanto uno no la usa.
+    #[serde(default)]
+    pub temp: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct RawSpec {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes de una fila, si lleva relleno al final.
+    #[serde(default)]
+    pub stride: Option<u32>,
+    /// Si el color ya va multiplicado por su alfa.
+    #[serde(default)]
+    pub premultiplied: bool,
+    /// Si sus colores son de Display P3 y no de sRGB.
+    #[serde(default)]
+    pub p3: bool,
 }
 
 /// SVG como marcado (`svg`) o como archivo, en una caja de `width` x `height` px.
@@ -674,6 +696,19 @@ mod tests {
         assert!(matches!(&d[4], Draw::Text { scale, .. } if *scale == 1.5));
         assert!(matches!(&d[5], Draw::Image { id, radius, .. } if id == "logo" && *radius == 2.0));
         assert!(Layout::parse(SAMPLE).unwrap().images.is_empty(), "images es opcional");
+    }
+
+    #[test]
+    fn una_imagen_puede_ser_de_pixeles_sin_cabecera() {
+        let all: Vec<ImageSpec> = serde_json::from_str(
+            r#"[ { "id": "a", "file": "a.png" }, { "id": "b", "file": "/t/b", "temp": true, "raw": { "width": 3, "height": 2 } },
+                 { "id": "c", "file": "/t/c", "raw": { "width": 3, "height": 2, "stride": 256, "premultiplied": true, "p3": true } } ]"#,
+        )
+        .unwrap();
+        assert!(all[0].raw.is_none() && !all[0].temp && all[1].temp && !all[2].temp);
+        let [b, c] = [1, 2].map(|i| all[i].raw.unwrap());
+        assert_eq!((b.width, b.height, b.stride, b.premultiplied, b.p3), (3, 2, None, false, false));
+        assert_eq!((c.stride, c.premultiplied, c.p3), (Some(256), true, true));
     }
 
     #[test]

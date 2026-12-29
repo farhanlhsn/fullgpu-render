@@ -7,6 +7,7 @@ import * as css from "./css.mjs";
 import * as look from "./paint.mjs";
 import * as lists from "./lists.mjs";
 import * as margins from "./margins.mjs";
+import { authored } from "./env.mjs";
 import { share } from "./flex.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
@@ -113,10 +114,10 @@ const INLINE_BOX = [/^(margin|padding)(Top|Right|Bottom|Left|Inline|Block)?$/, /
 const isBoxProp = (k) => INLINE_BOX.some((r) => r.test(k));
 
 // Etiquetas que un navegador pinta de una manera que aquí no se sabe: sin avisar faltaría algo en el vídeo.
-const UNDRAWN = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "button", "progress", "meter", "math", "picture", "details", "dialog", "fieldset", "table", "ruby"]);
-const EMPTY = new Set(["canvas", "iframe", "object", "embed", "input", "textarea", "select", "progress", "meter"]); // ni su contenido
+const UNDRAWN = new Set(["iframe", "object", "embed", "input", "textarea", "select", "button", "progress", "meter", "math", "picture", "details", "dialog", "fieldset", "table", "ruby"]);
+const EMPTY = new Set(["iframe", "object", "embed", "input", "textarea", "select", "progress", "meter"]); // ni su contenido
 
-const MEDIA = new Set(["img", "video", "svg"]);
+const MEDIA = new Set(["img", "video", "canvas", "svg"]);
 
 /** Propiedades de `style` que el layout lee; el resto se avisa como no soportado. */
 export const SUPPORTED_STYLE = [...LAYOUT_PROPS, ...PAINT_PROPS];
@@ -131,9 +132,9 @@ let author;
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight, height, baseline, boxes }]> para specs como las de `textSpec`, sin
  * colores: `baseline` es la de la última línea y `boxes`, dónde queda cada hueco.
  * `sizeOf(src)` da el tamaño natural de una imagen ({ w, h, ratio }), o null. `text`: estilo de texto que la página da a la
- * composición (letra, color...). `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
+ * composición (letra, color...). `scale`: cuánto se amplía la salida. `warn(mensaje, componente)`: el componente es el que ha escrito el elemento, si se sabe.
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, sizeOf = () => null, text, scale = 1 }) {
   const tell = warn;
   warn = (m) => tell(m, author);
   css.setViewport(width, height);
@@ -150,9 +151,31 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
     author = undefined;
     calculate(node, late, width, height);
     const stack = shuffled(root) ? [] : null;
-    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf, turn: 0 }, stack)));
+    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf, scale, turn: 0 }, stack)));
     for (const n of texts.nodes.splice(0)) n.free();
     if (!(await texts.flush())) return out;
+  }
+  throw new Error(`text layout did not settle after ${ROUNDS} measuring rounds`);
+}
+
+/** Tamaño { width, height } de un elemento suelto, tan ancho como su contenido. `measure(specs)` responde sin esperar. */
+export function elementSize(host, { measure, warn = () => {} }) {
+  if (!caches.has(measure)) caches.set(measure, new Map());
+  const texts = new TextCache(measure, caches.get(measure), warn, () => null);
+  const root = { kind: "element", tag: "#root", style: {}, ts: { ...ROOT_TEXT }, children: [] };
+  root.children = box(host, root, warn);
+  for (let round = 0; round < ROUNDS; round++) {
+    texts.round++;
+    const late = [];
+    const node = yogaTree(root, texts, warn, late);
+    node.setAlignItems(Align.FlexStart);
+    calculate(node, late, undefined, undefined);
+    const [b] = root.children;
+    const size = { width: b?.node.getComputedWidth() ?? 0, height: b?.node.getComputedHeight() ?? 0 };
+    for (const n of texts.nodes.splice(0)) n.free();
+    if (!texts.pending.size) return size;
+    const specs = texts.take();
+    texts.store(specs, measure(specs));
   }
   throw new Error(`text layout did not settle after ${ROUNDS} measuring rounds`);
 }
@@ -180,12 +203,19 @@ class TextCache {
     this.pending.set(k, spec);
     return TextCache.guess(spec);
   }
-  async flush() {
-    if (!this.pending.size) return false;
+  /** Lo que falta por medir, que deja de estar pendiente. */
+  take() {
     const specs = [...this.pending.values()];
     this.pending.clear();
-    const res = await this.measure(specs);
+    return specs;
+  }
+  store(specs, res) {
     specs.forEach((s, i) => this.cache.set(TextCache.key(s), res[i]));
+  }
+  async flush() {
+    if (!this.pending.size) return false;
+    const specs = this.take();
+    this.store(specs, await this.measure(specs));
     return true;
   }
 }
@@ -365,8 +395,8 @@ const isOut = (style) => style?.position === "absolute" || style?.position === "
 const isBlock = (style) => isOut(style) || (style?.display != null && !/^(inline|none)/.test(style.display));
 // Un <svg> es como una letra grande: va en la línea salvo que su display diga otra cosa.
 const isInlineSvg = (n) => n.type === "svg" && !isBlock(n.props.style);
-// Una imagen o un vídeo, también, apoyado en la línea base.
-const isPicture = (n) => (n.type === "img" || n.type === "video") && !isBlock(n.props.style);
+// Una imagen, un vídeo o un <canvas>, también, apoyado en la línea base.
+const isPicture = (n) => MEDIA.has(n.type) && n.type !== "svg" && !isBlock(n.props.style);
 const isInlineText = (n) => n.type === "#text" || isInlineBox(n.props?.style) || isInlineSvg(n) || isPicture(n) || (INLINE.has(n.type) && !isBlock(n.props?.style) && n.children.every(isInlineText));
 
 // <br> se marca aparte: con white-space normal los saltos del texto son espacios, pero un <br> siempre parte la línea.
@@ -573,13 +603,15 @@ function box(n, parent, warn) {
     style = { ...svgSize(n.props, style), ...rest };
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: langOf(n, inherit(parent.ts, style, warn)), children: [] };
+  // Una caja en línea es su propia raíz, y lo de una rejilla se calcula aparte.
+  if (parent.kind && !isGrid(parent.style)) Object.assign(b, { parent, parentFlex: isFlex(parent.style) });
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   b.layer = layerOf(style, parent, warn);
   if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
   if (n.type === "li" ? style.display == null || style.display === "list-item" : style.display === "list-item") b.marker = markerOf(b, warn);
-  if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
-  const flex = style.display === "flex" || style.display === "inline-flex" || isGrid(style);
-  const inside = quoted(n, b.ts);
+  if (n.type === "canvas" || n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
+  const flex = isFlex(style) || isGrid(style);
+  const inside = quoted(n, b.ts).map((c) => fitSvg(c, b));
   if (!flex && inside.length && inside.every(isInlineText)) {
     line(b, inside, warn);
     return [b];
@@ -588,6 +620,20 @@ function box(n, parent, warn) {
   if (LISTS.has(n.type)) number(b, warn);
   if (flex) b.children = ordered(b.children, warn);
   return [b];
+}
+
+/** Tamaño de un <canvas> en píxeles: es también el que tiene en la página si el CSS no dice otro. */
+function canvasSize({ props: { width, height }, media }) {
+  const [w, h] = media?.size?.() ?? [Number(width ?? 300) || 300, Number(height ?? 150) || 150];
+  return { w, h, ratio: w / h };
+}
+const isFlex = (style) => style.display === "flex" || style.display === "inline-flex";
+
+/** Un <svg> con el alto en %: el de su caja, que ocupa como un bloque, o el de su proporción si la caja no tiene alto. */
+function fitSvg(n, b) {
+  const style = n.props?.style;
+  if (n.type !== "svg" || !/%/.test(style?.height)) return n;
+  return { ...n, props: { ...n.props, style: heightBy(b) === true ? { display: "block", ...style } : { ...style, height: "auto" } } };
 }
 
 /** Los hijos de un flex o de una rejilla en el orden que dice su `order`: el de colocarse y el de pintarse. */
@@ -822,8 +868,8 @@ function heightBy(b) {
   const { style: s, parent, parentFlex, area } = b;
   const said = s.height != null && s.height !== "auto" && !isHug(s.height);
   if (area && !isOut(s)) return !area.known || s.aspectRatio != null || (said ? !/%/.test(s.height) || area.size[1] != null : area.tall) || null;
-  // Sin padre: la raíz, o una caja en línea, que solo lo sabe si lo dice.
-  if (!parent) return b.tag.startsWith("#") || (said && !/%/.test(s.height)) || null;
+  // Sin padre: la raíz (sin alto al medir un elemento suelto), o una caja en línea, que solo lo sabe si lo dice.
+  if (!parent) return (b.tag === "#root" ? s.height != null : b.tag.startsWith("#")) || (said && !/%/.test(s.height)) || null;
   if (s.aspectRatio != null && s.aspectRatio !== "auto") return true;
   if (isOut(s)) return said || (s.top != null && s.bottom != null) || null;
   if (parentFlex && isColumn(parent.style)) {
@@ -1195,7 +1241,7 @@ function keepContent(b, texts, late) {
     return other != null ? other * (i ? 1 / n.ratio : n.ratio) : ((i ? n.h : n.w) ?? 0);
   };
   const now = (c) => (i ? c.node.getComputedHeight() : c.node.getComputedWidth());
-  const isMedia = (c) => c.tag === "img" || c.tag === "video";
+  const isMedia = (c) => MEDIA.has(c.tag) && c.tag !== "svg";
   // Los que hay que medir aquí por lo que llevan dentro: Yoga contaría los % de otra manera, y no sabe de min-content.
   const inner = (c) => c.kind !== "text" && ((i ? c.tall : c.fit) || (!i && flexOf(c.style).basis === "min-content"));
   /** Tamaño del que parte una caja antes de repartir. */
@@ -1396,13 +1442,13 @@ function applyStyle(node, b, warn, late) {
   }
 }
 
-/** Un <img> o un <video> sin ancho o sin alto: lo que falta sale del tamaño de su archivo, sin deformarlo. */
-function naturalSize(node, b, sizeOf) {
+/** Un <img>, un <video> o un <canvas> sin ancho o sin alto: lo que falta sale del tamaño de su archivo o de sus píxeles, sin deformarlo. */
+function naturalSize(node, b, natural) {
   const s = b.style;
   const loose = b.parent != null && !isOut(s) && /%/.test(s.height) && !hasHeight(holder(b));
   const auto = (k) => s[k] == null || s[k] === "auto" || (loose && k === "height");
   if ((!auto("width") && !auto("height")) || s.aspectRatio != null) return;
-  const size = sizeOf(b.host.props.src);
+  const size = natural();
   if (!size?.ratio) return;
   const { ratio } = size;
   node.setMeasureFunc((w, wMode, h, hMode) => {
@@ -1595,6 +1641,11 @@ function layInline(b, avail, texts, around) {
   for (const e of b.late) e.reset?.();
   calculate(n, b.late, undefined, high);
   if (avail != null && (outer() > avail + 0.01 || /%/.test(`${b.style.width} ${b.style.maxWidth} ${b.style.minWidth}`))) calculate(n, b.late, avail, high);
+  // Yoga no aplica la proporción a una raíz, y aquí la caja lo es.
+  if (b.tag === "svg" && b.style.aspectRatio && (b.style.height ?? "auto") === "auto") {
+    n.setHeight(n.getComputedWidth() / b.style.aspectRatio);
+    calculate(n, b.late, avail ?? undefined, high);
+  }
   const top = n.getComputedMargin(Edge.Top);
   const h = top + n.getComputedHeight() + n.getComputedMargin(Edge.Bottom);
   const base = baselineOf(b, texts);
@@ -1710,7 +1761,8 @@ function yogaTree(b, texts, warn, late) {
   } else {
     measureUnits(b, texts);
     applyStyle(node, b, warn, late);
-    if (b.tag === "img" || b.tag === "video") naturalSize(node, b, texts.sizeOf);
+    if (b.tag === "img" || b.tag === "video") naturalSize(node, b, () => texts.sizeOf(b.host.props.src));
+    if (b.tag === "canvas") naturalSize(node, b, () => canvasSize(b.host));
     if (b.marker) roomForMarker(node, b, texts);
   }
 
@@ -1720,7 +1772,11 @@ function yogaTree(b, texts, warn, late) {
     if (loose(b)) hug(b, texts, late, true);
   }
   if (b.kind === "text" || b.text != null) {
+    const only = b.runs?.length === 1 ? b.runs[0].box : null;
+    const natural = only?.tag === "svg" && /%$/.test(only.style.width) ? parseFloat(only.host.props.width ?? 300) : null;
     node.setMeasureFunc((w, wMode) => {
+      // Una caja que se ajusta a un <svg> con el ancho en %: el ancho de su atributo.
+      if (natural > 0 && wMode === MeasureMode.AtMost) w = Math.min(w, natural);
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);
       // Un texto que se parte ocupa todo el ancho que tenía, aunque ninguna de sus líneas llegue.
       const width = wMode === MeasureMode.Exactly || (wMode === MeasureMode.AtMost && m.wraps) ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
@@ -1733,7 +1789,7 @@ function yogaTree(b, texts, warn, late) {
     node.setMeasureFunc((...given) => b.grid.measure(...given));
     return node;
   }
-  const flex = b.style.display === "flex" || b.style.display === "inline-flex";
+  const flex = isFlex(b.style);
   b.children.forEach((c, i) => {
     c.parentFlex = flex;
     c.parent = b;
@@ -1925,10 +1981,10 @@ function emitBox(b, corners, texts, opts, stack) {
   const { behind, front, through } = hidden || !(has & PAINTED) ? { behind: [], front: [], through: [] } : paint(b, W, H, radius, opts);
   kids.push(...behind);
 
-  if (b.tag === "video" || b.tag === "img" || b.tag === "svg") {
+  if (b.tag === "video" || b.tag === "img" || b.tag === "canvas" || b.tag === "svg") {
     const inner = bw.some((v) => v) ? look.insetRadius(radius, W, H, [bw[1], bw[2], bw[3], bw[0]]) : radius;
     if (b.tag === "video") kids.push({ ...videoNode(b, content, inner, opts), ...(hidden && { opacity: 0 }) }); // se sigue oyendo
-    else if (!hidden) kids.push(...(b.tag === "svg" ? svgNode(b, content, inner, warn) : [imageNode(b, content, inner, opts)]));
+    else if (!hidden) kids.push(...(b.tag === "svg" ? svgNode(b, content, inner, warn) : b.tag === "canvas" ? canvasNode(b, content, inner, opts) : [imageNode(b, content, inner, opts)]));
     kids.push(...front);
     return [group];
   }
@@ -2208,6 +2264,21 @@ function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
   const natural = sizeOf(src);
   if (!natural) return { ...node, fit, ...(position && { position }) };
   return { ...node, tile: look.snapped(fitted(fit, position, w, h, natural), b.here[0] + x, b.here[1] + y) };
+}
+
+/** Un <canvas>: lo que han pintado los efectos del proyecto, o la biblioteca que lo lleva (`media.paint`), como un mapa de bits. */
+function canvasNode(b, [x, y, w, h], radius, { warn, scale }) {
+  const { paint, fluid } = b.host.media ?? {};
+  if (!paint || !(w > 0 && h > 0)) return [];
+  // `fluid`: tiene los píxeles que ocupa en la salida. Los demás, los suyos: si la salida es mayor, los amplía el motor.
+  const own = canvasSize(b.host);
+  const [pixelWidth, pixelHeight] = fluid ? [w, h].map((v) => Math.max(1, Math.round(v * scale))) : [own.w, own.h];
+  const { fit, position } = fitOf(b, "fill", warn);
+  // Se pinta al compilar el fotograma, no aquí: el layout puede dar varias vueltas.
+  const node = { type: "bitmap", data: () => authored(b.host.owner, () => paint(pixelWidth, pixelHeight, scale)), pixelWidth, pixelHeight, x, y, width: w, height: h, radius };
+  if (fit === "fill" || fluid) return [node];
+  const inside = { ...node, ...fitted(fit, position, w, h, own), radius: 0 };
+  return [{ type: "group", x, y, clip: { x: 0, y: 0, width: w, height: h, radius }, children: [inside] }];
 }
 
 /** Un <svg>: Chrome pinta su contenido desde un píxel entero. */

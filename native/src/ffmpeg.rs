@@ -43,6 +43,14 @@ pub fn stored_size(s: &Stream) -> (u32, u32) {
     if s.source.sideways() { (s.h, s.w) } else { (s.w, s.h) }
 }
 
+/// Ruta de un medio: `file` va desde `root`. En Windows, lo que está en otro disco solo se puede decir con su ruta absoluta.
+pub fn media_path(root: &str, file: &str) -> String {
+    match file.as_bytes() {
+        [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic() => file.to_string(),
+        _ => format!("{root}/{file}"),
+    }
+}
+
 /// Bytes de cada fotograma decodificado.
 pub fn frame_bytes(s: &Stream) -> usize {
     if s.source.rgba() { (s.w * s.h * 4) as usize } else { nv12_size(s.w, s.h) }
@@ -150,27 +158,51 @@ pub fn run(args: &[String], cancel: &Cancel) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Carga una imagen (PNG, JPEG, WebP...) con ffmpeg como RGBA premultiplicado, derecha y con sus versiones reducidas detrás
-/// (ver picture.rs).
+/// PNG de 8 bits por canal, sin abrir ffmpeg: da los mismos píxeles y es lo que hay por cada fotograma de una imagen animada.
+fn load_png(data: &[u8]) -> Option<crate::text::TextImage> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.get(24) != Some(&8) {
+        return None;
+    }
+    let p = resvg::tiny_skia::Pixmap::decode_png(data).ok()?;
+    Some(crate::text::TextImage { w: p.width(), h: p.height(), rgba: p.take(), bleed: [0, 0] })
+}
+
+/// Carga una imagen (PNG, JPEG, WebP...) como RGBA premultiplicado, derecha y con sus versiones reducidas detrás (ver picture.rs).
 pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
+    let file = std::fs::read(path).unwrap_or_default();
+    let image = match load_png(&file) {
+        Some(image) => image,
+        None => decode_image(path)?,
+    };
+    // Girarla según su EXIF es cosa nuestra: no todos los ffmpeg lo hacen, y ffprobe da el tamaño sin girar.
+    Ok(picture::with_levels(picture::upright(image, picture::orientation(&file))))
+}
+
+fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path])
         .output()?;
     let dims = String::from_utf8_lossy(&probe.stdout);
     let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("could not read the size of {path}"))?;
     let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
-    // Girarla según su EXIF es cosa nuestra: no todos los ffmpeg lo hacen, y ffprobe da el tamaño sin girar.
-    let turn = std::fs::read(path).map_or(1, |bytes| picture::orientation(&bytes));
     let out = Command::new("ffmpeg").args(["-v", "error", "-noautorotate", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
     anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
-    for p in rgba.chunks_mut(4) {
+    premultiply(&mut rgba);
+    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
+}
+
+/// Multiplica el color de cada píxel RGBA por su alfa.
+pub fn premultiply(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
         let a = p[3] as u32;
+        if a == 255 {
+            continue;
+        }
         for c in &mut p[..3] {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(picture::with_levels(picture::upright(crate::text::TextImage { w, h, rgba, bleed: [0, 0] }, turn)))
 }
 
 /// Segundos que dura un archivo.
@@ -399,6 +431,31 @@ mod tests {
     use super::*;
     use crate::source::{Matrix, Source};
     use std::sync::Arc;
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_png_leido_aqui_es_igual_que_con_ffmpeg() {
+        let dir = std::env::temp_dir().join(format!("fullgpu-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in ["rgba", "rgb24", "gray", "ya8", "pal8", "rgba64be"] {
+            let path = dir.join(format!("{format}.png")).to_str().unwrap().to_string();
+            let source = "testsrc2=s=97x61,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)'";
+            run(&strings(&["-v", "error", "-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", format, &path]), &crate::feed::Cancel::default()).unwrap();
+            let own = load_png(&std::fs::read(&path).unwrap());
+            assert_eq!(own.is_some(), format != "rgba64be", "{format}");
+            let Some(own) = own else { continue };
+            let reference = decode_image(&path).unwrap();
+            assert_eq!((own.w, own.h), (reference.w, reference.h), "{format}");
+            assert!(own.rgba == reference.rgba, "{format}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ruta_de_un_medio() {
+        assert_eq!(media_path("/a/public", "../b.png"), "/a/public/../b.png");
+        assert_eq!(media_path("C:/a", "D:/cache/b.png"), "D:/cache/b.png");
+    }
 
     #[test]
     fn tamanos_nv12_y_relleno_de_fila() {

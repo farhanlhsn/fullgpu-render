@@ -18,6 +18,7 @@ mod fonts;
 mod gpu;
 mod layout;
 mod matrix;
+mod p3;
 mod paint;
 mod picture;
 mod pixels;
@@ -220,7 +221,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
                 comp.add_source(&s.id, s.w, s.h, &s.source);
-                let mut frames = ffmpeg::Frames::open(&format!("{}/{}", feed.root, s.file), &s, fps)?;
+                let mut frames = ffmpeg::Frames::open(&ffmpeg::media_path(&feed.root, &s.file), &s, fps)?;
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || frames.try_for_each(|frame| tx.send(frame)));
                 active.push((s, rx));

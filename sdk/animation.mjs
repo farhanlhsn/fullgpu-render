@@ -7,42 +7,121 @@ import { parseColor } from "./color.mjs";
 
 const checkRanges = (inputRange, outputRange) => {
   if (!Array.isArray(inputRange) || !Array.isArray(outputRange) || inputRange.length !== outputRange.length) {
-    throw new Error("inputRange y outputRange deben ser arrays de la misma longitud");
+    throw new Error("inputRange and outputRange must be arrays of the same length");
   }
-  if (inputRange.length < 2) throw new Error("inputRange necesita al menos 2 valores");
-  for (let i = 1; i < inputRange.length; i++) {
-    if (!(inputRange[i] > inputRange[i - 1])) throw new Error("inputRange debe ser estrictamente creciente");
+  if (inputRange.length < 1) throw new Error("inputRange needs at least 1 value");
+  for (let i = 0; i < inputRange.length; i++) {
+    if (!Number.isFinite(inputRange[i])) throw new Error("inputRange must contain only finite numbers");
+    if (i && !(inputRange[i] > inputRange[i - 1])) throw new Error("inputRange must be strictly increasing");
   }
 };
 
-const extrapolate = (x, min, max, left, right) => {
-  const range = max - min;
-  if (x < min) {
-    if (left === "identity") return { identity: true, x };
-    if (left === "clamp") return { x: min };
-    if (left === "wrap") return { x: ((((x - min) % range) + range) % range) + min };
-  }
-  if (x > max) {
-    if (right === "identity") return { identity: true, x };
-    if (right === "clamp") return { x: max };
-    if (right === "wrap") return { x: ((((x - min) % range) + range) % range) + min };
-  }
-  return { x };
-};
+/** `easing` es una función o una por tramo; lanza si no. */
+export function assertValidInterpolateEasingOption(easing, inputRangeLength) {
+  if (easing === undefined || typeof easing === "function") return;
+  const wrong = [...easing].findIndex((e) => typeof e !== "function");
+  if (wrong >= 0) throw new TypeError(`easing[${wrong}] must be a function`);
+  if (easing.length !== inputRangeLength - 1) throw new TypeError(`easing needs one function per segment (${inputRangeLength - 1}), got ${easing.length}`);
+}
+/** `posterize` es un número positivo; lanza si no. */
+export function assertValidInterpolatePosterizeOption(posterize) {
+  if (posterize !== undefined && !(Number.isFinite(posterize) && posterize > 0)) throw new TypeError(`posterize must be a positive finite number, got ${posterize}`);
+}
 
-export function interpolate(input, inputRange, outputRange, options = {}) {
-  checkRanges(inputRange, outputRange);
-  const { easing = (t) => t, extrapolateLeft = "extend", extrapolateRight = "extend" } = options;
+// Escala "perceptual": lo que crece por igual es el área, no el lado.
+const toArea = (v) => Math.sign(v) * v * v;
+const fromArea = (a) => Math.sign(a) * Math.sqrt(Math.abs(a));
+
+/** Valor entre números. `at` es la entrada ya cuantizada. */
+function between(at, inputRange, outputRange, { easing = (t) => t, extrapolateLeft = "extend", extrapolateRight = "extend", output = "linear" }) {
+  const [first, last] = [inputRange[0], inputRange.at(-1)];
+  if (inputRange.length === 1) return outputRange[0];
+  let x = at;
+  const mode = x < first ? extrapolateLeft : x > last ? extrapolateRight : "extend";
+  if (mode === "identity") return x;
+  if (mode === "wrap") x = ((((x - first) % (last - first)) + last - first) % (last - first)) + first;
   // Tramo que contiene la entrada (el primero o el último si se sale del rango).
   let i = 1;
-  while (i < inputRange.length - 1 && inputRange[i] < input) i++;
-  const [inMin, inMax] = [inputRange[i - 1], inputRange[i]];
-  const [outMin, outMax] = [outputRange[i - 1], outputRange[i]];
-  const e = extrapolate(input, inMin, inMax, extrapolateLeft, extrapolateRight);
-  if (e.identity) return e.x;
-  if (outMin === outMax) return outMin;
-  const ease = typeof easing === "function" ? easing : easing[i - 1];
-  return ease((e.x - inMin) / (inMax - inMin)) * (outMax - outMin) + outMin;
+  while (i < inputRange.length - 1 && inputRange[i] < x) i++;
+  const values = output === "perceptual-scale" ? outputRange.map(toArea) : outputRange;
+  const easeOf = (n) => (typeof easing === "function" ? easing : easing[n - 1]);
+  const segment = (n, t) => easeOf(n)(t) * (values[n] - values[n - 1]) + values[n - 1];
+  const progress = (n) => (x - inputRange[n - 1]) / (inputRange[n] - inputRange[n - 1]);
+  // Un muelle con allowTail sigue moviéndose al acabar su tramo, aunque haya otro detrás o un "clamp".
+  const tail = (n) => (easeOf(n).remotionShouldExtendRight ? segment(n, progress(n)) - values[n] : 0);
+  let v;
+  if (mode === "clamp") v = x < first ? values[0] : values[i] + tail(i);
+  else v = values[i] === values[i - 1] ? values[i] : segment(i, progress(i));
+  for (let n = 1; n < i; n++) v += tail(n);
+  return output === "perceptual-scale" ? fromArea(v) : v;
+}
+
+// ── Valores de CSS: "1 2", "10px 50%", "45deg", "left top"
+
+const PLACES = { left: "0%", top: "0%", center: "50%", right: "100%", bottom: "100%" };
+const AXES = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
+const NUMBER = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)$/i;
+
+/** Partes `[número, unidad]` de un valor de CSS y qué propiedad es. */
+function parseCss(text, type) {
+  let words = String(text).trim().split(/\s+/);
+  let axis = null;
+  if (type !== "transform-origin" && words.length === 2 && AXES[words[0]]) [axis, words] = [AXES[words[0]], [words[1]]];
+  else if (words.length === 4 && /(deg|rad|turn)$/.test(words[3])) [axis, words] = [words.slice(0, 3).map(Number), [words[3]]];
+  let kind = null;
+  if (type === "transform-origin" || words.some((w) => w in PLACES)) {
+    kind = "transform-origin";
+    // "top left" es "left top".
+    if (/^(top|bottom)$/.test(words[0]) || /^(left|right)$/.test(words[1] ?? "")) words = [words[1] ?? "center", words[0], ...words.slice(2)];
+    words = words.map((w) => PLACES[w] ?? w);
+  }
+  const parts = words.map((w) => w.match(NUMBER)).map((m) => m && [Number(m[1]), m[2]]);
+  if (words.length > 3 || parts.some((p) => !p)) return null;
+  kind ??= parts.every(([, u]) => !u) ? "scale" : parts.every(([, u]) => /^(deg|rad|grad|turn)$/.test(u)) ? "rotate" : parts.every(([, u]) => u && !/^(deg|rad|grad|turn)$/.test(u)) ? "translate" : null;
+  return kind && { kind, parts, axis };
+}
+const MISSING = { scale: () => [1, ""], translate: (u) => [0, u], rotate: (u) => [0, u], "transform-origin": (u, i) => (i < 2 ? [50, "%"] : [0, u]) };
+const tidy = (n) => Number(n.toFixed(6));
+
+function betweenCss(at, inputRange, outputRange, options) {
+  const values = outputRange.map((v) => parseCss(v, options.outputType));
+  if (values.some((v) => !v)) throw new Error("strings that are not a scale, translate, rotate or transform-origin value can only be interpolated with Easing.step1");
+  const { kind } = values[0];
+  const other = values.find((v) => v.kind !== kind);
+  if (other) throw new Error(`cannot interpolate a ${kind} value with a ${other.kind} value`);
+  const units = (i) => values.find((v) => v.parts[i])?.parts[i][1];
+  // "2" es "2 2", así que la escala que falta copia a la primera; en lo demás falta el valor inicial de CSS.
+  const filled = (v, i) => v.parts[i] ?? (kind === "scale" && i === 1 ? v.parts[0] : MISSING[kind](units(i), i));
+  const count = Math.max(...values.map((v) => v.parts.length));
+  const out = Array.from({ length: count }, (_, i) => {
+    const column = values.map((v) => filled(v, i));
+    if (column.some(([, u]) => u !== column[0][1])) throw new Error(`cannot interpolate between different units: ${column.map(([, u]) => u || "no unit").join(", ")}`);
+    return `${tidy(between(at, inputRange, column.map(([n]) => n), options))}${column[0][1]}`;
+  });
+  const axis = values.find((v) => v.axis)?.axis;
+  return [...(axis ?? []), ...out].join(" ");
+}
+
+const WEIGHTS = { normal: 400, bold: 700 };
+
+export function interpolate(input, inputRange, outputRange, options = {}) {
+  if (typeof input !== "number") throw new TypeError("the input of interpolate() must be a number");
+  checkRanges(inputRange, outputRange);
+  const { easing, posterize, outputType } = options;
+  assertValidInterpolateEasingOption(easing, inputRange.length);
+  assertValidInterpolatePosterizeOption(posterize);
+  const at = posterize ? Math.floor(input / posterize) * posterize : input;
+  if (outputType === "font-weight") return between(at, inputRange, outputRange.map((v) => Number(WEIGHTS[v] ?? v)), options);
+  if (outputRange.every((v) => typeof v === "number") && (!outputType || outputType === "scale")) return between(at, inputRange, outputRange, options);
+  if (outputRange.every(Array.isArray)) {
+    if (outputRange.some((v) => v.length !== outputRange[0].length)) throw new Error("the tuples of outputRange must have the same length");
+    return outputRange[0].map((_, i) => between(at, inputRange, outputRange.map((v) => v[i]), options));
+  }
+  // Textos y booleanos cualesquiera: se queda el del último punto por el que se ha pasado.
+  const steps = [easing].flat();
+  if (steps.length && steps.every((e) => e === Easing.step1)) return outputRange[Math.max(0, inputRange.findLastIndex((v) => v <= at))];
+  if (outputRange.some((v) => typeof v === "boolean")) throw new Error("booleans can only be interpolated with Easing.step1");
+  return betweenCss(at, inputRange, outputRange, options);
 }
 
 // ── spring ─────────────────────────────────────────────────────────────────────────────────────
@@ -164,7 +243,22 @@ function bezier(x1, y1, x2, y2) {
   return (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x1 === y1 && x2 === y2 ? x : sy(solve(x)));
 }
 
+// Muelle como curva: su movimiento natural a 30 fps ocupa todo el tramo.
+function springEasing({ allowTail = false, durationRestThreshold, ...config } = {}) {
+  const cfg = resolveSpring(config);
+  const frames = measureSpring({ fps: 30, config, threshold: durationRestThreshold });
+  const ease = (t) => {
+    if (t <= 0) return 0;
+    if (t >= 1 && !allowTail) return 1;
+    const v = springAt(t * frames, 30, cfg);
+    return cfg.overshootClamping ? Math.min(v, 1) : v;
+  };
+  return allowTail ? Object.assign(ease, { remotionShouldExtendRight: true }) : ease;
+}
+
 export const Easing = {
+  step0: (t) => (t > 0 ? 1 : 0),
+  step1: (t) => (t >= 1 ? 1 : 0),
   linear: (t) => t,
   ease: (t) => Easing.bezier(0.42, 0, 1, 1)(t),
   quad: (t) => t * t,
@@ -185,6 +279,7 @@ export const Easing = {
     return 7.5625 * (t -= 2.625 / 2.75) * t + 0.984375;
   },
   bezier,
+  spring: springEasing,
   in: (e) => e,
   out: (e) => (t) => 1 - e(1 - t),
   inOut: (e) => (t) => (t < 0.5 ? e(t * 2) / 2 : 1 - e((1 - t) * 2) / 2),
@@ -194,9 +289,9 @@ export const Easing = {
 
 export { parseColor };
 
-export function interpolateColors(input, inputRange, outputRange) {
+export function interpolateColors(input, inputRange, outputRange, { easing, posterize } = {}) {
   const colors = outputRange.map((c) => parseColor(c));
-  const ch = (k) => interpolate(input, inputRange, colors.map((c) => c[k]), { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const ch = (k) => interpolate(input, inputRange, colors.map((c) => c[k]), { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing, posterize });
   const [r, g, b] = [0, 1, 2].map((k) => Math.round(ch(k)));
   const a = ch(3);
   return `rgba(${r}, ${g}, ${b}, ${Number(a.toFixed(3))})`;

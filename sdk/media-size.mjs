@@ -1,7 +1,7 @@
 // Tamaño natural de una imagen leyendo solo su cabecera (PNG, JPEG, WebP, GIF, BMP) o el marcado de un SVG. Hace falta para
 // object-fit, background-size y las <Img> sin ancho o sin alto; lo demás no lee ningún archivo.
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mediaPath } from "./media-cache.mjs";
 
 /** Tamaño de un JPEG: el de su marco (SOFn), girado si su EXIF dice que la foto está de lado. */
 function jpeg(b) {
@@ -87,7 +87,7 @@ export function sizeReader(mediaRoot, probe = () => null) {
       }
     }
     try {
-      const bytes = readFileSync(join(mediaRoot, src));
+      const bytes = readFileSync(mediaPath(mediaRoot, src));
       if (/\.svg$/i.test(src)) return sizeOfSvg(bytes.toString("utf8"));
       const size = sizeOfBytes(bytes) ?? probe(src);
       return size && { ...size, ratio: size.w / size.h };

@@ -6,11 +6,13 @@
 // si no está, se descarga de la release de GitHub que corresponde a la versión del paquete. El render está en api.mjs.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve, join, isAbsolute } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bitmapStore } from "./bitmap.mjs";
 import { drawCount } from "./compose.mjs";
+import { mediaPath } from "./media-cache.mjs";
 import * as api from "./api.mjs";
-import { compileWith, defaultMediaRoot, findBinary, getCompositions, prepare, version } from "./api.mjs";
+import { compileWith, findBinary, getCompositions, mediaRootFor, prepare, version } from "./api.mjs";
 
 export { assetName, binaryCandidates, releaseUrl, cacheDir, defaultMediaRoot, stillPath, engineMissingMessage, pickComposition } from "./api.mjs";
 
@@ -191,8 +193,10 @@ export function missingOutputs(encoders) {
 
 /** Revisión de un layout compilado: medios que no existen y los dibujos del fotograma que más lleva. */
 export function checkLayout(layout, { exists, mediaRoot }) {
-  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.fonts ?? []).flatMap((f) => f.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
-  const missing = [...new Set(files)].filter((f) => !exists(isAbsolute(f) ? f : join(mediaRoot, f)));
+  const files = [...layout.streams.map((s) => s.file), ...(layout.images ?? []).filter((i) => !i.raw).map((i) => i.file), ...(layout.svgs ?? []).flatMap((v) => v.file ?? []), ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).flatMap((c) => c.file ?? [])] : [])];
+  const fonts = (layout.fonts ?? []).flatMap((f) => f.file ?? []); // las descargadas están en la caché, con su ruta entera
+  const missing = [...new Set(files)].filter((f) => !exists(mediaPath(mediaRoot, f)));
+  missing.push(...[...new Set(fonts)].filter((f) => !exists(isAbsolute(f) ? f : mediaPath(mediaRoot, f))));
   const errors = missing.map((f) => `missing media: ${f} (looked in ${mediaRoot}; point --public-dir at the folder that has it)`);
   const maxDraws = layout.frames.reduce((n, f) => Math.max(n, drawCount(f.draws)), 0);
   return { missing, maxDraws, errors };
@@ -248,7 +252,7 @@ async function compositions(args) {
 
 async function check(args) {
   const p = await prepare(args, { download: false });
-  const layout = await compileWith(p, { tolerant: true });
+  const layout = await compileWith(p, { tolerant: true, bitmaps: bitmapStore({ discard: true }) });
   const r = checkLayout(layout, { exists: existsSync, mediaRoot: p.mediaRoot });
   const warnings = [...p.warnings];
   const lines = [
@@ -294,8 +298,7 @@ async function doctor() {
 async function studio(args) {
   if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
   const { runStudio } = await import("./studio/run.mjs");
-  const mediaRoot = (kind) => defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
-  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot });
+  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot: (kind) => mediaRootFor(args.mediaRoot, kind === "react") });
 }
 
 const CANCELLABLE = new Set(["render", "still"]);
