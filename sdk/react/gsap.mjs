@@ -21,6 +21,8 @@ const INITIAL = {
 /** Los estilos que le pone gsap. Dice que tiene cualquier propiedad sin prefijo, que es como gsap busca la buena. */
 function styleOf(values) {
   const set = (name, v) => {
+    // Las hojas de estilo ya se han resuelto: nadie leería la variable.
+    if (name.startsWith("--")) return warn(`useGsapTimeline(): ${name} is not animated, CSS custom properties are read before the timeline runs: animate the property that uses it`);
     const k = camel(name);
     if (v == null || v === "") values.delete(k);
     // Una medida sin unidad no vale, y el navegador se queda con lo que había: es lo que da letterSpacing: 4 desde `normal`.

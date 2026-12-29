@@ -106,6 +106,19 @@ test("una medida sin unidad se ignora, como en un navegador", () => {
   assert.deepEqual(find(nodes, "a")[0].props.style, { letterSpacing: 1, left: "0", opacity: "0.5", zIndex: "3", marginLeft: "2px" });
 });
 
+test("una variable de CSS no se anima, y avisa una vez", () => {
+  const warnings = [];
+  resetEnv();
+  setWarn((m) => warnings.push(m));
+  const nodes = frame(({ scope: { style } }) => {
+    style.setProperty("--gap", "4px");
+    style.setProperty("--gap", "5px");
+  }, (ref) => h("div", { ref, className: "a", style: { width: "var(--gap)" } }));
+  setWarn(() => {});
+  assert.deepEqual(find(nodes, "a")[0].props.style, { width: "var(--gap)" });
+  assert.ok(warnings.length && warnings.every((w) => /--gap is not animated/.test(w)));
+});
+
 test("lo que Remotion rechaza también es un error aquí, y sin gsap se dice cómo instalarlo", () => {
   const tree = (ref) => h("div", { ref });
   const run = (build) => () => frame(build, tree);
