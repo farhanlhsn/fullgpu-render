@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { loadProject, reactComposition } from "./project.mjs";
 import { startMeasurer } from "./measure.mjs";
 import { createElement } from "./react.mjs";
-import { Audio, Sequence, Video } from "./remotion.mjs";
+import { Audio, Sequence, useCurrentFrame, Video } from "./remotion.mjs";
 import { compile } from "../compose.mjs";
 import { sizeReader } from "../media-size.mjs";
 
@@ -75,6 +75,18 @@ test("reactComposition avisa de los vídeos nuevos de un fotograma, todos juntos
   assert.deepEqual(log.splice(1, 1), [new Map([["a.mp4", "V"], ["b.mp4", "V"]])], "y quién los ha escrito");
   assert.deepEqual(log.slice(0, 3), [["a.mp4", "b.mp4"], "a.mp4", "b.mp4"]);
   assert.deepEqual(log.filter(Array.isArray), [["a.mp4", "b.mp4"], ["c.mp4"]]);
+});
+
+test("paints() dice si ya ha salido algún lienzo, en la composición o en una copia suya: el reproductor deja de adelantar trabajo", async () => {
+  const component = function C() {
+    return useCurrentFrame() < 2 ? null : createElement("canvas", { width: 4, height: 4, __media: { paint: () => ({ data: new Uint8Array(64), width: 4, height: 4 }) } });
+  };
+  const comp = reactComposition({ id: "C", component, width: 100, height: 100, fps: 30, durationInFrames: 4 }, { measure: fakeMeasure });
+  const copy = comp.again();
+  await compile(copy, { range: [0, 2], bitmaps: null });
+  assert.deepEqual([comp.paints(), copy.paints()], [false, false]);
+  await compile(copy, { range: [2, 3], bitmaps: null });
+  assert.deepEqual([comp.paints(), copy.paints()], [true, true]);
 });
 
 test("reactComposition pregunta una sola vez cuánto dura cada archivo con loop", async () => {

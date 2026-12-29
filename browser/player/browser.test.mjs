@@ -16,10 +16,24 @@ export default { width: 80, height: 40, fps: 30, durationInFrames: 60, backgroun
   { type: "text", text: "\\u2588\\u2588", x: 70, y: 30, size: 30, color: "#00ffff", font: "monospace" },
 ] };`;
 
-/** Página con un paquete de VIDEO y `body` dentro; `run` recibe la página abierta. */
-async function inBrowser({ body, args }, run) {
+// De 20 en 20 px: un degradado con cortes y las esquinas redondas, un filtro, una mezcla, un giro y tres mapas de bits.
+const DRAWING = `
+const box = (x, color, more) => ({ type: "rect", x, y: 0, width: 20, height: 40, color, ...more });
+const dot = (color, more) => ({ type: "bitmap", data: Uint8Array.from([...color, ...color]), y: 0, width: 20, height: 40, pixelWidth: 1, pixelHeight: 2, ...more });
+export default { width: 160, height: 40, fps: 30, durationInFrames: 60, background: "#000000", render: ({ frame }) => [
+  { type: "rect", x: 0, y: 0, width: 20, height: 40, radius: [20, 0, 0, 0], gradient: { type: "linear", angle: 180, stops: [[0, "#ff0000"], [0.75, "#ff0000"], [0.75, "#0000ff"], [1, "#0000ff"]] } },
+  { type: "group", filter: "grayscale(1)", children: [box(20, "#ff0000")] },
+  box(40, "#ff0000"), { type: "group", blend: "multiply", children: [box(40, "#808080")] },
+  { type: "group", x: 70, y: 20, rotate: 180, children: [{ type: "rect", x: -10, y: -20, width: 20, height: 20, color: "#00ff00" }] },
+  dot([255, 255, 0, 128], { x: 80 }), dot([64, 0, 0, 128], { x: 100, premultiplied: true }),
+  dot([frame * 4, 255, 255, 255], { x: 120, key: "k" + Math.floor(frame / 10) }),
+  { type: "group", x: 150, rotateY: 60, children: [box(-10, "#ffffff")] },
+] };`;
+
+/** Página con un paquete de `video` y `body` dentro; `run` recibe la página abierta. `points`: los que mira pixels(). */
+async function inBrowser({ body, args, video = VIDEO, width = 80, points = [[10, 20], [30, 20], [50, 20], [70, 10], [70, 30]] }, run) {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-player-"));
-  writeFileSync(join(dir, "video.mjs"), VIDEO);
+  writeFileSync(join(dir, "video.mjs"), video);
   await bundle({ entry: join(dir, "video.mjs"), ids: [], out: join(dir, "web"), mediaRoot: dir, minify: false });
   writeFileSync(join(dir, "web/test.html"), `<!doctype html><meta charset="utf-8"><body style="margin:0">${body}<script type="module" src="player.js"></script>
 <script type="module">
@@ -34,10 +48,10 @@ async function inBrowser({ body, args }, run) {
     // El contenido de un canvas de WebGPU solo se puede leer en la tarea que lo ha pintado: se pinta otra vez.
     await e.player.show(frame);
     const c = document.createElement("canvas");
-    Object.assign(c, { width: 80, height: 40 });
+    Object.assign(c, { width: ${width}, height: 40 });
     const x = c.getContext("2d");
-    x.drawImage(e.player.canvas, 0, 0, 80, 40);
-    return [[10, 20], [30, 20], [50, 20], [70, 10], [70, 30]].map(([a, b]) => [...x.getImageData(a, b, 1, 1).data].slice(0, 3));
+    x.drawImage(e.player.canvas, 0, 0, ${width}, 40);
+    return ${JSON.stringify(points)}.map(([a, b]) => [...x.getImageData(a, b, 1, 1).data].slice(0, 3));
   };
 </script>`);
   const server = await serveFolders({ "/": join(dir, "web") });
@@ -73,6 +87,18 @@ test("pinta, salta, reproduce hasta el final y se maneja con el teclado", { skip
     await page.key("m");
     assert.deepEqual(await page.evaluate(`[e.getCurrentFrame(), e.isMuted(), e.shadowRoot.querySelector(".seek").getAttribute("aria-valuetext")]`), [31, true, "0:01 of 0:02"]);
     assert.equal(await page.evaluate(`[...e.shadowRoot.querySelectorAll("button, input")].filter((b) => !b.getAttribute("aria-label")).length`), 0, "cada control tiene nombre");
+  }));
+
+test("pinta con los shaders del motor: degradados, filtros, mezclas, giros y mapas de bits", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
+  inBrowser({ video: DRAWING, width: 160, points: [[1, 1], [10, 20], [10, 35], [30, 20], [50, 20], [70, 10], [70, 30], [90, 20], [110, 20], [130, 20], [141, 20], [150, 20]], body: `<fullgpu-player src="player.js" style="width: 160px"></fullgpu-player>` }, async (page) => {
+    await page.evaluate(`until(() => window.e && seen.length)`);
+    const want = (c) => [[0, 0, 0], [255, 0, 0], [0, 0, 255], [54, 54, 54], [128, 0, 0], [0, 0, 0], [0, 255, 0], [128, 128, 0], [64, 0, 0], [c, 255, 255], [0, 0, 0], [255, 255, 255]];
+    // Con la misma `key` se queda el mapa de bits de antes, sin pedir otro.
+    for (const [frame, c] of [[20, 80], [23, 80], [33, 132], [20, 80]]) {
+      const got = await page.evaluate(`pixels(${frame})`);
+      assert.ok(near(got, want(c)), `${frame}: ${JSON.stringify(got)}`);
+    }
+    assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
   }));
 
 test("sin WebGPU enseña lo que haya dentro del elemento", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>

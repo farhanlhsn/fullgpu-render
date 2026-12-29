@@ -52,6 +52,27 @@ test("los puntos suspensivos que pone el motor también piden su fuente", async 
   for (const cut of [{ ellipsis: true, maxWidth: 10 }, { maxLines: 2 }, { maxLines: 2, spans: [{ text: "hola", font: "Arial" }] }]) assert.deepEqual(files(await b.need([spec("hola", "Uno", cut)])), ["fonts/a.woff2", "fonts/b.woff2"]);
 });
 
+test("si quien carga las fuentes no puede con una, cuenta la siguiente de la lista", async () => {
+  const b = book([{ family: "Uno", src: "fonts/a.woff2" }, { family: "Dos", src: "fonts/b.woff2" }]);
+  const asked = [spec("hola", "Uno, Dos")];
+  const [first, ...rest] = await b.need(asked);
+  assert.deepEqual([first.family, rest], ["Uno", []]);
+  assert.deepEqual([b.lose([first]), b.lose([first])], [true, false]);
+  assert.deepEqual((await b.need(asked)).map((f) => f.family), ["Uno", "Dos"]);
+  // wrap() lo hace solo, hasta que el medidor se queda conforme.
+  const seen = [];
+  const c = book([{ family: "Uno", src: "fonts/a.woff2" }, { family: "Dos", src: "fonts/b.woff2" }]);
+  const measure = c.wrap(async (specs) =>
+    specs.map(({ fonts }) => {
+      if (!fonts) return { width: 1 };
+      seen.push(fonts.map((f) => f.family));
+      return { lost: fonts.filter((f) => f.family === "Uno") };
+    }),
+  );
+  assert.deepEqual(await measure(asked), [{ width: 1 }]);
+  assert.deepEqual(seen, [["Uno"], ["Dos"]]);
+});
+
 test("cada cara se describe una vez, con los campos del motor", async () => {
   const b = book([{ family: "Var", src: "fonts/a.woff2", weight: "100 900", unicodeRange: "U+0-FF" }, { family: "Fija", src: "fonts/b.woff2", style: "italic" }]);
   const [first] = await b.need([spec("x", "Var")]);

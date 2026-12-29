@@ -23,11 +23,13 @@ function wav() {
   return Buffer.concat([head, data]);
 }
 
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 const FILES = {
   "public/data.json": '{"color":"#008000"}',
   "public/a.gif": GIF,
   "public/a.wav": wav(),
-  "photo.png": Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"),
+  "photo.png": PNG,
+  "public/dot.png": PNG,
   // Los dos paquetes que se usan tal como los tiene el proyecto, en lo mínimo.
   "node_modules/@remotion/media-utils/package.json": '{"name":"@remotion/media-utils","type":"module","main":"index.js"}',
   "node_modules/@remotion/media-utils/index.js": "export const visualizeAudio = ({ audioData }) => [audioData.channelWaveforms[0][100]]; export const useAudioData = () => { throw new Error('el del navegador'); };",
@@ -39,8 +41,8 @@ const FILES = {
   } });
   eval("0");`,
   "index.jsx": `
-import { useEffect, useState } from "react";
-import { AbsoluteFill, AnimatedImage, Composition, Img, Solid, continueRender, delayRender, getStaticFiles, registerRoot, staticFile, useCurrentFrame } from "remotion";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AbsoluteFill, AnimatedImage, Composition, Img, Solid, continueRender, createEffect, delayRender, getStaticFiles, registerRoot, staticFile, useCurrentFrame } from "remotion";
 import { TransitionSeries, linearTiming } from "@remotion/transitions";
 import { slide } from "@remotion/transitions/slide";
 import { Trail } from "@remotion/motion-blur";
@@ -82,7 +84,18 @@ const Sound = () => {
 const Imported = () => <Img src={photo} style={{ width: 80, height: 40 }} />;
 const Missing = () => <><LightLeak /><Solid width={80} height={40} color={getStaticFiles().length ? "#ffffff" : "#00ff00"} effects={[blur({ radius: 2 })]} /></>;
 
-const all = { Data, Transitions, Blur, Layout, Gifs, Lotties, Sound, Imported, Missing };
+/** Un <canvas> que pinta el proyecto, y uno de sus efectos. */
+const Canvas = () => {
+  const [ref, frame] = [useRef(null), useCurrentFrame()];
+  useLayoutEffect(() => { const c = ref.current.getContext("2d"); c.fillStyle = "#ff0000"; c.clearRect(0, 0, 80, 40); c.fillRect(0, 0, frame * 10, 40); }, [frame]);
+  return <canvas ref={ref} width={80} height={40} />;
+};
+const invert = createEffect({ type: "invert", label: "invert()", backend: "2d", setup: (to) => to.getContext("2d"), calculateKey: () => "", cleanup() {}, validateParams() {},
+  apply: ({ source, state: c, width, height }) => { Object.assign(c, { globalCompositeOperation: "copy" }).drawImage(source, 0, 0, width, height); Object.assign(c, { globalCompositeOperation: "difference", fillStyle: "white" }).fillRect(0, 0, width, height); } });
+const Effect = () => <Solid width={80} height={40} color="#ffff00" effects={[invert()]} />;
+const Css = () => <AbsoluteFill style={{ backgroundImage: "url(imported.png), linear-gradient(90deg, #ff0000 50%, #0000ff 50%)".replace("url(imported.png)", "url(" + staticFile("dot.png") + ")"), backgroundSize: "20px 40px, auto", backgroundRepeat: "no-repeat, repeat" }} />;
+
+const all = { Data, Transitions, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
 registerRoot(() => <>{Object.entries(all).map(([id, component]) => <Composition key={id} id={id} component={component} width={80} height={40} fps={30} durationInFrames={16} />)}</>);`,
 };
 
@@ -117,7 +130,7 @@ test("cada paquete de Remotion pinta en una página lo mismo que al renderizar, 
     writeFileSync(join(dir, name), content);
   }
   const { result } = await bundle({ entry: join(dir, "index.jsx"), ids: [], out: join(dir, "web"), mediaRoot: join(dir, "public"), minify: false });
-  assert.deepEqual(result.assets.map((a) => a.replace(/-[0-9a-f]{8}\./, "-*.")), ["a.gif", "a.wav", "data.json", "imported/photo-*.png"]);
+  assert.deepEqual(result.assets.map((a) => a.replace(/-[0-9a-f]{8}\./, "-*.")), ["a.gif", "a.wav", "data.json", "dot.png", "imported/photo-*.png"]);
   writeFileSync(join(dir, "web/test.html"), PAGE);
   const server = await serveFolders({ "/": join(dir, "web") });
   const chrome = await launchChrome();
@@ -137,6 +150,9 @@ test("cada paquete de Remotion pinta en una página lo mismo que al renderizar, 
       ["Sound", 0, [36, 44], [RED, BLACK]],
       ["Blur", 1, [20, 60], [[128, 128, 128], [255, 255, 255]]],
       ["Imported", 0, [40], [[0, 128, 0]]], // el PNG es verde al 50 %
+      ["Canvas", 4, [36, 44], [RED, BLACK]],
+      ["Effect", 0, [40], [BLUE]],
+      ["Css", 0, [10, 30, 60], [[128, 128, 0], RED, BLUE]],
     ]) {
       const { colors, said } = await look(id, frame, points);
       assert.ok(near(colors, want), `${id} ${frame}: ${JSON.stringify(colors)}`);
