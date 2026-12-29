@@ -339,7 +339,64 @@ pub enum Draw {
         /// Lo que se ve de cada punto (`mask-image`, `clip-path`), en las mismas coordenadas.
         #[serde(default)]
         mask: Option<Mask>,
+        /// Pasos de `filter`, en orden, después de `blur` y antes de recortar.
+        #[serde(default)]
+        filters: Vec<Filter>,
+        /// Lo que ya hay pintado detrás, filtrado, bajo los dibujos (`backdrop-filter`).
+        #[serde(default)]
+        backdrop: Option<Backdrop>,
+        /// Cómo se mezcla con lo que hay detrás en su capa (`mix-blend-mode`).
+        #[serde(default)]
+        blend: Blend,
+        /// Una capa aparte aunque nada más lo pida: lo de dentro no se mezcla con lo de detrás (`isolation: isolate`).
+        #[serde(default)]
+        isolate: bool,
     },
+}
+
+/// Un paso de `filter`. Las medidas, en las coordenadas de los dibujos del grupo.
+#[derive(Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Filter {
+    Blur { sigma: f32 },
+    /// Filas de r, g y b: tres factores del color sin premultiplicar y un término fijo. El resultado se limita a [0, 1].
+    Color { matrix: [[f32; 4]; 3] },
+    Opacity { amount: f32 },
+    /// Una sombra con la forma de lo pintado, debajo.
+    Shadow { offset: [f32; 2], sigma: f32, color: [f32; 4] },
+}
+
+/// Solo se ve dentro del rectángulo; el desenfoque refleja lo de dentro en sus bordes, como Chrome.
+#[derive(Deserialize)]
+pub struct Backdrop {
+    pub filters: Vec<Filter>,
+    pub rect: [f32; 4],
+    #[serde(default)]
+    pub radius: f32,
+}
+
+/// Modos de `mix-blend-mode`. El orden es el de `blended` en effects.wgsl.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
 }
 
 #[derive(Deserialize, Clone, Copy)]
