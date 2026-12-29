@@ -77,8 +77,12 @@ pub struct Source {
     pub rgb: bool,
     /// Si guarda más color que un píxel de cada cuatro (4:2:2, 4:4:4...).
     pub rich: bool,
+    /// Si en lo que guarda, cada dos píxeles seguidos de una fila comparten el color (4:2:2).
+    pub pairs: bool,
     /// Si tiene más de 8 bits por canal.
     pub deep: bool,
+    /// Ancho y alto guardados.
+    pub size: (u32, u32),
     /// Decodificador de la CPU, si no vale el que elige ffmpeg.
     pub decoder: Option<&'static str>,
     /// Segundo del archivo en el que dice acabar la pista.
@@ -109,7 +113,9 @@ impl Default for Source {
             alpha: false,
             rgb: false,
             rich: false,
+            pairs: false,
             deep: false,
+            size: (0, 0),
             decoder: None,
             end: None,
             tick: (1, 90_000),
@@ -181,7 +187,9 @@ impl Source {
             alpha,
             rgb,
             rich: ["422", "444", "440", "411", "nv16", "nv20", "nv24", "nv42", "p21", "p41", "y21", "v30", "xv", "vuy", "ayuv"].iter().any(|f| pixels.contains(f)),
+            pairs: ["422", "nv16", "nv20", "p21", "y21"].iter().any(|f| pixels.contains(f)),
             deep: pixels.ends_with("le") || pixels.ends_with("be"),
+            size: ["width", "height"].map(|k| track[k].as_u64().unwrap_or(0) as u32).into(),
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
             end: number(&track["duration"]).map(|d| start + d).or(last),
             tick: text("time_base").split_once('/').and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?))).unwrap_or((1, 90_000)),
@@ -236,11 +244,6 @@ impl Source {
             Self { rich: true, deep, .. } => Packing::Planes { deep: *deep },
             _ => Packing::Nv12,
         }
-    }
-
-    /// Si sus fotogramas pasan por una tubería aunque los decodifique NVDEC: sin copias solo va el NV12.
-    pub fn piped(&self) -> bool {
-        self.cpu_only().is_some() || self.packing() != Packing::Nv12
     }
 
     pub fn tick(&self) -> f64 {
@@ -401,8 +404,8 @@ mod tests {
         assert_eq!(parse(json!({ "pix_fmt": "yuva444p12le" })).opaque().packing(), Packing::Planes { deep: true });
         assert_eq!(parse(json!({ "pix_fmt": "yuva420p" })).opaque().packing(), Packing::Nv12);
         let film = parse(json!({ "pix_fmt": "yuv422p10le" }));
-        assert!(film.piped() && !film.plain() && film.cpu_only().is_none(), "NVDEC puede con algunos");
-        assert!(!Source::default().piped());
+        assert!(film.pairs && !film.plain() && film.cpu_only().is_none(), "NVDEC puede con algunos");
+        assert!(!parse(json!({ "pix_fmt": "yuv444p10le" })).pairs);
     }
 
     #[test]

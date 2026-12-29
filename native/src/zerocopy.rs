@@ -4,12 +4,13 @@
 //! Sincronización: siempre espera la CPU (la valla del submit antes de leer desde CUDA, cuStreamSynchronize antes de
 //! leer desde Vulkan), con varios buffers en vuelo para que nadie se quede parado.
 
-use crate::ffmpeg::{self, padded_row};
+use crate::ffmpeg;
 use crate::gpu::Compositor;
 use crate::feed::{Aborted, Feed};
 use crate::export::{Export, Kind};
 use crate::layout::{rational, Scene, Stream};
 use crate::pixels::{Color, Pixels};
+use crate::source::Packing;
 use crate::Stats;
 use anyhow::{anyhow, bail, ensure, Context};
 use ash::vk;
@@ -233,13 +234,29 @@ impl Drop for Encoder {
     }
 }
 
+/// En qué formato deja los fotogramas de un plano, y lo que ocupa cada fila.
+pub fn stored_pixels(s: &Stream) -> Pixels {
+    match s.source.packing() {
+        Packing::Planes { deep: false } => Pixels::Yuv444p,
+        Packing::Planes { deep: true } => Pixels::Yuv444p16le,
+        _ => Pixels::Nv12,
+    }
+}
+
+pub fn stored_row(s: &Stream) -> u32 {
+    let (w, h) = ffmpeg::stored_size(s);
+    stored_pixels(s).planes(w, h)[0].pitch
+}
+
 /// NVDEC + scale_cuda dentro del proceso; da los mismos fotogramas que `ffmpeg::decode_args`.
 pub struct Decoder(*mut c_void);
 unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn open(cuda: &Cuda, path: &str, s: &Stream, fps: f64) -> anyhow::Result<Self> {
-        ensure!(!s.source.piped(), "{}", s.source.cpu_only().unwrap_or("its colors do not fit in NV12"));
+        if let Some(why) = s.source.cpu_only() {
+            bail!("{why}");
+        }
         let (path, filters, (w, h)) = (CString::new(path)?, CString::new(ffmpeg::filters(s, fps, true))?, ffmpeg::stored_size(s));
         let (p, err) = call(|e, n| unsafe { fg_dec_open(cuda.0, path.as_ptr(), s.source.track as c_int, ffmpeg::seek(s).0, filters.as_ptr(), w as c_int, h as c_int, e, n) });
         ensure!(!p.is_null(), "{err}");
@@ -298,7 +315,7 @@ struct Job {
 }
 
 fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
-    let row = padded_row(ffmpeg::stored_size(&s).0);
+    let row = stored_row(&s);
     let mut dec = match Decoder::open(&cuda, &path, &s, fps) {
         Ok(d) => d,
         // Sin NVDEC para este archivo, o el plano empieza cuando ya ha terminado: lo resuelve la tubería.
@@ -380,8 +397,8 @@ impl Session {
                 for s in feed.starting(f) {
                     comp.add_source(&s.id, s.w, s.h, &s.source);
                     let (w, h) = ffmpeg::stored_size(&s);
-                    let slots = if s.source.piped() { 0 } else { DEC_SLOTS };
-                    let bufs = buffers(comp.device(), &cuda, Pixels::Nv12, w, h, slots)?;
+                    let slots = if s.source.cpu_only().is_some() { 0 } else { DEC_SLOTS };
+                    let bufs = buffers(comp.device(), &cuda, stored_pixels(&s), w, h, slots)?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
@@ -446,7 +463,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::export::Temps;
-    use crate::ffmpeg::{nv12_size, strip_rows};
+    use crate::ffmpeg::{nv12_size, padded_row, strip_rows};
     use crate::layout::Layout;
     use crate::rasters::BUDGET;
     use crate::source::Source;
@@ -504,6 +521,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA que decodifique HEVC 4:4:4"]
+    fn los_de_todo_el_color_tambien_van_sin_copias() {
+        let c = Compositor::new(64, 32, "#000000").unwrap();
+        let cuda = Cuda::open(c.device()).unwrap();
+        // El 4:2:2 solo lo decodifican las GPU más nuevas.
+        for (pixels, deep, needed) in [("yuv444p", 1, true), ("yuv444p10le", 2, true), ("yuv422p10le", 2, false)] {
+            let path = format!("{}/target/test-todo-{pixels}.mp4", env!("CARGO_MANIFEST_DIR"));
+            ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=1", "-c:v", "libx265", "-x265-params", "log-level=error", "-pix_fmt", pixels, &path]), &Default::default()).unwrap();
+            for (w, h, halve) in [(320u32, 240u32, 0), (200, 150, 0), (100, 74, 1)] {
+                let s = Stream { source: Arc::new(crate::source::Source::probe(&path).unwrap()), frames: 12, w, h, halve, ..Default::default() };
+                let mut dec = match Decoder::open(&cuda, &path, &s, 30.0) {
+                    Err(e) if !needed => return eprintln!("{pixels}: {e}"),
+                    dec => dec.unwrap(),
+                };
+                let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, &s, 30.0, true), ffmpeg::frame_bytes(&s, true)).unwrap();
+                let (row, size) = (stored_row(&s), stored_pixels(&s).size(w, h));
+                let shared = SharedBuffer::new(c.device(), &cuda, size).unwrap();
+                for f in 0..12 {
+                    assert!(dec.next(&shared, row).unwrap());
+                    let mut got = Vec::new();
+                    strip_rows(&shared.read(size as usize), w as usize * deep, row as usize, h as usize * 3, &mut got);
+                    assert!(got == cli.next_frame().unwrap().unwrap(), "{pixels} a {w}x{h}: el fotograma {f} es distinto");
+                }
+            }
+        }
+    }
+
 
     fn temps(out: &str) -> std::mem::ManuallyDrop<Temps> {
         std::mem::ManuallyDrop::new(Temps::new(out, &Export::default()).unwrap())

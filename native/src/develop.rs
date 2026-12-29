@@ -54,6 +54,15 @@ pub struct Print {
     pub view: wgpu::TextureView,
     group: wgpu::BindGroup,
     planes: bool,
+    uniform: wgpu::Buffer,
+}
+
+impl Print {
+    /// Si el siguiente fotograma, en tres planos, trae U y V a la mitad de ancho.
+    pub fn halves(&self, queue: &wgpu::Queue, on: bool) {
+        let at = (std::mem::offset_of!(Uniform, kind) + 4) as u64;
+        queue.write_buffer(&self.uniform, at, bytemuck::bytes_of(&if on { 1.0f32 } else { 0.0 }));
+    }
 }
 
 pub struct Developer {
@@ -88,7 +97,7 @@ impl Developer {
     /// Para los fotogramas que se suban a `y` y `uv` (en tres planos, a las tres capas de `y`); `size`, el de la imagen ya derecha.
     pub fn print(&self, device: &wgpu::Device, s: &Source, (w, h): (u32, u32), y: &wgpu::Texture, uv: &wgpu::Texture) -> Print {
         use wgpu::util::DeviceExt;
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("source"), contents: bytemuck::bytes_of(&Uniform::new(s)), usage: wgpu::BufferUsages::UNIFORM });
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("source"), contents: bytemuck::bytes_of(&Uniform::new(s)), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         let out = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("source"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -109,7 +118,7 @@ impl Developer {
         let entries: Vec<_> = resources.into_iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
         let pipe = if planes { &self.planes } else { &self.pipe };
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("source"), layout: &pipe.get_bind_group_layout(0), entries: &entries });
-        Print { view: out.create_view(&Default::default()), group, planes }
+        Print { view: out.create_view(&Default::default()), group, planes, uniform }
     }
 
     pub fn run(&self, enc: &mut wgpu::CommandEncoder, print: &Print) {

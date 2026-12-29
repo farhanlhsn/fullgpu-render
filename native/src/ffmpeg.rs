@@ -52,12 +52,17 @@ pub fn media_path(root: &str, file: &str) -> String {
     }
 }
 
+/// Si un 4:2:2 sale de la CPU a su tamaño, con U y V a la mitad de ancho: el color lo repite la GPU, y va un tercio menos por la tubería.
+fn paired(s: &Stream, gpu: bool) -> bool {
+    !gpu && s.source.pairs && s.source.size == stored_size(s) && matches!(s.source.packing(), Packing::Planes { .. })
+}
+
 /// Bytes de cada fotograma decodificado.
-pub fn frame_bytes(s: &Stream) -> usize {
+pub fn frame_bytes(s: &Stream, gpu: bool) -> usize {
     match s.source.packing() {
         Packing::Nv12 => nv12_size(s.w, s.h),
         Packing::Rgba => (s.w * s.h * 4) as usize,
-        Packing::Planes { deep } => (s.w * s.h * if deep { 6 } else { 3 }) as usize,
+        Packing::Planes { deep } => (s.w * s.h * if paired(s, gpu) { 2 } else { 3 }) as usize * if deep { 2 } else { 1 },
     }
 }
 
@@ -102,10 +107,12 @@ fn scaling(w: u32, h: u32, halve: u32, format: &str) -> String {
 }
 
 /// Formato de los fotogramas de un vídeo sin transparencia ni RGB.
-fn yuv(source: &Source) -> &'static str {
-    match source.packing() {
-        Packing::Planes { deep: false } => "yuv444p",
-        Packing::Planes { deep: true } => "yuv444p16le",
+fn yuv(s: &Stream, gpu: bool) -> &'static str {
+    match (s.source.packing(), paired(s, gpu)) {
+        (Packing::Planes { deep: false }, false) => "yuv444p",
+        (Packing::Planes { deep: true }, false) => "yuv444p16le",
+        (Packing::Planes { deep: false }, true) => "yuv422p",
+        (Packing::Planes { deep: true }, true) => "yuv422p16le",
         _ => "nv12",
     }
 }
@@ -115,17 +122,24 @@ fn yuv(source: &Source) -> &'static str {
 pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     let (src, (w, h)) = (&s.source, stored_size(s));
     let timed = format!("{},{}", timing(s), sampling(fps, s.step));
-    let rich = matches!(src.packing(), Packing::Planes { .. });
+    let (rich, format) = (matches!(src.packing(), Packing::Planes { .. }), yuv(s, gpu));
     if gpu {
         // Primero, un color para cada píxel: el que guarda para él, sin mezclar, como Chrome con los 4:2:2.
-        let full = if rich { format!("scale_cuda=interp_algo=nearest:format={},", yuv(src)) } else { String::new() };
-        return format!("{timed},{full}{}", scaling(w, h, s.halve, yuv(src)));
+        let full = if rich { format!("scale_cuda=interp_algo=nearest:format={format},") } else { String::new() };
+        return format!("{timed},{full}{}", scaling(w, h, s.halve, format));
     }
     let how = if s.halve > 0 { "area" } else { "bicubic" };
     let (matrix, range) = (src.matrix.name(), if src.full_range { "full" } else { "limited" });
     let read = format!("in_color_matrix={matrix}:in_range={range}");
     match (src.rgba(), src.alpha) {
-        (false, _) if rich => format!("{timed},scale=flags=neighbor:in_h_chr_pos=128:in_v_chr_pos=128:{read}:out_color_matrix={matrix}:out_range={range},format={},scale=w={w}:h={h}:flags={how}", yuv(src)),
+        (false, _) if rich => {
+            let read = format!("in_h_chr_pos=128:in_v_chr_pos=128:out_h_chr_pos=128:out_v_chr_pos=128:{read}:out_color_matrix={matrix}:out_range={range}");
+            // A la mitad o menos ya hay un color para cada píxel, sin repetirlo, y de una vez es más rápido.
+            if src.size.0 >= 2 * w || paired(s, gpu) {
+                return format!("{timed},scale=w={w}:h={h}:flags={how}:{read},format={format}");
+            }
+            format!("{timed},scale=flags=neighbor:{read},format={format},scale=w={w}:h={h}:flags={how}")
+        }
         (false, _) => format!("{timed},scale=w={w}:h={h}:flags={how}:{read}:out_color_matrix={matrix}:out_range={range},format=nv12"),
         // Premultiplicado antes de escalar: si no, asoma en los bordes el color de lo que no se ve.
         (true, true) => format!("{timed},scale={read}:out_range=full:flags=accurate_rnd+full_chroma_int,format=gbrap,premultiply=inplace=1,scale=w={w}:h={h}:flags={how},format=rgba"),
@@ -148,7 +162,7 @@ pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
     if src.back.is_finite() {
         args.extend(strings(&["-noaccurate_seek", "-ss", &seek(s).0.to_string()]));
     }
-    let download = if gpu { format!(",hwdownload,format={}", yuv(src)) } else { String::new() };
+    let download = if gpu { format!(",hwdownload,format={}", yuv(s, gpu)) } else { String::new() };
     let vf = format!("{}{download}", filters(s, fps, gpu));
     args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string(), "-f", "rawvideo", "-"]));
     args
@@ -240,7 +254,7 @@ pub fn ending(path: &str, s: &Stream, fps: f64, gpu: bool) -> Option<Vec<u8>> {
     for back in [1.0, 10.0, f64::INFINITY] {
         let at = (end - back).max(0.0);
         let tail = Stream { src_start_sec: at, rate: 1.0, step: 1, frames: i32::MAX as usize, ..s.clone() };
-        let mut dec = Decoder::spawn(&decode_args(path, &tail, fps, gpu), frame_bytes(s)).ok()?;
+        let mut dec = Decoder::spawn(&decode_args(path, &tail, fps, gpu), frame_bytes(s, gpu)).ok()?;
         let mut last = None;
         while let Ok(Some(frame)) = dec.next_frame() {
             last = Some(frame);
@@ -276,14 +290,14 @@ impl Frames {
         if !gpu {
             on_cpu(path, stream);
         }
-        let dec = Decoder::spawn(&decode_args(path, stream, fps, gpu), frame_bytes(stream))?;
+        let dec = Decoder::spawn(&decode_args(path, stream, fps, gpu), frame_bytes(stream, gpu))?;
         Ok(Self { path: path.into(), stream: stream.clone(), fps, gpu, dec, got: 0, done: false })
     }
 
     /// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
     pub fn quick(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
         let stream = Stream { frames: 1, ..stream.clone() };
-        let dec = Decoder::spawn(&decode_args(path, &stream, fps, false), frame_bytes(&stream))?;
+        let dec = Decoder::spawn(&decode_args(path, &stream, fps, false), frame_bytes(&stream, false))?;
         Ok(Self { path: path.into(), stream, fps, gpu: false, dec, got: 0, done: false })
     }
 
@@ -309,12 +323,12 @@ impl Frames {
                 *gpu = false;
                 CPU_ONLY.lock().unwrap().get_or_insert_default().insert(path.clone());
                 on_cpu(path, s);
-                self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s))?;
+                self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s, false))?;
                 continue;
             } else if let Some(decoder) = s.source.decoder {
                 warn(path, format!("{}: its transparency is lost, because this ffmpeg has no {decoder} decoder", name(path)));
                 s.source = std::sync::Arc::new(crate::source::Source { decoder: None, ..(*s.source).clone() });
-                self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s))?;
+                self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s, false))?;
                 continue;
             }
             anyhow::bail!("could not decode any picture of {path} ({}): {}", s.source.format, reason(&said, path));
@@ -543,6 +557,23 @@ mod tests {
         assert!(overlay.contains("-c:v libvpx-vp9") && overlay.contains("premultiply=inplace=1,scale=w=360:h=640") && overlay.contains("format=rgba"), "{overlay}");
     }
 
+    #[test]
+    fn el_color_de_mas_se_repite_solo_si_hace_falta() {
+        let args = |w: u32, h: u32, gpu: bool| {
+            let film = Source { rich: true, pairs: true, deep: true, size: (1920, 1080), ..Default::default() };
+            let s = stream(0.0, 1.0, 9, w, h, film);
+            (decode_args("in", &s, 30.0, gpu).join(" "), frame_bytes(&s, gpu) / (w * h) as usize)
+        };
+        let (same, bytes) = args(1920, 1080, false);
+        assert!(same.contains("format=yuv422p16le") && !same.contains("neighbor") && bytes == 4, "{same}");
+        let (less, bytes) = args(1280, 720, false);
+        assert!(less.contains("scale=flags=neighbor:") && less.contains("format=yuv444p16le,scale=w=1280:h=720:flags=bicubic") && bytes == 6, "{less}");
+        let (half, bytes) = args(960, 540, false);
+        assert!(!half.contains("neighbor") && half.ends_with("format=yuv444p16le -frames:v 9 -f rawvideo -") && bytes == 6, "{half}");
+        let (gpu, bytes) = args(1920, 1080, true);
+        assert!(gpu.contains("scale_cuda=interp_algo=nearest:format=yuv444p16le,scale_cuda=w=1920") && bytes == 6, "{gpu}");
+    }
+
     fn make(name: &str, args: &[&str]) -> String {
         let path = format!("{}/target/{name}", env!("CARGO_MANIFEST_DIR"));
         let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i"]).args(args).arg(&path).status().unwrap();
@@ -590,9 +621,9 @@ mod tests {
             let path = make(name, &[&[film(pixels).as_str(), "-pix_fmt", pixels][..], args].concat());
             let s = stream(0.0, 1.0, 5, W as u32, H as u32, Source::probe(&path).unwrap());
             let size = if s.source.deep { 2 } else { 1 };
-            assert_eq!(frame_bytes(&s), W * H * 3 * size, "{name}");
+            assert_eq!([true, false].map(|gpu| frame_bytes(&s, gpu)), [3, if s.source.pairs { 2 } else { 3 }].map(|n| W * H * n * size), "{name}");
             for gpu in [true, false] {
-                let mut dec = Decoder::spawn(&decode_args(&path, &s, 30.0, gpu), frame_bytes(&s)).unwrap();
+                let mut dec = Decoder::spawn(&decode_args(&path, &s, 30.0, gpu), frame_bytes(&s, gpu)).unwrap();
                 let Some(frame) = dec.next_frame().unwrap() else {
                     assert!(gpu, "{name}");
                     continue;
@@ -600,7 +631,8 @@ mod tests {
                 on_gpu += gpu as usize;
                 let wide = if pixels.starts_with("yuv422") { 2 } else { 1 };
                 for (x, y) in [(20, 10), (21, 10), (22, 11), (23, 12), (24, 13), (201, 100)] {
-                    let got = [0, 1, 2].map(|k| frame[((k * H + y) * W + x) * size + size - 1] as i32);
+                    let half = paired(&s, gpu) as usize + 1; // U y V, a la mitad de ancho
+                    let got = [0, 1, 2].map(|k| if k == 0 { y * W + x } else { W * H + ((k - 1) * H + y) * (W / half) + x / half }).map(|i| frame[i * size + size - 1] as i32);
                     let want = [100, if x / wide % 2 == 1 { 60 } else { 200 }, if y % 2 == 1 { 70 } else { 190 }];
                     assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1), "{name}, en la GPU {gpu}, ({x}, {y}): {got:?}, no {want:?}");
                 }

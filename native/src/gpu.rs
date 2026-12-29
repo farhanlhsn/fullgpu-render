@@ -769,9 +769,18 @@ impl Compositor {
     pub fn upload(&self, name: &str, nv12: &[u8]) {
         let s = &self.sources[name];
         if s.y.depth_or_array_layers() == 3 {
-            let row = nv12.len() as u32 / s.h / 3;
-            let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(s.h) };
-            return self.queue.write_texture(s.y.as_image_copy(), nv12, rows, s.y.size());
+            // U y V llegan enteros o, los de un 4:2:2, a la mitad de ancho.
+            let size = s.y.format().block_copy_size(None).unwrap();
+            let half = nv12.len() as u32 == s.w * s.h * size * 2;
+            s.print.as_ref().expect("los planos se revelan").halves(&self.queue, half);
+            let mut from = 0;
+            for (z, w) in [s.w, s.w >> half as u32, s.w >> half as u32].into_iter().enumerate() {
+                let to = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: 0, y: 0, z: z as u32 }, ..s.y.as_image_copy() };
+                let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * size), rows_per_image: None };
+                self.queue.write_texture(to, &nv12[from..], rows, wgpu::Extent3d { width: w, height: s.h, depth_or_array_layers: 1 });
+                from += (w * s.h * size) as usize;
+            }
+            return;
         }
         if s.y.format() == wgpu::TextureFormat::Rgba8Unorm {
             return self.write(&s.y, nv12, s.w * 4, s.w, s.h);
@@ -783,6 +792,12 @@ impl Compositor {
 
     fn copy_source(&self, enc: &mut wgpu::CommandEncoder, name: &str, buffer: &wgpu::Buffer) {
         let s = &self.sources[name];
+        if s.y.depth_or_array_layers() == 3 {
+            s.print.as_ref().expect("los planos se revelan").halves(&self.queue, false);
+            let row = padded_row(s.w * s.y.format().block_copy_size(None).unwrap());
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(s.h) };
+            return enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer, layout }, s.y.as_image_copy(), s.y.size());
+        }
         let row = padded_row(s.w);
         for (tex, offset) in [(&s.y, 0), (&s.uv, (row * s.h) as u64)] {
             let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None };
@@ -1787,6 +1802,14 @@ mod tests {
         near(developed(&film, &planes([63 << 8, 102 << 8, 240 << 8], true))(8), [255, 0, 0], "rojo de 16 bits");
         near(developed(&Source { deep: false, ..film.clone() }, &planes([63, 102, 240], false))(8), [255, 0, 0], "rojo de 8 bits");
         near(developed(&Source { light: Light::Pq, wide: true, matrix: Matrix::Bt2020, ..film.clone() }, &planes([143 << 8, 128 << 8, 128 << 8], true))(8), [186, 186, 186], "PQ de 16 bits");
+        let mut pairs = planes([63 << 8, 102 << 8, 240 << 8], true);
+        pairs.truncate(16 * 8 * 2 * 2);
+        for (i, v) in pairs[256..].chunks_mut(2).enumerate() {
+            v[1] = if i < 64 { 102 } else if i % 8 < 4 { 240 } else { 128 }; // V, a la mitad de ancho: rojo solo a la izquierda
+        }
+        let px = developed(&film, &pairs);
+        near(px(7), [255, 0, 0], "4:2:2, izquierda");
+        assert!(px(8)[0] < 70, "4:2:2, derecha: {:?}", px(8));
         let full = Source { full_range: true, ..film.clone() };
         near(developed(&full, &planes([1023 << 6, 512 << 6, 512 << 6], true))(8), [255, 255, 255], "blanco de rango completo");
         near(developed(&full, &planes([512 << 6, 512 << 6, 512 << 6], true))(8), [128, 128, 128], "gris de rango completo");

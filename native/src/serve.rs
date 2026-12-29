@@ -589,12 +589,11 @@ impl Videos {
     fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, scrub: bool, fps: f64) -> anyhow::Result<Source> {
         let path = ffmpeg::media_path(&self.root, &s.file);
         #[cfg(feature = "zerocopy")]
-        if let Some(cuda) = self.cuda.as_ref().filter(|_| !s.source.piped()) {
+        if let Some(cuda) = self.cuda.as_ref().filter(|_| s.source.cpu_only().is_none()) {
             match zerocopy::Decoder::open(cuda, &path, s, fps) {
                 Ok(dec) => {
                     let (w, h) = ffmpeg::stored_size(s);
-                    let row = padded_row(w);
-                    let size = (row * h * 3 / 2) as u64;
+                    let (row, size) = (zerocopy::stored_row(s), zerocopy::stored_pixels(s).size(w, h));
                     let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
                     let health = Health { path, stream: s.clone(), fps, got: 0, hurt: false };
                     return Ok(Source::Shared { dec, bufs, turn: 0, row, health });
