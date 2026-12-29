@@ -324,7 +324,7 @@ impl Session {
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
-                    let (cuda, stream, path, fps, b) = (cuda.clone(), s.clone(), format!("{}/{}", feed.root, s.file), feed.scene.fps, bufs.clone());
+                    let (cuda, stream, path, fps, b) = (cuda.clone(), s.clone(), crate::ffmpeg::media_path(&feed.root, &s.file), feed.scene.fps, bufs.clone());
                     workers.push(thread::spawn(move || decode(cuda, stream, path, fps, b, free_rx, tx)));
                     active.push(Source { stream: s, frames, free, bufs });
                 }

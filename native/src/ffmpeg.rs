@@ -36,6 +36,14 @@ pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usiz
     .collect()
 }
 
+/// Ruta de un medio: `file` va desde `root`. En Windows, lo que está en otro disco solo se puede decir con su ruta absoluta.
+pub fn media_path(root: &str, file: &str) -> String {
+    match file.as_bytes() {
+        [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic() => file.to_string(),
+        _ => format!("{root}/{file}"),
+    }
+}
+
 pub fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -68,8 +76,25 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Carga una imagen (PNG, JPEG, WebP...) con ffmpeg como RGBA premultiplicado.
+/// PNG de 8 bits por canal, sin abrir ffmpeg: da los mismos píxeles y es lo que hay por cada fotograma de una imagen animada.
+fn load_png(path: &str) -> Option<crate::text::TextImage> {
+    let data = std::fs::read(path).ok()?;
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.get(24) != Some(&8) {
+        return None;
+    }
+    let p = resvg::tiny_skia::Pixmap::decode_png(&data).ok()?;
+    Some(crate::text::TextImage { w: p.width(), h: p.height(), rgba: p.take(), bleed: [0, 0] })
+}
+
+/// Carga una imagen (PNG, JPEG, WebP...) como RGBA premultiplicado.
 pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
+    match load_png(path) {
+        Some(image) => Ok(image),
+        None => decode_image(path),
+    }
+}
+
+fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path])
         .output()?;
@@ -166,6 +191,29 @@ mod tests {
         let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../media/");
         assert!(probe_full_range(&format!("{media}tablet.mp4")).unwrap(), "tablet es yuvj420p (pc)");
         assert!(!probe_full_range(&format!("{media}phone.mp4")).unwrap(), "phone es tv");
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_png_leido_aqui_es_igual_que_con_ffmpeg() {
+        let dir = std::env::temp_dir().join(format!("fullgpu-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for format in ["rgba", "rgb24", "gray", "ya8", "pal8", "rgba64be"] {
+            let path = dir.join(format!("{format}.png")).to_str().unwrap().to_string();
+            let source = "testsrc2=s=97x61,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)'";
+            run(&strings(&["-v", "error", "-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", format, &path])).unwrap();
+            assert_eq!(load_png(&path).is_some(), format != "rgba64be", "{format}");
+            let (own, reference) = (load_image(&path).unwrap(), decode_image(&path).unwrap());
+            assert_eq!((own.w, own.h), (reference.w, reference.h), "{format}");
+            assert!(own.rgba == reference.rgba, "{format}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ruta_de_un_medio() {
+        assert_eq!(media_path("/a/public", "../b.png"), "/a/public/../b.png");
+        assert_eq!(media_path("C:/a", "D:/cache/b.png"), "D:/cache/b.png");
     }
 
     #[test]

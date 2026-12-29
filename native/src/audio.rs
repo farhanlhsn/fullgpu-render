@@ -58,7 +58,7 @@ fn length(sources: &[Source]) -> usize {
 
 /// Mezcla el audio de un layout en `out` (AAC); false si no hay nada que suene (vídeos sin pista de sonido).
 pub fn mix(root: &str, audio: &Audio, out: &str) -> anyhow::Result<bool> {
-    let sources = sources(audio, |file| probe_channels(&format!("{root}/{file}")))?;
+    let sources = sources(audio, |file| probe_channels(&crate::ffmpeg::media_path(root, file)))?;
     let len = length(&sources);
     if len == 0 {
         return Ok(false);
@@ -143,7 +143,7 @@ impl Source<'_> {
         if indexed {
             args.extend(["-ss".into(), self.seek.to_string()]);
         }
-        args.extend(["-i".into(), format!("{root}/{}", self.file)]);
+        args.extend(["-i".into(), crate::ffmpeg::media_path(root, &self.file)]);
         args.extend(strings(&["-map", "0:a:0", "-af", &f.join(","), "-f", "f32le", "-"]));
         args
     }
