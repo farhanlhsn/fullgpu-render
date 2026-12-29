@@ -199,7 +199,7 @@ test("un efecto pinta en el <canvas> de su ref, que dura de un fotograma al sigu
 test("los avisos de un <canvas> dicen su componente aunque salgan más tarde, o desde el efecto de otro", needs("@napi-rs/canvas"), async () => {
   const { told } = await project(
     entry(
-      `return <Chart paint={(c) => c.getContext("webgl")} />;`,
+      `return <Chart paint={(c) => c.getContext("bitmaprenderer")} />;`,
       `const Chart = ({ paint }) => {
          const ref = useRef(null); const [handle] = useState(() => delayRender());
          useEffect(() => { setTimeout(() => { paint(ref.current); paint(document.createElement("canvas")); continueRender(handle); }, 5); }, []);
@@ -207,7 +207,7 @@ test("los avisos de un <canvas> dicen su componente aunque salgan más tarde, o 
        };`,
     ),
   );
-  assert.deepEqual(told, [`getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": Chart`, `getContext("webgl") is not supported: only "2d" and, with the npm package webgpu, "webgpu": undefined`]);
+  assert.deepEqual(told, [`getContext("bitmaprenderer") is not supported: only "2d", "webgl", "webgl2" and "webgpu": Chart`, `getContext("bitmaprenderer") is not supported: only "2d", "webgl", "webgl2" and "webgpu": undefined`]);
 });
 
 test("onVideoFrame recibe cada fotograma de un vídeo para pintarlo en un <canvas>, también congelado o con efectos", needs("@napi-rs/canvas"), async () => {

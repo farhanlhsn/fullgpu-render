@@ -17,7 +17,10 @@ export async function mountElements(found) {
     const { ref } = host.props;
     if (own.ref === ref && own.el === el) continue;
     own.cleanup?.();
-    Object.assign(own, { ref, el, cleanup: setRef(ref, el) });
+    const unset = setRef(ref, el);
+    // Su contexto de WebGL se suelta al quitarlo, después de la limpieza de los efectos del proyecto, que aún lo usan.
+    const cleanup = () => (unset?.(), fiber.gone && Promise.resolve().then(() => el.gpu?.dispose?.()));
+    Object.assign(own, { ref, el, cleanup });
   }
 }
 
@@ -29,7 +32,7 @@ async function canvasOf(host, own) {
     if (e.missing) return void warn(`a <canvas> is not drawn: ${e.message}`, host.owner);
     throw e;
   }
-  const el = own.el ?? Object.assign(createCanvas(), { author: host.owner });
+  const el = own.el ?? Object.assign(createCanvas(), { author: host.owner, owned: true });
   for (const [k, initial] of [["width", 300], ["height", 150]]) {
     const v = host.props[k] == null ? initial : Number(host.props[k]);
     // Como en el DOM, asignar el tamaño borra lo pintado: solo cuando cambia el atributo.
