@@ -1,7 +1,8 @@
 // Tests del SDK de composición: nodos (rect, text, image, video, group, sequence) -> formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { composition, rect, text, image, svg, video, audio, group, sequence, compile, drawCount, measureSpec } from "./compose.mjs";
+import { composition, rect, text, image, svg, video, audio, group, sequence, compile, drawCount, measureSpec, probeSize, shownSize } from "./compose.mjs";
+import * as mat from "./matrix.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
 const comp = (render, opts = {}) => composition({ width: 200, height: 100, fps: 30, durationInFrames: 10, background: "#101010", ...opts }, render);
@@ -273,6 +274,28 @@ test("render puede ser asíncrono (la capa React calcula el layout así)", async
 test("rect: el radio no pasa de la mitad del lado corto (como CSS)", async () => {
   const [r] = await draws(() => rect({ x: 0, y: 0, width: 100, height: 20, radius: 999, color: "#000" }));
   assert.equal(r.radius, 10);
+});
+
+test("un relleno redondo sabe qué borde lleva encima, para no asomar por fuera de él", async () => {
+  const box = { x: 0, y: 0, width: 50, height: 30, radius: 8 };
+  const under = async (node) => (await draws(() => node))[0].under;
+  assert.deepEqual(await under(rect({ ...box, color: "red", border: { width: 2, color: "rgba(0,0,0,0.5)" } })), [2, 0.5]);
+  const sides = { widths: [0, 0, 3, 0], colors: Array(4).fill([1, 0, 0, 1]), styles: Array(4).fill("solid") };
+  assert.deepEqual(await under(rect({ ...box, color: "blue", border: { width: [0, 0, 3, 0], color: "red" } })), sides);
+  assert.deepEqual((await under(rect({ ...box, gradient: { type: "radial", stops: ["red", "blue"] }, border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  assert.deepEqual((await under(rect({ ...box, radius: [8, 0, 0, 0], color: "blue", border: { width: 2, color: "red" } }))).widths, [2, 2, 2, 2]);
+  // En una caja cuadrada Chrome los pinta uno detrás de otro, como hasta ahora.
+  assert.equal(await under(rect({ ...box, radius: 0, color: "red", border: { width: 2 } })), undefined);
+  assert.equal(await under(rect({ ...box, radius: [0, 0, 0, 0], color: "red", border: { width: [1, 2, 1, 2] } })), undefined);
+  // Uno que se pinta aparte (varios fondos en React).
+  assert.deepEqual(await under(rect({ ...box, color: "red", under: { width: 2, color: "#000" } })), [2, 1]);
+  assert.deepEqual((await under(image({ ...box, src: "a.png", under: { width: 2, color: "#000" } }))).widths, [2, 2, 2, 2]);
+});
+
+test("text: lang va al motor, también en un trozo", async () => {
+  const comp = composition({ ...small }, () => [text({ x: 0, y: 0, size: 40, text: ["直", { text: "骨", lang: "zh-Hans" }], lang: "ja" })]);
+  const [spec] = (await compile(comp)).scene.texts;
+  assert.deepEqual([spec.lang, spec.spans], ["ja", [{ text: "直" }, { text: "骨", lang: "zh-Hans" }]]);
 });
 
 test("rect: border dibuja un trazo encima del relleno; sin color ni degradado solo el trazo", async () => {
@@ -590,6 +613,58 @@ test("un svg sin tamaño no pinta nada, y sin SVG no hay lista de svgs", async (
   assert.deepEqual([out.frames[0].draws, "svgs" in out], [[], false]);
 });
 
+test("filter, backdrop y blend: en un group o en un nodo suelto, a la escala con que se ven", async () => {
+  const one = async (node) => (await compile(composition({ width: 100, height: 100, durationInFrames: 1 }, () => node))).frames[0].draws;
+  const box = { x: 10, y: 20, width: 30, height: 40 };
+  const [g] = await one(group({ scale: 2, filter: "drop-shadow(1px 2px 3px #ff0000) opacity(0.5)", blend: "overlay", opacity: 0.5 }, [rect(box)]));
+  assert.deepEqual(g.filters, [{ kind: "shadow", offset: [2, 4], sigma: 6, color: [1, 0, 0, 1] }, { kind: "opacity", amount: 0.5 }]);
+  assert.deepEqual([g.blend, g.opacity, g.draws[0].opacity], ["overlay", 0.5, 1]);
+  assert.deepEqual((await one(group({ filter: "blur(3px)" }, [rect(box)])))[0], (await one(group({ blur: 3 }, [rect(box)])))[0], "solo blur es el de siempre");
+  const [r] = await one(rect({ ...box, radius: 5, color: "#ffffff", opacity: 0.4, backdrop: "blur(2px)" }));
+  assert.deepEqual([r.backdrop, r.opacity], [{ filters: [{ kind: "blur", sigma: 2 }], rect: [10, 20, 30, 40], radius: 5 }, 0.4]);
+  const [b] = await one(group({ backdrop: { filter: "invert(1)", x: 1, y: 2, width: 3, height: 4 } }, []));
+  assert.deepEqual(b.backdrop.rect, [1, 2, 3, 4]);
+  await assert.rejects(one(rect({ ...box, blend: "add" })), /blend "add" is not supported/);
+  await assert.rejects(one(rect({ ...box, filter: "glow(3px)" })), /filter glow\(3px\): it is not supported/);
+  assert.deepEqual(await one(rect({ ...box, blend: "normal", filter: "none" })), await one(rect(box)), "lo que no hace nada no cambia nada");
+});
+
+test("planos 3D que se atraviesan: se avisa, porque no se parten por donde se cortan", async () => {
+  const said = new Set();
+  const face = (deg) => group({ matrix: mat.rotation(deg, 0, 1, 0), box: [-20, -20, 40, 40] }, [rect({ x: -20, y: -20, width: 40, height: 40 })]);
+  const scene = (...faces) => compile(composition({ width: 100, height: 100, durationInFrames: 3 }, () => group({ matrix: mat.rotation(30, 1, 0, 0), preserve3d: true }, faces)), { warn: (m) => said.add(m) });
+  await scene(face(10));
+  assert.equal(said.size, 0);
+  await scene(face(10), face(80));
+  assert.deepEqual([...said], ["3D planes that pass through each other are drawn one in front of the other, not cut where they meet"]);
+});
+
+test("compile con scale: un group en 3D, filtrado y con lo de detrás, como si estuviera escrito a ese tamaño", async () => {
+  const at = (k) => composition({ width: 200 * k, height: 100 * k, durationInFrames: 1 }, () => [
+    group({ matrix: mat.multiply(mat.around(mat.perspective(300 * k), 100 * k, 50 * k), mat.translation(130 * k, 50 * k), mat.around(mat.rotation(-50, 0, 1, 0), 30 * k, 20 * k)), box: [0, 0, 60 * k, 40 * k], filter: `drop-shadow(${3 * k}px ${4 * k}px ${2 * k}px red) hue-rotate(20deg)` }, [rect({ x: 0, y: 0, width: 60 * k, height: 40 * k, radius: 6 * k })]),
+    group({ matrix: mat.around(mat.skewing(20), 10 * k, 5 * k), backdrop: { filter: `blur(${5 * k}px)`, x: 5 * k, y: 6 * k, width: 70 * k, height: 30 * k, radius: 8 * k }, mask: { kind: "linear", from: [5 * k, 0], to: [70 * k, 0], stops: [[0, 1], [1, 0]] } }, [rect({ x: 5 * k, y: 6 * k, width: 9 * k, height: 9 * k })]),
+  ]);
+  const flat = (v) => (typeof v === "object" && v ? Object.entries(v).flatMap(([k, x]) => flat(x).map(([p, y]) => [`${k}.${p}`, y])) : [["", v]]);
+  for (const k of [2, 0.5]) {
+    const [a, b] = [(await compile(at(1), { scale: k })).frames[0].draws, (await compile(at(k))).frames[0].draws].map(flat);
+    assert.deepEqual(a.map(([p]) => p), b.map(([p]) => p));
+    a.forEach(([p, v], i) => (typeof v === "number" ? close(v, b[i][1], 1e-6) : assert.equal(v, b[i][1], p)));
+  }
+});
+
+test("drawCount: filtros, mezclas y lo de detrás", () => {
+  const d = { kind: "shape" };
+  const g = (more) => drawCount([{ kind: "group", draws: [d], ...more }]);
+  const color = { kind: "color", matrix: [] };
+  assert.equal(g({ filters: [color] }), 3, "una pasada y la mezcla");
+  assert.equal(g({ filters: Array(6).fill(color) }), 4, "cinco colores por pasada");
+  assert.equal(g({ filters: [{ kind: "shadow", sigma: 4 }, { kind: "opacity", amount: 0.5 }] }), 5);
+  assert.equal(g({ blend: "multiply" }), 3, "con su copia de lo de detrás");
+  assert.equal(g({ blend: "plus-lighter" }), 2);
+  assert.equal(g({ isolate: true }), 2);
+  assert.equal(g({ backdrop: { filters: [{ kind: "blur", sigma: 13 }] } }), 7);
+});
+
 const clipAt = (t) => [
   audio({ src: "a.mp3", from: 0, volume: 1 }),
   video({ src: "v.mp4", x: 0, y: 0, width: 100, height: 100, startFrom: 1 }),
@@ -655,4 +730,150 @@ test("compile con signal: se para aunque la composición no espere a nada", asyn
   setTimeout(() => c.abort(new Error("ya basta")), 5);
   await assert.rejects(compile(composition({ ...small, durationInFrames: 1e9 }, () => (n++, [])), { signal: c.signal, sink: async () => {} }), /ya basta/);
   assert.ok(n < 1e7);
+});
+
+test("probeSize: el tamaño con el que se ve, con el giro y la forma de los píxeles", () => {
+  const of = (track, ...more) => shownSize({ streams: [{ codec_type: "video", width: 1920, height: 1080, ...track }, ...more] });
+  assert.deepEqual(of({}), { w: 1920, h: 1080 });
+  for (const rotation of [90, -90, 270]) assert.deepEqual(of({ side_data_list: [{ side_data_type: "CPB" }, { rotation }] }), { w: 1080, h: 1920 });
+  assert.deepEqual(of({ side_data_list: [{ rotation: -180 }] }), { w: 1920, h: 1080 });
+  assert.deepEqual(of({ width: 720, height: 576, sample_aspect_ratio: "16:15" }), { w: 768, h: 576 });
+  assert.deepEqual(of({ width: 640, height: 360, sample_aspect_ratio: "1:2" }), { w: 640, h: 720 });
+  assert.deepEqual(of({ sample_aspect_ratio: "0:1" }), { w: 1920, h: 1080 }, "sin declarar");
+  const cover = { disposition: { attached_pic: 1 } };
+  assert.deepEqual(of({ ...cover, width: 600, height: 600 }, { width: 320, height: 180 }), { w: 320, h: 180 });
+  assert.equal(of(cover), null, "una canción con carátula");
+  assert.throws(() => probeSize("no-existe.mp4"), /could not read the video no-existe\.mp4: No such file/);
+});
+
+test("video: sin imagen avisa y no pinta nada, pero se sigue oyendo", async () => {
+  const warned = [];
+  const out = await compile(comp(() => video({ src: "a.m4a", x: 0, y: 0, width: 10, height: 10, volume: 1 })), { probe: async () => null, warn: (m) => warned.push(m) });
+  assert.deepEqual([out.streams.length, out.frames[0].draws.length, out.audio.clips.length], [0, 0, 1]);
+  assert.ok(warned.length > 0 && new Set(warned).size === 1);
+  assert.match(warned[0], /a\.m4a has no video track/);
+});
+
+test("video: transparent y toneMapped solo llegan al motor cuando quitan algo", async () => {
+  const one = async (props) => (await compile(comp(() => video({ src: "v.webm", x: 0, y: 0, width: 10, height: 10, ...props })), { probe })).streams[0];
+  const plain = await one({ transparent: true, toneMapped: true });
+  assert.ok(!("opaque" in plain) && !("raw" in plain));
+  const bare = await one({ transparent: false, toneMapped: false });
+  assert.deepEqual([bare.opaque, bare.raw], [true, true]);
+  const both = await compile(comp(() => [video({ src: "v.webm", x: 0, y: 0, width: 10, height: 10 }), video({ src: "v.webm", x: 0, y: 0, width: 10, height: 10, transparent: false })]), { probe });
+  assert.equal(both.streams.length, 2);
+});
+
+// ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------
+
+const paintOf = async (nodes, opts = {}) => (await compile(composition({ width: 400, height: 200, durationInFrames: 1 }, () => nodes), opts)).frames[0].draws;
+const BOX = { x: 10, y: 20, width: 100, height: 50 };
+
+test("rect con lo de siempre sigue siendo un dibujo shape, también con cuatro esquinas iguales", async () => {
+  const old = await paintOf(rect({ ...BOX, radius: 8, color: "red", border: { width: 2, color: "blue" }, shadow: { y: 4, blur: 8, color: "black", clip: true } }));
+  assert.deepEqual(old.map((d) => d.kind), ["shape", "shape", "shape"]);
+  assert.deepEqual(await paintOf(rect({ ...BOX, radius: [8, 8, [8, 8], 8], color: "red", border: { width: [2, 2, 2, 2], color: "blue", style: "solid" }, shadow: [{ y: 4, blur: 8, color: "black", clip: true }] })), old);
+});
+
+test("un radio por esquina: escala con el grupo y encoge si dos no caben en un lado", async () => {
+  const [d] = await paintOf(group({ scale: 2 }, rect({ ...BOX, radius: [10, 0, [30, 5], 0], color: "red" })));
+  assert.deepEqual([d.kind, d.rect, d.radii, d.color], ["paint", [20, 40, 200, 100], [[20, 20], [0, 0], [60, 10], [0, 0]], [1, 0, 0, 1]]);
+  const [e] = await paintOf(rect({ ...BOX, radius: [50, 50, 0, 0], color: "red" }));
+  assert.deepEqual(e.radii, [[50, 50], [50, 50], [0, 0], [0, 0]]);
+  const [f] = await paintOf(rect({ ...BOX, radius: [100, 0, 0, 100], color: "red" }));
+  assert.deepEqual(f.radii, [[25, 25], [0, 0], [0, 0], [25, 25]]);
+  await assert.rejects(paintOf(rect({ ...BOX, radius: [1, 2] })), /list of 4/);
+});
+
+test("degradados con paradas: lineal, radial y cónico, en baldosas", async () => {
+  const [a] = await paintOf(rect({ ...BOX, gradient: { angle: 90, stops: ["red", [0.2, "lime"], [0.1, "blue"]] } }));
+  assert.deepEqual(a.gradient, { kind: "linear", angle: Math.PI / 2, stops: [[0, 1, 0, 0, 1], [0.2, 0, 1, 0, 1], [0.2, 0, 0, 1, 1]] });
+  const dots = { type: "radial", center: [5, 5], radius: 2, repeat: true, stops: ["red", "transparent"] };
+  const [b] = await paintOf(group({ x: 100, scale: 2 }, rect({ ...BOX, gradient: dots, tile: { x: 1, y: 0, width: 10, height: 10, stepX: 10, stepY: 10 } })));
+  assert.deepEqual([b.gradient.geo, b.gradient.repeat, b.tile, b.step], [[10, 10, 4, 4], true, [122, 40, 20, 20], [20, 20]]);
+  const [c] = await paintOf(rect({ ...BOX, gradient: { type: "conic", center: [50, 25], angle: 90, stops: ["red", "blue"] } }));
+  assert.deepEqual(c.gradient.geo, [50, 25, 0.25, 0]);
+  await assert.rejects(paintOf(rect({ ...BOX, gradient: { stops: Array(40).fill("red") } })), /at most 32/);
+  await assert.rejects(paintOf(rect({ ...BOX, color: "pinkk" })), /unknown color/);
+});
+
+test("varias sombras, de atrás adelante: las de fuera, el fondo, las interiores y el borde", async () => {
+  const shadow = [{ y: 2, blur: 4, color: "red", clip: true }, { spread: 5, color: "blue", clip: true }, { inset: true, x: 3, blur: 6, spread: 1, color: "lime" }];
+  const d = await paintOf(rect({ ...BOX, radius: 10, color: "white", shadow, border: { width: 2, color: "black" } }));
+  assert.deepEqual(d.map((e) => e.kind + (e.stroke ? "-stroke" : "")), ["paint", "shape", "shape", "paint", "shape-stroke"]);
+  assert.deepEqual([d[0].rect, d[0].radii[0], d[0].shadow.hole, d[0].shadow.holeRadii[0]], [[5, 15, 110, 60], [15, 15], [10, 20, 100, 50], [10, 10]]);
+  const inner = d[3];
+  assert.deepEqual([inner.shadow.inset, inner.shadow.sigma, inner.shadow.hole, inner.rect], [true, 3, [12, 22, 96, 46], [16, 23, 94, 44]]);
+});
+
+test("borde con un ancho, un color y un estilo por lado", async () => {
+  const [d] = await paintOf(rect({ ...BOX, border: { width: [0, 0, 3, 0], color: "red", style: "dashed" } }));
+  assert.deepEqual([d.kind, d.border.widths, d.border.colors[2], d.border.styles[2]], ["paint", [0, 0, 3, 0], [1, 0, 0, 1], "dashed"]);
+  assert.deepEqual(await paintOf(rect({ ...BOX, border: { width: [0, 0, 0, 0] } })), []);
+  await assert.rejects(paintOf(rect({ ...BOX, border: { width: 1, style: "wavy" } })), /unknown border style/);
+});
+
+test("image con fit y position: la baldosa sale del tamaño natural de la imagen", async () => {
+  const sizeOf = () => ({ w: 400, h: 100, ratio: 4 });
+  const img = async (props) => (await paintOf(image({ src: "a.png", ...BOX, ...props }), { sizeOf }))[0];
+  assert.deepEqual(await img({}), { kind: "image", id: "img0", quad: [10, 20, 100, 50], radius: 0, opacity: 1 });
+  assert.deepEqual((await img({ fit: "contain" })).tile, [10, 32.5, 100, 25]);
+  assert.deepEqual((await img({ fit: "cover", position: ["left", "top"] })).tile, [10, 20, 200, 50]);
+  assert.deepEqual((await img({ fit: "cover", position: ["75%", 0] })).tile, [-65, 20, 200, 50]);
+  assert.deepEqual((await img({ fit: "none", position: [5, "100%"] })).tile, [15, -30, 400, 100]);
+  assert.deepEqual((await img({ fit: "scale-down" })).tile, [10, 32.5, 100, 25]);
+  assert.equal((await img({ radius: [4, 0, 0, 0] })).kind, "paint");
+  await assert.rejects(img({ fit: "zoom" }), /unknown fit/);
+  const [svg] = await paintOf(image({ src: "a.svg", ...BOX, fit: "cover" }), { sizeOf });
+  assert.deepEqual([svg.kind, svg.clip.rect, svg.draws[0].x], ["group", [10, 20, 100, 50], -40]);
+});
+
+test("vídeo con position, fit none y un radio por esquina", async () => {
+  const probe = async () => ({ w: 200, h: 200 });
+  const vid = async (props) => (await paintOf(video({ src: "a.mp4", ...BOX, ...props }), { probe }))[0];
+  assert.deepEqual((await vid({ position: ["50%", "0%"] })).uv, [0, 0, 1, 0.5]);
+  assert.deepEqual((await vid({ position: ["50%", "50%"] })).uv, (await vid({})).uv);
+  const none = await vid({ fit: "none" });
+  assert.deepEqual([none.rect, none.uv], [[10, 20, 100, 50], [0.25, 0.375, 0.75, 0.625]]);
+  const small = await vid({ fit: "contain", position: ["right", 0] });
+  assert.deepEqual([small.rect, small.uv], [[60, 20, 50, 50], [0, 0, 1, 1]]);
+  const cut = await vid({ radius: [10, 0, 0, 0] });
+  assert.deepEqual([cut.kind, cut.mask.kind, cut.mask.radii[0]], ["group", "box", [10, 10]]);
+});
+
+test("texto con trazo, funciones de la fuente, espacios y recorte", async () => {
+  const [t] = (await compile(comp(() => [text({ text: ["a", { text: "b", stroke: { width: 4, color: "blue" }, rise: 6, features: ["smcp"], wordSpacing: 2 }], x: 0, y: 0, size: 20, stroke: { width: 2, color: "#FF0000", under: true }, features: { tnum: 1 }, wordSpacing: 3, indent: 10, maxWidth: 90, wrap: "word", maxLines: 2, balance: true })]), { probe })).scene.texts;
+  assert.deepEqual([t.stroke, t.features, t.wordSpacing, t.indent, t.wrap, t.maxLines, t.balance], [{ width: 2, color: "#ff0000", under: true }, { tnum: 1 }, 3, 10, "word", 2, true]);
+  assert.deepEqual([t.spans[1].stroke, t.spans[1].rise, t.spans[1].features, t.spans[1].wordSpacing], [{ width: 4, color: "#0000ff" }, 6, { smcp: 1 }, 2]);
+});
+
+test("la sombra translúcida de un texto con trazo es una sola silueta", async () => {
+  const { scene: { texts }, frames } = await compile(comp(() => [text({ text: "a", x: 0, y: 0, size: 20, stroke: { width: 2, color: "red" }, shadow: { x: 1, y: 1, color: "rgba(0,0,0,0.5)" } })]), { probe });
+  assert.deepEqual([texts[0].color, texts[0].stroke.color], ["#000000", "#000000"]);
+  assert.equal(frames[0].draws[0].opacity ?? frames[0].draws[0].alpha, 0.5);
+});
+
+test("un group que recorta con esquinas distintas, con máscara y filtro: se filtra, se recorta y se enmascara", async () => {
+  const box = rect({ x: 0, y: 0, width: 100, height: 50, color: "#ff0000" });
+  const mask = { kind: "linear", from: [0, 0], to: [100, 0], stops: [[0, 1], [1, 0]] };
+  const [g] = await paintOf([group({ clip: { x: 0, y: 0, width: 100, height: 50, radius: [10, 0, 0, 0] }, mask, filter: "grayscale(1)" }, box)]);
+  assert.deepEqual([g.mask.kind, g.filters, g.draws[0].mask.kind, g.draws[0].filters.length], ["linear", undefined, "box", 1]);
+  const [one] = await paintOf([group({ clip: { x: 0, y: 0, width: 100, height: 50, radius: [10, 0, 0, 0] }, filter: "grayscale(1)" }, box)]);
+  assert.deepEqual([one.mask.kind, one.filters.length, one.draws[0].kind], ["box", 1, "shape"]);
+});
+
+test("una deformación en perspectiva cuenta el tamaño de los fondos y de los textos con degradado", async () => {
+  const stops = { type: "linear", stops: ["#f00", "#0f0", "#00f"] };
+  const far = (node) => paintOf([group({ x: 200, y: 100, perspective: 500, rotateY: 40 }, node)]);
+  const [a] = await far(rect({ x: -50, y: -25, width: 100, height: 50, gradient: stops }));
+  const [b] = await far(rect({ x: -50, y: -25, width: 100, height: 50, color: "#fff" }));
+  assert.deepEqual(a.matrix, b.matrix);
+  assert.equal((await far(text({ text: "hola", x: 0, y: 0, size: 40, gradient: stops })))[0].draws[0].kind, "paint");
+});
+
+test("group({ opacity }) multiplica la de sus hijos aunque se pisen; isolate: true lo hace una capa", async () => {
+  const two = [rect({ x: 0, y: 0, width: 10, height: 10, color: "#ff0000" }), rect({ x: 5, y: 0, width: 10, height: 10, color: "#00ff00" })];
+  assert.deepEqual((await paintOf([group({ opacity: 0.5 }, two)])).map((d) => [d.kind, d.opacity]), [["shape", 0.5], ["shape", 0.5]]);
+  const [g] = await paintOf([group({ opacity: 0.5, isolate: true }, two)]);
+  assert.deepEqual([g.isolate, g.opacity, g.draws.map((d) => d.opacity)], [true, 0.5, [1, 1]]);
 });

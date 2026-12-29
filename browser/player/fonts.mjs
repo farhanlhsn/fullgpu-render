@@ -1,5 +1,6 @@
 // Las fuentes de un proyecto en una página (los `fonts` de un layout, ver sdk/fonts.mjs): cada una es un FontFace que se carga antes de
 // medir y de pintar. Llevan un nombre propio, así que no cambian las letras de la página ni las de otro reproductor, y al revés.
+import { readNow } from "#platform";
 import { fontSources } from "../../sdk/fonts.mjs";
 
 const PERCENT = ["ascentOverride", "descentOverride", "lineGapOverride", "sizeAdjust"];
@@ -45,7 +46,7 @@ export class PageFonts {
       if (own.done) continue;
       const url = fontSources(f.src).find((s) => !s.local);
       try {
-        const face = new FontFace(own.name, bytesNow(url), descriptors(f));
+        const face = new FontFace(own.name, readNow(url), descriptors(f));
         if (face.status !== "loaded") throw new Error("not a font");
         this.add(own, face);
       } catch {
@@ -165,14 +166,4 @@ export class PageFonts {
     }
     return this.files.get(url);
   }
-}
-
-/** Los bytes de una URL sin esperar: la página se queda parada hasta que llegan. */
-function bytesNow(url) {
-  const req = new XMLHttpRequest();
-  req.open("GET", url, false);
-  req.overrideMimeType("text/plain; charset=x-user-defined");
-  req.send();
-  if (req.status && !(req.status >= 200 && req.status < 300)) throw new Error(`HTTP ${req.status}`);
-  return Uint8Array.from(req.responseText, (c) => c.charCodeAt(0) & 255);
 }

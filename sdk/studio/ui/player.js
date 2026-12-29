@@ -14,7 +14,8 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
   const p = {
     info: null, frame: 0, playing: false, rate: 1, loop: true, in: null, out: null, quality: "auto", hasSound: true, soundLength: 2,
     /** Primer y último fotograma que se reproducen. */
-    range: () => [p.in ?? 0, p.out ?? p.info.durationInFrames - 1],
+    range: () => [p.in ?? 0, p.out ?? (p.info?.durationInFrames ?? 1) - 1],
+    from: 0, // fotograma en el que se puso en marcha
   };
   let run = null; // reproducción en marcha
   let still = null; // { frame, scrub } que se está pidiendo parado
@@ -206,6 +207,11 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
       if (playing) p.play();
       else show(false);
     },
+    /** El proyecto se ha quedado sin composiciones. */
+    unload() {
+      if (p.playing) stop();
+      p.info = pending = null;
+    },
     seek(frame, { scrub = false } = {}) {
       if (!p.info) return;
       const playing = p.playing;
@@ -229,6 +235,7 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
       sound.unlock();
       link.forget();
       p.playing = true;
+      p.from = p.frame;
       begin();
       on.state();
     },

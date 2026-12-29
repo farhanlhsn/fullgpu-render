@@ -23,7 +23,7 @@ export async function audioInfo(url) {
 export async function pictureInfo(url, what) {
   if (what === "getVideoMetadata") {
     const { w, h, duration } = await media.info(url);
-    if (!w) throw new Error(`${url} has no picture`);
+    if (!w) throw new Error(`${what}(): ${url} has no video track`);
     return { width: w, height: h, duration };
   }
   const image = await createImageBitmap(await (await get(url, what)).blob());

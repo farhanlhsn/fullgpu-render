@@ -3,9 +3,12 @@
 //
 // Un vídeo repite los mismos elementos en miles de fotogramas, así que nada se busca dos veces: cada elemento distinto (por sus
 // etiqueta, clases y ancestros) es un solo `Element` con sus reglas, y su estilo calculado se guarda en el contexto de su padre.
-import { UA } from "./layout.mjs";
+import { toColor } from "../color.mjs";
+import { fontWeight, four, isLength } from "./css.mjs";
+import { FONT_SIZES, LISTS, ROOT_TEXT, uaStyle } from "./layout.mjs";
+import { listStyle } from "./lists.mjs";
 import { SVG_STYLE } from "./svg.mjs";
-import { pixels, resolveValue, split, substitute, visible } from "./values.mjs";
+import { pixels, resolveValue, split, substitute } from "./values.mjs";
 
 const SIDES = ["Top", "Right", "Bottom", "Left"];
 const box = (a, b = "") => SIDES.map((s) => a + s + b);
@@ -14,6 +17,8 @@ const INSET = ["top", "right", "bottom", "left"];
 const BACKGROUND = ["Color", "Image", "Position", "Size", "Repeat", "Origin", "Clip", "Attachment"].map((k) => `background${k}`);
 const DECORATION = ["Line", "Color", "Style", "Thickness"].map((k) => `textDecoration${k}`);
 const FONT = ["fontStyle", "fontVariant", "fontWeight", "fontStretch", "fontSize", "lineHeight", "fontFamily"];
+const LIST = ["listStyleType", "listStylePosition", "listStyleImage"];
+const OUTLINE = ["outlineWidth", "outlineStyle", "outlineColor"];
 
 /** Lo que anula cada atajo al ponerse encima de otro estilo. */
 const RESETS = {
@@ -23,7 +28,9 @@ const RESETS = {
   border: ["borderWidth", "borderStyle", "borderColor", ...box("border"), ...["Width", "Style", "Color"].flatMap((k) => box("border", k))],
   ...Object.fromEntries(["Width", "Style", "Color"].map((k) => [`border${k}`, box("border", k)])),
   ...Object.fromEntries(box("border").map((b) => [b, [`${b}Width`, `${b}Style`, `${b}Color`]])),
-  borderRadius: CORNERS, background: BACKGROUND, gap: ["rowGap", "columnGap"], overflow: ["overflowX", "overflowY"], textDecoration: DECORATION, font: FONT,
+  borderRadius: CORNERS, background: BACKGROUND, gap: ["rowGap", "columnGap"], overflow: ["overflowX", "overflowY"], textDecoration: DECORATION, font: FONT, listStyle: LIST,
+  outline: OUTLINE, WebkitTextStroke: ["WebkitTextStrokeWidth", "WebkitTextStrokeColor"], backgroundPosition: ["backgroundPositionX", "backgroundPositionY"],
+  fontVariant: ["fontVariantNumeric", "fontVariantCaps", "fontVariantLigatures"],
   flex: ["flexGrow", "flexShrink", "flexBasis"], flexFlow: ["flexDirection", "flexWrap"], placeItems: ["alignItems", "justifyItems"],
   placeContent: ["alignContent", "justifyContent"], placeSelf: ["alignSelf", "justifySelf"],
   mask: ["maskImage", "maskPosition", "maskSize", "maskRepeat", "maskOrigin", "maskClip", "maskComposite", "maskMode"],
@@ -37,7 +44,7 @@ const RENAMED = {
   wordWrap: "overflowWrap", gridGap: "gap", gridRowGap: "rowGap", gridColumnGap: "columnGap", inlineSize: "width", blockSize: "height", minInlineSize: "minWidth",
   minBlockSize: "minHeight", maxInlineSize: "maxWidth", maxBlockSize: "maxHeight", overflowInline: "overflowX", overflowBlock: "overflowY",
   borderStartStartRadius: "borderTopLeftRadius", borderStartEndRadius: "borderTopRightRadius", borderEndEndRadius: "borderBottomRightRadius", borderEndStartRadius: "borderBottomLeftRadius",
-  WebkitBoxAlign: "alignItems", WebkitBoxPack: "justifyContent",
+  WebkitBoxAlign: "alignItems", WebkitBoxPack: "justifyContent", textWrapMode: "textWrap", lineClamp: "WebkitLineClamp",
 };
 for (const [axis, start, end] of [["Inline", "Left", "Right"], ["Block", "Top", "Bottom"]]) {
   for (const [edge, side] of [["Start", start], ["End", end]]) {
@@ -49,41 +56,36 @@ for (const [axis, start, end] of [["Inline", "Left", "Right"], ["Block", "Top", 
 const UNPREFIXED = /^Webkit(Mask.*|BackgroundClip|BackdropFilter|BoxShadow|Transform(Origin)?|Filter|BorderRadius|BoxSizing|ClipPath|TextDecoration.*|Flex.*|AlignItems|JustifyContent|UserSelect|PerspectiveOrigin|Perspective|BackfaceVisibility|FontFeatureSettings|Hyphens)$/;
 
 /** Lo que no cambia un fotograma: nada que avisar. */
-const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|listStyle.*|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
+const NO_EFFECT = /^(cursor|tabSize|MozTabSize|OTabSize|WebkitTapHighlightColor|(Webkit|Moz|ms)?[tT]extSizeAdjust|WebkitFontSmoothing|MozOsxFontSmoothing|textRendering|appearance|Webkit(Appearance|TouchCallout|OverflowScrolling|UserDrag|PrintColorAdjust)|resize|scroll.*|overscroll.*|touchAction|caretColor|accentColor|colorScheme|contain.*|orphans|widows|break(Before|After|Inside)|page.*|printColorAdjust|unicodeBidi|speak.*|imeMode|fontDisplay|quotes|borderCollapse|borderSpacing|WebkitLocale|fieldSizing|interpolateSize|viewTransition.*)$/;
 
 /** Valores que ya son los de cualquier elemento: no se le pasan al layout, que tendría que mirarlos (o avisaría de ellos). */
 const INITIAL = {
   ...Object.fromEntries([...box("margin"), ...box("padding")].map((k) => [k, "0px"])),
-  ...Object.fromEntries(["maxWidth", "maxHeight", "backgroundImage", "boxShadow", "filter", "backdropFilter", "transform", "translate", "scale", "rotate", "clipPath", "maskImage", "textDecorationLine", "float", "clear", "perspective"].map((k) => [k, "none"])),
+  ...Object.fromEntries(["maxWidth", "maxHeight", "backgroundImage", "boxShadow", "filter", "backdropFilter", "transform", "translate", "scale", "rotate", "clipPath", "maskImage", "textDecorationLine", "float", "clear", "perspective", "WebkitLineClamp", "listStyleImage", ...box("border", "Style")].map((k) => [k, "none"])),
   ...Object.fromEntries(["minWidth", "minHeight", ...INSET, "zIndex", "flexBasis", "alignSelf", "justifySelf", "aspectRatio", "willChange", "isolation", "columns"].map((k) => [k, "auto"])),
-  ...Object.fromEntries(["fontVariant", "fontStretch", "fontFeatureSettings", "fontVariationSettings", "fontKerning", "wordBreak", "overflowWrap", "mixBlendMode", "backgroundBlendMode", "alignItems", "alignContent", "justifyContent", "justifyItems", "rowGap", "columnGap"].map((k) => [k, "normal"])),
+  ...Object.fromEntries(["fontVariant", "fontVariantNumeric", "fontVariantCaps", "fontVariantLigatures", "fontStretch", "fontFeatureSettings", "fontVariationSettings", "fontKerning", "wordBreak", "overflowWrap", "mixBlendMode", "backgroundBlendMode", "alignItems", "alignContent", "justifyContent", "justifyItems", "rowGap", "columnGap"].map((k) => [k, "normal"])),
   fontKerning: "auto", fontOpticalSizing: "auto", backgroundColor: "rgba(0, 0, 0, 0)", opacity: "1", position: "static", boxSizing: "border-box", flexGrow: "0", order: "0", visibility: "visible",
-  overflow: "visible", verticalAlign: "baseline", textOverflow: "clip", textWrap: "wrap", textWrapMode: "wrap", hyphens: "manual", direction: "ltr", tableLayout: "auto",
+  overflow: "visible", verticalAlign: "baseline", textOverflow: "clip", textWrap: "wrap", listStylePosition: "outside", WebkitTextStrokeWidth: "0px", paintOrder: "normal", objectFit: "fill", hyphens: "manual", direction: "ltr", tableLayout: "auto",
   color: "#000000", fontSize: "16px", fontWeight: "400", fontStyle: "normal", backfaceVisibility: "visible", transformStyle: "flat", wordSpacing: "0px", textIndent: "0px",
 };
+const MARKER = /^(color|font.*|letterSpacing|textTransform)$/; // lo que se puede decir de un ::marker
+const initial = (k) => INITIAL[k] ?? ROOT_TEXT[k] ?? undefined;
 /** Funciones de transform que no mueven nada. */
 const STILL = /(translate|rotate|skew)[XYZ]?\(\s*0(px|deg|%)?\s*(,\s*0(px|deg|%)?\s*)*\)|scale[XYZ]?\(\s*1\s*(,\s*1\s*)*\)/g;
 const same = (a, b) => a === b || (b === "0px" && a === "0") || (b === "rgba(0, 0, 0, 0)" && a === "transparent");
 
 /** Propiedades que se heredan y que un `inherit` puede pedir. */
-const INHERITED = new Set(["color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "fontVariant", "fontStretch", "letterSpacing", "lineHeight", "textAlign", "textTransform", "textShadow", "textIndent", "textUnderlineOffset", "whiteSpace", "wordSpacing", "wordBreak", "overflowWrap", "textWrap", "direction", "visibility", "fill", "stroke", "strokeWidth"]);
+const INHERITED = new Set([...Object.keys(ROOT_TEXT), "fontStretch", "direction", "fill", "stroke", "strokeWidth"]);
 const UNITLESS = new Set(["lineHeight", "opacity", "zIndex", "flex", "flexGrow", "flexShrink", "order", "fontWeight", "fillOpacity", "strokeOpacity", "WebkitLineClamp", "scale"]);
-const FONT_SIZES = { "xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32, "xxx-large": 48 };
 
 /** Dentro de un <svg> solo cuentan estas; las demás (márgenes, fondos...) no hacen nada en un navegador. */
 const IN_SVG = new Set([...SVG_STYLE, "x", "y", "cx", "cy", "r", "rx", "ry", "width", "height", "d", "transform", "transformOrigin", "transformBox", "translate", "rotate", "scale", "display"]);
 
 const NUMBER = /^-?(\d+\.?\d*|\.\d+)$/;
 const KEYWORD = /^(inherit|initial|unset|revert|revert-layer)$/i;
-const isMath = /^(calc|min|max|clamp)\(/i;
-const isLength = (t) => /^[-+.\d]/.test(t) || isMath.test(t);
 
 // ---------- Declaraciones ----------
 
-const four = (v) => {
-  const [t, r = t, b = t, l = r] = split(v, " ");
-  return [t, r, b, l];
-};
 const BORDER_STYLES = /^(auto|none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i;
 /** `1px solid red`, en cualquier orden -> [grosor, estilo, color]. */
 function borderParts(v) {
@@ -92,7 +94,6 @@ function borderParts(v) {
   const width = parts.find((p) => isLength(p) || /^(thin|medium|thick)$/i.test(p));
   return [width ?? "medium", style ?? "none", parts.find((p) => p !== style && p !== width) ?? "currentcolor"];
 }
-const OUTLINE = ["outlineWidth", "outlineStyle", "outlineColor"];
 
 /** Pone una declaración en `out`, con los atajos deshechos en las propiedades que los forman. Las de después mandan. */
 function put(out, name, v) {
@@ -131,6 +132,8 @@ function put(out, name, v) {
     }
     case "outline":
       return each(OUTLINE, () => borderParts(v));
+    case "listStyle":
+      return each(LIST, () => (({ listStyleType = "disc", listStylePosition = "outside", listStyleImage = "none" }) => [listStyleType, listStylePosition, listStyleImage])(listStyle(v)));
     case "gap":
       return each(["rowGap", "columnGap"], pair);
     case "overflow":
@@ -192,23 +195,6 @@ function over(base, top) {
   return out;
 }
 
-/** translate, scale y rotate -> transform, que es donde los lee el layout: en CSS van por fuera de él y en ese orden. */
-function joinTransforms(style) {
-  const { translate, scale, rotate, transform, ...rest } = style;
-  if (translate == null && scale == null) return style;
-  const on = (v) => v != null && v !== "none" && v !== "";
-  const list = (v) => split(String(v), " ");
-  const turns = [];
-  if (on(translate)) turns.push(`translate${list(translate).length > 2 ? "3d" : ""}(${list(translate).join(", ")})`);
-  if (on(rotate)) turns.push(/^[xyz]\s/i.test(rotate) ? `rotate${rotate[0].toUpperCase()}(${rotate.slice(1).trim()})` : `rotate(${rotate})`);
-  if (on(scale)) {
-    const by = list(scale).map((s) => (s.endsWith("%") ? String(parseFloat(s) / 100) : s));
-    turns.push(`scale(${(by[0] === by[1] ? by.slice(0, 1) : by.slice(0, 2)).join(", ")})`);
-  }
-  if (on(transform)) turns.push(transform);
-  return turns.length ? { ...rest, transform: turns.join(" ") } : rest;
-}
-
 // ---------- Elementos y contextos ----------
 
 let ids = 0;
@@ -221,6 +207,7 @@ class Element {
     this.tag = node.type.toLowerCase();
     this.id = props.id == null ? null : String(props.id);
     this.classes = new Set(String(props.className ?? props.class ?? "").split(/\s+/).filter(Boolean));
+    this.lists = (parent?.lists ?? 0) + (parent && LISTS.has(parent.tag) ? 1 : 0);
     this.inSvg = parent != null && (parent.tag === "svg" || parent.inSvg) && parent.tag !== "foreignobject";
     this.kids = new Map();
     this.rules = null;
@@ -265,10 +252,10 @@ function attribute(props = {}, name) {
   return String(v);
 }
 
-/** Lo que un elemento deja a sus hijos: propiedades propias, letra y color. `made` guarda los estilos ya calculados. */
+/** Lo que un elemento deja a sus hijos: propiedades propias, tamaño de letra y lo demás que se hereda. `made` guarda los estilos ya calculados. */
 class Context {
   constructor(parent, own = {}) {
-    Object.assign(this, { vars: parent?.vars ?? Object.create(null), fontSize: parent?.fontSize ?? 16, color: parent?.color ?? "#000000", text: parent?.text ?? {}, style: {} }, own);
+    Object.assign(this, { vars: parent?.vars ?? Object.create(null), fontSize: parent?.fontSize ?? 16, text: parent?.text ?? {}, style: {} }, own);
     this.made = new Map();
   }
 }
@@ -276,9 +263,9 @@ class Context {
 const FULL = 20000; // estilos calculados que se guardan antes de empezar de nuevo
 
 export class Styler {
-  /** `sheets`: un StyleSheets; `ua`: los estilos por defecto de cada etiqueta. */
-  constructor(sheets, { width, height, ua = UA, warn = () => {} }) {
-    Object.assign(this, { sheets, ua, warn, env: { width, height, rootFontSize: 16 }, count: 0 });
+  /** `sheets`: un StyleSheets; `ua(nodo, listas)`: los estilos del navegador para una etiqueta (ver uaStyle). */
+  constructor(sheets, { width, height, ua = uaStyle, warn = () => {} }) {
+    Object.assign(this, { sheets, ua, warn, env: { width, height, rootFontSize: 16, ch: null }, count: 0, defaults: new WeakMap() });
     // La página en la que Remotion monta la composición.
     let [el, ctx] = [null, new Context(null)];
     this.canvas = null;
@@ -312,7 +299,8 @@ export class Styler {
     this.#children(host, this.root, this.rootCtx);
     if (!this.canvas) return host;
     const { width, height } = this.env;
-    return [{ type: "div", props: { style: { position: "absolute", top: 0, left: 0, width, height, ...this.canvas } }, children: [] }, ...host];
+    // El fondo de la página queda por debajo de cualquier capa.
+    return [{ type: "div", props: { style: { position: "absolute", zIndex: -(2 ** 31), top: 0, left: 0, width, height, ...this.canvas } }, children: [] }, ...host];
   }
 
   #children(nodes, parent, ctx) {
@@ -338,6 +326,7 @@ export class Styler {
       const v = a === "class" || a === "id" ? null : attribute(props, a);
       if (v != null) key += `|${a}=${v}`;
     }
+    if (n.type === "a" && props.href != null) key += "|link";
     if (uses.index) key += `|${index}/${count}`;
     else {
       if (uses.first && index === 1) key += "|first";
@@ -376,13 +365,13 @@ export class Styler {
       style = over(style, this.#inline(inline, made.ctx));
       if (made.urgent) style = over(style, made.urgent);
     }
-    if (!el.inSvg) style = joinTransforms(style);
     n.props.style = style;
     if (style.display === "none" || n.props.dangerouslySetInnerHTML) return;
     this.#children(n.children, el, made.ctx);
+    if (made.marker) n.marker = made.marker;
     for (const [which, at] of [["before", 0], ["after", Infinity]]) {
       const p = made[which];
-      if (p) n.children.splice(at, 0, { type: "span", props: { style: joinTransforms(p.style) }, children: p.text ? [{ type: "#text", text: p.text, children: [] }] : [] });
+      if (p) n.children.splice(at, 0, { type: "span", props: { style: p.style }, children: p.text ? [{ type: "#text", text: p.text, children: [] }] : [] });
     }
   }
 
@@ -399,7 +388,7 @@ export class Styler {
       if (custom) continue;
       const value = substitute(v, (name) => this.#lookup(ctx, name));
       if (value == null || !value.trim()) this.warn(`style.${k}: "${v}" uses a custom property that is not defined`);
-      else out[k] = number(k, resolveValue(value.trim(), { ...this.env, fontSize: ctx.fontSize, color: k === "color" ? null : ctx.color }));
+      else out[k] = number(k, resolveValue(value.trim(), { ...this.env, fontSize: ctx.fontSize }));
     }
     return out;
   }
@@ -450,6 +439,13 @@ export class Styler {
       const text = this.#content(content, el);
       if (text != null) made[which] = { style: rest, text };
     }
+    if (rules.marker && (el.tag === "li" || style.display === "list-item")) {
+      made.marker = {};
+      for (const [k, v] of Object.entries(this.#cascade(rules.marker, own, null, { ...el, tag: "::marker", attr: (a) => el.attr(a) }).style)) {
+        if (MARKER.test(k)) made.marker[k] = v;
+        else this.warn(`::marker: ${k} is not supported yet`);
+      }
+    }
     return made;
   }
 
@@ -493,9 +489,23 @@ export class Styler {
     return { style, urgent: top && Object.keys(top).length ? top : null, own, once };
   }
 
-  /** Propiedades sueltas -> el `style` que lee el layout. Con `inline`, deja en `own` la letra y el color que heredan los hijos. */
+  /** Lo que el navegador da a un elemento, con los atajos deshechos como los de las hojas. */
+  #defaults(el) {
+    const style = el.tag.startsWith("::") ? null : this.ua(el.node, el.lists);
+    if (!style) return {};
+    let out = this.defaults.get(style);
+    if (!out) {
+      const map = new Map();
+      for (const [k, v] of Object.entries(style)) if (typeof v === "string") put(map, k, v);
+      else map.set(k, v);
+      this.defaults.set(style, (out = Object.fromEntries(map)));
+    }
+    return out;
+  }
+
+  /** Propiedades sueltas -> el `style` que lee el layout. Con `inline`, deja en `own` lo que heredan los hijos. */
   #finish(map, parent, own, el, inline) {
-    const ua = this.ua[el.tag] ?? {};
+    const ua = this.#defaults(el);
     const { rootFontSize } = this.env;
     const out = {};
     let once = false;
@@ -503,12 +513,12 @@ export class Styler {
     const keyword = (k, v) => {
       const word = v.toLowerCase();
       if (word === "inherit" || (word === "unset" && INHERITED.has(k))) {
-        if (INHERITED.has(k)) return parent.text[k] ?? (ua[k] != null ? INITIAL[k] : undefined);
+        if (INHERITED.has(k)) return parent.text[k] ?? (ua[k] != null ? initial(k) : undefined);
         once ||= Object.keys(parent.style).length > 0;
-        return parent.style[k] ?? (ua[k] != null ? INITIAL[k] : undefined);
+        return parent.style[k] ?? (ua[k] != null ? initial(k) : undefined);
       }
-      if (word === "initial") return INHERITED.has(k) || ua[k] != null ? INITIAL[k] : undefined;
-      return word === "unset" && ua[k] != null ? INITIAL[k] : undefined;
+      if (word === "initial") return INHERITED.has(k) || ua[k] != null ? initial(k) : undefined;
+      return word === "unset" && ua[k] != null ? initial(k) : undefined;
     };
     const settle = (k) => {
       const v = map.get(k);
@@ -526,13 +536,12 @@ export class Styler {
       if (!map.has("display")) map.set("display", "inline");
     }
 
-    // Primero la letra y el color, de los que dependen los em y currentcolor de las demás.
-    const env = { ...this.env, fontSize: parent.fontSize, color: null };
+    // Primero la letra, de la que dependen los em de las demás.
+    const env = { ...this.env, fontSize: parent.fontSize };
     const sizeOf = (v) => {
       if (typeof v === "number") return v;
       const s = String(v).trim();
-      if (s in FONT_SIZES) return FONT_SIZES[s];
-      if (/^(smaller|larger)$/.test(s)) return s === "larger" ? parent.fontSize * 1.2 : parent.fontSize / 1.2;
+      if (s in FONT_SIZES) return FONT_SIZES[s](parent.fontSize);
       if (/^[\d.]+%$/.test(s)) return (parseFloat(s) / 100) * parent.fontSize;
       return pixels(s, env);
     };
@@ -541,10 +550,12 @@ export class Styler {
       const px = sizeOf(size);
       if (px != null) map.set("fontSize", (size = px));
     }
-    let color = settle("color");
-    if (color != null) {
-      if (/^currentcolor$/i.test(color)) color = parent.color;
-      map.set("color", (color = resolveValue(color, { ...env, color: parent.color })));
+    // En `color`, currentcolor es el de fuera.
+    const color = settle("color");
+    if (color != null && /currentcolor/i.test(color)) {
+      const outer = parent.text.color ?? ROOT_TEXT.color;
+      const own = /^currentcolor$/i.test(color) ? outer : toColor(color, outer);
+      map.set("color", Array.isArray(own) ? `rgba(${own.join(", ")})` : (own ?? color));
     }
     if (inline !== undefined) {
       const mine = { ...inline };
@@ -558,14 +569,13 @@ export class Styler {
         delete mine.font;
       }
       own.fontSize = sizeOf(mine.fontSize ?? size ?? ua.fontSize ?? parent.fontSize) ?? parent.fontSize;
-      own.color = mine.color ?? color ?? ua.color ?? parent.color;
-      Object.assign(env, { fontSize: own.fontSize, color: own.color });
+      env.fontSize = own.fontSize;
       own.text = Object.create(parent.text);
       for (const k of INHERITED) {
         const v = mine[k] ?? map.get(k) ?? ua[k];
-        if (v != null && !KEYWORD.test(v)) own.text[k] = k === "fontSize" ? own.fontSize : v;
+        if (v != null && !KEYWORD.test(v)) own.text[k] = k === "fontSize" ? own.fontSize : k === "fontWeight" ? fontWeight(v, parent.text.fontWeight) : v;
       }
-    } else Object.assign(env, { fontSize: own.fontSize, color: own.color });
+    } else env.fontSize = own.fontSize;
     env.rootFontSize = el.tag === "html" ? own.fontSize : rootFontSize;
 
     for (const k of [...map.keys()]) {
@@ -582,20 +592,12 @@ export class Styler {
       if (el.inSvg && !IN_SVG.has(k) && k !== "textDecorationLine") continue;
       let v = raw;
       if (typeof v === "string") {
-        v = k === "content" ? v : k === "fontFamily" ? v.replace(/\s+/g, " ") : resolveValue(v, k === "color" ? { ...env, color: null } : el.inSvg || k === "fill" || k === "stroke" ? { ...env, color: null } : env);
+        v = k === "content" ? v : k === "fontFamily" ? v.replace(/\s+/g, " ") : resolveValue(v, env);
         if (!/["']/.test(v)) v = v.replace(/\s+/g, " ").trim();
         if (k === "fill" || k === "stroke") v = v.replace(/^currentcolor$/i, "currentColor"); // como lo escribe SVG
-        if (k === "boxShadow" || (k === "textShadow" && v !== "none")) v = shadows(v, env);
+        if (k === "boxShadow" || (k === "textShadow" && v !== "none")) v = shadows(v);
         if (k === "scale" || k === "transform") v = v.replace(/(?<=^|[\s(,])(-?[\d.]+)%/g, (all, n, at, s) => (k === "scale" || /scale[XYZ3d]*\([^)]*$/.test(s.slice(0, at)) ? String(Number((n / 100).toFixed(6))) : all));
         if (k === "transform") v = v.replace(STILL, "").trim() || "none"; // Tailwind 3 los pone siempre todos
-        if (k === "fontWeight" && /^(bolder|lighter)$/.test(v)) {
-          const base = Number({ normal: 400, bold: 700 }[parent.text.fontWeight] ?? parent.text.fontWeight ?? 400);
-          v = String(v === "bolder" ? (base < 350 ? 400 : base < 550 ? 700 : 900) : base < 550 ? 100 : base < 750 ? 400 : 700);
-        }
-        if (k === "textWrap" && v === "nowrap") {
-          out.whiteSpace ??= "nowrap";
-          continue;
-        }
         if (v === "") continue;
       }
       if (inline !== undefined && ua[k] == null && same(v, INITIAL[k]) && !(INHERITED.has(k) && parent.text[k] != null)) continue;
@@ -605,11 +607,11 @@ export class Styler {
     if (inline !== undefined) {
       for (const k in out) {
         if (!INHERITED.has(k) || k === "fontSize" || own.text[k] !== map.get(k)) continue;
-        const px = /^(letterSpacing|lineHeight|textIndent)$/.test(k) && /(em|%)$/.test(out[k]) ? (/%$/.test(out[k]) ? (parseFloat(out[k]) / 100) * own.fontSize : pixels(out[k], env)) : null;
+        const px = /^(letterSpacing|lineHeight|textIndent|wordSpacing|WebkitTextStrokeWidth)$/.test(k) && /(em|%)$/.test(out[k]) ? (/%$/.test(out[k]) ? (parseFloat(out[k]) / 100) * own.fontSize : pixels(out[k], env)) : null;
         own.text[k] = px == null ? out[k] : `${px}px`;
       }
     }
-    if (!el.inSvg) collapse(out, own.color, inline === undefined);
+    if (!el.inSvg) collapse(out, ua, inline === undefined);
     return { style: out, once };
   }
 }
@@ -684,47 +686,56 @@ export function frameStyles({ css = "", width, height, warn, fonts, unstyled }) 
 const number = (k, v) => (typeof v === "string" && NUMBER.test(v) && (UNITLESS.has(k) || Number(v) === 0) ? Number(v) : v);
 
 /** Las sombras que se ven: las hojas de Tailwind ponen siempre varias transparentes. */
-function shadows(v, env) {
+function shadows(v) {
   const seen = split(v, ",").filter((one) => {
     const parts = split(one, " ");
     const color = parts.find((p) => !isLength(p) && p !== "inset");
-    if (color && !visible(color, env)) return false;
+    if (color && toColor(color)?.[3] === 0) return false;
     return parts.some((p) => isLength(p) && parseFloat(p) !== 0);
   });
   return seen.join(", ") || "none";
 }
 
-/** Junta lo de los cuatro lados cuando es igual, y quita los bordes que no se ven. `keep`: deja también los de grosor cero. */
-function collapse(out, color, keep) {
+const WORDS = { thin: "1px", medium: "3px", thick: "5px" };
+
+/**
+ * Junta lo de los cuatro lados cuando es igual, y quita los bordes que no se ven. `ua`: lo que el navegador da a la etiqueta, que hay que
+ * quitar también. `partial`: son las declaraciones con !important, que van encima de otras: se deja lo que solo dice una parte.
+ */
+function collapse(out, ua, partial) {
   const read = (names) => names.map((n) => out[n]);
   const equal = (list) => list.every((v) => v === list[0]);
-  const WORDS = { thin: "1px", medium: "3px", thick: "5px" };
   if (OUTLINE.some((k) => out[k] != null)) {
-    const { outlineWidth: w = "3px", outlineStyle: style = "none", outlineColor: c = color } = out;
+    const { outlineWidth: w = "3px", outlineStyle: style = "none", outlineColor: c = "currentcolor" } = out;
     for (const k of OUTLINE) delete out[k];
-    if (!/^(none|auto|hidden)$/i.test(style) && parseFloat(WORDS[w] ?? w) !== 0) out.outline = `${WORDS[w] ?? w} ${style} ${c}`;
-    else delete out.outlineOffset;
-  } else delete out.outlineOffset;
+    if (!/^(none|hidden)$/i.test(style) && parseFloat(WORDS[w] ?? w) !== 0) out.outline = `${WORDS[w] ?? w} ${style} ${c}`;
+    else {
+      if (partial) out.outline = "none";
+      delete out.outlineOffset;
+    }
+  } else if (!partial) delete out.outlineOffset;
+  const over = partial || ua.borderTopStyle != null;
   if (box("border", "Width").some((k) => out[k] != null) || box("border", "Style").some((k) => out[k] != null)) {
     const sides = SIDES.map((s) => {
-      const style = out[`border${s}Style`] ?? "none";
-      const width = out[`border${s}Width`] ?? "3px";
-      return { side: s, style, width: /^(none|hidden)$/i.test(style) ? "0px" : (WORDS[width] ?? (width === 0 ? "0px" : width)), color: out[`border${s}Color`] ?? color };
+      const [style, width, color] = [["Style", "none"], ["Width", "3px"], ["Color", "currentcolor"]].map(([k, spare]) => out[`border${s}${k}`] ?? ua[`border${s}${k}`] ?? spare);
+      return { side: s, style, width: /^(none|hidden)$/i.test(style) ? "0px" : (WORDS[width] ?? (width === 0 ? "0px" : width)), color };
     });
-    if (!keep || SIDES.every((s) => out[`border${s}Style`] != null)) {
+    if (!partial || SIDES.every((s) => out[`border${s}Style`] != null)) {
       for (const k of RESETS.border) delete out[k];
       const seen = sides.filter((s) => parseFloat(s.width) !== 0);
       const alike = equal(sides.map((s) => `${s.width}|${s.style}|${s.color}`));
       if (seen.length && alike) Object.assign(out, { borderWidth: seen[0].width, borderStyle: seen[0].style, borderColor: seen[0].color });
-      else for (const s of seen) out[`border${s.side}`] = `${s.width} ${s.style} ${s.color}`;
-      if (keep && !seen.length) out.border = "none";
+      else {
+        if (over) out.border = "none";
+        for (const s of seen) out[`border${s.side}`] = `${s.width} ${s.style} ${s.color}`;
+      }
     }
-  } else if (!keep) for (const k of box("border", "Color")) delete out[k]; // un color sin borde
+  } else if (!over) for (const k of box("border", "Color")) delete out[k]; // un color sin borde
   const corners = read(CORNERS);
   if (corners.every((v) => v != null) && equal(corners)) {
     CORNERS.forEach((k) => delete out[k]);
     if (corners[0] !== 0 && corners[0] !== "0px") out.borderRadius = typeof corners[0] === "string" ? corners[0].replace(" ", " / ") : corners[0];
-  } else for (const k of CORNERS) if (out[k] === 0 || out[k] === "0px") if (!keep) delete out[k];
+  } else if (!partial) for (const k of CORNERS) if (out[k] === 0 || out[k] === "0px") delete out[k];
   if (out.overflowX != null && out.overflowX === out.overflowY) {
     if (out.overflowX !== "visible") out.overflow = out.overflowX;
     delete out.overflowX;

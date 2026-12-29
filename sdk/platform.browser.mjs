@@ -1,6 +1,7 @@
 // platform.mjs para un navegador. Los medios se quedan donde están: la "carpeta" es la URL desde la que se buscan, un "archivo" es una
 // URL y no hay nada que descargar antes.
 import * as info from "../browser/player/media-info.mjs";
+import { sizeOfSvg, svgOfData } from "./natural-size.mjs";
 
 const isUrl = (src) => /^([a-z][\w+.-]*:|\/\/)/i.test(src);
 const encoded = (path) => encodeURI(path).replace(/[?#]/g, encodeURIComponent);
@@ -36,8 +37,44 @@ const here = {
   FontFiles: PageFonts,
   vouch() {},
   ...info,
+  // Los mapas de bits van directos a la GPU: el almacén es del reproductor (browser/player/bitmaps.mjs), que lo pasa a compile().
+  bitmapStore: () => null,
+  /**
+   * El sizeReader de media-size.mjs, que aquí no puede leer sin esperar: `load(src)` lo hace antes. `probe(src)`: { w, h } de un vídeo.
+   */
+  sizeReader(mediaRoot, probe = async () => null) {
+    const [known, jobs] = [new Map(), new Map()];
+    const root = here.rootOf(mediaRoot ?? document.baseURI);
+    const read = async (src) => {
+      const inline = svgOfData(src, here.decodeBase64);
+      if (inline != null) return sizeOfSvg(inline);
+      const url = here.toFile(root, src);
+      if (/\.svg([?#]|$)/i.test(src)) return sizeOfSvg(await (await fetch(url)).text());
+      if (/\.(mp4|m4v|mov|mkv|webm|ogv)([?#]|$)/i.test(src)) {
+        const size = await probe(src);
+        return size && { ...size, ratio: size.w / size.h };
+      }
+      const img = Object.assign(new Image(), { crossOrigin: "anonymous", src: url });
+      await img.decode();
+      return { w: img.naturalWidth, h: img.naturalHeight, ratio: img.naturalWidth / img.naturalHeight };
+    };
+    const load = (src) => {
+      if (!jobs.has(src)) jobs.set(src, read(src).catch(() => null).then((size) => void known.set(src, size)));
+      return jobs.get(src);
+    };
+    return Object.assign((src) => known.get(src) ?? null, { load, has: (src) => known.has(src) });
+  },
   ffprobe() {
     throw new Error("ffprobe is not available in a browser: pass `probe` to compile()");
+  },
+  /** La página se queda parada hasta que llegan, así que solo para quien no puede esperar. */
+  readNow(url) {
+    const req = new XMLHttpRequest();
+    req.open("GET", url, false);
+    req.overrideMimeType("text/plain; charset=x-user-defined");
+    req.send();
+    if (req.status && !(req.status >= 200 && req.status < 300)) throw new Error(`HTTP ${req.status}`);
+    return Uint8Array.from(req.responseText, (c) => c.charCodeAt(0) & 255);
   },
   decodeBase64: (data) => new TextDecoder().decode(Uint8Array.from(atob(data), (c) => c.charCodeAt(0))),
 
@@ -70,6 +107,6 @@ const here = {
 
 // El player.js de un paquete también se renderiza en un servidor: api.mjs deja aquí antes las funciones de platform.mjs.
 export const {
-  animation, audioInfo, dataFile, decodeAudio, decodeBase64, download, fetchFile, fetchUrl, ffprobe, FontFiles, fromRoot, isData, isRemote, listFiles, mediaPath,
-  onRejection, pictureInfo, readText, rootOf, tick, toFile, videoStill, vouch,
+  animation, audioInfo, bitmapStore, dataFile, decodeAudio, decodeBase64, download, fetchFile, fetchUrl, ffprobe, FontFiles, fromRoot, isData, isRemote, listFiles, mediaPath,
+  onRejection, pictureInfo, readNow, readText, rootOf, sizeReader, tick, toFile, videoStill, vouch,
 } = { ...here, ...globalThis[Symbol.for("fullgpu.platform")] };

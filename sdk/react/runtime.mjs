@@ -1,12 +1,13 @@
 // Runtime JSX propio: evalúa un árbol de elementos React para un fotograma y devuelve nodos anfitrión:
-//   { type: "div" | "img" | "video" | "audio" | ..., props, children, media? }  y  { type: "#text", text, children: [] }
+//   { type: "div" | "img" | "video" | "audio" | ..., props, children, media?, owner? }  y  { type: "#text", text, children: [] }
+// `owner`: el nombre del componente que lo ha escrito, para los avisos.
 // No hay DOM. Cada fotograma vuelve a llamar a todos los componentes, pero lo que guardan sus hooks sigue mientras están en
 // el árbol, como en una pestaña de Remotion que pasa de un fotograma al siguiente. Los efectos corren después de evaluar; si
 // cambian el estado, o dejan un delayRender() o una carga pendiente, el mismo fotograma se espera y se evalúa otra vez: lo que
 // un componente carga está ya en el primer fotograma en que sale. Sin efectos no hay esperas ni segundas pasadas.
 // En una página con su propio React (browser/player/react.mjs) los elementos, los contextos, las clases y lazy() son los suyos: también
 // valen.
-import { effectFailed, pending, settle, throwIfCancelled, track, warn } from "./env.mjs";
+import { authored, effectFailed, pending, settle, throwIfCancelled, track, warn } from "./env.mjs";
 
 const ELEMENT = Symbol.for("react.transitional.element");
 const OLD_ELEMENT = Symbol.for("react.element"); // React 18
@@ -18,7 +19,7 @@ const MEMO = Symbol.for("react.memo");
 const FORWARD_REF = Symbol.for("react.forward_ref");
 const LAZY = Symbol.for("react.lazy");
 
-const element = (type, props, key = null) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key) });
+const element = (type, props, key = null, owner = current?.name) => ({ $$typeof: ELEMENT, type, props, key: key == null ? null : String(key), owner });
 
 export function createElement(type, config, ...children) {
   const { key, ...props } = config ?? {};
@@ -37,20 +38,22 @@ export function cloneElement(el, config, ...children) {
   const merged = { ...el.props, ...props };
   if (children.length === 1) merged.children = children[0];
   else if (children.length > 1) merged.children = children;
-  return element(el.type, merged, key);
+  return element(el.type, merged, key, el.owner);
 }
 
 export function createContext(defaultValue) {
-  const ctx = { $$typeof: CONTEXT, _default: defaultValue };
-  ctx.Provider = { $$typeof: PROVIDER, _context: ctx };
+  // Con los campos y el Provider de los de React 19: dentro de un <ThreeCanvas> los lee el React del proyecto.
+  const ctx = { $$typeof: CONTEXT, _default: defaultValue, _currentValue: defaultValue, _currentValue2: defaultValue, _threadCount: 0 };
+  ctx.Provider = ctx;
   ctx.Consumer = { $$typeof: CONSUMER, _context: ctx };
   return ctx;
 }
 
-export const memo = (type) => ({ $$typeof: MEMO, type });
+export const memo = (type, compare = null) => ({ $$typeof: MEMO, type, compare });
 export const forwardRef = (render) => ({ $$typeof: FORWARD_REF, render });
 /** Componente que se importa al usarlo; el fotograma espera a que llegue. */
-export const lazy = (load) => ({ $$typeof: LAZY, load });
+export const lazy = (load) => ({ $$typeof: LAZY, load, _init: read, get _payload() { return loading(this); } });
+const loading = (type) => (type.loading ??= track(Promise.resolve(type.load())).then((m) => m?.default ?? m));
 
 const isEmpty = (v) => v == null || typeof v === "boolean";
 /** Hijos aplanados, sin los vacíos. Cada elemento lleva una key según su sitio: al quitar uno, los demás siguen siendo ellos. */
@@ -61,7 +64,7 @@ function flatten(children, out = [], path = "") {
   }
   children.forEach((c, i) => {
     if (Array.isArray(c)) flatten(c, out, `${path}.${i}:`);
-    else if (isValidElement(c)) out.push(element(c.type, c.props, c.key == null ? `${path}.${i}` : `${path}.$${c.key}`));
+    else if (isValidElement(c)) out.push(element(c.type, c.props, c.key == null ? `${path}.${i}` : `${path}.$${c.key}`, c.owner));
     else if (!isEmpty(c)) out.push(c);
   });
   return out;
@@ -88,7 +91,6 @@ class Fiber {
 
 // Componente que se está evaluando: los hooks lo leen.
 let current = null;
-export const isEvaluating = () => current != null;
 const dispatcher = () => {
   if (!current) throw new Error("Hooks can only be called inside a component that fullgpu-render is rendering");
   return current;
@@ -98,6 +100,10 @@ function cell(make) {
   const c = dispatcher();
   return (c.fiber.hooks[c.next++] ??= make(c.fiber));
 }
+/** Si el que evalúa ahora es este runtime, y no el React del proyecto. */
+export const isEvaluating = () => current !== null;
+/** Los valores de los contextos que ve el componente que se está evaluando. */
+export const currentContexts = () => dispatcher().contexts;
 const changedDeps = (a, b) => !a || !b || a.length !== b.length || a.some((v, i) => !Object.is(v, b[i]));
 
 /** Valor de un contexto; el de fábrica de uno de React está en `_currentValue`. */
@@ -203,15 +209,12 @@ export class Component {
   constructor(props, context) {
     Object.assign(this, { props, context, state: this.state ?? null, refs: {} });
   }
+  // El `updater` lo pone quien la monta: classElement(), o el React del proyecto. Las clases que heredan de su Component cambian igual.
   setState(update, done) {
-    const next = apply(update, this.state);
-    if (next == null) return;
-    this.state = { ...this.state, ...next };
-    this._touch?.();
-    done?.();
+    this.updater?.enqueueSetState(this, update, done, "setState");
   }
-  forceUpdate() {
-    this._touch?.();
+  forceUpdate(done) {
+    this.updater?.enqueueForceUpdate(this, done, "forceUpdate");
   }
 }
 Component.prototype.isReactComponent = {};
@@ -223,10 +226,18 @@ function classElement(Type, props) {
     const ctx = Type.contextType;
     const own = new Type(props, ctx && contextValue(contexts, ctx));
     own.props = props;
-    own._touch = () => fiber.root.touch(fiber);
-    // Por aquí cambian de estado las clases que heredan de la Component de React.
-    const { setState, forceUpdate } = Component.prototype;
-    own.updater = { isMounted: () => !fiber.gone, enqueueSetState: (_, update, done) => setState.call(own, update, done), enqueueForceUpdate: () => forceUpdate.call(own) };
+    const touch = () => fiber.root.touch(fiber);
+    own.updater = {
+      isMounted: () => !fiber.gone,
+      enqueueSetState(_, update, done) {
+        const next = apply(update, own.state);
+        if (next == null) return;
+        own.state = { ...own.state, ...next };
+        touch();
+        done?.();
+      },
+      enqueueForceUpdate: touch,
+    };
     return { own };
   });
   const { own } = c;
@@ -245,12 +256,18 @@ function classElement(Type, props) {
 
 // ---------- Evaluación ----------
 
-/** Llama a un componente con sus hooks; `fn(...args)`. */
-function call(fiber, contexts, fn, ...args) {
+const thin = new WeakSet();
+/** Componentes que no cuentan como autores de lo que pintan: el que cuenta es quien los usa (los de Remotion). */
+export const passThrough = (...components) => components.forEach((c) => thin.add(c));
+
+/** Llama al componente de un elemento con sus hooks; `fn(...args)`. */
+function call(fiber, contexts, { type, owner }, fn, ...args) {
   const prev = current;
-  current = { contexts, fiber, next: 0 };
+  const name = (thin.has(type) ? null : nameOf(type)) || owner;
+  fiber.name = name;
+  current = { contexts, fiber, next: 0, name };
   try {
-    return fn(...args);
+    return authored(name, () => fn(...args));
   } finally {
     current = prev;
   }
@@ -332,11 +349,13 @@ function evaluateElement(node, contexts, fiber) {
     const { children, __media, ...rest } = props;
     const host = { type, props: rest, children: inside(fiber, children, contexts) };
     if (__media) host.media = __media;
+    if (node.owner) host.owner = node.owner;
+    if (props.ref && (type === "canvas" || type === "video")) fiber.root.elements.push({ fiber, host, contexts, setRef });
     return [host];
   }
   if (typeof type === "function") {
-    if (type.prototype?.isReactComponent) return evaluateClass(type, props, contexts, fiber);
-    return inside(fiber, guard(fiber, () => call(fiber, contexts, type, props)), contexts);
+    if (type.prototype?.isReactComponent) return evaluateClass(node, contexts, fiber);
+    return inside(fiber, guard(fiber, () => call(fiber, contexts, node, type, props)), contexts);
   }
   switch (type?.$$typeof) {
     case CONTEXT: // React 19: <Context value={...}> es el Provider; en React 18 es el Consumer
@@ -349,23 +368,24 @@ function evaluateElement(node, contexts, fiber) {
     case CONSUMER:
       return inside(fiber, props.children(contextValue(contexts, type._context)), contexts);
     case MEMO:
-      return inside(fiber, element(type.type, props), contexts);
+      return inside(fiber, element(type.type, props, null, node.owner), contexts);
     case LAZY: {
-      const own = guard(fiber, () => (type._init ? type._init(type._payload) : read((type.loading ??= track(Promise.resolve(type.load()))))));
-      return own ? inside(fiber, element(own.default ?? own, props), contexts) : [];
+      const own = guard(fiber, () => (type._init ? type._init(type._payload) : read(loading(type))));
+      return own ? inside(fiber, element(own.default ?? own, props, null, node.owner), contexts) : [];
     }
     case FORWARD_REF: {
       const { ref = null, ...rest } = props;
-      return inside(fiber, guard(fiber, () => call(fiber, contexts, type.render, rest, ref)), contexts);
+      return inside(fiber, guard(fiber, () => call(fiber, contexts, node, type.render, rest, ref)), contexts);
     }
   }
   throw new Error(`Unsupported element type: ${String(type?.toString?.() ?? type)}`);
 }
 
-function evaluateClass(Type, given, contexts, fiber) {
+function evaluateClass(node, contexts, fiber) {
+  const { type: Type, props: given } = node;
   const props = Type.defaultProps ? { ...Type.defaultProps, ...given } : given;
   let own;
-  const render = () => inside(fiber, guard(fiber, () => call(fiber, contexts, () => (own = classElement(Type, props)).render())), contexts);
+  const render = () => inside(fiber, guard(fiber, () => call(fiber, contexts, node, () => (own = classElement(Type, props)).render())), contexts);
   try {
     return render();
   } catch (e) {
@@ -394,7 +414,7 @@ const MAX_PASSES = 100;
  */
 export class Root {
   constructor({ around = (fn) => fn() } = {}) {
-    Object.assign(this, { around, pass: 0, ids: 0, effects: [], waiting: [], dirty: false, open: false, listeners: new Set() });
+    Object.assign(this, { around, pass: 0, ids: 0, effects: [], elements: [], waiting: [], dirty: false, open: false, listeners: new Set() });
     this.fiber = new Fiber(this, null, null);
   }
 
@@ -411,6 +431,7 @@ export class Root {
     this.pass++;
     this.dirty = false;
     this.effects = [];
+    this.elements = [];
     this.waiting = [];
     return this.around(() => inside(this.fiber, el, contexts));
   }
@@ -422,11 +443,11 @@ export class Root {
     for (const { cell: c, create, deps, fiber } of due) {
       c.deps = deps;
       try {
-        c.cleanup = create();
+        c.cleanup = authored(fiber.name, create);
       } catch (e) {
         throwIfCancelled();
         effectFailed();
-        warn(`an effect of <${nameOf(fiber.type) ?? "a component"}> failed, there is no browser DOM here: ${e.message}`);
+        warn(`an effect of <${nameOf(fiber.type) ?? "a component"}> failed, there is no browser DOM here: ${e.message}`, null);
       }
     }
     return due.length > 0;
@@ -441,6 +462,7 @@ export class Root {
         if (passes > MAX_PASSES) throw new Error("Too many re-renders: a component changes its state every time it is rendered");
         const host = this.evaluate(el, contexts);
         const { waiting } = this;
+        if (this.elements.length) await (await import("./elements.mjs")).mountElements(this.elements);
         const ran = this.runEffects();
         passes += waiting.length || pending() ? 0.05 : 1; // cargar algo por partes puede llevar muchas
         if (waiting.length) await Promise.allSettled(waiting);
@@ -469,7 +491,7 @@ function frameContexts({ frame, id, width, height, fps, durationInFrames, defaul
   return new Map([[Timeline, { frame, now: frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration, track }]]);
 }
 
-/** Un fotograma suelto, sin efectos. */
+/** Un fotograma suelto, sin efectos. `options`: ver frameContexts(). */
 export function renderFrame(el, options) {
   const root = new Root();
   const host = root.evaluate(el, frameContexts(options));
@@ -482,6 +504,11 @@ export const setRoot = (component) => {
   registered = component;
 };
 
+/** Espera a registerRoot(), que puede llegar después de cargar algo (LoadSkia()), como mucho `ms` o hasta que `stop()` dé un error. */
+export async function rootRegistered(ms, stop) {
+  for (const end = Date.now() + ms; !registered && Date.now() < end && !stop(); ) await new Promise((r) => setTimeout(r, 5));
+  if (!registered && stop()) throw new Error(`The entry file failed before it called registerRoot(): ${stop()}`);
+}
 /** Composiciones declaradas con registerRoot(() => <Composition ... />). */
 export function getCompositions() {
   if (!registered) throw new Error("No root registered: the entry file must call registerRoot()");

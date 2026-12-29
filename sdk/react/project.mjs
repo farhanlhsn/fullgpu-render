@@ -7,12 +7,14 @@ import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { canvases, kitModule, prepareCanvases } from "./canvases.mjs";
 import { explain, projectFonts, reactComposition as compose } from "./composition.mjs";
 import { bundledCss, cssBundle, webCss } from "./css-bundle.mjs";
-import { resetEnv, warn as note, watchRejections } from "./env.mjs";
+import { rejection, resetEnv, warn as note, watchRejections } from "./env.mjs";
 import { FONT_PACKAGES, fontBundle } from "./font-bundle.mjs";
 import { resetFonts } from "./fonts.mjs";
-import { getCompositions, setRoot } from "./runtime.mjs";
+import { setProjectDir } from "./optional.mjs";
+import { getCompositions, rootRegistered, setRoot } from "./runtime.mjs";
 import "./stubs.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -20,6 +22,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // Con módulo propio.
 const SHIMS = {
   "fullgpu:env": "env.mjs",
+  "fullgpu:canvas": "canvas.browser.mjs",
   react: "react.mjs",
   "react/jsx-runtime": "jsx-runtime.mjs",
   "react/jsx-dev-runtime": "jsx-runtime.mjs",
@@ -38,7 +41,7 @@ const SHIMS = {
   "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animation-utils", "captions", "effects", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
 
@@ -68,22 +71,24 @@ const reactShims = ({ web = false, note, onAsset }) => ({
   name: "fullgpu-react",
   setup(b) {
     const at = (file) => (web ? OWN + file : pathToFileURL(join(HERE, file)).href);
-    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, (a) => {
+    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, async (a) => {
       const own = SHIMS[a.path] ?? SHIMS[a.path.match(/^@remotion\/transitions(?=\/)/)?.[0]];
       if (own) return { path: at(own), external: true };
       if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
-      if (name === "@remotion/effects") return { path: name, namespace: "fullgpu-effects" };
-      if (!name || BUNDLED.has(name) || FONT_PACKAGES.test(name) || a.pluginData === "real") return null;
+      if (name === "@remotion/effects" && a.pluginData !== "real") {
+        const found = await b.resolve(a.path, { importer: a.importer, resolveDir: a.resolveDir, kind: a.kind, pluginData: "real" });
+        return found.errors.length ? { path: name, namespace: "fullgpu-effects" } : found;
+      }
+      if (!name || BUNDLED.has(name) || FONT_PACKAGES.test(a.path) || a.pluginData === "real") return null;
       if (SERVER.test(a.path)) return { errors: [{ text: `${name} is not supported by fullgpu-render: it runs on a server or in the terminal, not in a composition` }] };
       if (!a.importer.includes("node_modules")) note(`${name} is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else`);
       return null;
     });
     // Lo que queda de los paquetes de Remotion usa el mediabunny del reproductor: dos copias en una página ocupan el doble y avisan.
     if (web) b.onResolve({ filter: /^mediabunny$/ }, (a) => (/[\\/]node_modules[\\/]@remotion[\\/]/.test(a.importer) ? { path: `${OWN}mediabunny`, external: true } : null));
-    // Los efectos que nombra el proyecto existen, pero no hacen nada (stubs.mjs).
+    // Sin el paquete instalado, los efectos que nombra el proyecto existen, pero no hacen nada (stubs.mjs).
     b.onLoad({ filter: /./, namespace: "fullgpu-effects" }, () => ({ contents: `module.exports = Object.create(globalThis[Symbol.for("fullgpu.effects")]);`, loader: "js" }));
-    b.onResolve({ filter: /^(file|fullgpu-own):/, namespace: "fullgpu" }, (a) => ({ path: a.path, external: true }));
     b.onLoad({ filter: /./, namespace: "fullgpu" }, async ({ path, pluginData: { importer, resolveDir } }) => {
       const { own, needs, make } = HYBRIDS[path];
       const url = JSON.stringify(at(own));
@@ -106,15 +111,15 @@ const reactShims = ({ web = false, note, onAsset }) => ({
 });
 
 /** Opciones de esbuild para el código de un proyecto. `read(archivo)`: ver cssBundle(). */
-const projectBuild = (entry, { web = false, read, note, onAsset, plugins = [] }) => ({
+const projectBuild = (entry, { web = false, read, note, onAsset, onKit, plugins = [] }) => ({
   entryPoints: [resolve(entry)],
   bundle: true,
   format: "esm",
   charset: "utf8", // las URL quedan como están escritas: un servidor las busca en el código (media-rules.mjs)
   jsx: "automatic",
-  plugins: [fontBundle(web ? `${OWN}fonts.mjs` : null), reactShims({ web, note, onAsset }), cssBundle(read), ...plugins],
-  inject: [join(HERE, "globals.mjs")],
-  define: { "process.env.NODE_ENV": '"production"' },
+  plugins: [fontBundle(web ? `${OWN}fonts.mjs` : null), canvases({ web, ownPrefix: OWN, onAsset, importedName, onKit }), reactShims({ web, note, onAsset }), cssBundle(read), ...plugins],
+  inject: [join(HERE, web ? "globals.browser.mjs" : "globals.mjs")],
+  define: { "process.env.NODE_ENV": '"production"', ...(web && { global: "globalThis", __dirname: '"/"', __filename: '"/index.js"', "document.createElement": "fullgpuElement", "document.createElementNS": "fullgpuElementNS" }) },
   logLevel: "silent",
 });
 
@@ -125,14 +130,15 @@ function importedName(file) {
 }
 
 /**
- * El código de un proyecto para una página, con los sustitutos aún por juntar: { code, css, assets, own }. `css`: sus hojas de estilos ya
- * compiladas; `assets`: los archivos que importan el código y las hojas; `own` es el plugin de esbuild que encuentra los sustitutos. Va
+ * El código de un proyecto para una página, con los sustitutos aún por juntar: { code, first, css, assets, own }. `first`: lo que corre
+ * antes que `code`; `css`: sus hojas de estilos ya compiladas; `assets`: los archivos que importan el código y las hojas; `own` es el plugin de esbuild que encuentra los sustitutos. Va
  * aparte del reproductor porque cambia fetch() en todo lo que empaqueta. `plugins`: otros de esbuild; `note(aviso)`.
  */
 export async function webProject(entry, { plugins = [], note = () => {} } = {}) {
   const assets = [];
+  let kit = null;
   const { outputFiles, warnings } = await build({
-    ...projectBuild(entry, { web: true, note, onAsset: (a) => assets.push(a), plugins }),
+    ...projectBuild(entry, { web: true, note, onAsset: (a) => assets.push(a), onKit: (k) => (kit = k), plugins }),
     outfile: "project.js",
     write: false,
     platform: "browser",
@@ -152,14 +158,16 @@ export async function webProject(entry, { plugins = [], note = () => {} } = {}) 
     assets.push({ file, name });
     return name;
   });
-  return { code: text(".js"), css, assets, own };
+  return { code: text(".js"), first: kit ? await kitModule(kit, { ownPrefix: OWN }) : "", css, assets, own };
 }
+
+/** Lo que se espera a registerRoot(), en ms. */
+const REGISTER = 20_000;
 
 /** De qué archivo o paquete viene un error del bundle, según su pila y los comentarios que pone esbuild delante de cada módulo. */
 function origin(error) {
   const [, file, line] = String(error?.stack ?? "").match(/(file:\/\/\S*fullgpu-render\/bundle-[\w-]+\.mjs):(\d+)/) ?? [];
-  if (!file) return null;
-  if (!existsSync(fileURLToPath(file))) return null; // el Studio lo borra al cargarlo
+  if (!file || !existsSync(fileURLToPath(file))) return null; // el Studio lo borra al cargarlo, y ya dice el archivo original
   const lines = readFileSync(fileURLToPath(file), "utf8").split("\n").slice(0, Number(line));
   const module = lines.findLast((l) => /^\/\/ \S.*\.[cm]?[jt]sx?$/.test(l))?.slice(3);
   return module?.match(/node_modules\/((?:@[^/]+\/)?[^/]+)\/(?!.*node_modules\/)/)?.[1] ?? module ?? null;
@@ -176,6 +184,7 @@ const explained = (error) => explain(error, origin(error));
 export async function loadProject(entry, { mediaRoot, inputProps, onCode = () => {}, onBuild, sourcemap = false } = {}) {
   resetEnv({ mediaRoot, inputProps });
   watchRejections();
+  setProjectDir(dirname(resolve(entry)));
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
@@ -200,7 +209,10 @@ export async function loadProject(entry, { mediaRoot, inputProps, onCode = () =>
   const css = bundledCss(outfile, mediaRoot, (file) => existsSync(file) && assets.push(file, realpathSync(file)));
   onCode({ code: outfile, css, assets });
   try {
+    await prepareCanvases();
     await import(pathToFileURL(outfile).href);
+    // El punto de entrada puede cargar algo antes de registrar la raíz (LoadSkia()): solo se espera si la registra en algún sitio.
+    if (/\bregisterRoot\(/.test(readFileSync(outfile, "utf8"))) await rootRegistered(REGISTER, rejection);
     return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
   } catch (e) {
     throw explained(e);

@@ -10,6 +10,17 @@ export function steps(fps, perFrame) {
   return { major, minor };
 }
 
+/** Pistas por filas: los tramos iguales que van uno detrás de otro (subtítulos, escenas de una Series) comparten la suya. */
+export function lanes(list) {
+  const out = [];
+  for (const t of list) {
+    const last = out.at(-1)?.at(-1);
+    if (last && ["parent", "kind", "name"].every((k) => last[k] === t[k]) && t.from >= last.from + last.duration) out.at(-1).push(t);
+    else out.push([t]);
+  }
+  return out;
+}
+
 /** on.seek(frame, { scrub }), on.range(in, out): un extremo null es "sin límite". */
 export function createTimeline(root, on) {
   const cursor = h("div", { class: "cursor" });
@@ -17,7 +28,7 @@ export function createTimeline(root, on) {
   const before = h("div", { class: "out" });
   const after = h("div", { class: "out" });
   const ticks = h("div", { class: "ticks", id: "ruler", role: "slider", tabindex: "0", "aria-label": "Current frame", "aria-valuemin": "0" });
-  const zoom = h("input", { type: "range", min: "0", max: "5", step: "0.1", value: "0", "aria-label": "Timeline zoom", title: "Timeline zoom", oninput: () => setZoom(2 ** Number(zoom.value)) });
+  const zoom = h("input", { type: "range", min: "0", max: "1", step: "0.1", value: "0", "aria-label": "Timeline zoom", title: "Timeline zoom", oninput: () => setZoom(2 ** Number(zoom.value)) });
   const rows = h("div", { class: "rows" });
   const note = h("p", { class: "note" });
   rows.append(note);
@@ -28,6 +39,7 @@ export function createTimeline(root, on) {
   let frame = 0;
   let range = [null, null];
   let shown = "";
+  let dragging = false;
   const pct = (f) => `${(f / info.durationInFrames) * 100}%`;
 
   function setZoom(v) {
@@ -39,14 +51,18 @@ export function createTimeline(root, on) {
     root.scrollLeft += x() - was;
   }
 
+  /** Solo las marcas que se ven: ampliada, una composición de una hora tendría cien mil. */
   function drawTicks() {
-    if (!info) return;
+    if (!info || !ticks.clientWidth) return ticks.replaceChildren();
     const { fps, durationInFrames } = info;
-    const { major, minor } = steps(fps, ticks.clientWidth / durationInFrames);
+    const perFrame = ticks.clientWidth / durationInFrames;
+    const { major, minor } = steps(fps, perFrame);
+    const first = Math.max(0, Math.floor(root.scrollLeft / perFrame / major) - 1) * major;
+    const last = Math.min(durationInFrames, (root.scrollLeft + root.clientWidth) / perFrame);
     const out = [];
-    for (let f = 0; f < durationInFrames && out.length < 4000; f += minor) {
+    for (let f = first; f < last; f += minor) {
       const big = f % major === 0;
-      const mark = h("i", { class: big && "major", "data-label": big && clock(f, fps).replace(/\.00$/, "") });
+      const mark = h("i", { class: big && "major", "data-label": big && clock(f, fps, true) });
       mark.style.left = pct(f);
       out.push(mark);
     }
@@ -62,12 +78,14 @@ export function createTimeline(root, on) {
     e.preventDefault();
     ticks.focus({ preventScroll: true });
     let last = frameAt(e);
+    dragging = true;
     on.seek(last, { scrub: true });
     const move = (m) => {
       const f = frameAt(m);
       if (f !== last) on.seek((last = f), { scrub: true });
     };
     const up = () => {
+      dragging = false;
       removeEventListener("pointermove", move);
       removeEventListener("pointerup", up);
       removeEventListener("pointercancel", up);
@@ -84,23 +102,38 @@ export function createTimeline(root, on) {
     zoom.value = Number(zoom.value) - Math.sign(e.deltaY) * 0.3;
     setZoom(2 ** Number(zoom.value));
   }, { passive: false });
-  new ResizeObserver(drawTicks).observe(root);
+  root.addEventListener("scroll", drawTicks, { passive: true });
+  /** Hasta donde se amplía: que un fotograma ocupe 40 píxeles, sin pasar del ancho que admite un navegador. */
+  function limit() {
+    if (info) zoom.max = Math.max(1, Math.log2(Math.min(16e6, info.durationInFrames * 40) / (root.clientWidth || 1))).toFixed(1);
+  }
+  new ResizeObserver(() => (limit(), drawTicks())).observe(root);
 
-  function row(t) {
+  function bar(t, i) {
     const end = t.from + t.duration;
     const label = `${t.name}, frames ${t.from} to ${Math.ceil(end) - 1}`;
-    const bar = h("button", { class: `bar ${t.kind}`, title: `${label}${t.src ? `\n${t.src}` : ""}`, "aria-label": `${t.kind} ${label}`, onclick: () => on.seek(Math.ceil(t.from)) }, t.name);
+    // Con el tabulador se pasa por la primera de cada fila, no por cientos de subtítulos.
+    const bar = h("button", { class: `bar ${t.kind}`, tabindex: i > 0 && "-1", title: `${label}${t.src ? `\n${t.src}` : ""}`, "aria-label": `${t.kind} ${label}`, onclick: () => on.seek(Math.ceil(t.from)) }, t.name);
     bar.style.left = pct(t.from);
     bar.style.width = pct(t.duration);
-    const name = h("div", { class: "name", title: t.name }, h("span", {}, t.name));
+    return bar;
+  }
+  function row(list) {
+    const [t] = list;
+    const name = h("div", { class: "name", title: t.name }, h("span", {}, t.name), list.length > 1 && h("small", { class: "dim" }, String(list.length)));
     name.style.paddingLeft = `${10 + Math.min(t.depth, 6) * 12}px`;
-    return h("div", { class: "lane" }, name, h("div", { class: "track" }, bar));
+    return h("div", { class: "lane" }, name, h("div", { class: "track" }, list.map(bar)));
   }
 
   const api = {
+    /** `next`: la composición que se enseña, o null si no hay ninguna. */
     load(next) {
-      const other = !info || info.durationInFrames !== next.durationInFrames || info.fps !== next.fps;
+      const was = info;
       info = next;
+      if (!next) return drawTicks(), api.tracks([], true);
+      const other = was?.durationInFrames !== next.durationInFrames || was.fps !== next.fps;
+      limit();
+      if (was?.id !== next.id) (zoom.value = 0), setZoom(1);
       ticks.setAttribute("aria-valuemax", info.durationInFrames - 1);
       if (other) (shown = ""), drawTicks();
       api.range(...range);
@@ -108,18 +141,18 @@ export function createTimeline(root, on) {
     /** `tracks` como los da timeline.mjs; `reading`: todavía se está repasando la composición. */
     tracks(list, reading) {
       const key = JSON.stringify(list);
-      if (key !== shown) rows.replaceChildren(...list.map(row), note);
+      if (key !== shown) rows.replaceChildren(...lanes(list).map(row), note);
       shown = key;
       note.textContent = list.length ? "" : reading ? "Reading the composition…" : "No sequences, videos or sounds: everything is on screen the whole time.";
       note.hidden = !note.textContent;
     },
-    frame(f, { follow = false } = {}) {
+    frame(f) {
       frame = f;
       cursor.style.left = handle.style.left = pct(f + 0.5);
       ticks.setAttribute("aria-valuenow", f);
       ticks.setAttribute("aria-valuetext", `Frame ${f}, ${clock(f, info.fps)}`);
-      if (!follow || root.scrollWidth <= root.clientWidth) return;
-      // Ampliada, la vista pasa de página cuando el cursor se sale.
+      if (dragging || root.scrollWidth <= root.clientWidth) return;
+      // Ampliada, la vista va detrás del cursor cuando se sale, pero no mientras se arrastra.
       const box = root.getBoundingClientRect();
       const names = rows.parentElement.querySelector(".corner").offsetWidth;
       const x = cursor.getBoundingClientRect().left;

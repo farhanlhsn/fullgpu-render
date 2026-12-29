@@ -1,9 +1,11 @@
 // Sustituto de `react` para el bundle de fullgpu-render: misma API pública que usan los componentes de vídeo.
 import {
-  createElement, cloneElement, isValidElement, createContext, memo, forwardRef, lazy, use, Fragment, Children, Component, PureComponent,
-  useContext, useState, useReducer, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useInsertionEffect,
-  useImperativeHandle, useDebugValue, useId, useTransition, useDeferredValue, useSyncExternalStore, useEffectEvent, useOptimistic, useActionState,
+  createElement, cloneElement, isValidElement, createContext, memo, forwardRef, lazy, Fragment, Children, Component, PureComponent,
 } from "./runtime.mjs";
+import {
+  use, useContext, useState, useReducer, useRef, useMemo, useCallback, useEffect, useLayoutEffect, useInsertionEffect,
+  useImperativeHandle, useDebugValue, useId, useTransition, useDeferredValue, useSyncExternalStore, useEffectEvent, useOptimistic, useActionState,
+} from "./hooks.mjs";
 
 const api = {
   createElement, cloneElement, isValidElement, createContext, memo, forwardRef, lazy, use, Fragment, Children, Component, PureComponent,

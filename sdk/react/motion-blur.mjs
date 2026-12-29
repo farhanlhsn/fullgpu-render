@@ -1,7 +1,7 @@
 // Sustituto de `@remotion/motion-blur`: los hijos se evalúan en varios momentos y se suman. Los momentos y los pesos son los que
 // se ven en Remotion 4.0.552. Los vídeos y las imágenes animadas enseñan en todas las copias el fotograma actual (mediaFrame).
 import { AbsoluteFill, timed, timeline } from "./remotion.mjs";
-import { createElement as h, Timeline } from "./runtime.mjs";
+import { createElement as h, passThrough, Timeline } from "./runtime.mjs";
 
 /** Los hijos como si el fotograma fuera `frame`. */
 export const At = ({ frame, children }) => {
@@ -56,3 +56,5 @@ function Snapshots({ children, width, height, shutterAngle, samples, disabled, s
 }
 export const HtmlInCanvasMotionBlur = ({ disabledInPreview, ...props }) =>
   timed(props, ({ style, shutterAngle = 180, samples = 8, ...rest }, crop) => h(Snapshots, { ...rest, shutterAngle, samples, style: { ...style, ...crop?.(style) } }));
+
+passThrough(At, Trail, CameraMotionBlur, Snapshots, HtmlInCanvasMotionBlur);

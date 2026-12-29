@@ -1,9 +1,14 @@
 //! Formato de entrada del motor (lo generan `scene/scene.mjs` y `timeline/compile.mjs`):
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
+use crate::matrix::Matrix;
+use crate::paint::Paint;
+use std::sync::Arc;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use crate::export::Export;
+use crate::source::Source;
 
 #[derive(Deserialize)]
 pub struct Layout {
@@ -28,6 +33,28 @@ pub struct Layout {
 pub struct ImageSpec {
     pub id: String,
     pub file: String,
+    /// `file` son píxeles RGBA de 8 bits sin cabecera (los que calcula JS en cada fotograma), no un formato de imagen.
+    #[serde(default)]
+    pub raw: Option<RawSpec>,
+    /// El archivo es solo para el motor, que lo borra al leerlo: así quien lo escribe sabe que puede seguir. Solo vale
+    /// para fotogramas seguidos: la textura se suelta en cuanto uno no la usa.
+    #[serde(default)]
+    pub temp: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct RawSpec {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes de una fila, si lleva relleno al final.
+    #[serde(default)]
+    pub stride: Option<u32>,
+    /// Si el color ya va multiplicado por su alfa.
+    #[serde(default)]
+    pub premultiplied: bool,
+    /// Si sus colores son de Display P3 y no de sRGB.
+    #[serde(default)]
+    pub p3: bool,
 }
 
 /// SVG como marcado (`svg`) o como archivo, en una caja de `width` x `height` px.
@@ -107,6 +134,57 @@ pub struct TextSpec {
     /// Pinta la silueta de los emojis con el color del texto (la sombra de un texto).
     #[serde(default)]
     pub flat: bool,
+    /// Trazo por el contorno de las letras (`-webkit-text-stroke`).
+    pub stroke: Option<Stroke>,
+    /// Funciones de la fuente (OpenType): etiqueta de cuatro letras -> valor (0 la quita). Por ejemplo, tnum: cifras igual de anchas.
+    #[serde(default)]
+    pub features: BTreeMap<String, u32>,
+    /// Espacio extra en cada espacio, en px (`word-spacing`).
+    #[serde(default)]
+    pub word_spacing: f32,
+    /// Sangría de la primera línea, en px (`text-indent`).
+    #[serde(default)]
+    pub indent: f32,
+    /// Dónde se puede partir una línea que no cabe.
+    #[serde(default)]
+    pub wrap: Breaks,
+    /// Líneas que se ven como mucho; si hay más, la última acaba en puntos suspensivos (`line-clamp`).
+    pub max_lines: Option<usize>,
+    /// Con `max_width`: las líneas no se parten, y la que no cabe acaba en puntos suspensivos (`text-overflow: ellipsis`).
+    #[serde(default)]
+    pub ellipsis: bool,
+    /// Reparte el texto en líneas de ancho parecido (`text-wrap: balance`).
+    #[serde(default)]
+    pub balance: bool,
+    /// Fracción de píxel de la página en la que empieza el texto: cada línea base se redondea contando con ella, como en Chrome.
+    /// Sin ella se trunca.
+    pub snap: Option<f32>,
+    /// Idioma (`lang` de HTML): con `normal_line_height`, decide qué fuente de reserva sale en Linux y la forma de los ideogramas. Sin
+    /// él, inglés.
+    pub lang: Option<String>,
+}
+
+/// Dónde se parten las líneas: entre palabras y, si una no cabe entera, por dentro (lo de siempre); solo entre palabras, aunque una
+/// se salga (lo normal en CSS); o en cualquier letra (`word-break: break-all`).
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Breaks {
+    #[default]
+    WordOrGlyph,
+    Word,
+    Glyph,
+}
+
+/// Trazo centrado en el contorno de cada letra.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Stroke {
+    /// Grosor en px.
+    pub width: f32,
+    pub color: String,
+    /// Va debajo del relleno (`paint-order: stroke`) y no encima.
+    #[serde(default)]
+    pub under: bool,
 }
 
 /// Tramo de un texto: lo que no diga lo toma del TextSpec.
@@ -114,6 +192,8 @@ pub struct TextSpec {
 #[serde(rename_all = "camelCase")]
 pub struct TextSpan {
     pub text: String,
+    /// Ver TextSpec::lang.
+    pub lang: Option<String>,
     pub font_size: Option<f32>,
     pub color: Option<String>,
     pub opacity: Option<f32>,
@@ -132,6 +212,13 @@ pub struct TextSpan {
     /// Hueco antes de su primera letra y después de la última (`padding` de un elemento en línea), pegado a ellas. Con
     /// él, aunque sea [0, 0], `--measure` dice qué ocupa el tramo en cada línea.
     pub pad: Option<[f32; 2]>,
+    /// Un trazo de grosor 0 quita el del texto.
+    pub stroke: Option<Stroke>,
+    pub features: Option<BTreeMap<String, u32>>,
+    pub word_spacing: Option<f32>,
+    /// Cuánto sube su línea base sobre la del texto, en px (`vertical-align`).
+    #[serde(default)]
+    pub rise: f32,
 }
 
 /// Una línea de `text-decoration`. Lo que no diga lo pone como Chrome.
@@ -180,6 +267,16 @@ impl Default for TextSpec {
             spans: vec![],
             decorations: vec![],
             flat: false,
+            stroke: None,
+            features: BTreeMap::new(),
+            word_spacing: 0.0,
+            indent: 0.0,
+            wrap: Breaks::default(),
+            max_lines: None,
+            ellipsis: false,
+            balance: false,
+            snap: None,
+            lang: None,
         }
     }
 }
@@ -230,15 +327,20 @@ pub struct Stream {
     /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
     #[serde(default = "every_frame")]
     pub step: usize,
-    /// Si la fuente es de rango completo; lo averigua el motor.
+    /// Si se pinta sin su transparencia, en caso de tenerla.
+    #[serde(default)]
+    pub opaque: bool,
+    /// Si es HDR y se deja tal cual, sin pasarlo a SDR (sale lavado, como en Remotion con toneMapped={false}).
+    #[serde(default)]
+    pub raw: bool,
+    /// Lo que hay en el archivo; lo averigua el motor.
     #[serde(skip)]
-    pub full_range: bool,
+    pub source: Arc<Source>,
 }
 
-impl Stream {
-    /// Segundos de fuente que hay que decodificar (con un fotograma de margen).
-    pub fn src_duration(&self, fps: f64) -> f64 {
-        (self.frames + 1) as f64 * self.rate / fps
+impl Default for Stream {
+    fn default() -> Self {
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, step: 1, opaque: false, raw: false, source: Default::default() }
     }
 }
 
@@ -321,6 +423,10 @@ pub enum Draw {
         /// Rectángulo (x, y, w, h, con el mismo radio) que se recorta de la forma: una sombra no se ve debajo de su caja.
         #[serde(default)]
         cutout: Option<[f32; 4]>,
+        /// Ancho y opacidad del borde que irá encima, por todo el canto: los dos se recortan a la vez y este relleno no asoma por
+        /// fuera.
+        #[serde(default)]
+        under: Option<[f32; 2]>,
     },
     /// `uv`: parte de la fuente que se muestra (u0, v0, u1, v1), para recortar como `object-fit: cover`.
     Video {
@@ -363,6 +469,10 @@ pub enum Draw {
         /// Ángulo horario en radianes y punto en torno al que giran, en las coordenadas sin girar de `draws`.
         #[serde(default)]
         rotate: Option<[f32; 3]>,
+        /// Transformación de `draws`, ya girados, a las coordenadas de fuera. Conviene que `draws` vaya más o menos al tamaño
+        /// con que se ve: de él depende el de los textos y los SVG.
+        #[serde(default)]
+        matrix: Option<Matrix>,
         /// Sigma del desenfoque, en px del lienzo.
         #[serde(default)]
         blur: f32,
@@ -375,7 +485,69 @@ pub enum Draw {
         /// Lo que se ve de cada punto (`mask-image`, `clip-path`), en las mismas coordenadas.
         #[serde(default)]
         mask: Option<Mask>,
+        /// Pasos de `filter`, en orden, después de `blur` y antes de recortar.
+        #[serde(default)]
+        filters: Vec<Filter>,
+        /// Lo que ya hay pintado detrás, filtrado, bajo los dibujos (`backdrop-filter`).
+        #[serde(default)]
+        backdrop: Option<Backdrop>,
+        /// Cómo se mezcla con lo que hay detrás en su capa (`mix-blend-mode`).
+        #[serde(default)]
+        blend: Blend,
+        /// Una capa aparte aunque nada más lo pida: lo de dentro no se mezcla con lo de detrás (`isolation: isolate`).
+        #[serde(default)]
+        isolate: bool,
     },
+    /// Una caja con lo que no sabe pintar `Shape` ni `Image`: ver paint.rs.
+    Paint(Box<Paint>),
+}
+
+/// Un paso de `filter`. Las medidas, en las coordenadas de los dibujos del grupo.
+#[derive(Deserialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Filter {
+    Blur { sigma: f32 },
+    /// Filas de r, g y b: tres factores del color sin premultiplicar y un término fijo. El resultado se limita a [0, 1].
+    Color { matrix: [[f32; 4]; 3] },
+    Opacity { amount: f32 },
+    /// Una sombra con la forma de lo pintado, debajo.
+    Shadow { offset: [f32; 2], sigma: f32, color: [f32; 4] },
+}
+
+/// Solo se ve dentro del rectángulo; el desenfoque refleja lo de dentro en sus bordes, como Chrome.
+#[derive(Deserialize)]
+pub struct Backdrop {
+    pub filters: Vec<Filter>,
+    pub rect: [f32; 4],
+    #[serde(default)]
+    pub radius: f32,
+    /// En vez de `radius`, uno [x, y] por esquina, como en `Mask::Box`.
+    #[serde(default)]
+    pub radii: Option<[[f32; 2]; 4]>,
+}
+
+/// Modos de `mix-blend-mode`. El orden es el de `blended` en effects.wgsl.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -395,6 +567,8 @@ pub enum Mask {
     /// Formas: se ve lo de dentro.
     Ellipse { center: [f32; 2], radius: [f32; 2] },
     Polygon { points: Vec<[f32; 2]> },
+    /// Caja con un radio [x, y] por esquina, desde la de arriba a la izquierda y en sentido horario.
+    Box { rect: [f32; 4], radii: [[f32; 2]; 4] },
 }
 
 impl Mask {
@@ -478,12 +652,6 @@ mod tests {
     }
 
     #[test]
-    fn duracion_de_fuente_con_margen() {
-        let l = Layout::parse(SAMPLE).unwrap();
-        assert!((l.streams[0].src_duration(30.0) - 572.0 * 0.3 / 30.0).abs() < 1e-9);
-    }
-
-    #[test]
     fn los_fps_con_decimales_son_una_fraccion_exacta() {
         let all = [30.0, 60.0, 29.97, 30000.0 / 1001.0, 23.976, 59.94, 12.5, 7.5, 14.985, 10.0 / 3.0].map(rational);
         assert_eq!(all, [(30, 1), (60, 1), (30000, 1001), (30000, 1001), (24000, 1001), (60000, 1001), (25, 2), (15, 2), (15000, 1001), (3333, 1000)]);
@@ -525,6 +693,19 @@ mod tests {
         assert!(matches!(&d[4], Draw::Text { scale, .. } if *scale == 1.5));
         assert!(matches!(&d[5], Draw::Image { id, radius, .. } if id == "logo" && *radius == 2.0));
         assert!(Layout::parse(SAMPLE).unwrap().images.is_empty(), "images es opcional");
+    }
+
+    #[test]
+    fn una_imagen_puede_ser_de_pixeles_sin_cabecera() {
+        let all: Vec<ImageSpec> = serde_json::from_str(
+            r#"[ { "id": "a", "file": "a.png" }, { "id": "b", "file": "/t/b", "temp": true, "raw": { "width": 3, "height": 2 } },
+                 { "id": "c", "file": "/t/c", "raw": { "width": 3, "height": 2, "stride": 256, "premultiplied": true, "p3": true } } ]"#,
+        )
+        .unwrap();
+        assert!(all[0].raw.is_none() && !all[0].temp && all[1].temp && !all[2].temp);
+        let [b, c] = [1, 2].map(|i| all[i].raw.unwrap());
+        assert_eq!((b.width, b.height, b.stride, b.premultiplied, b.p3), (3, 2, None, false, false));
+        assert_eq!((c.stride, c.premultiplied, c.p3), (Some(256), true, true));
     }
 
     #[test]

@@ -6,7 +6,16 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startJob } from "./job.mjs";
+import { bitmapStore } from "./bitmap.mjs";
+import { confine, mediaFiles } from "./chunks.mjs";
+import { bitmap, compile, composition } from "./compose.mjs";
 import { FontFiles } from "./font-files.mjs";
+import { AbsoluteFill, CanvasImage, Img } from "./react/remotion.mjs";
+import { loadImage, videoFrame } from "./react/canvas.mjs";
+import { fetch, resetEnv } from "./react/env.mjs";
+import { useEffect, useState } from "./react/hooks.mjs";
+import { reactComposition } from "./react/project.mjs";
+import { createElement as h } from "./react/runtime.mjs";
 import { setRules } from "./media-cache.mjs";
 import { mediaRules } from "./media-rules.mjs";
 
@@ -107,6 +116,42 @@ test("un componente solo abre archivos de la carpeta de medios y los que importa
   const { file } = rulesFor({ trusted: true }, { x: 1 }, { assets: [logo] });
   for (const ok of [join(dir, "public/a/b.json"), logo, join(dir, "m/x.png")]) file(ok);
   for (const bad of ["/etc/passwd", join(dir, "publico/a.json"), join(dir, "src/otro.png")]) assert.throws(() => file(bad), (e) => /outside the media folder/.test(e.message) && !e.message.includes(dir));
+});
+
+test("todo lo que un componente trae de fuera pasa por las reglas: fondos de CSS, imágenes de un lienzo, vídeos y datos", async (t) => {
+  setRules(rulesFor({ trusted: false }, { x: 1 }));
+  t.after(() => (setRules(null), resetEnv()));
+  resetEnv({ mediaRoot: join(dir, "public") });
+  const url = "https://chosen.invalid/a.png";
+  const root = join(dir, "public");
+  const layout = (component) => compile(reactComposition({ id: "T", width: 64, height: 36, fps: 30, durationInFrames: 1, component, defaultProps: {} }, { measure: async () => [], warn() {} }),
+    { mediaRoot: root, measure: async () => [], probe: async () => ({ w: 1, h: 1 }), bitmaps: null });
+  const seen = (component) => layout(component).then(() => "drawn", (e) => e.message);
+  const later = (start) => () => {
+    const [error, setError] = useState(null);
+    useEffect(() => void start().then(() => setError(new Error("read")), setError), []);
+    if (error) throw error;
+    return null;
+  };
+  const ways = {
+    "un fondo": () => h(AbsoluteFill, { style: { backgroundImage: `linear-gradient(red, blue), url("${url}")` } }),
+    "un <Img>": () => h(Img, { src: url, style: { width: 10, height: 10 } }),
+    "un <CanvasImage>": () => h(CanvasImage, { src: url, width: 10, height: 10 }),
+    "una textura": later(() => loadImage(url)),
+    "un vídeo en una textura": later(async () => videoFrame(url, 0, 1)),
+    "fetch()": later(() => fetch(url)),
+  };
+  for (const [what, way] of Object.entries(ways)) assert.match(await seen(way), DENIED, what);
+  // Un archivo de fuera de la carpeta: los del motor se miran antes de pintar (inspector() en job.mjs), y los demás, al abrirlos.
+  assert.throws(((l) => () => confine(l, root, [root]))(await layout(() => h(AbsoluteFill, { style: { backgroundImage: 'url("../outside.png")' } }))), /outside the media folder/);
+  assert.match(await seen(later(() => loadImage("../outside.png"))), /outside the media folder/);
+  // Los píxeles que calcula JS van en una carpeta temporal: es de las nuestras.
+  const bitmaps = bitmapStore();
+  t.after(() => bitmaps.dispose());
+  const pixels = composition({ width: 1, height: 1, durationInFrames: 1 }, () => [bitmap({ data: new Uint8Array(4), pixelWidth: 1, pixelHeight: 1, width: 1, height: 1 })]);
+  const drawn = await compile(pixels, { mediaRoot: root, bitmaps });
+  assert.equal(mediaFiles(drawn).length, 1);
+  confine(drawn, root, rulesFor({}, {}).files());
 });
 
 /** Un servidor local y `ask(how, url, init)`, que pide como un encargo con props. Los nombres llevan a él, y `isPublic` dice si es internet. */

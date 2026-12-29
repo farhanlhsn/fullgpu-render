@@ -63,7 +63,7 @@ const extensionOf = (type) => EXTENSIONS[String(type ?? "").split(";")[0].trim()
 /** Ruta de un archivo vista desde la carpeta de los medios, que es como la buscan la compilación y el motor. */
 export const fromRoot = (root, file) => relative(resolve(root), file).replaceAll("\\", "/") || ".";
 /** Y al revés. En Windows lo de otro disco solo tiene ruta absoluta. */
-export const mediaPath = (root, src) => (/^[a-z]:[\\/]/i.test(src) ? src : `${root}/${src}`);
+export const mediaPath = (root, src) => (/^[a-z]:[\\/]/i.test(src) ? src : join(root, src)); // sin "..": la carpeta puede no existir
 
 export const isRemote = (src) => /^(https?|blob):/i.test(src);
 /** Una data: URL con datos binarios; los SVG no hay que escribirlos, su texto va en el layout. */

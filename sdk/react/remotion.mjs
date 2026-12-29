@@ -1,6 +1,9 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
-import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
+import { createElement as h, Fragment, Children, cloneElement, createContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy, passThrough } from "./runtime.mjs";
+import { useContext } from "./hooks.mjs";
+import { color as parseCss } from "./css.mjs";
+import { activeEffects, createCurveSampler, EffectImage, EffectSolid } from "./effect-chain.mjs";
 import { childName } from "../studio/timeline.mjs";
 import { listFiles, videoStill } from "#platform";
 import * as env from "./env.mjs";
@@ -126,14 +129,13 @@ function span(t, { from = 0, durationInFrames = Infinity, trimBefore = 0, playba
   };
 }
 
-/** Apunta una <Sequence> en la línea de tiempo del Studio, se vea o no en este fotograma. Da la función que apunta lo de dentro. */
-function noted(t, { from = 0, durationInFrames = Infinity, playbackRate = 1, loop, loopBehavior, times = Infinity }, { name, showInTimeline }, children) {
+/** Lo que ocupa un tramo entero en la composición, para la línea de tiempo del Studio (ver studio/timeline.mjs). */
+function extent(t, { from = 0, durationInFrames = Infinity, playbackRate = 1, loop, loopBehavior, times = Infinity, name, hidden }) {
   const outer = t.rate ?? 1;
-  const begin = t.start + from / outer;
-  const endless = loop && typeof playbackRate === "function" && loopBehavior === "extend";
-  const to = endless ? t.end : begin + (lasting(playbackRate, durationInFrames) * (loop ? times : 1)) / outer;
-  const label = loop ? `${name ?? "Loop"}${Number.isFinite(times) ? ` ×${times}` : ""}` : (name ?? childName(children) ?? "Sequence");
-  return t.track({ kind: loop ? "loop" : "sequence", name: label, from: Math.max(t.first, begin), to: Math.min(t.end, to), hidden: showInTimeline === false });
+  const start = t.start + from / outer;
+  const all = loop && loopBehavior === "extend" ? lasting(playbackRate, durationInFrames * times) : lasting(playbackRate, durationInFrames) * (loop ? times : 1);
+  const label = loop ? `${name ?? "Loop"}${Number.isFinite(times) ? ` ×${times}` : ""}` : (name ?? "Sequence");
+  return { kind: loop ? "loop" : "sequence", name: label, from: Math.max(t.start, start), to: Math.min(t.end, start + all / outer), hidden };
 }
 
 const TIMING = ["from", "durationInFrames", "trimBefore", "playbackRate", "loop", "loopBehavior", "freeze", "hidden"];
@@ -166,7 +168,8 @@ export function timed(props, render, keep = [], { name = props.name, showInTimel
   for (const k of CROP) if (k in rest) (crop[k] = rest[k]), delete rest[k];
   for (const k of STUDIO) delete rest[k];
   const el = render(rest, cropStyle(crop));
-  return any ? h(Sequence, { ...time, name, showInTimeline, layout: "none" }, el) : el;
+  // En la línea de tiempo del Studio, los vídeos y audios (los que se quedan con parte del tiempo) se apuntan ellos.
+  return any ? h(Sequence, { ...time, layout: "none", name: props.name, showInTimeline: keep.length ? false : props.showInTimeline }, el) : el;
 }
 
 const withTimeline = (value, layout, style, children, rest = {}) =>
@@ -174,13 +177,13 @@ const withTimeline = (value, layout, style, children, rest = {}) =>
 
 export function Sequence({ from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, freeze, hidden, times, layout = "absolute-fill", width, height, style, children, ...props }) {
   const t = timeline();
+  const track = t.track?.(extent(t, { from, durationInFrames, playbackRate, loop, loopBehavior, times, name: props.name ?? (loop ? null : childName(children)), hidden: hidden || props.showInTimeline === false }));
   if (hidden) return null;
   const time = { from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, times };
-  const track = t.track && noted(t, time, props, children);
   const value = span(t, time);
   if (!value) return null;
-  // Todas las vueltas llevan lo mismo dentro: a la línea de tiempo va la primera. Con la velocidad cambiando no hay un tramo que apuntar.
-  if (track) value.track = value.loop?.iteration || value.ramp ? undefined : track;
+  // Todas las vueltas llevan lo mismo dentro: a la línea de tiempo va la primera. Con una velocidad que cambia, lo de dentro no tiene un sitio fijo.
+  value.track = value.loop?.iteration || value.ramp ? undefined : track;
   if (freeze != null) Object.assign(value, { frame: freeze, frozen: true });
   if (width != null || height != null) value.config = { ...t.config, ...(width != null && { width }), ...(height != null && { height }) };
   const { ref, ...rest } = props;
@@ -239,27 +242,26 @@ export function Freeze({ frame, active = true, children }) {
 
 // ---------- Imágenes, vídeo y sonido ----------
 
-/** Avisa de los efectos de Remotion (`effects`), que aún no se pintan. */
-const noEffects = (effects, tag) => {
-  if (effects?.length) warn(`effects on <${tag}> are not supported yet: it is drawn without them`);
-};
-
 export const Img = (props) =>
   timed(props, ({ src, effects, effectsOutputSize, onError, onImageError, onImageFrame, maxRetries, delayRenderRetries, delayRenderTimeoutInMilliseconds, crossOrigin, style, ...rest }, crop) => {
-    noEffects(effects, "Img");
     if (src == null) throw new Error("<Img> needs a src");
+    if (activeEffects(effects).length) {
+      const { objectFit: fit = rest.fit, ...look } = { ...style, ...crop?.(style) };
+      return h(EffectImage, { ...rest, src, fit, effects, effectsOutputSize, style: look });
+    }
     return h(LocalImg, { ...rest, src, style: crop ? { ...style, ...crop(style) } : style });
   });
 const LocalImg = ({ src, style, ...rest }) => h("img", { ...rest, ...(style && { style }), src: localMedia(src) });
+LocalImg.displayName = "Img";
 
 /** Una imagen en un <canvas>, para ponerle efectos: aquí, una imagen con su `fit`. */
 export const CanvasImage = ({ fit = "fill", width, height, style, ...rest }) =>
-  h(Img, { ...rest, style: { ...(width != null && { width }), ...(height != null && { height }), ...(fit !== "fill" && { objectFit: fit }), ...style } });
+  activeEffects(rest.effects).length ? h(Img, { ...rest, fit, width, height, style }) : h(Img, { ...rest, style: { ...(width != null && { width }), ...(height != null && { height }), ...(fit !== "fill" && { objectFit: fit }), ...style } });
 
 /** Rectángulo de un color. */
 export const Solid = (props) =>
   timed(props, ({ width, height, color = "transparent", effects, effectsOutputSize, pixelDensity, style, ref, ...rest }, crop) => {
-    noEffects(effects, "Solid");
+    if (activeEffects(effects).length) return h(EffectSolid, { ...rest, width, height, color, effects, effectsOutputSize, pixelDensity, style: { ...style, ...crop?.(style) } });
     return h("div", { ...rest, style: { width, height, backgroundColor: color, ...style, ...crop?.(style) } });
   });
 
@@ -286,7 +288,7 @@ function volumeAt(volume, frame) {
 
 /** Nodo anfitrión de vídeo o audio con su tramo absoluto y el punto de inicio en la fuente. */
 export function media(tag, props) {
-  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", name: label, showInTimeline, ...rest } = props;
+  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
   const t = timeline();
   const { fps } = t.config;
   const name = tag === "video" ? "Video" : "Audio";
@@ -305,7 +307,7 @@ export function media(tag, props) {
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor((t.now - began) / length + 1e-9) : 0;
   let start = began + (turn ? turn * length : 0);
   const end = Math.min(t.end, start + length);
-  t.track?.({ kind: tag, name: label ?? file.split("/").pop(), src: file, from: Math.max(t.first, began), to: loop ? t.end : end, hidden: showInTimeline === false });
+  t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: began, to: loop ? t.end : Math.min(t.end, began + length), hidden: rest.showInTimeline === false });
   if (t.now >= end || t.now < start) return null;
   // El volumen cuenta desde el primer fotograma que se oye del tramo, no desde un `from` negativo.
   const heard = t.now - t.first;
@@ -328,25 +330,28 @@ function frozen(file, at, { style, ...rest }) {
 }
 
 export const Video = (props) => media("video", props);
-export const OffthreadVideo = Video;
 export const Html5Video = Video;
+/** Como en Remotion, sin `transparent` un vídeo con transparencia sale opaco. */
+export const OffthreadVideo = ({ transparent = false, ...props }) => media("video", { ...props, transparent });
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
+passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, OffthreadVideo, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
 export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {
   const found = useContext(CompositionCollector);
-  const folder = useContext(FolderContext);
-  if (found) found.push({ id, component: component ?? lazy(lazyComponent), durationInFrames, fps, width, height, defaultProps, calculateMetadata, ...(schema && { schema }), ...(still && { still }), ...(folder.path && { folder: folder.path }) });
+  const folder = useContext(FolderPath);
+  if (found) found.push({ id, component: component ?? lazy(lazyComponent), durationInFrames, fps, width, height, defaultProps, calculateMetadata, ...(schema && { schema }), ...(still && { still }), ...(folder.length && { folder }) });
   return null;
 }
 export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, still: true, ...props });
-/** Carpetas del Studio. `path`: los nombres de fuera adentro. */
 export const FolderContext = createContext({ folderName: null, parentName: null });
+/** Carpetas del Studio: nombres de fuera adentro. */
+const FolderPath = createContext([]);
 export function Folder({ name, children }) {
-  const parent = useContext(FolderContext);
-  const value = name ? { folderName: name, parentName: parent.path?.join("/") ?? null, path: [...(parent.path ?? []), name] } : parent;
-  return h(FolderContext.Provider, { value }, children);
+  const path = useContext(FolderPath);
+  if (!name) return h(Fragment, null, children);
+  return h(FolderContext.Provider, { value: { folderName: name, parentName: path.join("/") || null } }, h(FolderPath.Provider, { value: [...path, name] }, children));
 }
 export const registerRoot = setRoot;
 
@@ -391,9 +396,19 @@ export const Interactive = {
     }),
 };
 
+passThrough(...TAGS.map((name) => Interactive[name]));
+
 export const Internals = {
   useUnsafeVideoConfig: () => (useContext(Timeline) ? useVideoConfig() : null),
   useMemoizedEffectDefinitions: (effects) => effects,
+  createEffect: (definition) => createEffect(definition),
+  createEffectImplementation: (implementation) => implementation,
+  createCurveSampler,
+  getEffectChainLink: () => null, // los efectos no se pasan texturas entre ellos: cada uno pinta en su lienzo
+  processColor(value) {
+    const [r, g, b, a] = parseCss(value);
+    return ((Math.round(a * 255) << 24) | (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b)) >>> 0;
+  },
   resolveSequenceDuration: ({ durationInFrames = Infinity, playbackRate = 1, loop }) => (loop ? Infinity : durationInFrames / playbackRate),
   usePremounting: ({ style }) => ({ effectivePremountFor: 0, effectivePostmountFor: 0, freezeFrame: 0, isPremountingOrPostmounting: false, premountingActive: false, postmountingActive: false, premountingStyle: style }),
   useVideoEnabled: () => true,
@@ -407,19 +422,28 @@ export const Internals = {
   Log: { trace() {}, verbose() {}, info() {}, warn: (_options, ...args) => warn(args.join(" ")), error: (_options, ...args) => warn(args.join(" ")) },
 };
 
-/** Los efectos de Remotion no están: el contenido sale sin ellos, y el layout avisa de `effects` como de cualquier estilo. */
-export const HtmlInCanvas = (props) => {
-  if (props.effects && isValidElement(props.children)) return cloneElement(props.children, { style: { ...props.children.props.style, ...props.style, effects: true } });
-  return timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
-    noEffects(effects, "HtmlInCanvas");
-    if (onPaint) warn("onPaint on <HtmlInCanvas> is not supported yet: its content is drawn as it is");
+// Pinta HTML en un <canvas> para pasarle efectos o lo que haga su onPaint, con una API que Chrome solo tiene detrás de una opción.
+// Aquí el HTML va directo al motor y no hay píxeles que darles: sale como fuera de él.
+const NOT_IN_CANVAS = "paints HTML into a <canvas> so that shaders can read it, which is not supported: its content is drawn as normal HTML";
+export const HtmlInCanvas = (props) =>
+  timed(props, ({ width, height, children, style, effects, effectsOutputSize, onPaint, onInit, pixelDensity, ref, ...rest }, crop) => {
+    const names = (effects ?? []).filter((e) => e && !e.params?.disabled).map((e) => e.definition?.label ?? `${e.effect ?? "?"}()`);
+    if (names.length) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, without its effects (${[...new Set(names)].join(", ")}). Images, videos and solids do support effects: <CanvasImage>, <Img>, <Video> and <Solid>`);
+    if (onPaint) warn(`<HtmlInCanvas> ${NOT_IN_CANVAS}, and its onPaint is not called`);
     return h("div", { ...rest, style: { position: "relative", width, height, overflow: "hidden", ...style, ...crop?.(style) } }, children);
   });
-};
+passThrough(HtmlInCanvas);
 export const isHtmlInCanvasSupported = () => false;
 export const HTML_IN_CANVAS_UNSUPPORTED_MESSAGE = "HTML in canvas is not supported by fullgpu-render.";
 export const getHtmlInCanvasUnsupportedMessage = () => HTML_IN_CANVAS_UNSUPPORTED_MESSAGE;
-export const createEffect = (definition) => Object.assign((params = {}) => ({ definition, params }), { definition });
+/** Fábrica de un efecto para `effects`; sus parámetros se comprueban al crearlo. */
+export const createEffect = (definition) => {
+  const make = (params = {}) => {
+    definition.validateParams?.(params);
+    return { definition, params, effectKey: `${definition.type}-${definition.calculateKey?.(params) ?? ""}`, memoized: false };
+  };
+  return Object.assign(make, { definition });
+};
 export const createEffectImplementation = (implementation) => implementation;
 
 export const Experimental = {

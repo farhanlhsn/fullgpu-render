@@ -9,6 +9,8 @@
 //!   que saldrán pronto, para abrirlos ya.
 //! - { id, audio, start, samples }: tramo del sonido ya mezclado, en muestras de 48 kHz.
 //! - { cancel: id }: lo pedido antes de `id` que no haya empezado ya no hace falta.
+//! - { litter: carpeta }: la de los píxeles de los lienzos, que es de quien pide. Si stdin se cierra sin que antes haya dicho ""
+//!   es que ha muerto de golpe, y se borra aquí.
 //!
 //! Por stdout, en el orden en que se acaban, una línea JSON { id, bytes, ... } seguida de esos bytes: RGBA sin premultiplicar (o
 //! PNG), el mismo que guarda `still`, o f32 estéreo entrelazado. Un fallo es { id, bytes: 0, error }; lo cancelado, { id, bytes: 0, cancelled: true }.
@@ -59,6 +61,7 @@ struct Ask {
     start: usize,
     samples: usize,
     cancel: Option<u64>,
+    litter: Option<String>,
 }
 
 /// Un fotograma pedido, con sus texturas ya en camino.
@@ -130,10 +133,24 @@ fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
     e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "unknown error".into())
 }
 
+/// Carpeta que se borra al soltarla, si es de las que hace sdk/bitmap.mjs.
+#[derive(Default)]
+struct Litter(String);
+
+impl Drop for Litter {
+    fn drop(&mut self) {
+        let dir = std::path::Path::new(&self.0);
+        if dir.is_absolute() && dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("fullgpu-bitmaps-")) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Lee peticiones hasta que se cierra stdin. Las texturas se piden aquí, así que varias peticiones seguidas se preparan a la vez.
 fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &AtomicU64, shots: &Sender<Shot>, replies: &Sender<Reply>) {
+    let mut litter = Litter::default();
     let mut planner = Planner::new(root, 1.0, rasters, Arc::new(AtomicUsize::new(0)));
-    let mut ranges: HashMap<(String, Option<SystemTime>), bool> = HashMap::new();
+    let mut known: HashMap<(String, Option<SystemTime>, bool, bool), Arc<crate::source::Source>> = HashMap::new();
     for line in input.lines() {
         let Ok(line) = line else { return };
         let mut ask: Ask = match serde_json::from_str(&line) {
@@ -147,6 +164,10 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
         };
         if let Some(id) = ask.cancel {
             cancelled.fetch_max(id, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(dir) = ask.litter {
+            litter.0 = dir;
             continue;
         }
         if let Some(audio) = ask.audio.take() {
@@ -167,13 +188,13 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
             let mut streams = part.take_streams();
             for s in streams.iter_mut().chain(&mut ask.ahead) {
                 let path = ffmpeg::media_path(root, &s.file);
-                let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok());
-                s.full_range = match ranges.get(&key) {
-                    Some(known) => *known,
+                let key = (path.clone(), std::fs::metadata(&path).and_then(|m| m.modified()).ok(), s.opaque, s.raw);
+                s.source = match known.get(&key) {
+                    Some(found) => found.clone(),
                     None => {
-                        let full = ffmpeg::probe_full_range(&path)?;
-                        ranges.insert(key, full);
-                        full
+                        let found = Arc::new(crate::source::Source::open(&path, s.opaque, s.raw)?);
+                        known.insert(key, found.clone());
+                        found
                     }
                 };
             }
@@ -344,6 +365,7 @@ impl Painter {
         let Shot { ask, scene, streams, step, n } = shot;
         let (w, h) = (scene.width, scene.height);
         if self.size.as_ref().is_none_or(|(a, b, bg, _)| (*a, *b, bg) != (w, h, &scene.background)) {
+            self.size = None; // si no cabe, que el siguiente no crea que sigue como estaba
             comp.resize(w, h, &scene.background);
             let whole = comp.device().create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -393,10 +415,10 @@ impl Painter {
 /// De dónde salen los fotogramas de un vídeo abierto.
 enum Source {
     /// Un ffmpeg aparte, leído en su hilo.
-    Pipe(Receiver<Vec<u8>>),
+    Pipe(Receiver<anyhow::Result<Vec<u8>>>),
     /// NVDEC en este proceso, a unos buffers que se turnan (los que retiene la GPU más uno).
     #[cfg(feature = "zerocopy")]
-    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize },
+    Shared { dec: zerocopy::Decoder, bufs: Vec<SharedBuffer>, turn: usize, row: u32 },
 }
 
 /// Un fotograma decodificado.
@@ -407,13 +429,13 @@ enum Picture {
 }
 
 impl Source {
-    fn next(&mut self, #[allow(unused)] w: u32) -> anyhow::Result<Option<Picture>> {
+    fn next(&mut self) -> anyhow::Result<Option<Picture>> {
         match self {
-            Self::Pipe(rx) => Ok(rx.recv().ok().map(Picture::Bytes)),
+            Self::Pipe(rx) => Ok(rx.recv().ok().transpose()?.map(Picture::Bytes)),
             #[cfg(feature = "zerocopy")]
-            Self::Shared { dec, bufs, turn } => {
+            Self::Shared { dec, bufs, turn, row } => {
                 *turn = (*turn + 1) % bufs.len();
-                Ok(dec.next(&bufs[*turn], padded_row(w))?.then(|| Picture::Shared(bufs[*turn].buf.clone())))
+                Ok(dec.next(&bufs[*turn], *row)?.then(|| Picture::Shared(bufs[*turn].buf.clone())))
             }
         }
     }
@@ -474,13 +496,14 @@ impl Videos {
             }
             let mut last = None;
             for _ in 0..=((at - tape.next) / tape.step).round().max(0.0) as usize {
-                match tape.source.next(tape.w)? {
+                match tape.source.next()? {
                     Some(p) => last = Some(p),
                     None => break, // si da menos fotogramas de los previstos, se queda en el último
                 }
             }
             if last.is_none() && tape.shown.is_none() {
-                last = self.ending(comp, s, fps)?;
+                // Un vídeo que ya ha terminado: su último fotograma, que es lo que se ve en el render.
+                last = ffmpeg::ending(&ffmpeg::media_path(&self.root, &s.file), s, fps, s.source.cpu_only().is_none()).map(Picture::Bytes);
             }
             let tape = self.tapes.get_mut(&s.id).expect("sigue abierto");
             (tape.next, tape.shown) = (at + tape.step, Some(at));
@@ -520,63 +543,39 @@ impl Videos {
 
     fn open(&mut self, comp: &mut Compositor, s: &Stream, scrub: bool, fps: f64, n: usize) -> anyhow::Result<()> {
         let at = s.src_start_sec;
-        let source = self.source(comp, s, at, scrub, fps)?;
+        let source = self.source(comp, s, scrub, fps)?;
         let exact = !(scrub && matches!(source, Source::Pipe(_)));
-        comp.add_source(&s.id, s.w, s.h, s.full_range);
+        comp.add_source(&s.id, s.w, s.h, &s.source);
         self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
         Ok(())
     }
 
-    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, at: f64, scrub: bool, fps: f64) -> anyhow::Result<Source> {
-        let (path, dur) = (ffmpeg::media_path(&self.root, &s.file), s.src_duration(fps));
-        let every = ffmpeg::sampling(fps, s.step);
+    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, scrub: bool, fps: f64) -> anyhow::Result<Source> {
+        let path = ffmpeg::media_path(&self.root, &s.file);
         #[cfg(feature = "zerocopy")]
-        if let Some(cuda) = &self.cuda {
-            match zerocopy::Decoder::open(cuda, &path, at, dur, s.rate, &every, s.w, s.h) {
+        if let Some(cuda) = self.cuda.as_ref().filter(|_| s.source.cpu_only().is_none()) {
+            match zerocopy::Decoder::open(cuda, &path, s, fps) {
                 Ok(dec) => {
-                    let size = (padded_row(s.w) * s.h * 3 / 2) as u64;
+                    let (w, h) = ffmpeg::stored_size(s);
+                    let row = padded_row(w);
+                    let size = (row * h * 3 / 2) as u64;
                     let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
-                    return Ok(Source::Shared { dec, bufs, turn: 0 });
+                    return Ok(Source::Shared { dec, bufs, turn: 0, row });
                 }
                 Err(e) if e.to_string().contains("no frames") => return Ok(Source::Pipe(channel().1)), // ya se ha acabado
                 Err(e) => eprintln!("{path}: decoding through a pipe: {e:#}"),
             }
         }
-        let args = if scrub { ffmpeg::quick_args(&path, at, s.w, s.h) } else { ffmpeg::decode_args(&path, at, dur, s.rate, &every, s.frames, s.w, s.h) };
-        let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h)?;
+        let dec = if scrub { ffmpeg::Frames::quick(&path, s, fps)? } else { ffmpeg::Frames::open(&path, s, fps)? };
         let (tx, rx) = sync_channel(4);
         thread::spawn(move || {
-            while let Ok(Some(frame)) = dec.next_frame() {
+            for frame in dec {
                 if tx.send(frame).is_err() {
                     break;
                 }
             }
         });
         Ok(Source::Pipe(rx))
-    }
-
-    /// Último fotograma de un vídeo que ya ha terminado en `s.src_start_sec`: es lo que se ve en el render.
-    fn ending(&self, comp: &Compositor, s: &Stream, fps: f64) -> anyhow::Result<Option<Picture>> {
-        let end = ffmpeg::probe_duration(&ffmpeg::media_path(&self.root, &s.file))?.min(s.src_start_sec);
-        for back in [0.1, 0.5, 2.0, 10.0] {
-            let at = (end - back).max(0.0);
-            let all = Stream { src_start_sec: at, frames: 1_000_000, ..s.clone() };
-            let mut source = self.source(comp, &all, at, false, fps)?;
-            let mut last = None;
-            while let Some(p) = source.next(s.w)? {
-                last = Some(p);
-            }
-            #[cfg(feature = "zerocopy")]
-            if let Some(Picture::Shared(buf)) = &last {
-                // El buffer se suelta con su fuente: se copia ya a la textura.
-                comp.fill(&s.id, buf);
-                return Ok(None);
-            }
-            if last.is_some() || at == 0.0 {
-                return Ok(last);
-            }
-        }
-        Ok(None)
     }
 
     /// Cierra los que llevan más tiempo sin usarse hasta que queden `n`.
@@ -658,15 +657,21 @@ mod tests {
         let lost = json!({ "kind": "image", "id": "no", "quad": [0, 0, 8, 8], "radius": 0, "opacity": 1 });
         let mut broken = layout(json!([lost]), json!([]));
         broken["images"] = json!([{ "id": "no", "file": "no-existe.png" }]);
-        let many: Vec<Value> = (0..600).map(|_| red.clone()).collect();
+        // Un vídeo que no está entre los del fotograma, a medio pintar una capa; y un lienzo que no cabe en una textura.
+        let stray = json!({ "kind": "video", "source": "no", "quad": [0, 0, 8, 8], "rect": [0, 0, 8, 8], "radius": 0, "softness": 1, "opacity": 1 });
+        let half_way = json!({ "kind": "group", "opacity": 0.5, "draws": [red, stray] });
+        let mut huge = layout(json!([red]), json!([]));
+        huge["scene"]["width"] = json!(1 << 20);
         let r = ask("/tmp", &[
             json!({ "id": 1, "layout": layout(json!([red]), json!([])) }),
             json!({ "id": 2, "layout": layout(json!([red]), json!([])), "divide": 2 }),
             json!({ "id": 3, "layout": broken }),
-            json!({ "id": 4, "layout": layout(json!(many), json!([])) }),
+            json!({ "id": 4, "layout": layout(json!([half_way]), json!([])) }),
             json!({ "id": 5, "nada": true }),
             json!({ "id": 6, "layout": 7 }),
             json!({ "id": 7, "layout": layout(json!([red]), json!([])), "png": true }),
+            json!({ "id": 8, "layout": huge }),
+            json!({ "id": 9, "layout": layout(json!([red]), json!([])) }),
         ]);
         let (head, data) = &r[&1];
         assert_eq!((head["width"].as_u64(), head["height"].as_u64(), data.len()), (Some(64), Some(32), 64 * 32 * 4));
@@ -676,12 +681,51 @@ mod tests {
         assert_eq!((pixel(half, 32, 2, 2), pixel(half, 32, 20, 10)), ([255, 0, 0, 255], [16, 32, 48, 255]));
         let error = |id: u64| r[&id].0["error"].as_str().unwrap().to_string();
         assert!(error(3).contains("no-existe.png"), "{}", error(3));
-        assert!(error(4).contains("the engine failed on this frame"), "{}", error(4));
+        assert!([4, 8].iter().all(|&id| error(id).contains("the engine failed on this frame")), "{} {}", error(4), error(8));
         assert!(error(5).contains("nothing to do") && error(6).contains("invalid request"));
         let mut png = png::Decoder::new(std::io::Cursor::new(&r[&7].1)).read_info().unwrap();
         let mut rgb = vec![0; png.output_buffer_size().unwrap()];
         png.next_frame(&mut rgb).unwrap();
         assert!(rgb.chunks(3).zip(data.chunks(4)).all(|(a, b)| a == &b[..3]));
+        assert!(&r[&9].1 == data, "tras un lienzo imposible");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn los_pixeles_de_un_lienzo_se_quedan_en_su_archivo_y_valen_para_otra_vez() {
+        let dir = std::env::temp_dir().join(format!("fullgpu-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shown = |id: &str, file: &str| {
+            let mut l = layout(json!([{ "kind": "image", "id": id, "quad": [0, 0, 16, 16], "radius": 0, "opacity": 1 }]), json!([]));
+            l["images"] = json!([{ "id": id, "file": dir.join(file), "raw": { "width": 1, "height": 1, "premultiplied": true } }]);
+            l
+        };
+        std::fs::write(dir.join("a"), [0, 255, 0, 255]).unwrap();
+        std::fs::write(dir.join("b"), [0, 0, 255, 255]).unwrap();
+        let r = ask("/tmp", &[("a", "a"), ("b", "b"), ("a", "a"), ("c", "ya-no"), ("d", "a")].iter().enumerate().map(|(i, (id, f))| json!({ "id": i + 1, "layout": shown(id, f) })).collect::<Vec<_>>());
+        let color = |id: u64| pixel(&r[&id].1, 64, 4, 4);
+        assert_eq!([color(1), color(2), color(3), color(5)], [[0, 255, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255], [0, 255, 0, 255]]);
+        assert!(r[&4].0["error"].as_str().unwrap().contains("ya-no"));
+        assert!(dir.join("a").exists() && dir.join("b").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn si_quien_pide_muere_de_golpe_se_borran_sus_pixeles() {
+        let left = |name: &str, last: Option<&str>| {
+            let dir = std::env::temp_dir().join(format!("{name}{}-x", std::process::id()));
+            std::fs::create_dir_all(dir.join("0")).unwrap();
+            std::fs::write(dir.join("0/bmp0"), [0]).unwrap();
+            let lines = [Some(json!({ "litter": dir }).to_string()), last.map(String::from)];
+            let input = lines.into_iter().flatten().map(|l| l + "\n").collect::<String>();
+            read(std::io::Cursor::new(input), "/tmp", Rasters::new(8192, BUDGET), &AtomicU64::new(0), &channel().0, &channel().0);
+            let there = dir.exists();
+            let _ = std::fs::remove_dir_all(dir);
+            there
+        };
+        assert!(!left("fullgpu-bitmaps-", None));
+        assert!(left("fullgpu-bitmaps-", Some(r#"{"litter":""}"#)), "se ha despedido: la borra él");
+        assert!(left("otra-cosa-", None), "solo las de los lienzos");
     }
 
     #[test]

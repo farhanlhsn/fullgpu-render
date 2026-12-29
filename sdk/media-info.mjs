@@ -3,6 +3,7 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { shownSize } from "./natural-size.mjs";
 
 /** El archivo existe; si no, lanza un error. `what`: quién pregunta. */
 function found(file, what) {
@@ -12,7 +13,7 @@ function found(file, what) {
 const probe = (file, what) => {
   found(file, what);
   return new Promise((resolve, reject) =>
-    execFile("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type,sample_rate,channels,duration,width,height:format=duration", "-of", "json", file], (e, out, err) =>
+    execFile("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", file], (e, out, err) =>
       e ? reject(new Error(e.code === "ENOENT" ? "ffprobe is needed to read media files" : `ffprobe could not read ${file}: ${err.trim()}`)) : resolve(JSON.parse(out)),
     ),
   );
@@ -26,12 +27,12 @@ export async function audioInfo(file, what) {
   return { sampleRate: Number(a.sample_rate), channels: a.channels, duration: Number(a.duration ?? format.duration) };
 }
 
-/** { width, height, duration } de un vídeo (o de una imagen, sin duración). */
+/** { width, height, duration } de un vídeo, como se ve (con su giro), o de una imagen, sin duración. */
 export async function pictureInfo(file, what) {
   const { streams = [], format = {} } = await probe(file, what);
-  const v = streams.find((s) => s.codec_type === "video");
-  if (!v) throw new Error(`${file} has no picture`);
-  return { width: v.width, height: v.height, duration: Number(format.duration) };
+  const size = shownSize({ streams });
+  if (!size) throw new Error(`${what}(): ${file} has no ${what === "getVideoMetadata" ? "video track" : "picture"}`);
+  return { width: Math.round(size.w), height: Math.round(size.h), duration: Number(format.duration) };
 }
 
 export function readText(file, what) {

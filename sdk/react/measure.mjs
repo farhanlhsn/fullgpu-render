@@ -94,6 +94,7 @@ export function startMeasurer(exe) {
     close: async () => {
       await sync.close();
       if (failure) return; // ya se ha cerrado solo
+      failure = new Error("the text measurer is closed");
       await new Promise((resolve) => {
         child.removeAllListeners("exit");
         child.on("exit", resolve);

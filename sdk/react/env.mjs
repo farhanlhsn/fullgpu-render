@@ -1,61 +1,88 @@
 // Lo que comparten los sustitutos de los paquetes de Remotion mientras se compila una composición: la carpeta de los medios,
 // los avisos, los delayRender() pendientes, los trabajos asíncronos en marcha (fetch, descargas, ffprobe) y el medidor de textos.
-// El proyecto y la CLI cargan esta misma instancia, porque los sustitutos quedan fuera del bundle.
+// El proyecto y la CLI cargan esta misma instancia, porque los sustitutos quedan fuera del bundle. Un player.js lleva la suya: al
+// renderizarlo en un servidor, api.mjs le da antes el estado de esta.
 import * as platform from "#platform";
 
 const TIMEOUT = 30_000; // el de delayRender() en Remotion
-const state = { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null, files: new Set() };
-let ids = 0;
-let lastRejection = null;
-let cancelled = null; // con qué se ha llamado a cancelRender()
-let broken = false; // algo del proyecto ha fallado: puede que nadie llame ya a continueRender()
+export const state = globalThis[Symbol.for("fullgpu.env")] ?? { mediaRoot: ".", inputProps: {}, warn: null, notes: [], handles: new Map(), failure: null, jobs: new Set(), listeners: new Set(), measurer: null, fonts: null, scale: 1, files: new Set(),
+  ids: 0,
+  lastRejection: null,
+  cancelled: null, // con qué se ha llamado a cancelRender()
+  broken: false, // algo del proyecto ha fallado: puede que nadie llame ya a continueRender()
+  author: undefined, // componente al que se le apuntan los avisos: el que se está evaluando, o aquel cuyo efecto o cuyo lienzo corre ahora
+  statics: { urls: false, dry: false },
+};
 
 /** Prepara el entorno de un proyecto: olvida lo del anterior. */
 export function resetEnv({ mediaRoot = ".", inputProps = {}, measurer = null } = {}) {
-  Object.assign(state, { mediaRoot: platform.rootOf(mediaRoot), inputProps, measurer, warn: null, notes: [], failure: null, files: new Set() });
+  Object.assign(state, { mediaRoot: platform.rootOf(mediaRoot), inputProps, measurer, fonts: null, scale: 1, warn: null, notes: [], failure: null, files: new Set() });
   clearPending();
-  lastRejection = null;
+  state.lastRejection = null;
 }
 /**
  * Lo que cambia de una composición a otra; se pone antes de cada fotograma, porque en una página puede haber varias a la vez.
- * `measurer`: ver setMeasurer().
+ * `measurer` y `fonts`: ver setMeasurer(); `scale`: ver outputScale().
  */
-export function enter({ mediaRoot, inputProps, measurer, warn: fn }) {
+export function enter({ mediaRoot, inputProps, measurer, fonts, scale, warn: fn }) {
   if (mediaRoot != null) state.mediaRoot = platform.rootOf(mediaRoot);
   if (inputProps) state.inputProps = inputProps;
-  if (measurer) state.measurer = measurer;
+  if (measurer) setMeasurer(measurer, fonts);
+  if (scale) state.scale = scale;
   if (fn) setWarn(fn);
 }
 /** Olvida lo que deja a medias un fotograma que ha fallado: nadie va a terminarlo. */
 export function clearPending() {
   state.handles.clear();
   state.jobs.clear();
-  [state.failure, broken] = [null, false];
+  Object.assign(state, { failure: null, broken: false });
 }
 /**
  * `urls`: staticFile() da la URL entera del archivo, no su nombre. Hace falta donde fetch() es el de la página y no el de abajo (los
- * componentes del React de la página, ver browser/player/react.mjs).
+ * componentes del React de la página, ver browser/player/react.mjs). `dry`: solo se quiere saber qué archivos usa (dry-canvas.mjs).
  */
-export const statics = { urls: false };
+export const { statics } = state;
 /** Lo que contesta getRemotionEnvironment(). El reproductor web lo cambia. */
 export const environment = { isStudio: false, isRendering: true, isPlayer: false, isReadOnlyStudio: false, isClientSideRendering: false };
 export const inputProps = () => state.inputProps;
 export const mediaRoot = () => state.mediaRoot;
+/** Cuánto se amplía la salida (--scale): para el proyecto es window.devicePixelRatio, como en Remotion. */
+export const outputScale = () => state.scale;
+export const setOutputScale = (scale) => (state.scale = scale);
 
-/** Avisa de algo que no está soportado. Lo que se avisa antes de saber a quién (al cargar el proyecto) se guarda. */
-export const warn = (message) => (state.warn ? state.warn(message) : void state.notes.push(message));
+export const currentAuthor = () => state.author;
+/** Lo que devuelve `fn`; los avisos que dé, hasta su primera espera, son del componente `name`. */
+export function authored(name, fn) {
+  const last = state.author;
+  state.author = name;
+  try {
+    return fn();
+  } finally {
+    state.author = last;
+  }
+}
+/**
+ * Avisa de algo que no está soportado, y en qué componente (null si no se sabe, o si ya lo dice el aviso). Lo que se avisa antes de
+ * saber a quién (al cargar el proyecto) se guarda.
+ */
+export const warn = (message, component = state.author) => (state.warn ? state.warn(message, component) : void state.notes.push([message, component]));
 export function setWarn(fn) {
   state.warn = fn;
-  for (const m of state.notes.splice(0)) fn(m);
+  for (const note of state.notes.splice(0)) fn(...note);
 }
 
-/** Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. */
-export const setMeasurer = (measurer) => (state.measurer = measurer);
-export function measurer() {
+/**
+ * Medidor de textos síncrono (`specs -> medidas`), para measureText() y compañía. `fonts`: las fuentes del proyecto para los lienzos
+ * que pinta él (canvas-fonts.mjs): { faces(), files(specs), note(spec, component) }, como en FontBook pero sin promesas.
+ */
+export const setMeasurer = (measurer, fonts = null) => Object.assign(state, { measurer, fonts });
+export const projectFonts = () => state.fonts;
+/** El medidor de ahora: cada composición tiene el suyo, con sus fuentes, así que quien guarde medidas las guarda por él. */
+export function measurerNow() {
   if (!state.measurer) throw new Error("text can only be measured while fullgpu-render renders a composition");
   return state.measurer;
 }
-export const measureNow = (specs) => measurer()(specs);
+export const measureNow = (specs) => measurerNow()(specs);
 
 // ---------- Lo pendiente: delayRender() y trabajos ----------
 
@@ -64,8 +91,8 @@ const changed = () => {
 };
 
 export function delayRender(label = null, { timeoutInMilliseconds: timeout = TIMEOUT } = {}) {
-  state.handles.set(++ids, { label, timeout });
-  return ids;
+  state.handles.set(++state.ids, { label, timeout });
+  return state.ids;
 }
 export function continueRender(handle) {
   if (typeof handle !== "number") throw new TypeError(`continueRender() needs the handle that delayRender() returned, got ${JSON.stringify(handle)}`);
@@ -74,7 +101,7 @@ export function continueRender(handle) {
 /** Anula el render. Como en Remotion, además lanza: quien lo llame dentro de una promesa la deja rechazada. */
 export function cancelRender(reason) {
   const err = reason instanceof Error ? reason : new Error(typeof reason === "string" ? reason : JSON.stringify(reason) ?? String(reason));
-  state.failure ??= cancelled = err;
+  state.failure ??= state.cancelled = err;
   changed();
   throw err;
 }
@@ -91,8 +118,13 @@ export const pending = () => state.handles.size > 0 || state.jobs.size > 0;
 export function throwIfCancelled() {
   if (state.failure) throw state.failure;
 }
+/** Sigue después de un error, con los demás fotogramas (en el Studio). */
+export const forgetFailure = () => void (state.failure = null);
+
 /** Un efecto ha fallado (casi siempre porque aquí no hay DOM). */
-export const effectFailed = () => (broken = true);
+export const effectFailed = () => (state.broken = true);
+/** El último error de una promesa del proyecto que nadie ha capturado. */
+export const rejection = () => state.lastRejection;
 const GRACE = 1000;
 
 /** Espera a que no quede nada pendiente o a que `woken()` diga que ya hay algo que hacer (`subscribe` avisa cuando puede haberlo). */
@@ -105,15 +137,16 @@ export async function settle({ woken, subscribe }) {
     throwIfCancelled();
     if (woken() || !pending()) return;
     const waited = Date.now() - began;
-    if (broken && !state.jobs.size && waited >= GRACE) {
+    if (state.broken && !state.jobs.size && waited >= GRACE) {
       for (const { label } of state.handles.values()) warn(`delayRender()${label ? ` "${label}"` : ""} is ignored: the code that had to call continueRender() failed`);
       state.handles.clear();
       return;
     }
     const late = [...state.handles.values()].find((h) => waited >= h.timeout);
     if (late) {
+      state.handles.clear(); // por si se sigue con otro fotograma: no hay que volver a esperarlos
       const what = late.label ? `"${late.label}"` : "without a label";
-      const why = lastRejection ? ` An unhandled error happened meanwhile: ${lastRejection}` : "";
+      const why = state.lastRejection ? ` An unhandled error happened meanwhile: ${state.lastRejection}` : "";
       throw new Error(`A delayRender() ${what} was not cleared with continueRender() after ${late.timeout / 1000} s.${why}`);
     }
     if (!state.handles.size && waited >= TIMEOUT) {
@@ -121,7 +154,7 @@ export async function settle({ woken, subscribe }) {
       state.jobs.clear();
       return;
     }
-    const left = Math.min(...[...state.handles.values()].map((h) => h.timeout), broken && waited < GRACE ? GRACE : TIMEOUT) - waited;
+    const left = Math.min(...[...state.handles.values()].map((h) => h.timeout), state.broken && waited < GRACE ? GRACE : TIMEOUT) - waited;
     await new Promise((resolve) => {
       const timer = setTimeout(done, Math.max(1, left));
       const stop = subscribe(done);
@@ -141,10 +174,9 @@ export function watchRejections() {
   if (watchRejections.on) return;
   watchRejections.on = true;
   platform.onRejection((e) => {
-    if (e === cancelled) return;
-    lastRejection = e?.message ?? String(e);
-    broken = true;
-    warn(`unhandled error in a promise: ${lastRejection}`);
+    if (e === state.cancelled) return;
+    Object.assign(state, { lastRejection: e?.message ?? String(e), broken: true });
+    warn(`unhandled error in a promise: ${state.lastRejection}`);
   });
 }
 

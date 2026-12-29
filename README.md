@@ -119,7 +119,17 @@ family in the list (Microsoft YaHei) while the engine uses its own fallback.
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
 - `<svg>`, `<canvas>` (2D and WebGPU), web fonts, media from URLs.
 
-**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `<iframe>` and form elements.
+`<canvas>`, Three.js, Skia, Rive and effects need packages that are not installed by default:
+
+```bash
+npm install @napi-rs/canvas                                        # <canvas> 2D
+npm install @remotion/three three @react-three/fiber webgpu        # Three.js, on WebGPU
+npm install @remotion/skia @shopify/react-native-skia              # Skia
+npm install @remotion/rive @napi-rs/canvas                         # Rive
+npm install @remotion/effects webgpu @napi-rs/canvas               # effects
+```
+
+**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, `<iframe>` and form elements.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
 [`docs/llms-full.txt`](docs/llms-full.txt).
 

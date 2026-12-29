@@ -412,7 +412,7 @@ export class StyleSheets {
   }
 
   /**
-   * Declaraciones para un elemento y sus ::before y ::after, de la que menos a la que más manda:
+   * Declaraciones para un elemento y sus ::before, ::after y ::marker, de la que menos a la que más manda:
    * { normal: [[propiedad, valor]], urgent } de cada uno, o null si no le toca ninguna.
    */
   match(el) {
@@ -425,7 +425,7 @@ export class StyleSheets {
     if (el.id != null) look(this.buckets.get(`#${el.id}`));
     for (const c of el.classes) look(this.buckets.get(`.${c}`));
     const out = {};
-    for (const which of [null, "before", "after"]) {
+    for (const which of [null, "before", "after", "marker"]) {
       const mine = [...found].filter((e) => e.sel.pseudo === which);
       if (!mine.length) continue;
       out[which ?? "own"] = {

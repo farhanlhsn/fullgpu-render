@@ -1,10 +1,13 @@
 // Composiciones de React/Remotion para el reproductor (ver compositions.mjs).
-import { projectFonts, reactComposition } from "../../sdk/react/composition.mjs";
-import { enter, environment } from "../../sdk/react/env.mjs";
+import { measurers, projectFonts, reactComposition } from "../../sdk/react/composition.mjs";
+import { enter, environment, statics } from "../../sdk/react/env.mjs";
 import { isEvaluating } from "../../sdk/react/runtime.mjs";
 
 // El player.js de un paquete también se puede renderizar en un servidor (api.mjs): ahí no hay página.
-if (globalThis.document) Object.assign(environment, { isRendering: false, isPlayer: true });
+if (globalThis.document) {
+  Object.assign(environment, { isRendering: false, isPlayer: true });
+  statics.urls = true; // lo que abren Three.js, una <img> o un fetch() de otro paquete, que no saben de carpetas de medios
+}
 
 /**
  * Entrada para una composición como las que da getCompositions(): { id, component, width, height, fps, durationInFrames... }, con las
@@ -18,11 +21,11 @@ export const reactEntry = (info) => ({
   height: info.height,
   fps: info.fps,
   durationInFrames: info.durationInFrames,
-  async open({ props = {}, override, ...help }) {
+  async open({ props = {}, override, measureNow, ...help }) {
     let own = { ...info };
-    const measureNow = help.measureNow && ((specs, book) => help.measureNow(specs, book, { wait: isEvaluating() }));
+    help = { ...help, ...(measureNow && { measureNow: (specs, book) => measureNow(specs, book, { wait: isEvaluating() }) }) };
     const fonts = await projectFonts(info, help);
-    enter({ measurer: measureNow && ((specs) => measureNow(specs, fonts)), mediaRoot: help.mediaRoot, warn: help.warn, inputProps: props });
+    enter({ ...measurers(help, fonts), mediaRoot: help.mediaRoot, warn: help.warn, inputProps: props });
     if (info.calculateMetadata) {
       const all = { ...info.defaultProps, ...props };
       const meta = (await info.calculateMetadata({ defaultProps: info.defaultProps, props: all, abortSignal: new AbortController().signal, compositionId: info.id })) ?? {};
@@ -30,6 +33,6 @@ export const reactEntry = (info) => ({
       props = meta.props ?? props;
     }
     override?.(own);
-    return { ...reactComposition(own, { ...help, measureNow, props, fonts }), info: own };
+    return { ...reactComposition(own, { ...help, props, fonts }), info: own };
   },
 });

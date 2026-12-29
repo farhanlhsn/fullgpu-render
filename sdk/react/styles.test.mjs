@@ -4,7 +4,8 @@ import { StyleSheets } from "./stylesheet.mjs";
 import { frameStyles, Styler } from "./styles.mjs";
 
 const env = { width: 1280, height: 720 };
-const ua = { h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" }, p: { marginTop: "1em", marginBottom: "1em" } };
+const tags = { h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" }, p: { marginTop: "1em", marginBottom: "1em" } };
+const ua = ({ type }) => tags[type];
 const h = (type, props, ...children) => ({ type, props: props ?? {}, children: children.map((c) => (typeof c === "string" ? { type: "#text", text: c, children: [] } : c)) });
 
 function run(css, tree, warnings = []) {
@@ -70,7 +71,7 @@ test("em, rem, currentcolor e inherit", () => {
   assert.equal(a.props.style.fontSize, 30);
   assert.equal(s.fontSize, 15);
   assert.equal(s.width, "40px");
-  assert.match(s.boxShadow, /^0 0 1em red$/);
+  assert.equal(s.boxShadow, "0 0 1em currentColor"); // el layout pone el del elemento
   assert.equal(one("font-size: 200%", {}).fontSize, 32);
 });
 
@@ -93,10 +94,10 @@ test("::before y ::after con content", () => {
   assert.equal(n.children[0].children.length, 0);
 });
 
-test("translate, scale y rotate van delante de transform", () => {
-  assert.deepEqual(one("translate: 10px 20px; scale: 1.5; transform: skewX(3deg)"), { transform: "translate(10px, 20px) scale(1.5) skewX(3deg)" });
-  assert.deepEqual(one("translate: -50% -50%", { style: { transform: "rotate(5deg)" } }), { transform: "translate(-50%, -50%) rotate(5deg)" });
-  assert.deepEqual(one("scale: 150%"), { transform: "scale(1.5)" });
+test("translate, scale y rotate llegan tal cual: es el layout quien los pone delante de transform", () => {
+  assert.deepEqual(one("translate: 10px 20px; scale: 1.5; transform: skewX(3deg)"), { translate: "10px 20px", scale: 1.5, transform: "skewX(3deg)" });
+  assert.deepEqual(one("translate: -50% -50%", { style: { transform: "rotate(5deg)" } }), { translate: "-50% -50%", transform: "rotate(5deg)" });
+  assert.deepEqual(one("scale: none; rotate: none; translate: none"), {});
 });
 
 test("dentro de un <svg> solo llega lo que un svg entiende", () => {

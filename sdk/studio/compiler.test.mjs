@@ -1,10 +1,15 @@
 // Tests del hilo que calcula: carga de proyectos de los dos tipos, fotogramas, repaso, sonido y proyectos que se portan mal.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bitmapStore } from "../bitmap.mjs";
+import { compile } from "../compose.mjs";
+import { findPackage, setProjectDir } from "../react/optional.mjs";
+import { loadProject, reactComposition } from "../react/project.mjs";
 import { startCompiler } from "./compiler.mjs";
 
 const SDK = fileURLToPath(new URL("../index.mjs", import.meta.url));
@@ -32,7 +37,7 @@ import { LABEL } from "./label";
 const Title = ({ title, size }: { title: string; size: number }) => {
   const frame = useCurrentFrame();
   if (frame === 7 && title === "roto") throw new Error("siete");
-  return <AbsoluteFill style={{ background: "#123" }}><Sequence from={5} name="Late"><h1 style={{ fontSize: size, WebkitTextStroke: "1px red" } as any}>{title + LABEL}</h1></Sequence></AbsoluteFill>;
+  return <AbsoluteFill style={{ background: "#123" }}><Sequence from={5} name="Late"><h1 style={{ fontSize: size, writingMode: "tb" } as any}>{title + LABEL}</h1></Sequence></AbsoluteFill>;
 };
 registerRoot(() => <>
   <Folder name="Shorts"><Folder name="Old"><Composition id="A" component={Title} durationInFrames={20} fps={10} width={320} height={180} defaultProps={{ title: "hola", size: 20 }}
@@ -40,6 +45,16 @@ registerRoot(() => <>
   <Still id="B" component={Title} width={100} height={100} defaultProps={{ title: "b", size: 9 }} />
 </>);
 `;
+
+test("un vídeo sin imagen avisa también aquí", { skip: spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false }, async (t) => {
+  spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=0.2", join(dir, "public", "solo.wav")]);
+  const c = await open(write("solo.tsx", `import React from "react"; import { Composition, OffthreadVideo, registerRoot, staticFile } from "remotion";
+    registerRoot(() => <Composition id="A" component={() => <OffthreadVideo src={staticFile("solo.wav")} style={{ width: 9, height: 9 }} />} durationInFrames={2} fps={10} width={64} height={36} />);`), t);
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "A" });
+  const pass = await c.until((e) => e.event === "pass" && e.finished && e.sel === sel);
+  assert.deepEqual([pass.warnings, pass.errors], [["solo.wav has no video track, so it shows nothing"], []]);
+});
 
 test("un proyecto de Remotion: composiciones, props, metadatos y fotogramas", async (t) => {
   write("label.ts", 'export const LABEL = "!";');
@@ -63,7 +78,7 @@ test("un proyecto de Remotion: composiciones, props, metadatos y fotogramas", as
 
   const pass = await c.until((e) => e.event === "pass" && e.finished && e.sel === longer.sel);
   assert.deepEqual(pass.tracks.map((x) => [x.name, x.from, x.duration]), [["Late", 5, 45]]);
-  assert.match(pass.warnings.join(), /WebkitTextStroke/);
+  assert.match(pass.warnings.join(), /writingMode is not supported yet \(in <Title>\)/);
   assert.deepEqual([pass.errors, pass.audio], [[], false]);
 });
 
@@ -227,4 +242,179 @@ registerRoot(() => <Composition id="D" component={Data} durationInFrames={40} fp
   }
   const pass = await c.until((e) => e.event === "pass" && e.finished);
   assert.deepEqual([pass.errors, pass.warnings], [[], []]);
+});
+
+test("el tamaño natural de las imágenes se lee de nuevo al recargar, y los fondos url() se vigilan", async (t) => {
+  const png = (w, h) => {
+    const b = Buffer.alloc(33);
+    b.writeUInt32BE(0x89504e47, 0);
+    b.writeUInt32BE(w, 16);
+    b.writeUInt32BE(h, 20);
+    return b;
+  };
+  writeFileSync(join(dir, "public", "logo.png"), png(40, 20));
+  mkdirSync(join(dir, "css"), { recursive: true });
+  writeFileSync(join(dir, "css", "fondo.png"), png(10, 10));
+  write("css/fondo.css", ".f { width: 100px; height: 50px; background: url(./fondo.png) }");
+  const entry = write("natural.tsx", `
+import { AbsoluteFill, Composition, Img, registerRoot, staticFile } from "remotion";
+import "./css/fondo.css";
+const Page = () => <AbsoluteFill><Img src={staticFile("logo.png")} style={{ width: 80 }} /><div className="f" /></AbsoluteFill>;
+registerRoot(() => <Composition id="A" component={Page} durationInFrames={3} fps={10} width={200} height={100} />);`);
+  const look = async () => {
+    const c = await open(entry, t);
+    await c.ready;
+    const layout = JSON.parse((await c.call("frame", { sel: (await c.call("select", { comp: "A" })).sel, frame: 0 })).json);
+    const all = (draws) => draws.flatMap((d) => (d.draws ? all(d.draws) : [d]));
+    return { c, draws: all(layout.frames[0].draws), images: layout.images };
+  };
+  const { c, draws, images } = await look();
+  assert.deepEqual(draws[0].quad, [0, 0, 80, 40]);
+  const tiled = draws.find((d) => d.kind === "paint");
+  assert.deepEqual([tiled.tile.slice(2), tiled.step], [[10, 10], [10, 10]]);
+  assert.ok(images.some((i) => i.id === tiled.image));
+  await c.until((e) => e.event === "pass" && e.finished);
+  const watched = c.events.filter((e) => e.event === "media").flatMap((e) => e.files);
+  assert.ok(watched.includes(join(dir, "css", "fondo.png")) && watched.includes(join(dir, "public", "logo.png")));
+  writeFileSync(join(dir, "public", "logo.png"), png(40, 40));
+  assert.deepEqual((await look()).draws[0].quad, [0, 0, 80, 80]);
+});
+
+test("un valor imposible es un aviso con el componente que lo ha escrito", async (t) => {
+  const c = await open(write("valores.tsx", `
+import { AbsoluteFill, Composition, Sequence, registerRoot } from "remotion";
+const Chart = ({ to }: { to?: number }) => <div style={{ width: to! * 2, opacity: "mucha" as any }} />;
+const Panel = ({ children }: any) => <section>{children}</section>;
+const Page = () => <AbsoluteFill style={{ height: 0 / 0 }}><Sequence><Panel><Chart /><b style={{ height: 0 / 0 }}>x</b></Panel></Sequence></AbsoluteFill>;
+registerRoot(() => <Composition id="A" component={Page} durationInFrames={2} fps={10} width={200} height={100} />);`), t);
+  await c.ready;
+  await c.call("select", { comp: "A" });
+  const { warnings } = await c.until((e) => e.event === "pass" && e.finished);
+  assert.deepEqual(warnings.filter((w) => /valid|opacity/.test(w)).map((w) => w.replace(/: .*\(/, " (")).sort(), ["opacity (in <Chart>)", "style.height (in <Page>)", "style.width (in <Chart>)"]);
+});
+
+/** Los mapas de bits de un fotograma: [{ id, file, raw }]. */
+const maps = ({ json }) => JSON.parse(json).images.filter((i) => i.raw);
+
+test("lo que se pinta en un lienzo se guarda en archivos: volver atrás no lo pinta otra vez, y al cerrar no queda nada", async (t) => {
+  const log = join(dir, "pintados");
+  const entry = write("lienzo.mjs", `
+import { appendFileSync } from "node:fs";
+import { bitmap, composition } from ${JSON.stringify(SDK)};
+const data = (frame) => () => (appendFileSync(${JSON.stringify(log)}, frame + " "), new Uint8Array(64).fill(frame));
+export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 40 }, ({ frame }) => bitmap({ x: 0, y: 0, width: 4, height: 4, data: data(frame) }));`);
+  const painted = () => readFileSync(log, "utf8").trim();
+  writeFileSync(log, "");
+  const bitmaps = { dir: join(dir, "px"), bytes: 6 * 64 };
+  const c = await open(entry, t, { bitmaps });
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "lienzo" });
+  assert.equal((await c.until((e) => e.event === "pass" && e.finished)).errors.length, 0);
+  assert.equal(painted(), "", "el repaso no pinta");
+  const ask = (frame, more) => c.call("frame", { sel, frame, ...more });
+  const [three, four] = [await ask(3), await ask(4)];
+  assert.deepEqual(maps(three).map(({ id, file, ...rest }) => [rest, [...readFileSync(file)]]), [[{ raw: { width: 4, height: 4 } }, Array(64).fill(3)]]);
+  assert.notEqual(maps(three)[0].id, maps(four)[0].id);
+  assert.equal((await ask(3)).json, three.json);
+  assert.equal(painted(), "3 4");
+  assert.ok(!c.events.some((e) => e.event === "media"), "no son archivos del proyecto");
+  // Sin sitio para todos, se pinta otra vez el que ya no está, con otro nombre: el motor no lo confunde con el de antes.
+  for (let f = 10; f < 16; f++) await ask(f);
+  assert.ok(!existsSync(maps(three)[0].file));
+  const again = await ask(3);
+  assert.deepEqual([...readFileSync(maps(again)[0].file)], Array(64).fill(3));
+  assert.notEqual(maps(again)[0].id, maps(three)[0].id);
+  assert.equal(painted(), "3 4 10 11 12 13 14 15 3");
+  // Por delante solo se pinta lo que cabe en la mitad.
+  await ask(20, { live: true });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(painted(), "3 4 10 11 12 13 14 15 3 20 21 22 23");
+  await c.close();
+  assert.ok(!existsSync(bitmaps.dir));
+});
+
+test("cancelRender() y un delayRender() que nadie acaba son errores de su fotograma, y esperar no es un bucle sin fin", async (t) => {
+  const entry = write("espera.tsx", `
+import { useEffect, useState } from "react";
+import { AbsoluteFill, Composition, cancelRender, continueRender, delayRender, registerRoot, useCurrentFrame } from "remotion";
+const Scene = ({ quiet }: { quiet?: boolean }) => {
+  const frame = useCurrentFrame();
+  const [slow, setSlow] = useState("");
+  useEffect(() => {
+    if (frame === 30) { const h = delayRender("lento"); setTimeout(() => { setSlow("listo"); continueRender(h); }, 1000); }
+    if (quiet) return;
+    if (frame === 31) cancelRender("no puede ser");
+    if (frame === 32) delayRender("nunca", { timeoutInMilliseconds: 60 });
+  }, [frame]);
+  return <AbsoluteFill><p>{slow || "nada"}</p></AbsoluteFill>;
+};
+registerRoot(() => <Composition id="A" component={Scene} durationInFrames={40} fps={10} width={64} height={36} />);`);
+  const c = await open(entry, t, { patience: 500 });
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "A" });
+  const words = async (frame) => JSON.parse((await c.call("frame", { sel, frame })).json).scene.texts.map((x) => x.text);
+  assert.deepEqual(await words(30), ["listo"]);
+  await assert.rejects(c.call("frame", { sel, frame: 31 }), /no puede ser/);
+  await assert.rejects(c.call("frame", { sel, frame: 32 }), /"nunca" was not cleared/);
+  assert.deepEqual(await words(33), ["listo"]);
+  const pass = await c.until((e) => e.event === "pass" && e.finished);
+  assert.match(pass.errors[0].message, /^frame 31: no puede ser/);
+  const quiet = await c.call("select", { comp: "A", props: { quiet: true } });
+  assert.deepEqual((await c.until((e) => e.event === "pass" && e.finished && e.sel === quiet.sel)).errors, []);
+});
+
+test("measureText() mide con el motor también aquí, en los componentes y en calculateMetadata", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async (t) => {
+  const exe = write("mide.cjs", `#!${process.execPath}
+require("readline").createInterface({ input: process.stdin }).on("line", (l) => { const m = JSON.parse(l); console.log(JSON.stringify(m.fonts ? {} : { width: m.text.length * 10, lines: 1, normalLineHeight: 20, height: 20, baseline: 15 })); });`);
+  chmodSync(exe, 0o755);
+  const c = await open(write("medidas.tsx", `
+import { measureText } from "@remotion/layout-utils";
+import { AbsoluteFill, Composition, getInputProps, registerRoot } from "remotion";
+const wide = (text: string) => measureText({ text, fontFamily: "Arial", fontSize: 20 }).width;
+const Scene = ({ title }: { title: string }) => <AbsoluteFill><p>{title + " " + wide(title)}</p></AbsoluteFill>;
+registerRoot(() => <Composition id="A" component={Scene} durationInFrames={5} fps={10} width={64} height={36} defaultProps={{ title: String(getInputProps().title) }}
+  calculateMetadata={({ props }) => ({ durationInFrames: wide(props.title) })} />);`), t, { exe, props: { title: "hola" } });
+  await c.ready;
+  const info = await c.call("select", { comp: "A" });
+  assert.equal(info.durationInFrames, 40);
+  const { json } = await c.call("frame", { sel: info.sel, frame: 0 });
+  assert.equal(JSON.parse(json).scene.texts[0].text, "hola 40");
+});
+
+const HOME = process.env.FULLGPU_TEST_PROJECT ?? process.cwd();
+const has = (...names) => (setProjectDir(HOME), names.every((n) => findPackage(n) || existsSync(join(HOME, "node_modules", n))));
+test("Three.js y Skia pintan lo mismo en el hilo del Studio que en un render, en cualquier orden y tras recargar", { skip: !has("webgpu", "@react-three/fiber", "@remotion/three", "@shopify/react-native-skia", "canvaskit-wasm") && "faltan paquetes" }, async (t) => {
+  const own = mkdtempSync(join(HOME, ".test-"));
+  t.after(() => rmSync(own, { recursive: true, force: true }));
+  const entry = join(own, "index.tsx");
+  writeFileSync(entry, `
+import { ThreeCanvas } from "@remotion/three";
+import { SkiaCanvas } from "@remotion/skia";
+import { Circle } from "@shopify/react-native-skia";
+import { AbsoluteFill, Composition, registerRoot, useCurrentFrame } from "remotion";
+const Scene = () => {
+  const frame = useCurrentFrame();
+  return <AbsoluteFill>
+    <ThreeCanvas width={64} height={64} camera={{ position: [0, 0, 3] }} onCreated={() => {}}><mesh rotation={[frame / 5, frame / 7, 0]}><boxGeometry /><meshNormalMaterial /></mesh></ThreeCanvas>
+    <SkiaCanvas width={64} height={64}><Circle cx={32} cy={32} r={5 + frame} color="#3366cc" /></SkiaCanvas>
+  </AbsoluteFill>;
+};
+registerRoot(() => <Composition id="A" component={Scene} durationInFrames={20} fps={30} width={64} height={128} />);`);
+  const [info] = await loadProject(entry);
+  const store = bitmapStore({ dir: own });
+  const direct = await compile(reactComposition(info, { measure }), { bitmaps: store });
+  const want = direct.frames.map((f) => f.draws.filter((d) => d.kind === "image").map((d) => readFileSync(direct.images.find((i) => i.id === d.id).file)));
+  store.dispose();
+  for (const round of [0, 1]) {
+    const c = await open(entry, t, { bitmaps: { dir: join(own, `px${round}`), bytes: 5 * 2 * 64 * 64 * 4 } });
+    await c.ready;
+    const { sel } = await c.call("select", { comp: "A" });
+    for (const f of [12, 3, 4, 19, 3, 0, 12]) {
+      const got = maps(await c.call("frame", { sel, frame: f }));
+      assert.equal(got.length, 2);
+      got.forEach((m, i) => assert.ok(readFileSync(m.file).equals(want[f][i]), `fotograma ${f}, lienzo ${i}`));
+    }
+    await c.close();
+  }
+  assert.deepEqual(readdirSync(own), ["index.tsx"]);
 });

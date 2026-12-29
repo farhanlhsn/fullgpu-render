@@ -109,6 +109,7 @@ export const getAudioDuration = getAudioDurationInSeconds;
 export const getVideoMetadata = (src) =>
   remember(keyOf("video", src), async () => {
     const { width, height, duration } = await pictureInfo(await fileOf(src, "getVideoMetadata"), "getVideoMetadata");
+    if (!width) throw new Error(`getVideoMetadata(): ${src} has no video track`);
     return { durationInSeconds: duration, width, height, aspectRatio: width / height, isRemote: isRemote(src) };
   });
 

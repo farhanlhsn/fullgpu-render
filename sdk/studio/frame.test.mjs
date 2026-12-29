@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compile, composition, group, image, text, video } from "../compose.mjs";
+import { bitmap, compile, composition, group, image, text, video } from "../compose.mjs";
 import { packFrame, streamId, soundWindow } from "./frame.mjs";
 import { describeError } from "./errors.mjs";
 
@@ -40,6 +40,26 @@ test("un archivo que cambia en el disco tiene otro id", async () => {
   assert.notEqual(a.layout.images[0].id, b.layout.images[0].id);
   assert.equal(a.streams[0].id, b.streams[0].id);
   assert.deepEqual(a.files.sort(), ["a.mp4", "logo.png"]);
+});
+
+test("los píxeles de un lienzo se conocen por su archivo, que no es de los que hay que vigilar ni buscar", async () => {
+  let made = 0;
+  const bitmaps = { begin() {}, find: () => undefined, put: async () => ({ id: "bmp0", file: `/dev/shm/x/${made++}` }), spec: ({ id, file }) => ({ id, file, raw: { width: 1, height: 1 } }) };
+  const one = composition({ width: 64, height: 36, fps: 30, durationInFrames: 9 }, () => [bitmap({ x: 0, y: 0, width: 9, height: 9, data: new Uint8Array(4) }), image({ src: "a.png", x: 0, y: 0, width: 9, height: 9 })]);
+  const pack = async (frame) => {
+    const { json, files } = packFrame(await compile(one, { probe, range: [frame, frame + 1], bitmaps }), { frame, stamp: (f) => (assert.equal(f, "a.png"), "1") });
+    assert.deepEqual(files, ["a.png"]);
+    return JSON.parse(`{${json}}`);
+  };
+  const [a, b] = [await pack(0), await pack(1)];
+  const pixels = (l) => l.images.find((i) => i.raw);
+  assert.deepEqual(pixels(a), { id: a.frames[0].draws[0].id, file: "/dev/shm/x/0", raw: { width: 1, height: 1 } });
+  assert.notEqual(pixels(a).id, pixels(b).id);
+});
+
+test("streamId distingue el mismo vídeo sin su transparencia o con sus colores tal cual", () => {
+  const id = (more) => streamId({ file: "v.webm", rate: 1, srcStartSec: 0, ...more }, { frame: 0, fps: 30, stamp: () => "1" });
+  assert.equal(new Set([id({}), id({ opaque: true }), id({ raw: true }), id({ opaque: true, raw: true })]).size, 4);
 });
 
 test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", async () => {
@@ -104,4 +124,13 @@ test("las fuentes van con el fotograma, y un texto tiene otro id si cambia la su
   assert.deepEqual([some.fonts, some.files, none.fonts, local.files], [[uno], ["/f/uno.woff2"], undefined, []]);
   for (const i of [0, 2]) assert.equal(new Set([none, some, edited, local].map((p) => p.ids[i])).size, 4, `el dibujo ${i} usa la fuente`);
   assert.equal(new Set([none, some, edited, local].map((p) => p.ids[1])).size, 1, "Arial no es de las suyas");
+});
+
+test("las imágenes de un relleno y las de detrás de un texto también se renombran", () => {
+  const paint = (image) => ({ kind: "paint", rect: [0, 0, 9, 9], image, text: { kind: "text", id: "t0", cx: 0, cy: 0, opacity: 1 } });
+  const layout = { scene: { width: 9, height: 9, fps: 30, texts: [{ id: "t0", text: "a" }] }, streams: [], audio: null, images: [{ id: "i0", file: "a.png" }], svgs: [{ id: "s0", svg: "<svg/>" }], frames: [{ draws: [paint("i0"), { kind: "group", draws: [{ kind: "paint", rect: [0, 0, 9, 9], svg: { id: "s0", scale: 1 } }] }] }] };
+  const out = JSON.parse(`{${packFrame(layout, { frame: 0, stamp: () => "1" }).json}}`);
+  const [a, { draws: [b] }] = out.frames[0].draws;
+  assert.deepEqual([a.image, a.text.id, b.svg.id], [out.images[0].id, out.scene.texts[0].id, out.svgs[0].id]);
+  assert.notEqual(a.image, "i0");
 });

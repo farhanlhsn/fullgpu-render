@@ -23,6 +23,10 @@
       "browser": "./sdk/api.browser.mjs",
       "default": "./sdk/api.mjs"
     },
+    "#canvas": {
+      "browser": "./sdk/react/canvas.browser.mjs",
+      "default": "./sdk/react/canvas.mjs"
+    },
     "#platform": {
       "browser": "./sdk/platform.browser.mjs",
       "default": "./sdk/platform.mjs"
@@ -66,7 +70,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test sdk/cli.test.mjs sdk/react/runtime.test.mjs sdk/react/transitions.test.mjs sdk/react/motion-blur.test.mjs sdk/react/layout-utils.test.mjs sdk/react/lottie.test.mjs sdk/react/media-utils.test.mjs sdk/react/stubs.test.mjs sdk/react/css.test.mjs sdk/react/layout.test.mjs sdk/react/svg.test.mjs sdk/react/project.test.mjs sdk/react/values.test.mjs sdk/react/stylesheet.test.mjs sdk/react/styles.test.mjs sdk/fonts.test.mjs sdk/react/fonts.test.mjs sdk/react/css-bundle.test.mjs sdk/react/tailwind.test.mjs sdk/animation.test.mjs sdk/compose.test.mjs sdk/media-cache.test.mjs sdk/engine.test.mjs sdk/output.test.mjs sdk/api.test.mjs sdk/studio/timeline.test.mjs sdk/studio/frame.test.mjs sdk/studio/fields.test.mjs sdk/studio/compiler.test.mjs sdk/studio/server.test.mjs sdk/studio/ui.test.mjs scene/scene.test.mjs tools/verify.test.mjs tools/bench.test.mjs tools/llms.test.mjs browser/server.test.mjs tools/shaders.test.mjs browser/player/draw.test.mjs browser/player/text.test.mjs browser/player/textures.test.mjs browser/player/stretch.test.mjs browser/player/mixer.test.mjs browser/player/timeline.test.mjs browser/player/browser.test.mjs browser/player/packages.test.mjs browser/player/styles.test.mjs sdk/bundle.test.mjs sdk/chunks.test.mjs sdk/job.test.mjs sdk/remote-media.test.mjs sdk/serve.test.mjs",
+    "test": "node --test sdk/cli.test.mjs sdk/react/runtime.test.mjs sdk/react/transitions.test.mjs sdk/react/motion-blur.test.mjs sdk/react/layout-utils.test.mjs sdk/react/lottie.test.mjs sdk/react/media-utils.test.mjs sdk/react/stubs.test.mjs sdk/react/css.test.mjs sdk/react/paint.test.mjs sdk/react/lists.test.mjs sdk/react/layout.test.mjs sdk/react/svg.test.mjs sdk/react/project.test.mjs sdk/react/canvases.test.mjs sdk/react/canvas-fonts.test.mjs sdk/animation.test.mjs sdk/color.test.mjs sdk/media-size.test.mjs sdk/compose.test.mjs sdk/bitmap.test.mjs sdk/media-cache.test.mjs sdk/engine.test.mjs scene/scene.test.mjs tools/verify.test.mjs tools/bench.test.mjs tools/llms.test.mjs browser/server.test.mjs sdk/react/values.test.mjs sdk/react/stylesheet.test.mjs sdk/react/styles.test.mjs sdk/fonts.test.mjs sdk/react/fonts.test.mjs sdk/react/css-bundle.test.mjs sdk/react/tailwind.test.mjs sdk/output.test.mjs sdk/api.test.mjs sdk/studio/timeline.test.mjs sdk/studio/frame.test.mjs sdk/studio/fields.test.mjs sdk/studio/compiler.test.mjs sdk/studio/server.test.mjs sdk/studio/ui.test.mjs sdk/react/effects.test.mjs sdk/react/grid.test.mjs sdk/matrix.test.mjs sdk/filters.test.mjs sdk/extent.test.mjs tools/shaders.test.mjs browser/player/draw.test.mjs browser/player/text.test.mjs browser/player/textures.test.mjs browser/player/stretch.test.mjs browser/player/mixer.test.mjs browser/player/timeline.test.mjs browser/player/browser.test.mjs browser/player/packages.test.mjs browser/player/styles.test.mjs sdk/bundle.test.mjs sdk/chunks.test.mjs sdk/job.test.mjs sdk/remote-media.test.mjs sdk/serve.test.mjs",
     "build": "cargo build --release --manifest-path native/Cargo.toml",
     "media": "bash tools/make-sample-media.sh",
     "render": "node sdk/cli.mjs render",

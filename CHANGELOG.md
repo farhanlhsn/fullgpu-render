@@ -33,7 +33,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - More packages: `@remotion/transitions`, `motion-blur`, `layout-utils`, `gif`, `lottie`, `media-utils`, `preload`, `noise`, `captions`, `animation-utils`,
   `rounded-text-box`, `starburst` and others. Every export of `remotion` exists.
 - `<canvas>` (2D and WebGPU), `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects` and the `effects` prop, with optional packages that the project
-  installs. SDK: `bitmap()` draws pixels made in JavaScript.
+  installs. They use the fonts of the project, and are sharp with `--scale` through `devicePixelRatio`. SDK: `bitmap()` draws pixels made in JavaScript.
 - React components: effects run, state lasts between frames, and `delayRender` waits, so data can be loaded with `useEffect`.
 - Images, videos and sounds from `https://` and `data:` URLs, and `<Gif>` / `<AnimatedImage>`.
 - Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
@@ -46,6 +46,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `--fps`, `--metadata`, `--no-overwrite`, progress, and sound options, with Remotion's names. `still` also writes JPEG and WebP.
 - JavaScript API: `render()`, `still()` and `getCompositions()`, with progress and cancelling. The CLI is built on it.
 - `fullgpu studio`: a live preview in the browser, drawn by the native engine, with a timeline, a form for the props, reload on save, and a Render button.
+  Canvases are drawn in it too.
 - Web player: `fullgpu bundle` writes a composition as a web page, `<fullgpu-player>` plays it with WebGPU, and `fullgpu-render/player` has a React `Player` and
   `Thumbnail` with the props of `@remotion/player`.
 - `fullgpu serve` renders on request over HTTP, and `renderOnServer()` uses one or several servers from another machine.
@@ -70,6 +71,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - There is no limit of 512 draws per frame.
 - React components follow CSS where they used to differ: positioned, transformed and translucent boxes are painted above the others; links, lists, headings, `sub`,
   `sup` and `hr` have their browser look; a word longer than its box sticks out of it; `opacity` fades a box and its children as one layer.
+- The layout of React components is closer to Chrome: margins between blocks collapse, flex items do not shrink below their content, images sit on the baseline of
+  their line, and every line of text lands on Chrome's pixel. Simple texts may move by up to 1.5 px.
+- React components: letters missing from a font use the fallback Chrome picks on Linux, with its line height, and `lang` is honored.
+- Emoji that could come out in black and white are now in color.
+- Photos are turned as their EXIF data says, and images shown at less than half their size are smoother.
 - An unknown color gives a warning in React components instead of stopping the render.
 - A font family that is neither installed nor declared gives a warning.
 - React components: styles on inline children, which used to be ignored with a warning, are now drawn (`<strong>` is

@@ -1,6 +1,5 @@
-// Valores de CSS tal como salen de una hoja de estilos: sustituye var(), calcula calc() y compañía, pasa a px las unidades de la
-// ventana y a rgba() los colores modernos, para que el layout reciba lo mismo que se escribiría a mano en `style`.
-import { parseColor } from "../animation.mjs";
+// Texto de los valores de CSS: partirlo por donde toca, sustituir var() y calcular calc() y compañía con sus unidades. Es la única
+// cuenta de longitudes que hay: la usan los `style` (css.mjs), las hojas de estilos (styles.mjs), los <svg> y los filtros del SDK.
 
 /** Posición del paréntesis que cierra el de `s[open]`, sin contar los de dentro ni los de los textos; -1 si no se cierra. */
 export function closing(s, open) {
@@ -84,25 +83,40 @@ export function substitute(value, lookup) {
 // ---------- calc() ----------
 
 const MATH = new Set("calc min max clamp abs sign round mod rem pow sqrt hypot exp log sin cos tan asin acos atan atan2 -webkit-calc".split(" "));
+const CALL = new RegExp(`(?<![\\w-])(?:${[...MATH].join("|")})\\(`, "i");
+/** Si en un valor hay alguna cuenta. */
+export const isMath = (s) => CALL.test(s);
 const CONSTANTS = { pi: Math.PI, e: Math.E, infinity: Infinity, "-infinity": -Infinity, nan: NaN };
 const ANGLES = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
 const ABSOLUTE = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 96 / 72, pc: 16 };
 const DIMENSION = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)([a-z%]*)$/i;
 
-/** Un número con su unidad: { n } sin ella, { px, pct } de longitud o { deg }. null si la unidad no se conoce. */
+// Tamaño de la composición, para vw, vh...: lo pone layoutFrame antes de leer estilos.
+let view = [1920, 1080];
+export const setViewport = (w, h) => {
+  view = [w, h];
+};
+
+/**
+ * Un número con su unidad: { n } sin ella, { px, pct } de longitud, { deg } o { sec }. null si la unidad no se conoce. En `env`:
+ * `fontSize` y `rootFontSize`; `ch`, lo que mide un "0" (null: no se sabe todavía); `width` y `height` de la composición, y `size`, lo que
+ * mide el 100 %, si se sabe.
+ */
 function quantity(v, unit, env) {
   const u = unit.toLowerCase();
   if (!u) return { n: v };
-  if (u === "%") return { px: 0, pct: v };
+  if (u === "%") return env.size == null ? { px: 0, pct: v } : { px: (v * env.size) / 100, pct: 0 };
   if (ANGLES[u]) return { deg: v * ANGLES[u] };
   if (ABSOLUTE[u]) return { px: v * ABSOLUTE[u], pct: 0 };
-  if (u === "em") return { px: v * env.fontSize, pct: 0 };
-  if (u === "rem") return { px: v * env.rootFontSize, pct: 0 };
+  const { fontSize = 16, rootFontSize = 16, ch = fontSize / 2, width: w = view[0], height: h = view[1] } = env;
+  if (u === "em") return { px: v * fontSize, pct: 0 };
+  if (u === "rem") return { px: v * rootFontSize, pct: 0 };
+  if (u === "ex") return { px: (v * fontSize) / 2, pct: 0 }; // lo que mide en casi todas las letras; Chrome lo lee de la fuente
+  if (u === "ch") return ch == null ? null : { px: v * ch, pct: 0 };
   if (u === "ms" || u === "s") return { sec: u === "s" ? v : v / 1000 };
-  const view = u.match(/^[sld]?(vw|vh|vi|vb|vmin|vmax)$/)?.[1];
-  if (!view) return null;
-  const { width: w, height: h } = env;
-  const side = { vw: w, vi: w, vh: h, vb: h, vmin: Math.min(w, h), vmax: Math.max(w, h) }[view];
+  const of = u.match(/^[sld]?(vw|vh|vi|vb|vmin|vmax)$/)?.[1];
+  if (!of) return null;
+  const side = { vw: w, vi: w, vh: h, vb: h, vmin: Math.min(w, h), vmax: Math.max(w, h) }[of];
   return { px: (v * side) / 100, pct: 0 };
 }
 
@@ -147,8 +161,11 @@ function mathCall(name, args, env) {
       const best = Math[name](...list.map(plain));
       return list.find((q) => plain(q) === best) ?? like(a, best);
     }
-    case "clamp":
-      return mathCall("max", `${write(a)},min(${write(b)},${write(list[2])})`, env);
+    case "clamp": {
+      same(list);
+      const v = Math.max(plain(a), Math.min(plain(b), plain(list[2])));
+      return list.find((q) => plain(q) === v) ?? like(a, v);
+    }
     case "abs":
       return like(a, Math.abs(plain(a)));
     case "sign":
@@ -253,198 +270,74 @@ function calculate(s, env) {
   });
 }
 
+/**
+ * Un valor de CSS entero, sea un número con su unidad o una cuenta: ver `quantity`. null si no es ninguna de las dos cosas. Una cuenta que
+ * compara px con % sin saber cuánto mide el 100 % (`env.size`) lanza un error, y también una mal escrita.
+ */
+export function evaluate(s, env = {}) {
+  const [, v, unit] = s.match(DIMENSION) ?? [];
+  if (v != null) return quantity(Number(v), unit, env);
+  if (!isMath(s)) return null;
+  const q = sum(s, env);
+  for (const k in q) q[k] = Number.isNaN(q[k]) ? 0 : Math.min(HUGE, Math.max(-HUGE, q[k]));
+  return q;
+}
+
 /** Longitud suelta en px, o null si no lo es o depende de algo más. */
 export function pixels(s, env) {
-  const text = calculate(String(s).trim(), env);
-  const [, v, unit] = text.match(DIMENSION) ?? [];
-  const q = v == null ? null : quantity(Number(v), unit, env);
+  let q = null;
+  try {
+    q = evaluate(String(s).trim(), env);
+  } catch {
+    // mezcla px con %, o está mal escrita
+  }
   if (!q || q.pct || (q.n != null && q.n !== 0)) return null;
   return q.px ?? (q.n === 0 ? 0 : null);
 }
 
-// ---------- Colores ----------
-
-const COLORS = /^(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)$/;
-const MODERN = /(?<![\w-])(lab|lch|oklab|oklch|color|color-mix)\(/i;
-const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
-const times = (m, [a, b, c]) => m.map(([x, y, z]) => x * a + y * b + z * c);
-const toLinear = (v) => (Math.abs(v) <= 0.04045 ? v / 12.92 : Math.sign(v) * ((Math.abs(v) + 0.055) / 1.055) ** 2.4);
-const toGamma = (v) => (Math.abs(v) <= 0.0031308 ? v * 12.92 : Math.sign(v) * (1.055 * Math.abs(v) ** (1 / 2.4) - 0.055));
-const oklabToRgb = ([L, a, b]) => {
-  const lms = [L + 0.3963377774 * a + 0.2158037573 * b, L - 0.1055613458 * a - 0.0638541728 * b, L - 0.0894841775 * a - 1.291485548 * b].map((v) => v ** 3);
-  return times([[4.0767416621, -3.3077115913, 0.2309699292], [-1.2684380046, 2.6097574011, -0.3413193965], [-0.0041960863, -0.7034186147, 1.707614701]], lms).map(toGamma);
-};
-const rgbToOklab = (rgb) => {
-  const lms = times([[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.6806995451, 0.1073969566], [0.0883024619, 0.2817188376, 0.6299787005]], rgb.map(toLinear)).map(Math.cbrt);
-  return times([[0.2104542553, 0.793617785, -0.0040720468], [1.9779984951, -2.428592205, 0.4505937099], [0.0259040371, 0.7827717662, -0.808675766]], lms);
-};
-const labToRgb = ([L, a, b]) => {
-  const y = (L + 16) / 116;
-  const xyz = [a / 500 + y, y, y - b / 200].map((f, i) => [0.9642956, 1, 0.8251046][i] * (f > 6 / 29 ? f ** 3 : (116 * f - 16) / 903.2963));
-  return times([[3.1338561, -1.6168667, -0.4906146], [-0.9787684, 1.9161415, 0.033454], [0.0719453, -0.2289914, 1.4052427]], xyz).map(toGamma);
-};
-const p3ToRgb = (v) => times([[1.2249402, -0.2249402, 0], [-0.0420569, 1.0420569, 0], [-0.0196376, -0.0786361, 1.0982736]], v.map(toLinear)).map(toGamma);
-const hslToRgb = ([h, s, l]) => [0, 8, 4].map((n) => {
-  const k = (n + (((h % 360) + 360) % 360) / 30) % 12;
-  return l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
-});
-const cartesian = ([l, c, h]) => [l, c * Math.cos((h * Math.PI) / 180), c * Math.sin((h * Math.PI) / 180)];
-
-/** Color de CSS -> [r, g, b, a] de 0 a 1 (sin recortar), o null si no se sabe leer. */
-function readColor(css, env) {
-  const s = css.trim();
-  const [, fn, body] = s.match(/^([a-z-]+)\((.*)\)$/is) ?? [];
-  if (!fn) {
-    if (/^currentcolor$/i.test(s)) return env.color == null ? null : readColor(env.color, { ...env, color: null });
-    try {
-      const [r, g, b, a] = parseColor(s);
-      return [r / 255, g / 255, b / 255, a].every(Number.isFinite) ? [r / 255, g / 255, b / 255, a] : null;
-    } catch {
-      return null;
-    }
+/** Número sin unidad, también si es una cuenta; NaN si no lo es. */
+export function number(v) {
+  if (typeof v !== "string" || !isMath(v)) return Number(v);
+  try {
+    return evaluate(v.trim())?.n ?? NaN;
+  } catch {
+    return NaN;
   }
-  const name = fn.toLowerCase();
-  if (name === "light-dark") return readColor(split(body, ",")[0], env);
-  if (name === "color-mix") return mixColors(split(body, ","), env);
-  if (!COLORS.test(name) || /^\s*from\s/i.test(body)) return null;
-  const legacy = split(body, ",");
-  const [main, slash] = legacy.length > 1 ? [legacy.slice(0, 3), legacy[3]] : (([l, a]) => [split(l, " "), a])(split(body, "/"));
-  const space = name === "color" ? main.shift()?.toLowerCase() : null;
-  const num = (t, full) => (t === "none" || t == null ? 0 : t.endsWith("%") ? (parseFloat(t) / 100) * full : Number(t));
-  const angle = (t) => (t === "none" ? 0 : (([, v, u]) => Number(v) * (ANGLES[u.toLowerCase()] ?? 1))(t.match(DIMENSION) ?? [0, NaN, ""]));
-  const [x, y, z] = main;
-  let rgb;
-  if (name.startsWith("rgb")) rgb = main.map((v) => clamp(num(v, 255) / 255));
-  else if (name.startsWith("hsl")) rgb = hslToRgb([angle(x), ...[y, z].map((v) => clamp(parseFloat(v) / 100))]);
-  else if (name === "hwb") {
-    const [w, b] = [y, z].map((v) => parseFloat(v) / 100);
-    rgb = hslToRgb([angle(x), 1, 0.5]).map((v) => (w + b >= 1 ? w / (w + b) : v * (1 - w - b) + w));
-  } else if (name === "oklab") rgb = oklabToRgb([clamp(num(x, 1)), num(y, 0.4), num(z, 0.4)]);
-  else if (name === "oklch") rgb = oklabToRgb(cartesian([clamp(num(x, 1)), Math.max(0, num(y, 0.4)), angle(z)]));
-  else if (name === "lab") rgb = labToRgb([clamp(num(x, 100), 0, 100), num(y, 125), num(z, 125)]);
-  else if (name === "lch") rgb = labToRgb(cartesian([clamp(num(x, 100), 0, 100), Math.max(0, num(y, 150)), angle(z)]));
-  else if (space === "srgb") rgb = main.map((v) => num(v, 1));
-  else if (space === "srgb-linear") rgb = main.map((v) => toGamma(num(v, 1)));
-  else if (space === "display-p3") rgb = p3ToRgb(main.map((v) => num(v, 1)));
-  else return null;
-  const out = [...rgb, slash == null ? 1 : clamp(num(slash, 1))];
-  return out.length === 4 && out.every(Number.isFinite) ? out : null;
 }
 
-/** color-mix(): una mezcla de dos colores en el espacio que diga. */
-function mixColors([how, ...rest], env) {
-  const [, space, hue] = how.match(/^in\s+([\w-]+)(?:\s+(\w+)\s+hue)?$/i) ?? [];
-  if (!SPACES[space?.toLowerCase()] || rest.length !== 2) return null;
-  const parts = rest.map((p) => {
-    const at = p.match(/^([\d.]+)%\s+|\s+([\d.]+)%$/);
-    return { c: readColor(at ? p.replace(at[0], "") : p, env), p: at ? Number(at[1] ?? at[2]) / 100 : null };
-  });
-  if (parts.some((v) => !v.c)) return null;
-  let [p, q] = parts.map((v) => v.p);
-  p ??= q == null ? 0.5 : 1 - q;
-  q ??= 1 - p;
-  if (!(p + q > 0)) return null;
-  const mixed = blend(parts[0].c, parts[1].c, q / (p + q), space.toLowerCase(), hue);
-  mixed[3] *= Math.min(1, p + q);
-  return mixed;
-}
-
-const polar = ([l, a, b]) => [l, Math.hypot(a, b), Math.hypot(a, b) < 1e-4 ? null : (Math.atan2(b, a) * 180) / Math.PI];
-const rgbToHsl = ([r, g, b]) => {
-  const [hi, lo] = [Math.max(r, g, b), Math.min(r, g, b)];
-  const [l, d] = [(hi + lo) / 2, hi - lo];
-  if (d < 1e-6) return [null, 0, l];
-  const h = hi === r ? ((g - b) / d) % 6 : hi === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return [h * 60, d / (1 - Math.abs(2 * l - 1)), l];
-};
-/** Espacios en que se mezclan colores: de sRGB, a sRGB y qué componente es un tono. */
-const SPACES = {
-  srgb: [(v) => v, (v) => v],
-  "srgb-linear": [(v) => v.map(toLinear), (v) => v.map(toGamma)],
-  oklab: [rgbToOklab, oklabToRgb],
-  oklch: [(v) => polar(rgbToOklab(v)), (v) => oklabToRgb(cartesian(v)), 2],
-  hsl: [rgbToHsl, hslToRgb, 0],
-};
-// Casi iguales a la vista, y sin su propia cuenta.
-Object.assign(SPACES, { lab: SPACES.oklab, lch: SPACES.oklch, hwb: SPACES.hsl });
-
-/** Mezcla [r, g, b, a] con el alfa premultiplicado, como CSS. `hue`: por qué lado va el tono (shorter, longer...). */
-function blend(a, b, t, space, hue = "shorter") {
-  const [to, from, tone = -1] = SPACES[space];
-  const [x, y] = [to(a.slice(0, 3)), to(b.slice(0, 3))];
-  const alpha = a[3] * (1 - t) + b[3] * t;
-  if (tone >= 0) {
-    // Un gris o un transparente no tiene tono: vale el del otro.
-    if (a[3] === 0 || x[tone] == null) x[tone] = y[tone] ?? 0;
-    if (b[3] === 0 || y[tone] == null) y[tone] = x[tone];
-    const d = ((y[tone] - x[tone]) % 360 + 360) % 360; // siempre hacia delante
-    const far = d > 180 || (d === 180 && y[tone] < x[tone]);
-    const back = { shorter: far, longer: !far && d > 0, increasing: false, decreasing: d > 0 }[hue.toLowerCase()] ?? far;
-    y[tone] = x[tone] + (back ? d - 360 : d);
+/** Lo mismo, y un porcentaje es una fracción: "50%" -> 0.5, y "calc(50% * -1)" -> -0.5. */
+export function factor(v) {
+  if (typeof v !== "string" || !v.includes("%")) return number(v);
+  try {
+    const q = evaluate(v.trim());
+    return q?.px === 0 ? q.pct / 100 : q?.n ?? NaN;
+  } catch {
+    return NaN;
   }
-  const mix = (v, i) => (i === tone ? v * (1 - t) + y[i] * t : alpha ? (v * a[3] * (1 - t) + y[i] * b[3] * t) / alpha : 0);
-  return [...from(x.map(mix)), alpha];
 }
 
-const byte = (v) => Math.round(clamp(v) * 255);
-const writeColor = ([r, g, b, a]) => `rgba(${byte(r)}, ${byte(g)}, ${byte(b)}, ${Math.round(a * 1e4) / 1e4})`;
-
-/** Pasa a rgba() las funciones de color de un valor; las que no sabe leer se quedan como están (y el layout avisa). */
-function colors(s, env) {
-  const out = replaceCalls(s, (n) => COLORS.test(n), (name, args) => {
-    const c = readColor(`${name}(${args})`, env);
-    return c ? writeColor(c) : `${name}(${args})`;
-  });
-  return env.color == null ? out : out.replace(/(?<![\w-])currentcolor(?![\w-])/gi, env.color);
+/** Ángulo CSS -> grados. */
+export function angle(v) {
+  let q = null;
+  try {
+    q = evaluate(String(v).trim());
+  } catch {
+    // una cuenta mal escrita: el mismo aviso
+  }
+  if (q?.deg == null && q?.n !== 0) throw new Error(`angle "${v}" is not supported (use deg, rad, turn or grad)`);
+  return q.deg ?? 0;
 }
 
-const STEPS = 8;
-
-/**
- * Degradados que no se mezclan en sRGB (`in oklab`, o con colores que lo piden por defecto): las mismas paradas y otras entre
- * medias, para que en sRGB den lo mismo.
- */
-function gradients(s, env) {
-  if (!/gradient\(/i.test(s)) return s;
-  return replaceCalls(s, (n) => n.endsWith("gradient"), (name, args) => {
-    const parts = split(args, ",");
-    const space = parts[0].match(/(?:^|\s)in\s+([\w-]+)(\s+(shorter|longer|increasing|decreasing)\s+hue)?/i);
-    if (space) parts[0] = parts[0].replace(space[0], "").trim();
-    if (!parts[0]) parts.shift();
-    const how = (space?.[1] ?? (MODERN.test(args) ? "oklab" : "srgb")).toLowerCase();
-    if (how === "srgb" || !SPACES[how]) return `${name}(${parts.join(", ")})`;
-    const steps = SPACES[how][2] == null ? STEPS : 2 * STEPS;
-    const out = [];
-    let last = null;
-    for (const p of parts) {
-      const [c, ...at] = split(p, " ");
-      const rgba = readColor(c, env);
-      const spots = at.map((v) => (/^-?[\d.]+%$/.test(v) ? parseFloat(v) : null));
-      const stop = rgba && { rgba, at: spots.length ? spots : [undefined] };
-      // Solo entre dos colores seguidos cuyo sitio se sabe: 0 % y 100 % en los extremos si no lo dicen.
-      if (stop && !last && spots.length === 0) stop.at = [0];
-      if (stop && p === parts.at(-1) && spots.length === 0) stop.at = [100];
-      if (stop && last && last.at.at(-1) != null && stop.at[0] != null) {
-        const [from, to] = [last.at.at(-1), stop.at[0]];
-        for (let k = 1; k < steps && to > from; k++) out.push(`${writeColor(blend(last.rgba, rgba, k / steps, how, space?.[3]))} ${tidy(from + ((to - from) * k) / steps)}%`);
-      }
-      out.push(p);
-      last = stop;
-    }
-    return `${name}(${out.join(", ")})`;
-  });
-}
+// ---------- Hojas de estilos y SVG ----------
 
 const VIEWPORT = /(?<![\w.#-])([-+]?(?:\d+\.?\d*|\.\d+))([sld]?v(?:w|h|i|b|min|max)|in|cm|mm|q|pt|pc|rem)(?![\w-])/gi;
 
-/** Valor de una declaración, ya sin var(), como lo lee el layout. `env`: { width, height, fontSize, rootFontSize, color }. */
-export function resolveValue(value, env) {
-  let s = value;
-  if (s.includes("(")) s = calculate(s, env);
-  if (/["']|url\(/i.test(s)) return s.includes("(") && !/^["']/.test(s) ? colors(s, env) : s;
-  s = s.replace(VIEWPORT, (all, v, unit) => (unit.toLowerCase() === "rem" && env.rootFontSize === 16 ? all : `${tidy(quantity(Number(v), unit, env).px)}px`));
-  return colors(gradients(s, env), env);
+/**
+ * Valor de una declaración, ya sin var(), con sus cuentas hechas y en px las unidades que dependen de la página, que resvg no conoce. Lo
+ * que solo se sabe al colocar la caja se queda como está, y los colores también. `env`: ver `quantity`.
+ */
+export function resolveValue(value, env = {}) {
+  const s = value.includes("(") ? calculate(value, env) : value;
+  if (/["']|url\(/i.test(s)) return s;
+  return s.replace(VIEWPORT, (all, v, unit) => `${tidy(quantity(Number(v), unit, env).px)}px`);
 }
-
-/** Si un color se ve; true con los que no se saben leer. */
-export const visible = (css, env = {}) => readColor(css, env)?.[3] !== 0;

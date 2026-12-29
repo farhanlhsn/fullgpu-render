@@ -2,18 +2,23 @@
 // platform.browser.mjs (ver "imports" en package.json), así que compose.mjs y sdk/react/ no importan nada de node:. Los dos
 // exportan lo mismo.
 import { execFileSync } from "node:child_process";
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkFile } from "./media-cache.mjs";
 
+export { bitmapStore } from "./bitmap.mjs";
 export { FontFiles } from "./font-files.mjs";
 export { animation, dataFile, download, fetchUrl, fromRoot, isData, isRemote, mediaPath, videoStill, vouch } from "./media-cache.mjs";
 export { audioInfo, decodeAudio, pictureInfo, readText } from "./media-info.mjs";
+export { sizeReader } from "./media-size.mjs";
 
 /** Salida de ffprobe con esos argumentos. */
 export const ffprobe = (args, options) => String(execFileSync("ffprobe", ["-v", "error", ...args], options));
+
+/** Los bytes de un archivo, sin promesas. */
+export const readNow = (file) => readFileSync(file);
 
 /** Texto UTF-8 guardado en base64. */
 export const decodeBase64 = (data) => Buffer.from(data, "base64").toString("utf8");

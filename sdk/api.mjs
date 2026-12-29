@@ -1,13 +1,15 @@
 // API para renderizar desde JavaScript (`import { render, still, getCompositions } from "fullgpu-render"`); la CLI está hecha
 // con ella. No escribe en stdout ni cierra el proceso: devuelve el resultado o lanza el error.
-import { existsSync, mkdirSync, writeFileSync, readFileSync, realpathSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, realpathSync } from "node:fs";
 import { resolve, dirname, join, basename, extname } from "node:path";
 import { homedir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
+import { bitmapStore } from "./bitmap.mjs";
 import { startEngine } from "./engine.mjs";
 import { mediaPath } from "./media-cache.mjs";
 import { videoOutput, withDefaults, partOf, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
+import { describeFields, reviveDates } from "./studio/fields.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const REPO = "WassimAarab08/fullgpu-render";
@@ -102,8 +104,12 @@ export async function loadEntry(entry, { mediaRoot, props, onCode = () => {} } =
   if (isBundle(file)) {
     const code = join(file, "player.js");
     onCode({ code, assets: [] });
-    // Su platform.browser.mjs usa esto en lugar de lo del navegador.
+    const { resetEnv, state } = await import("./react/env.mjs");
+    resetEnv({ mediaRoot: mediaRootFor({ entry, mediaRoot }, "bundle"), inputProps: props });
+    // Su platform.browser.mjs y su canvas.browser.mjs usan esto en lugar de lo del navegador, y su env.mjs, este mismo estado.
+    globalThis[Symbol.for("fullgpu.env")] = state;
     globalThis[Symbol.for("fullgpu.platform")] = await import("./platform.mjs");
+    globalThis[Symbol.for("fullgpu.canvas")] = await import("./react/canvas.mjs");
     return { kind: "bundle", comps: (await import(pathToFileURL(code).href)).compositions };
   }
   if (/\.m?js$/.test(file)) {
@@ -149,7 +155,7 @@ export async function textMeasurer({ download, warnings }) {
   } catch (e) {
     if (download) throw e;
     warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
-    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, close: async () => {} };
+    return { measure: async (specs) => estimateText(specs), measureNow: estimateText, fontsNow: () => [], close: async () => {} };
   }
   const { startMeasurer } = await import("./react/measure.mjs");
   return startMeasurer(exe);
@@ -158,6 +164,7 @@ export async function textMeasurer({ download, warnings }) {
 /** Lo que decide calculateMetadata() de una composición React: { info, props }, las props que hay que darle al componente. */
 export async function withMetadata(from, props, signal = new AbortController().signal) {
   const info = { ...from };
+  props = reviveDates(props, info.defaultProps, describeFields(info.schema));
   if (!info.calculateMetadata) return { info, props };
   const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: signal, compositionId: info.id });
   Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
@@ -179,17 +186,18 @@ function override(info, args) {
  * con los textos estimados en lugar de fallar. `loadFonts: false`: sin las fuentes del proyecto, para sacar solo el sonido.
  */
 export async function prepare(args, { download, loadFonts = true }) {
-  const { probeDuration } = await import("./compose.mjs");
+  const { probeDuration, probeSize } = await import("./compose.mjs");
+  const { sizeReader } = await import("./media-size.mjs");
   const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args);
   const picked = pickComposition(comps, args.compositionId);
   const mediaRoot = mediaRootFor(args, kind);
   const warnings = new Set();
-  const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)) };
+  const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)), sourceSize: sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))) };
   /** Cierra el medidor al acabar, o ya si falla `fn(medidor)`, que da la composición. */
   const measured = async (fn) => {
-    const { measure, measureNow, close } = await textMeasurer({ download, warnings });
+    const { measure, measureNow, fontsNow, close } = await textMeasurer({ download, warnings });
     try {
-      const comp = await fn({ measure, measureNow });
+      const comp = await fn({ measure, measureNow, fontsNow });
       return { comp, measure, done: async () => (comp.close?.(), await close()) };
     } catch (e) {
       await close();
@@ -218,16 +226,17 @@ export async function prepare(args, { download, loadFonts = true }) {
   }
 
   const { projectFonts, reactComposition } = await import("./react/project.mjs");
+  const { measurers } = await import("./react/composition.mjs");
   const { enter } = await import("./react/env.mjs");
   const help = { ...react, signal: args.signal, loadFonts };
   let info;
-  const { comp, done } = await measured(async ({ measure, measureNow }) => {
+  const { comp, done } = await measured(async (m) => {
     const fonts = await projectFonts(picked, help);
-    enter({ measurer: (specs) => measureNow(specs, fonts) }); // calculateMetadata también puede medir textos
+    enter(measurers(m, fonts)); // calculateMetadata también puede medir textos
     const found = await withMetadata(picked, args.props, args.signal);
     ({ info } = found);
     override(info, args);
-    return reactComposition(info, { ...help, measure, measureNow, props: found.props, fonts });
+    return reactComposition(info, { ...help, ...m, props: found.props, fonts });
   });
   return { info, comp, mediaRoot, warnings, done, react: true };
 }
@@ -282,6 +291,7 @@ async function run(options, plan, out, choose) {
   const soundOnly = plan.kind === "audio" || options.part === "audio";
   // El motor se abre ya: prepara la GPU mientras se carga el proyecto y pinta mientras se calcula el resto.
   const engine = startEngine(await findBinary(), { mode: soundOnly ? "--audio" : "--stream", attended: true, onLog, onFrames: told.at });
+  const bitmaps = soundOnly ? null : bitmapStore();
   const abort = () => void engine.abort();
   signal?.addEventListener("abort", abort, { once: true });
   let release = () => {};
@@ -330,11 +340,12 @@ async function run(options, plan, out, choose) {
     const { probeSize } = await import("./compose.mjs");
     const probe = async (src) => (inspect({ streams: [{ file: src }] }, p.mediaRoot), probeSize(mediaPath(p.mediaRoot, src)));
     const whole = !options.frames && every === 1 && spans.length === 1 && !config.partial && spans[0][0] === 0 && spans[0][1] === p.comp.durationInFrames - 1;
-    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(inspect && { probe }), ...(!whole && { frames: spans }) });
+    await compileWith(p, { sink, bitmaps, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(inspect && { probe }), ...(!whole && { frames: spans }) });
     release();
     const compileMs = performance.now() - t0;
     if (silent) await engine.abort();
     const stats = silent ? {} : await engine.finish();
+    for (const w of stats.warnings ?? []) p.warnings.add(w);
     told.done();
     return { p, plan, config, compileMs, stats, silent, totalMs: performance.now() - t0 };
   } catch (e) {
@@ -343,6 +354,7 @@ async function run(options, plan, out, choose) {
     throw e;
   } finally {
     release();
+    bitmaps?.dispose();
     signal?.removeEventListener("abort", abort);
   }
 }

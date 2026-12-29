@@ -64,8 +64,9 @@ function entryModule({ file, kind, ids }) {
   const at = (name) => quoted(join(PLAYER, name));
   const own = kind === "sdk"
     ? [`import { sdkEntry } from ${at("compositions.mjs")};`, `import comp from ${quoted(file)};`, `const all = [sdkEntry(comp, ${JSON.stringify(basename(file, extname(file)))})];`]
-    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(join(ROOT, "sdk/react/stubs.mjs"))};`, `import ${JSON.stringify(PROJECT)};`, `import css from ${JSON.stringify(STYLES)};`, "const all = getCompositions().map((c) => reactEntry({ ...c, css }));"];
+    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions, rootRegistered } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(join(ROOT, "sdk/react/stubs.mjs"))};`, `import ${JSON.stringify(PROJECT)};`, `import css from ${JSON.stringify(STYLES)};`, "await rootRegistered(20_000, () => null);", "const all = getCompositions().map((c) => reactEntry({ ...c, css }));"];
   return [
+    ...(kind === "react" ? [`import ${JSON.stringify(BASE)};`, `import ${JSON.stringify(FIRST)};`] : []),
     `import { registerCompositions } from ${at("compositions.mjs")};`,
     ...own,
     `const ids = ${JSON.stringify(ids)};`,
@@ -77,6 +78,8 @@ function entryModule({ file, kind, ids }) {
   ].join("\n");
 }
 
+const BASE = "fullgpu-base";
+const FIRST = "fullgpu-first";
 const PROJECT = "fullgpu-project";
 const STYLES = "fullgpu-styles";
 
@@ -91,7 +94,10 @@ export async function bundleForWeb({ file, kind, ids = [], outfile, minify = tru
     plugins.unshift(project.own, {
       name: "fullgpu-project",
       setup(b) {
-        b.onResolve({ filter: new RegExp(`^(${PROJECT}|${STYLES})$`) }, ({ path }) => ({ path, namespace: path }));
+        b.onResolve({ filter: new RegExp(`^(${BASE}|${FIRST}|${PROJECT}|${STYLES})$`) }, ({ path }) => ({ path, namespace: path }));
+        // Antes que el proyecto, que al cargarse ya puede pedir archivos: staticFile() fuera de un componente, el .wasm de Skia...
+        b.onLoad({ filter: /./, namespace: BASE }, () => ({ contents: `import { enter } from ${quoted(join(ROOT, "sdk/react/env.mjs"))}; import ${quoted(join(PLAYER, "react-composition.mjs"))}; if (globalThis.document) enter({ mediaRoot: new URL("assets/", import.meta.url).href });`, resolveDir: ROOT, loader: "js" }));
+        b.onLoad({ filter: /./, namespace: FIRST }, () => ({ contents: `${project.first}\nexport {};`, resolveDir: ROOT, loader: "js" }));
         b.onLoad({ filter: /./, namespace: STYLES }, () => ({ contents: project.css, loader: "text" }));
         // Con un eval() dentro (lottie-web lo trae) y sin exportar nada, esbuild lo tomaría por CommonJS, que no admite await.
         b.onLoad({ filter: /./, namespace: PROJECT }, () => ({ contents: `${project.code}\nexport {};`, resolveDir: ROOT, loader: "js" }));
@@ -159,7 +165,7 @@ async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
     const { reactComposition } = await import("./react/project.mjs");
     comp = reactComposition(own, { props, warn, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null) });
   }
-  const layout = await compile(comp, { mediaRoot, warn, measure: async (specs) => estimateText(specs), probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
+  const layout = await compile(comp, { mediaRoot, warn, bitmaps: null, measure: async (specs) => estimateText(specs), probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
   const hrefs = (layout.svgs ?? []).flatMap((v) => [...(v.svg ?? "").matchAll(/<image\b[^>]*?\shref=["']([^"']+)["']/g)].map((m) => m[1]));
   const fonts = fontsOf(comp, mediaRoot);
   comp.close?.();
@@ -230,10 +236,13 @@ export async function bundle(args) {
       fetch: (...a) => fetch(...a),
     });
     const used = new Set();
+    const { statics } = await import("./react/env.mjs");
+    statics.dry = true;
     try {
       for (const info of chosen) for (const f of await usedFiles(info, { kind, mediaRoot, props: args.props, estimateText, warn: note })) used.add(f);
     } finally {
       setRules(null);
+      statics.dry = false;
     }
     for (const a of imported) used.delete(a.file);
     for (const from of [...used].sort()) {

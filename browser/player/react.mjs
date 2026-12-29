@@ -10,14 +10,11 @@
 // estilos ya compilada para la composición (con Vite, `import css from "./video.css?inline"`). Las fuentes que cargue la página sí valen.
 import * as React from "react";
 import { explain } from "../../sdk/react/composition.mjs";
-import { statics } from "../../sdk/react/env.mjs";
 import * as runtime from "../../sdk/react/react.mjs";
 import "./element.mjs";
 import { reactEntry } from "./react-composition.mjs";
 
 const { createElement, forwardRef, useEffect, useMemo, useRef } = React;
-
-statics.urls = true;
 
 /** Los hooks que un componente pide al React de la página, contestados por el runtime propio. */
 const HOOKS = {
