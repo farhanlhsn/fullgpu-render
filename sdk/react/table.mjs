@@ -211,7 +211,7 @@ export function shape(b, holds, warn) {
         for (let k = at; k < at + across; k++) taken[k] = Math.max(taken[k] ?? 0, i + down);
         const own = pull(c.style, SIZES);
         pull(c.style, MARGINS);
-        t.cells.push({ box: c, row, at, across, down, wider: across > 1, valign: valignOf(c, r, g, b), wide: wish(own, c.ts, ACROSS), tall: wish(own, c.ts, DOWN), parts: hasPart(c) });
+        t.cells.push({ box: c, row, at, across, down, said: across, valign: valignOf(c, r, g, b), wide: wish(own, c.ts, ACROSS), tall: wish(own, c.ts, DOWN), parts: hasPart(c) });
         at += across;
       }
       t.rows.push(row);
@@ -632,6 +632,7 @@ export class Table extends Apart {
   size(width, height, tight = false) {
     const { t, frame } = this;
     if (width == null) return { width: Math.max(this.least, frame[0] + this.tracks[tight ? "min" : "max"]) };
+    width = Math.max(width, this.across(false)); // más estrecha no se queda: ver grow
     const cols = columnWidths(this.tracks, t, width - frame[0]);
     const sides = this.captions(width);
     const own = t.core === this.b ? height : Math.max(t.wish.min, height != null ? height - sides.top - sides.bottom : (this.high ?? t.wish.px ?? 0)) - frame[1];

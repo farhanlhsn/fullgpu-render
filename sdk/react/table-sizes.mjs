@@ -61,9 +61,9 @@ function autoTracks(t, widths) {
     const { min, max, frame } = widths(c);
     const [lo, hi] = [c.wide.min, Math.max(c.wide.max, c.wide.min)];
     const least = Math.max(lo, Math.min(min, hi));
-    return { at: c.at, across: c.across, wide: c.wider, inside: t.gap[0] * (c.across - 1), min: least, max: Math.max(least, Math.min(c.wide.px != null ? Math.max(c.wide.px, frame) : max, hi)), percent: c.wide.percent || null, fixed: c.wide.px != null };
+    return { at: c.at, across: c.across, said: c.said, inside: t.gap[0] * (c.across - 1), min: least, max: Math.max(least, Math.min(c.wide.px != null ? Math.max(c.wide.px, frame) : max, hi)), percent: c.wide.percent || null, fixed: c.wide.px != null };
   });
-  for (const a of asks.filter((a) => !a.wide)) {
+  for (const a of asks.filter((a) => a.said === 1)) {
     const col = list[a.at];
     col.min = Math.max(col.min, a.min);
     if (a.percent != null) col.percent = Math.max(col.percent ?? 0, a.percent);
@@ -72,7 +72,7 @@ function autoTracks(t, widths) {
     else if (a.fixed) Object.assign(col, { fixed: true, max: a.max });
   }
   for (const col of list) col.max = Math.max(col.max, col.min);
-  for (const a of asks.filter((a) => a.wide).sort((a, b) => a.across - b.across)) {
+  for (const a of asks.filter((a) => a.said > 1).sort((a, b) => a.said - b.said || a.at - b.at)) {
     const cols = list.slice(a.at, a.at + a.across);
     if (a.percent != null) {
       const rest = a.percent - sum(cols.map((c) => c.percent ?? 0));
@@ -82,7 +82,7 @@ function autoTracks(t, widths) {
         free.forEach((c, i) => (c.percent = (rest * weights[i]) / sum(weights)));
       }
     }
-    const [mins, maxs] = [share(cols, a.min - a.inside), cols.every((c) => c.fixed && c.percent == null) ? [] : share(cols, a.max - a.inside)];
+    const [mins, maxs] = [share(cols, a.min - a.inside), !a.fixed && cols.every((c) => c.fixed && c.percent == null) ? [] : share(cols, a.max - a.inside)];
     cols.forEach((c, i) => {
       c.min = Math.max(c.min, mins[i]);
       c.max = Math.max(c.max, maxs[i] ?? 0, c.min);
