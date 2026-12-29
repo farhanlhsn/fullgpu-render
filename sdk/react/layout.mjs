@@ -1613,7 +1613,7 @@ function measureText(b, texts, maxWidth) {
   // Sin partirse también puede tener más líneas de la cuenta, por saltos explícitos.
   const cut = !wraps && how?.maxLines < natural.lines;
   const res = wraps ? get({ ...base, maxWidth: round2(maxWidth), ...how }) : cut ? get({ ...base, maxLines: how.maxLines }) : natural;
-  return { width: res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
+  return { width: b.host?.whole ? Math.ceil(res.width - 0.05) : res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
 }
 
 /** Línea base de una caja en línea de alto `h` según su vertical-align; `base`: la suya. */
@@ -1625,7 +1625,7 @@ function raised(b, h, base, texts) {
     return v === "top" ? up : v === "bottom" ? h - down : v === "text-top" ? over : h - under;
   }
   if (v === "baseline") return base;
-  if (v === "middle") return h / 2 + b.ts.fontSize / 4; // a media altura de una x, que suele ser de medio em
+  if (v === "middle") return h / 2 + (b.outer ?? b.ts).fontSize / 4; // a media altura de una x de la línea, que suele ser de medio em
   if (v === "super") return base + (b.outer ?? b.ts).fontSize / 3 + 1;
   if (v === "sub") return base - (b.outer ?? b.ts).fontSize / 5 - 1;
   try {
@@ -2047,7 +2047,7 @@ function emitBox(b, corners, texts, opts, stack) {
   // Una caja oculta no pinta lo suyo, pero guarda su sitio y se ven los hijos que digan `visible`.
   const hidden = b.ts.visibility !== "visible";
   if (hidden) delete group.backdrop;
-  const { behind, front, through } = hidden || !(has & PAINTED || b.host?.skin) ? { behind: [], front: [], through: [] } : b.host?.skin ? skinned(b, w, h, opts) : paint(b, w, h, radius, opts);
+  const { behind, front, through } = hidden || !(has & PAINTED || b.host?.skin) ? { behind: [], front: [], through: [] } : b.host?.skin ? skinned(b, w, h, dy, opts) : paint(b, w, h, radius, opts);
   kids.push(...behind);
   if (b.host?.art && !hidden) kids.push(...b.host.art(w, h));
 
@@ -2097,11 +2097,11 @@ function emitBox(b, corners, texts, opts, stack) {
 }
 
 /** Lo mismo que paint para un control con el aspecto del navegador, o para un <fieldset>, cuyo borde baja con su leyenda. */
-function skinned(b, w, h, opts) {
+function skinned(b, w, h, dy, opts) {
   const { skin: style, legend } = b.host;
   const own = { style, ts: b.ts };
   const draw = (high) => paint(own, w, high, radiusOf(own, w, high, opts.warn), opts);
-  return legend ? forms.framed(b, w, h, draw) : draw(h);
+  return legend ? forms.framed(b, w, h, dy, draw) : draw(h);
 }
 
 /**
@@ -2255,7 +2255,8 @@ function textNode(b, x, y, W, H, texts, opts, at = { L: 0, T: 0 }, stack = null)
     const at = m.boxes[hole++];
     if (at === null && m.extra) continue; // cae en lo que se recorta
     const [bx, by] = at ?? [0, 0];
-    Object.assign(r.box, { corner: [x0 + bx, y0 + by], pageAt: b.page, view: b.looks });
+    // El motor da dónde empieza el tramo: la caja va detrás de los huecos que abren sus <span>.
+    Object.assign(r.box, { corner: [x0 + bx + (r.pad?.[0] ?? 0), y0 + by], pageAt: b.page, view: b.looks });
     const layer = r.box.layer && stack && { z: r.box.layer.z, turn: opts.turn++ };
     const group = { type: "group", opacity: r.opacity, isolate: "auto", children: emit(r.box, 0, texts, opts) };
     if (layer) stack.push(Object.assign(layer, { nodes: [group] }));

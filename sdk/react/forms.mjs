@@ -12,8 +12,8 @@ const INLINE = { display: "inline-block" };
 const FAINT = "rgba(118, 118, 118, 0.3)";
 const BUTTON = { ...INLINE, ...LETTER, textAlign: "center", padding: "1px 6px", border: "2px outset #000000", backgroundColor: "#efefef" };
 const FIELD = { ...INLINE, ...LETTER, padding: "1px 2px", border: "2px inset #767676", backgroundColor: "#ffffff" };
-const DATE = { ...FIELD, fontFamily: "monospace", padding: "0 1px" };
-const AREA = { ...FIELD, fontFamily: "monospace", padding: 2, border: "1px solid #767676", whiteSpace: "pre-wrap", overflowWrap: "break-word" };
+const DATE = { ...FIELD, fontFamily: "monospace", padding: "0 0 0 1px" };
+const AREA = { ...FIELD, fontFamily: "monospace", padding: "2px", border: "1px solid #767676", whiteSpace: "pre-wrap", overflowWrap: "break-word" };
 const SELECT = { ...INLINE, ...LETTER, border: "1px solid #767676", backgroundColor: "#efefef" };
 const LIST = { ...SELECT, backgroundColor: "#ffffff", borderRadius: 2.5, verticalAlign: "text-bottom" };
 const BLOCK = { display: "block" };
@@ -28,9 +28,9 @@ const STYLES = {
   textarea: AREA, "textarea off": off(AREA, { color: "#545454", backgroundColor: "rgba(239, 239, 239, 0.3)" }),
   select: SELECT, "select off": off(SELECT, { color: "#808080", backgroundColor: "rgba(239, 239, 239, 0.3)", opacity: 0.7 }),
   list: LIST, "list off": off(LIST, { color: "#808080", backgroundColor: "rgba(239, 239, 239, 0.3)", opacity: 0.7 }),
-  checkbox: { ...INLINE, ...LETTER, width: 13, height: 13, margin: "3px 3px 3px 4px" },
-  radio: { ...INLINE, ...LETTER, width: 13, height: 13, margin: "3px 3px 0 5px" },
-  range: { ...INLINE, ...LETTER, margin: 2 },
+  checkbox: { ...INLINE, ...LETTER, margin: "3px 3px 3px 4px" },
+  radio: { ...INLINE, ...LETTER, margin: "3px 3px 0 5px" },
+  range: { ...INLINE, ...LETTER, margin: "2px" },
   color: { ...INLINE, ...LETTER, width: 50, height: 27, padding: "1px 2px", border: "1px solid #000000", backgroundColor: "#efefef" },
   file: { ...INLINE, ...LETTER, color: null },
   image: { ...INLINE, ...LETTER },
@@ -57,6 +57,14 @@ export const FORM_PROPS = new Set(["appearance", "WebkitAppearance", "fieldSizin
 const IDLE = new Set([...FORM_PROPS, "MozAppearance", "cursor", "caretColor", "all", "tabSize", "scrollbarWidth", "touchAction"]);
 
 export const isForm = (n) => TAGS.has(n.type);
+const { color: _, ...GRIP } = Object.fromEntries(Object.entries(BUTTON).filter(([k]) => !/^(font|line|letter|word|text(?!Align))|display/.test(k)));
+const PARTS = {
+  "file-selector-button": GRIP, placeholder: { color: "#757575" }, "-webkit-color-swatch": { border: "1px solid #777777" }, "-webkit-color-swatch-wrapper": { padding: "4px 2px" },
+  "-webkit-progress-bar": { backgroundColor: "#808080" }, "-webkit-progress-value": { backgroundColor: "#008000" },
+};
+/** Estilos del navegador de una parte de un control (`::file-selector-button`...), o undefined. */
+export const partStyle = (name) => PARTS[name];
+
 /** Si un control va en la línea de texto (el estilo del navegador aún no está puesto). */
 export const isInlineForm = (n) => BOXES.has(n.type) && /^(inline|undefined|null|$)/.test(String(n.props?.style?.display)) && !/^(absolute|fixed)$/.test(n.props?.style?.position) && !(n.type === "input" && kindOf(n) === "hidden");
 
@@ -124,18 +132,22 @@ function colorsOf(ts, disabled, warn) {
 }
 
 // Ancho medio y máximo de las letras de una fuente (en em), de los que Chrome saca lo que mide un <input> que no dice su ancho.
+// Detrás, el ascenso y el descenso de las que llevan además un hueco entre líneas, que un <select> no cuenta.
 const WIDTHS = {
-  sans: [0.5796, 1.8457], serif: [0.5488, 1.8223], mono: [0.6001, 1.2246], inter: [0.6401, 3.3218], "noto sans": [0.577, 3.421], "noto serif": [0.596, 3.49], "noto sans mono": [0.644, 2.416], "open sans": [0.5708, 1.75], "dejavu sans": [0.5068, 2.814],
+  sans: [0.5796, 1.8457, 0.9053, 0.2124], serif: [0.5488, 1.8223, 0.8911, 0.2163], mono: [0.6001, 1.2246], inter: [0.6401, 3.3218], "noto sans": [0.577, 3.421], "noto serif": [0.596, 3.49], "noto sans mono": [0.644, 2.416], "open sans": [0.5708, 1.75], "dejavu sans": [0.5068, 2.814],
 };
 for (const [as, names] of Object.entries({ sans: "arial,helvetica,liberation sans,sans-serif,arimo", serif: "times new roman,times,liberation serif,serif,tinos", mono: "monospace,courier new,courier,liberation mono,cousine", "noto sans": "system-ui,ui-sans-serif" })) for (const f of names.split(",")) WIDTHS[f] = WIDTHS[as];
 
+const familiesOf = (ts) => css.splitTop(ts.fontFamily).map((f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase());
+
 /** Ancho de `count` letras de un <input> o un <textarea>. */
 function columns(ts, count, extra, warn, tag) {
-  const names = css.splitTop(ts.fontFamily).map((f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase());
+  const names = familiesOf(ts);
   if (!WIDTHS[names[0]]) warn(`<${tag}> without a width in the font ${names[0]}: its default width is an estimate, give it one`);
   const [avg, max] = WIDTHS[names[0]] ?? WIDTHS[names.find((f) => WIDTHS[f])] ?? WIDTHS.sans;
-  const one = Math.max(avg * ts.fontSize, Math.round(avg * ts.fontSize));
-  return Math.ceil(one * count + (extra ?? Math.max(0, Math.round(max * ts.fontSize) - one)) - 0.05);
+  const size = Math.round(ts.fontSize * 64) / 64;
+  const one = Math.max(avg * size, Math.round(avg * size));
+  return Math.ceil(one * count + (extra ?? Math.max(0, Math.round(max * size) - one)));
 }
 const whole = (v, spare) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : spare);
 
@@ -169,7 +181,7 @@ function single(c, children, { width, room = 0, hidden = [] } = {}) {
   const view = c.el({ display: "flex", alignItems: "center", flexGrow: 1, flexShrink: 1, minWidth: 0, overflow: "hidden", ...(!c.hugs && width != null && { width }) }, [line], "content");
   c.lay();
   c.base = "content";
-  return [...(hidden.length ? [c.el({ flexGrow: 1, flexShrink: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "center", ...(c.high && { minHeight: c.high }) }, [view, ...hidden.map((h) => c.el({ height: 0, overflow: "hidden", visibility: "hidden", whiteSpace: "pre", flexShrink: 0 }, h))], "content")] : [view]), ...(room ? [c.el({ width: room, flexShrink: 0 }, [])] : [])];
+  return [...(hidden.length ? [c.el({ flexGrow: 1, flexShrink: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "center", ...(c.high && { minHeight: c.high }) }, [view, ...hidden.map((h) => c.el({ height: 0, overflow: "hidden", visibility: "hidden", whiteSpace: "pre", flexShrink: 0 }, h, null, true))], "content")] : [view]), ...(room ? [c.el({ width: room, flexShrink: 0 }, [])] : [])];
 }
 
 function text(c) {
@@ -204,7 +216,7 @@ function textarea(c) {
   if (!/^none/.test(c.props.resize) && !c.hugs) {
     c.over = (w, h) => {
       const [r, b] = c.edges.map((v) => v ?? 0);
-      return [drawing(w - r - 10.5, h - b - 10.5, 10, 10, "10 10", `<path d="M1.5 8.5 8.5 1.5M5.5 8.5 8.5 5.5" stroke="${isDark(ts) ? "#b0b0b0" : "#666666"}" stroke-width="1" fill="none"/>`)];
+      return [drawing(w - r - 10, h - b - 9, 7, 7, "7 7", `<path d="M0 7 7 0M4 7 7 4" stroke="${isDark(ts) ? "#b0b0b0" : "#666666"}" stroke-width="1" fill="none"/>`)];
     };
   }
   c.lay();
@@ -217,35 +229,40 @@ function textarea(c) {
 /** La marca de una casilla, en un cuadro de 16 de lado. */
 const CHECK = '<path d="M11.8 2.38 13.8 4 6.51 13.11 2.29 8.89 4.1 7.08 6.29 9.26z"';
 
+/** Una casilla: 13 px de lado, sin caso del fondo, el borde ni el padding que le pongan. Con `appearance: none`, una caja más. */
+function tick(c, art) {
+  c.base = "end";
+  c.fit();
+  if (c.none) return c.n.children;
+  for (const k in c.style) if (NAMES.test(k) || k.startsWith("padding")) delete c.style[k];
+  c.lay();
+  c.art = art;
+  return [c.el({ width: 13, height: 13 }, [])];
+}
+
 function checkbox(c) {
   const { look, disabled } = c;
-  c.base = "end";
-  if (c.none) return c.n.children;
   const on = isChecked(c.n);
   const mixed = Boolean(c.n.props.indeterminate);
-  c.art = (w, h) => {
+  return tick(c, (w, h) => {
     const d = Math.min(w, h);
     const [x, y] = [(w - d) / 2, (h - d) / 2];
     if (!on && !mixed) return [rect(x, y, d, d, { radius: 2, color: look.field, border: { width: 1, color: look.edge } })];
     const box = rect(x, y, d, d, { radius: 2, color: disabled ? look.edge : look.accent });
     return [box, mixed ? rect(x + d * 0.2, y + d * 0.4, d * 0.6, d * 0.2, { radius: d * 0.1, color: look.mark }) : drawing(x, y, d, d, "16 16", `${CHECK} fill="${look.mark}"/>`)];
-  };
-  return [];
+  });
 }
 
 function radio(c) {
   const { look, disabled } = c;
-  c.base = "end";
-  if (c.none) return c.n.children;
   const on = isChecked(c.n);
   const ink = disabled ? look.edge : look.accent;
-  c.art = (w, h) => {
+  return tick(c, (w, h) => {
     const d = Math.min(w, h);
     const [x, y] = [(w - d) / 2, (h - d) / 2];
     const ring = rect(x, y, d, d, { radius: d / 2, color: on && isDark(c.ts) ? look.mark : look.field, border: { width: 1, color: on ? ink : look.edge } });
     return on ? [ring, rect(x + d * 0.2, y + d * 0.2, d * 0.6, d * 0.6, { radius: d * 0.3, color: ink })] : [ring];
-  };
-  return [];
+  });
 }
 
 const number = (v, spare) => (v == null || v === "" || !Number.isFinite(Number(v)) ? spare : Number(v));
@@ -310,17 +327,20 @@ function color(c) {
 }
 
 const MONTHS = "January February March April May June July August September October November December".split(" ");
-/** Lo que enseña un campo de fecha (en inglés, como el Chrome de Remotion): sus partes, y las vacías, que dan el ancho. */
-function dated(type, value) {
-  const [, y, m, d] = /(\d{4,})-(\d\d)(?:-(\d\d))?/.exec(value) ?? [];
+/** Lo que enseña un campo de fecha, en inglés, como el Chrome de Remotion. En una lista, sus partes. */
+function dated(type, value, mono) {
+  const [, y, m, d] = /(\d{4,})-(\d\d)?(?:-(\d\d))?/.exec(value) ?? [];
   const [, hh, mm] = /(\d\d):(\d\d)/.exec(value) ?? [];
-  const date = [[y ? m : "mm"], "/", [y ? d : "dd"], "/", [y ?? "yyyy"]];
-  const time = [[hh ? String(Number(hh) % 12 || 12).padStart(2, "0") : "--"], ":", [mm ?? "--"], [hh ? (hh < 12 ? "AM" : "PM") : "--", "calc(0.36em + 1px)"]];
+  const date = [[m ?? "mm"], "/", [d ?? "dd"], "/", [y ?? "yyyy"]];
+  const gap = { type: "span", props: { style: { paddingLeft: mono ? "0.3em" : "0.2em" } }, children: [say(EMPTY)] }; // un espacio estrecho
+  const time = [[hh ? String(Number(hh) % 12 || 12).padStart(2, "0") : "--"], ":", [mm ?? "--"], gap, [hh ? (hh < 12 ? "AM" : "PM") : "--"]];
   if (type === "time") return time;
   if (type === "month") return [[MONTHS[m - 1] ?? "---------"], " ", [y ?? "----"]];
   if (type === "week") return ["Week ", [/W(\d\d)/i.exec(value)?.[1] ?? "--"], ", ", [/^\d{4,}/.exec(value)?.[0] ?? "----"]];
   return type === "datetime-local" ? [...date, ", ", ...time] : date;
 }
+/** Lo más ancho que puede enseñar cada uno: de ahí sale su ancho, tenga valor o no. */
+const WIDEST = { date: "000000-", time: "00:00", month: "000000-09", week: "000000-W00", "datetime-local": "000000- 00:00" };
 const CALENDAR = '<path fill-rule="evenodd" d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM5 8v11h14V8z"/><path d="M6 1h2v3H6zM16 1h2v3h-2z"/>';
 
 function date(c) {
@@ -328,32 +348,33 @@ function date(c) {
   const type = typeOf(c.n);
   if (c.native) c.skin = disabled ? skin("rgba(239, 239, 239, 0.3)", FAINT) : skin(look.field, look.edge);
   const value = String(props.value ?? props.defaultValue ?? "");
-  const write = (v) => dated(type, v).map((p) => (Array.isArray(p) ? { type: "span", props: { style: { paddingLeft: p[1] ?? 1, paddingRight: 1 } }, children: [say(p[0])] } : say(p)));
+  const write = (v) => dated(type, v, WIDTHS[familiesOf(ts)[0]] === WIDTHS.mono).map((p) => (Array.isArray(p) ? { type: "span", props: { style: { padding: "0 1px" } }, children: [say(p[0])] } : typeof p === "string" ? say(p) : p));
   const size = ts.fontSize;
   const ink = isDark(ts) ? "#ffffff" : "#000000";
   if (!disabled) c.over = (w, h) => {
     const right = w - (c.edges[0] ?? 0) - (c.pads[0] ?? 0);
-    if (type === "time") return [drawing(css.toPixel(right - 14.5), css.toPixel(h / 2 - 6), 12, 12, "12 12", `<circle cx="6" cy="6" r="5.45" fill="none" stroke="${ink}" stroke-width="1.1"/><path d="M6 3V6.2L8 7.5" fill="none" stroke="${ink}" stroke-width="0.9"/>`)];
+    if (type === "time") {
+      const d = 0.9 * size;
+      return [drawing(css.toPixel(right - (c.high + d) / 2), css.toPixel((h - d) / 2), d, d, "12 12", `<circle cx="6" cy="6" r="5.45" fill="none" stroke="${ink}" stroke-width="1.1"/><path d="M6 3V6.2L8 7.5" fill="none" stroke="${ink}" stroke-width="0.9"/>`)];
+    }
     return [drawing(css.toPixel(right - size - 1.5), css.toPixel(h / 2 - size / 2 + 0.1), size, size, "24 24", `<g fill="${ink}">${CALENDAR}</g>`)];
   };
   c.high = type === "time" ? 1.05 * size + 6 : size + 4;
-  const room = type === "time" ? 1.14 * size + 11 : (type === "datetime-local" ? 2.29 : 2.35) * size + 1;
-  return single(c, write(value), { room, hidden: [write("")] });
+  return single(c, write(value), { room: type === "time" ? c.high + 8 : size + 4, hidden: [write(WIDEST[type])] });
 }
 
 function file(c) {
   const { look, disabled } = c;
   const own = c.part("file-selector-button") ?? c.part("-webkit-file-upload-button");
   const { style } = c.clean(own ?? {});
-  const said = { ...(disabled ? STYLES["button off"] : BUTTON) };
-  for (const k of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "display"]) delete said[k];
+  const said = disabled ? { ...STYLES["button off"], ...Object.fromEntries(Object.keys(LETTER).filter((k) => k !== "color").map((k) => [k, undefined])) } : { ...GRIP, color: BUTTON.color };
   for (const [all, k] of [["background", "backgroundColor"], ["border", "border"], ["padding", "padding"]]) if (style[all] != null) delete said[k];
   const grip = c.el({ ...said, whiteSpace: "pre", flexShrink: 0, marginRight: 4, ...style, ...(/^none/.test(style.display) ? {} : { display: "block" }) }, [say(c.n.props.multiple ? "Choose Files" : "Choose File")]);
   if (!Object.keys(style).some((k) => NAMES.test(k))) grip.skin = skin(look.button, look.buttonEdge);
   c.lay();
   c.style.alignItems = "flex-start";
   c.base = "content";
-  c.style.width ??= "34ch";
+  c.style.width ??= "round(up, 34ch, 1px)";
   return [grip, c.el({ flexGrow: 1, flexShrink: 1, minWidth: 0, whiteSpace: "pre", overflow: "hidden", textOverflow: "ellipsis", ...(c.edgesOf(grip.props.style).top && { paddingTop: c.edgesOf(grip.props.style).top }) }, [say("No file chosen")], "content")];
 }
 
@@ -390,10 +411,12 @@ function select(c) {
     return [drawing(x, y, 12, 12, "12 12", `<path d="M2 4.05 6 8.05 10 4.05" fill="none" stroke="rgb(${ink.slice(0, 3).join(",")})" stroke-opacity="${ink[3]}" stroke-width="2"/>`)];
   };
   const shown = [say(picked[0]?.label || EMPTY)];
-  const sizes = c.hugs || c.sized ? [] : options.filter((o) => o !== picked[0] && o.label).map((o) => [say(o.label)]);
+  const sizes = c.hugs || c.sized ? [] : options.filter((o) => o.label).map((o) => [say(o.label)]);
   const inside = single(c, shown, { hidden: sizes });
   // Con su flecha no hace caso de la altura de línea.
-  if (arrow) return [c.el({ display: "flex", flexGrow: 1, flexShrink: 1, minWidth: 0, padding: "1px 16px 1px 4px", lineHeight: "normal" }, inside, "content")];
+  const [, , up, down] = WIDTHS[familiesOf(ts)[0]] ?? [];
+  const lineHeight = up ? `${Math.round(up * ts.fontSize) + Math.round(down * ts.fontSize)}px` : "normal";
+  if (arrow) return [c.el({ display: "flex", flexGrow: 1, flexShrink: 1, minWidth: 0, padding: "1px 16px 1px 4px", lineHeight }, inside, "content")];
   return inside;
 }
 
@@ -495,11 +518,11 @@ function fieldset(c) {
 }
 
 /** El borde de un <fieldset> empieza a media altura de su leyenda, que lo corta. `paint(alto)`: lo que pinta la caja. */
-export function framed(b, w, h, paint) {
+export function framed(b, w, h, dy, paint) {
   const [row] = b.children;
   const [own] = row.children;
   const [high, top] = [row.node.getComputedHeight(), b.host.legend.top];
-  const down = css.toPixel(Math.max(0, (high - top) / 2));
+  const down = css.toPixel(dy + Math.max(0, (high - top) / 2));
   const { behind, front, through } = paint(h - down);
   const [left, right] = [row.node.getComputedLeft() + own.node.getComputedLeft(), own.node.getComputedWidth()].map((v, i, [x]) => css.toPixel(i ? x + v : v));
   const far = 1e4;
@@ -569,11 +592,16 @@ export function control(n, style, parent, ts, warn) {
     hugs: props.fieldSizing === "content",
     sized: said.width != null && said.width !== "auto",
     part: (name) => n.parts?.[name],
-    el: (own, children, base) => ({ type: "div", props: { style: own }, children, owner: n.owner, ...(base != null && { base }) }),
-    /** Un control reparte lo de dentro como una fila flex, y en un bloque mide lo que su contenido. */
+    /** `whole`: su texto mide píxeles enteros. */
+    el: (own, children, base, whole) => ({ type: "div", props: { style: own }, children, owner: n.owner, ...(base != null && { base }), ...(whole && { whole }) }),
+    /** En un bloque, un control mide lo que su contenido. */
+    fit() {
+      if (!/^inline/.test(style.display) && (style.width ?? "auto") === "auto" && !/^(absolute|fixed)$/.test(style.position) && parent.kind && parent.tag !== "#root" && !/flex|grid/.test(parent.style.display)) style.width = "fit-content";
+    },
+    /** Reparte lo de dentro como una fila flex. */
     lay() {
+      this.fit();
       const block = !/^inline/.test(style.display);
-      if (block && (style.width ?? "auto") === "auto" && !/^(absolute|fixed)$/.test(style.position) && parent.kind && parent.tag !== "#root" && !/flex|grid/.test(parent.style.display)) style.width = "fit-content";
       for (const k of ["flexDirection", "flexWrap", "justifyContent", "alignItems", "alignContent", "gap", "rowGap", "columnGap"]) delete style[k];
       style.display = block ? "flex" : "inline-flex";
     },

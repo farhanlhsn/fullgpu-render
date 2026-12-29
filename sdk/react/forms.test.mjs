@@ -222,3 +222,11 @@ test("Tailwind (preflight): un control sin borde ni fondo se queda sin aspecto, 
   assert.deepEqual(rects(out), []);
   assert.deepEqual([words(out)[0].size, words(out)[0].color], [16, "#ff0000"]);
 });
+
+test("una casilla se estira como cualquier caja, y sin su aspecto mide lo que lleva dentro", async () => {
+  const at = async (style, own) => rects(await draw(h("div", { style: { display: "flex", width: 300, ...style } }, h("input", { type: "checkbox", style: own })))).map(spot);
+  assert.deepEqual((await at({ height: 40 }))[0], [4, 13.5, 13, 13]); // 34 de alto y el dibujo en medio
+  assert.deepEqual((await at({ flexDirection: "column" }))[0], [144, 3, 13, 13]);
+  assert.deepEqual((await at({}, { padding: 9, border: "4px solid red", background: "red" })).length, 1, "el navegador no hace caso del fondo, el borde ni el padding");
+  assert.deepEqual((await at({}, { appearance: "none", padding: 10, background: "red" }))[0], [4, 3, 20, 20]);
+});

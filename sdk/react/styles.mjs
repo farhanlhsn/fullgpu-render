@@ -5,7 +5,7 @@
 // etiqueta, clases y ancestros) es un solo `Element` con sus reglas, y su estilo calculado se guarda en el contexto de su padre.
 import { toColor } from "../color.mjs";
 import { fontWeight, four, isLength } from "./css.mjs";
-import { FORM_PROPS, formKey, isForm } from "./forms.mjs";
+import { FORM_PROPS, formKey, isForm, partStyle } from "./forms.mjs";
 import { FONT_SIZES, LISTS, ROOT_TEXT, uaStyle } from "./layout.mjs";
 import { listStyle } from "./lists.mjs";
 import { SVG_STYLE } from "./svg.mjs";
@@ -502,7 +502,7 @@ export class Styler {
 
   /** Lo que el navegador da a un elemento, con los atajos deshechos como los de las hojas. */
   #defaults(el) {
-    const style = el.tag.startsWith("::") ? null : this.ua(el.node, el.lists, el.parent?.off);
+    const style = el.tag.startsWith("::") ? partStyle(el.tag.slice(2)) : this.ua(el.node, el.lists, el.parent?.off);
     if (!style) return {};
     let out = this.defaults.get(style);
     if (!out) {
