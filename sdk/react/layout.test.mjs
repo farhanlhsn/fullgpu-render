@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { createElement as h } from "./react.mjs";
 import { AbsoluteFill, Sequence, Video, Audio, Img, useCurrentFrame } from "./remotion.mjs";
 import { renderFrame } from "./runtime.mjs";
-import { layoutFrame } from "./layout.mjs";
-import { compile } from "../compose.mjs";
+import { layoutFrame, SUPPORTED_STYLE } from "./layout.mjs";
+import { compile, composition } from "../compose.mjs";
 
 const CONFIG = { id: "T", width: 1920, height: 1080, fps: 30, durationInFrames: 300 };
 
@@ -14,7 +14,7 @@ export async function fakeMeasure(specs) {
   return specs.map((s) => {
     const natural = s.text.length * s.fontSize * 0.5;
     const wraps = s.maxWidth != null && natural > s.maxWidth;
-    return { width: wraps ? s.maxWidth : natural, lines: wraps ? Math.ceil(natural / s.maxWidth) : 1, normalLineHeight: s.fontSize * 1.25 };
+    return { width: wraps ? s.maxWidth : natural, lines: wraps ? Math.ceil(natural / Math.max(1, s.maxWidth)) : 1, normalLineHeight: s.fontSize * 1.25 };
   });
 }
 
@@ -874,4 +874,36 @@ test("etiquetas con aspecto propio: <a href>, <h4>, <hr>, <blockquote>", async (
   const [line] = await draw(h("div", { style: { width: 100 } }, h("hr", null)));
   assert.deepEqual([line.width, line.height, line.border.width], [100, 2, 1]);
   assert.deepEqual((await draw(h("hr", { style: { border: "none", height: 3, background: "blue", margin: 0 } }))).map((n) => [n.color, n.height, n.border]), [["blue", 3, undefined]]);
+});
+
+test("un <svg> se recorta con un radio por esquina", async () => {
+  const [n] = await draw(h("svg", { width: 40, height: 40, style: { borderRadius: "10px 0 0 0" } }));
+  assert.ok(Array.isArray(n.radius), JSON.stringify(n.radius));
+});
+
+test("ningún valor de estilo para el render ni deja números imposibles", async () => {
+  const junk = ["garbage", "none", -5, NaN, Infinity, "10%", "calc(1px +", "url(", "linear-gradient(red)", "rgb(", "var(--x)", ",,,", "a b c d e f", "1e999px", true, {}];
+  for (const k of SUPPORTED_STYLE) {
+    for (const v of junk) {
+      const style = { [k]: v };
+      const el = h("div", { style: { width: 100, height: 50, ...style } }, h("ul", null, h("li", { style }, "a ", h("b", { style }, "x"))));
+      const nodes = await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: fakeMeasure });
+      const { frames } = await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 1 }, () => nodes), { probe: async () => ({ w: 10, h: 10 }) });
+      assert.ok(!/null/.test(JSON.stringify(frames)), `${k}: ${v}`);
+    }
+  }
+});
+
+test("un tamaño negativo no cuenta, como en CSS", async () => {
+  const [r] = await draw(h("div", { style: { width: 100 } }, h("div", { style: { width: -5, padding: "-3px", height: 10, background: "red" } })));
+  assert.deepEqual([r.width, r.height], [100, 10]);
+});
+
+test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe avisa", async () => {
+  const warnings = [];
+  const of = async (opacity) => (await draw(h("div", { style: { width: 1, height: 1, background: "red", opacity } }), { warnings }))[0].opacity;
+  assert.deepEqual([await of("50%"), await of(3), await of(-1), await of("nope")], [0.5, 1, 0, 1]);
+  await draw(h("div", { style: { textShadow: "0 0 4px var(--x)" } }, "a"), { warnings });
+  assert.equal(warnings.length, 2, warnings.join("; "));
+  assert.match(warnings[1], /^textShadow: unknown color/);
 });

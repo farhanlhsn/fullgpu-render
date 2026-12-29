@@ -173,8 +173,10 @@ class TextCache {
 
 const KEYWORDS = /^(inherit|initial|unset|revert|revert-layer)$/;
 
+const UNSIGNED = /^((min|max)?(width|height|InlineSize|BlockSize)|inlineSize|blockSize|padding\w*|(grid)?(row|column)?gap)$/i;
+
 /** `ua`: los estilos del navegador para esa etiqueta; `parent`: el estilo de la caja que lo contiene, para lo que dice "inherit". */
-function normalize(style = {}, ua, parent = {}) {
+function normalize(style = {}, ua, parent = {}, warn = () => {}) {
   const out = { ...ua };
   // Un atajo del autor (margin: 0) anula los longhands de la hoja del navegador (marginTop de h1).
   for (const k of ["margin", "padding"]) {
@@ -183,7 +185,13 @@ function normalize(style = {}, ua, parent = {}) {
   if (style.textDecoration != null) delete out.textDecorationLine;
   if (style.border != null) delete out.borderColor;
   for (const [k, v] of Object.entries(style)) {
-    if (v == null || v === "") continue;
+    // Como React: un booleano no es nada, y un número imposible se avisa.
+    if (v == null || v === "" || typeof v === "boolean") continue;
+    if (typeof v === "number" && !Number.isFinite(v)) {
+      warn(`style.${k}: ${v} is not a valid value`);
+      continue;
+    }
+    if (UNSIGNED.test(k) && /^-[\d.]/.test(v) && parseFloat(v) < 0) continue; // CSS no admite tamaños negativos: como si no se dijera
     if (typeof v === "string" && KEYWORDS.test(v)) {
       // Lo que se hereda solo ya lo hace al no decirlo.
       if (v === "revert" || v === "revert-layer") continue;
@@ -200,6 +208,13 @@ function normalize(style = {}, ua, parent = {}) {
       out.WebkitTextStrokeColor = parts.find((t) => !isWidth(t)) ?? "currentColor";
     } else if (k === "wordWrap") out.overflowWrap = v;
     else if (k === "listStyle") Object.assign(out, lists.listStyle(v));
+    else if (k === "opacity") {
+      try {
+        out.opacity = css.opacity(v);
+      } catch (e) {
+        warn(`opacity: ${e.message}`);
+      }
+    }
     else if (LOGICAL[k]) {
       const names = LOGICAL[k];
       const parts = names.length > 1 ? css.four(v) : [v];
@@ -267,7 +282,7 @@ function inherit(parentTs, style, warn) {
     }
     else if (k === "textShadow") {
       try {
-        ts.textShadow = css.textShadow(style.textShadow, { fontSize: ts.fontSize });
+        ts.textShadow = css.textShadow(style.textShadow, { fontSize: ts.fontSize, color: ts.color });
       } catch (e) {
         warn(`textShadow: ${e.message}`);
       }
@@ -337,7 +352,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
     }
     let style = {};
     try {
-      style = normalize(n.props?.style, uaStyle(n, ts.lists), parent);
+      style = normalize(n.props?.style, uaStyle(n, ts.lists), parent, warn);
     } catch (e) {
       warn(e.message);
     }
@@ -498,7 +513,7 @@ function box(n, parent, warn) {
   }
   let style;
   try {
-    style = normalize(n.props.style, uaStyle(n, parent.ts.lists), parent.style);
+    style = normalize(n.props.style, uaStyle(n, parent.ts.lists), parent.style, warn);
   } catch (e) {
     warn(e.message);
     style = {};
@@ -1416,7 +1431,7 @@ function svgNode(b, [x, y, w, h], radius, warn) {
   const shown = [style.overflow ?? b.host.props.overflow, style.overflowX, style.overflowY].some((v) => /^visible\b/.test(v));
   const snapped = (v, i) => v + Math.round(b.here[i] + v) - (b.here[i] + v);
   const node = { type: "svg", svg: svgMarkup(b.host, { ts: b.ts, width, height, warn }), x: snapped(x, 0), y: snapped(y, 1), width, height };
-  return [{ ...node, ...(shown ? { overflow: true } : radius > 0 && { radius }) }];
+  return [{ ...node, ...(shown ? { overflow: true } : look.isRound(radius) && { radius }) }];
 }
 
 /** Sonido de un <Audio> o un <Video> en este fotograma: solo se oye en los fotogramas en los que está. */
