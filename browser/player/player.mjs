@@ -38,7 +38,7 @@ export class Player extends EventTarget {
   constructor(canvas, { base = document.baseURI, resolution = "auto", volume = 1, muted = false, loop = false, playbackRate = 1, initialFrame = 0, inFrame = null, outFrame = null, moveToBeginningWhenEnded = true } = {}) {
     super();
     Object.assign(this, { canvas, base, resolution, loop, playbackRate, inFrame, outFrame, moveToBeginningWhenEnded });
-    Object.assign(this, { comp: null, playing: false, frame: initialFrame, run: null, wanted: null, busy: false, box: null, seen: new Set(), durations: new Map(), used: new Map(), destroyed: false, scouted: null });
+    Object.assign(this, { comp: null, playing: false, frame: initialFrame, run: null, wanted: null, busy: false, box: null, seen: new Set(), durations: new Map(), destroyed: false, scouted: null });
     this.warn = (message) => {
       if (this.seen.has(message)) return;
       this.seen.add(message);
