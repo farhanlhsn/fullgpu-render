@@ -43,7 +43,7 @@ const STYLES = {
   details: BLOCK,
   summary: { display: "list-item", listStyleType: "disclosure-closed", listStylePosition: "inside" },
   "summary open": { display: "list-item", listStyleType: "disclosure-open", listStylePosition: "inside" },
-  dialog: { ...BLOCK, position: "absolute", left: 0, right: 0, margin: "auto", width: "fit-content", height: "fit-content", padding: "1em", border: "3px solid #000000", backgroundColor: "#ffffff", color: "#000000" },
+  dialog: { ...BLOCK, position: "absolute", left: 0, right: 0, margin: "auto", width: "fit-content", height: "fit-content", padding: "1em", border: "3px solid", backgroundColor: "#ffffff", color: "#000000" },
   hidden: NONE, datalist: NONE, "dialog closed": NONE,
 };
 STYLES.file = Object.fromEntries(Object.entries(STYLES.file).filter(([, v]) => v != null)); // el color sí lo hereda
@@ -568,6 +568,7 @@ function summary(c) {
 
 const MAKE = {
   button, text, date, textarea, checkbox, radio, range, color, file, select, list: select, progress, meter, fieldset, details, summary,
+  dialog: (c) => c.n.children, // una caja normal: solo cambia con color-scheme
   image(c) {
     const { n, style } = c;
     if (n.props.src) {
@@ -660,4 +661,5 @@ function darken(c, kind, said) {
     if (!has(/^background/)) style.backgroundColor = kind === "button" ? look.button : look.field;
   }
   if (kind === "dialog") Object.assign(style, !has(/^color$/) && { color: "#ffffff" }, !has(/^background/) && { backgroundColor: "#121212" });
+  if (kind === "fieldset" && !has(/^border/)) style.border = "2px groove #6b6b6b";
 }

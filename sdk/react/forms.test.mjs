@@ -247,3 +247,17 @@ test("el texto de un botón no se parte por lo que se pierde al contar en 1/64 p
   const out = await draw(h("div", { style: { position: "absolute", left: 20 } }, h("button", null, "Go now")), { measure });
   assert.deepEqual(words(out).map((n) => n.maxWidth), [undefined]);
 });
+
+test("<dialog> y <fieldset> con color-scheme: dark; el borde del diálogo es del color de su letra", async () => {
+  const dark = { colorScheme: "dark" };
+  const rgb = (c) => (c[0] === "#" ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : c.match(/\d+/g).slice(0, 3).map(Number)).join();
+  const [box] = rects(await draw(h("div", { style: dark }, h("dialog", { open: true }, "Hi"))));
+  assert.deepEqual([box.color, box.border.color].map(rgb), ["18,18,18", "255,255,255"]);
+  const [red] = rects(await draw(h("dialog", { open: true, style: { color: "#ff0000" } }, "Hi")));
+  assert.deepEqual([red.color, red.border.color].map(rgb), ["255,255,255", "255,0,0"]);
+  const [mine] = rects(await draw(h("div", { style: dark }, h("dialog", { open: true, style: { background: "#003300", color: "#00ff00" } }, "Hi"))));
+  assert.deepEqual([mine.color, mine.border.color].map(rgb), ["0,51,0", "0,255,0"]);
+  const groove = async (style) => JSON.stringify(await draw(h("div", { style: dark }, h("fieldset", { style }, "a"))));
+  assert.match(await groove(), /191, 191, 191/);
+  assert.doesNotMatch(await groove({ border: "2px groove #efefef" }), /191, 191, 191/);
+});
