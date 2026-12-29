@@ -916,3 +916,9 @@ test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe 
   assert.equal(warnings.length, 2, warnings.join("; "));
   assert.match(warnings[1], /^textShadow: unknown color/);
 });
+
+test("un <svg> absoluto con el alto en % toma el de su caja aunque ella no lo diga", async () => {
+  const mark = (style) => h("svg", { style: { position: "absolute", top: 0, left: 0, width: "100%", height: "100%", ...style } });
+  const [node] = (await draw(h("div", { style: { display: "flex" } }, h("div", { style: { position: "relative" } }, mark(), h("div", { style: { width: 60, height: 20 } }))))).filter((n) => n.type === "svg");
+  assert.deepEqual([node.width, node.height], [60, 20]);
+});

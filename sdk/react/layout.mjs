@@ -589,10 +589,13 @@ function isTall(style, parent) {
   return /^(stretch|normal|auto)$/.test(style.alignSelf ?? "auto") && /^(stretch|normal)$/.test(parent.style.alignItems ?? "stretch");
 }
 
-/** Un <svg> con el alto en %: el de su caja, que ocupa como un bloque, o el de su proporción si la caja no tiene alto. */
+/**
+ * Un <svg> con el alto en %: el de su caja, que ocupa como un bloque, o el de su proporción si la caja no tiene alto. Uno
+ * absoluto lo toma de su caja ya colocada, tenga alto o no.
+ */
 function fitSvg(n, b) {
   const style = n.props?.style;
-  if (n.type !== "svg" || !/%$/.test(style?.height)) return n;
+  if (n.type !== "svg" || !/%$/.test(style?.height) || isOut(style)) return n;
   return { ...n, props: { ...n.props, style: b.tall ? { display: "block", ...style } : { ...style, height: "auto" } } };
 }
 
@@ -1524,7 +1527,10 @@ function svgNode(b, [x, y, w, h], radius, warn) {
   const { style } = b;
   const shown = [style.overflow ?? b.host.props.overflow, style.overflowX, style.overflowY].some((v) => /^visible\b/.test(v));
   const snapped = (v, i) => v + Math.round(b.here[i] + v) - (b.here[i] + v);
-  const node = { type: "svg", svg: svgMarkup(b.host, { ts: b.ts, width, height, warn }), x: snapped(x, 0), y: snapped(y, 1), width, height };
+  // `draw`: lo de dentro depende de lo que mida la caja (rough-notation.mjs).
+  const { draw, ...props } = b.host.props;
+  const host = draw ? { ...b.host, props, children: draw(width, height) } : b.host;
+  const node = { type: "svg", svg: svgMarkup(host, { ts: b.ts, width, height, warn }), x: snapped(x, 0), y: snapped(y, 1), width, height };
   return [{ ...node, ...(shown ? { overflow: true } : look.isRound(radius) && { radius }) }];
 }
 

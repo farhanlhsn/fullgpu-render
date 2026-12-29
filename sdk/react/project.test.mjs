@@ -217,6 +217,20 @@ test("@remotion/media-utils junta lo que calcula el paquete del proyecto con las
   await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-utils is not installed: npm install @remotion\/media-utils/);
 });
 
+test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {
+  const index = root(`return <p>{typeof other} {seen.join(" | ")}</p>;`, `import { parseMedia, downloadAndParseMedia, other } from "@remotion/media-parser";
+    const seen = [];
+    await parseMedia({ src: staticFile("a b.mp4") }).then((r) => seen.push(r));
+    await parseMedia({ src: "https://x.test/a.mp4" }).then((r) => seen.push(r));
+    await parseMedia({ src: staticFile("a.mp4"), reader: "suyo" }).then((r) => seen.push(r));
+    await downloadAndParseMedia({ src: staticFile("a.mp4") }).then((r) => seen.push(r));`);
+  const parser = pkg("@remotion/media-parser", `const show = async ({ src, reader }) => [reader, src.replace(/.*fullgpu-project-[^/]*/, "")].join(" "); export const parseMedia = show; export const downloadAndParseMedia = show; export const other = 1;`);
+  const { scene, warnings } = await compiled(await project({ "index.jsx": index, ...parser, "node_modules/@remotion/media-parser/universal.js": `export const universalReader = "disco";` }, { mediaRoot: tmpdir() }));
+  assert.equal(scene.texts[0].text, `number disco ${tmpdir()}/a b.mp4 | https://x.test/a.mp4 | suyo ${tmpdir()}/a.mp4 | disco ${tmpdir()}/a.mp4`.replaceAll("|  ", "| "));
+  assert.deepEqual(warnings, []);
+  await assert.rejects(project({ "index.jsx": index }), /@remotion\/media-parser is not installed: npm install @remotion\/media-parser/);
+});
+
 test("los paquetes que pintan con WebGL o mueven el DOM no impiden cargar el proyecto: avisan de lo que falta", async () => {
   const index = root(
     `const ref = useGsapTimeline(() => {}); return <div ref={ref}><p>hola</p><LightLeak seed={1} /><Solid width={10} height={10} color="red" effects={[blur({ radius: 2 }), starburst({})]} /></div>;`,

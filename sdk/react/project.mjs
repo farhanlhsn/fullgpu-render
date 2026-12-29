@@ -36,7 +36,7 @@ const SHIMS = {
   "@remotion/starburst": "stubs.mjs",
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
-const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
+const BUNDLED = new Set(["animation-utils", "captions", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
 // Son para el servidor o la terminal: una composición no los puede usar.
 const SERVER = /^@remotion\/(renderer|bundler|cli|lambda|lambda-client|cloudrun|serverless|serverless-client|studio-server|install-whisper-cpp|compositor-.*)(\/|$)/;
 
@@ -48,6 +48,19 @@ const HYBRIDS = {
     own: "media-utils.mjs",
     needs: "@remotion/media-utils",
     make: (own, real) => `export * from ${real}; export { getAudioData, useAudioData, useWindowedAudioData, getAudioDurationInSeconds, getAudioDuration, getVideoMetadata, getImageDimensions } from ${own};`,
+  },
+  // Solo acepta URL completas, si no se le da con qué leer: lo de staticFile() se lee con el lector que trae para el disco.
+  "@remotion/media-parser": {
+    own: "media-parser.mjs",
+    needs: "@remotion/media-parser",
+    make: (own, real) => `import * as real from ${real}; import { universalReader } from "@remotion/media-parser/universal"; import { fromDisk } from ${own}; export * from ${real};
+      export const [parseMedia, downloadAndParseMedia] = [real.parseMedia, real.downloadAndParseMedia].map((f) => fromDisk(f, universalReader));`,
+  },
+  // Los trazos los hace el roughjs que instala el paquete.
+  "@remotion/rough-notation": {
+    own: "rough-notation.mjs",
+    needs: "@remotion/rough-notation",
+    make: (own) => `import rough from "roughjs"; import { annotations } from ${own}; export const { Highlight, Underline, StrikeThrough, CrossedOff, Box, Bracket, Circle } = annotations(rough.generator());`,
   },
   // El dibujo lo calcula lottie-web, que tiene que estar instalado.
   "@remotion/lottie": { own: "lottie.mjs", needs: "lottie-web", make: (own, real) => `${real ? `import * as player from ${real};` : "const player = null;"} import { usePlayer } from ${own}; usePlayer(player); export { Lottie, getLottieMetadata } from ${own};` },
@@ -79,7 +92,7 @@ const shims = {
       const url = JSON.stringify(pathToFileURL(join(HERE, own)).href);
       const found = await b.resolve(needs, { importer, resolveDir, kind: "import-statement", pluginData: "real" });
       if (needs === path && found.errors.length) return { errors: [{ text: `${path} is not installed: npm install ${path}` }] };
-      return { contents: make(url, found.errors.length ? null : JSON.stringify(found.path)), resolveDir, loader: "js" };
+      return { contents: make(url, found.errors.length ? null : JSON.stringify(found.path)), resolveDir: found.errors.length ? resolveDir : dirname(found.path), loader: "js" };
     });
     // lottie-web busca el navegador al cargarse: aquí es el de dom.mjs.
     b.onLoad({ filter: /[\\/]lottie-web[\\/]build[\\/]player[\\/].*\.js$/ }, (a) => ({
