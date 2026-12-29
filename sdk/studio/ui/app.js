@@ -3,6 +3,7 @@ import { $, clock, h, saved, setIcon } from "./dom.js";
 import { connect } from "./link.js";
 import { createPlayer } from "./player.js";
 import { createProps } from "./props.js";
+import { createRenderDialog } from "./render.js";
 import { createSound } from "./sound.js";
 import { createTimeline } from "./timeline.js";
 
@@ -125,6 +126,7 @@ async function select(id, frame = 0) {
     $("size").textContent = `${info.width}×${info.height}${info.still ? "" : ` · ${+info.fps.toFixed(3)} fps · ${info.durationInFrames} frames`}`;
     $("empty").hidden = true;
     document.body.classList.toggle("still", info.still);
+    $("sheet").style.setProperty("--paper", info.background);
     // Al recargar, las pistas de antes se quedan hasta que llegan las nuevas.
     if (passes.has(info.sel) || other) review(passes.get(info.sel) ?? null);
     drawState();
@@ -226,7 +228,7 @@ function drawJobs() {
   const one = (j) => h("li", {},
     h("div", { class: "row" }, j.url ? h("a", { href: j.url, target: "_blank" }, j.out) : h("span", {}, j.out)),
     j.state === "running" && h("div", { class: "row" }, h("progress", { max: j.total || 1, value: j.total ? j.done : null, "aria-label": `Rendering ${j.out}` }), h("button", { onclick: () => link.send({ t: "stop", job: j.id }) }, "Stop")),
-    h("small", { class: j.state === "failed" ? "error-text" : "dim" }, { running: j.total ? `${j.done} of ${j.total} frames` : "Rendering…", done: `Done in ${j.seconds?.toFixed(1)} s · ${size(j.bytes)}`, failed: j.error, stopped: "Stopped" }[j.state]));
+    h("small", { class: j.state === "failed" ? "error-text" : "dim" }, { running: j.total ? `${j.done} of ${j.total} frames${j.left ? ` · ${Math.ceil(j.left)} s left` : ""}` : "Preparing…", done: `Done in ${j.seconds?.toFixed(1)} s · ${size(j.bytes)}`, failed: j.error, stopped: "Stopped" }[j.state]));
   $("pane-renders").replaceChildren(all.length ? h("ul", { class: "jobs" }, all.map(one)) : h("p", { class: "dim" }, "Nothing rendered yet. Files are written on this computer, by the same command as fullgpu render."));
   const running = all.filter((j) => j.state === "running").length;
   $("active").hidden = !running;
@@ -234,31 +236,16 @@ function drawJobs() {
 }
 drawJobs();
 
+const openRender = createRenderDialog((choice) => link.send({ t: "render", comp: selected, own: { ...project.props, ...own[selected] }, frame: player.frame, ...choice }));
 $("render").onclick = () => {
   if (!player.info) return;
-  const { id, still, durationInFrames, fps } = player.info;
-  const ranged = project.ranges && !still && (player.in != null || player.out != null);
-  const [a, b] = player.range();
-  $("render-what").textContent = still ? `${id}, as an image` : `${id}, ${durationInFrames} frames (${clock(durationInFrames, fps)})`;
-  $("render-out").value = saved.get(`out.${project.name}.${id}`, `out/${id}.${still ? "png" : "mp4"}`);
-  $("render-range-row").hidden = !ranged;
-  $("render-range").checked = ranged;
-  $("render-range-text").textContent = `Only the selected range, frames ${a} to ${b}`;
-  $("render-dialog").showModal();
+  if (player.playing) player.pause();
+  openRender({ project: project.name, info: player.info, frame: player.frame, marked: player.in != null || player.out != null ? player.range() : null });
 };
-$("render-dialog").onclose = () => {
-  if ($("render-dialog").returnValue !== "ok") return;
-  const { id, durationInFrames, still } = player.info;
-  const out = $("render-out").value.trim();
-  saved.set(`out.${project.name}.${id}`, out);
-  const range = $("render-range").checked && !$("render-range-row").hidden ? player.range() : null;
-  link.send({ t: "render", comp: id, out, own: { ...project.props, ...own[id] }, range, frame: still ? 0 : player.frame, total: range ? range[1] - range[0] + 1 : durationInFrames });
-};
-$("render-dialog").addEventListener("click", (e) => e.target === e.currentTarget && e.currentTarget.close("cancel"));
 
 $("save-frame").onclick = () => {
   if (!player.info) return;
-  const a = h("a", { href: `/frame.png?${new URLSearchParams({ sel: player.info.sel, frame: player.frame, ...(player.clear && { clear: 1 }) })}`, download: `${player.info.id}-${player.frame}.png` });
+  const a = h("a", { href: `/frame.png?${new URLSearchParams({ sel: player.info.sel, frame: player.frame })}`, download: `${player.info.id}-${player.frame}.png` });
   a.click();
 };
 
@@ -316,9 +303,7 @@ function setMuted(on) {
 }
 const muted = () => $("mute").getAttribute("aria-pressed") === "true";
 function transparency() {
-  player.clear = $("sheet").classList.toggle("grid");
-  $("grid").setAttribute("aria-pressed", String(player.clear));
-  if (player.info) player.refresh();
+  $("grid").setAttribute("aria-pressed", String($("sheet").classList.toggle("grid")));
 }
 
 $("play").onclick = toggle;

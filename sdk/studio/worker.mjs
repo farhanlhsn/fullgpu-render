@@ -7,6 +7,8 @@ import { existsSync, rmSync, statSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
+import { parseColor } from "../animation.mjs";
+import { pickComposition, sdkEntry, withMetadata } from "../api.mjs";
 import { compile, drawCount, probeDuration, probeSize } from "../compose.mjs";
 import { describeError } from "./errors.mjs";
 import { describeFields } from "./fields.mjs";
@@ -79,8 +81,7 @@ async function load() {
       const mod = await import(pathToFileURL(file).href);
       const c = mod.default;
       if (!c?.render) throw new Error(`${basename(file)} has no composition: it must \`export default composition(...)\`, or be a Remotion entry that calls registerRoot()`);
-      kind = "sdk";
-      comps = [{ id: basename(file, extname(file)), width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }];
+      ({ kind, comps } = sdkEntry(c, basename(file, extname(file))));
       return;
     }
   }
@@ -113,15 +114,7 @@ async function select({ comp: id, props }) {
   const key = JSON.stringify([id, props ?? null]);
   const found = prepared.get(key);
   if (found) return enter(found);
-  const from = comps.find((c) => c.id === id);
-  if (!from) throw new Error(`No composition "${id}" (found: ${comps.map((c) => c.id).join(", ") || "none"})`);
-  const info = { ...from };
-  let own = props;
-  if (info.calculateMetadata) {
-    const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: id });
-    for (const [k, v] of Object.entries(meta ?? {})) if (v != null && k !== "props") info[k] = v;
-    if (meta?.props) own = meta.props;
-  }
+  const { info, props: own } = await withMetadata(pickComposition(comps, id), props);
   for (const k of ["width", "height", "fps", "durationInFrames"]) {
     if (!(Number.isFinite(info[k]) && info[k] > 0)) throw new Error(`${id} has no valid ${k} (got ${info[k]}): set it on <Composition> or return it from calculateMetadata`);
   }
@@ -140,9 +133,9 @@ async function select({ comp: id, props }) {
     };
     return inTurn({ ...c, render });
   };
+  const comp = make();
   const p = {
-    key, warnings, list,
-    comp: make(),
+    key, warnings, list, comp,
     full: make(list.root),
     frames: new Map(),
     sizes: new Map(),
@@ -151,6 +144,7 @@ async function select({ comp: id, props }) {
     audio: undefined, // undefined: aún no se sabe
     info: {
       sel: key, id, width: info.width, height: info.height, fps: info.fps, durationInFrames: Math.floor(info.durationInFrames), still: !!info.still,
+      background: `rgb(${parseColor(comp.background).slice(0, 3).join(" ")})`, // el de un vídeo sin transparencia
       props: plain({ ...info.defaultProps, ...own }), defaultProps: plain(info.defaultProps), fields: describeFields(info.schema),
     },
   };
@@ -199,7 +193,7 @@ async function frame(p, f) {
     p.frames.set(f, known);
     return known;
   }
-  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], measure, probe });
+  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, measure, probe });
   const draws = drawCount(layout.frames[0].draws);
   if (draws > MAX_DRAWS) throw new Error(`${draws} draws in frame ${f}: the engine draws at most ${MAX_DRAWS} per frame`);
   const packed = packFrame(layout, { frame: f, stamp });
@@ -231,11 +225,9 @@ function upcoming(p, f, streams) {
   return soon;
 }
 
-async function frameJob({ sel, frame: f, live, pace = 1, clear }) {
+async function frameJob({ sel, frame: f, live, pace = 1 }) {
   const p = of(sel);
-  const { json: packed, streams } = await frame(p, f);
-  // Para ver qué queda sin pintar: sin el fondo negro que tienen todas si no dicen otro (la escena va lo primero).
-  const json = clear ? packed.replace('"background":"#000000"', '"background":"#00000000"') : packed;
+  const { json, streams } = await frame(p, f);
   if (live) wanted = { p, next: f + pace, last: f + AHEAD * pace, pace };
   return { json: `{${json},"streams":${JSON.stringify(streams.map((s) => sized(p, s, live)))}}`, ahead: live ? upcoming(p, f, streams) : [] };
 }

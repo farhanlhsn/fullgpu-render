@@ -2,22 +2,24 @@
 // solo contesta a su propia página: ninguna otra web puede leer el proyecto a través del navegador.
 //
 //   GET /            la página (sdk/studio/ui)
-//   GET /frame.png   un fotograma exacto: ?sel=&frame=[&clear=1: sin el fondo negro]
-//   GET /renders/N/  un vídeo ya renderizado
+//   GET /frame.png   un fotograma exacto: ?sel=&frame=, igual que con `fullgpu still`
+//   GET /renders/N/  un archivo ya renderizado
 //   WebSocket /ws    todo lo demás; los mensajes están en `client`
 import { spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:http";
+import { createInterface } from "node:readline";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startMeasurer } from "../react/measure.mjs";
 import { ProjectError, startCompiler } from "./compiler.mjs";
 import { startFrames } from "./frames.mjs";
+import { renderOptions } from "./ui/formats.js";
 import { watchFiles } from "./watch.mjs";
 import { acceptSocket } from "./ws.mjs";
 
 const UI = fileURLToPath(new URL("./ui/", import.meta.url));
-const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".gif": "image/gif", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".gif": "image/gif", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac", ".mkv": "video/x-matroska", ".ts": "video/mp2t", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 const SOUND = 2; // segundos de cada trozo de sonido
 
 /** Si una petición viene de la propia página (o de quien escribe la dirección en el navegador) y no de otra web. */
@@ -50,9 +52,9 @@ export function blobHead(head) {
 
 /**
  * Arranca el Studio de `entry`. `exe`: el motor; `cli`: el programa que renderiza; `mediaRoot(kind)`: la carpeta de los medios según el tipo
- * de proyecto; `can`: { frames, progress }, si la CLI entiende --frames a-b y --progress. Devuelve { url, port, close() }.
+ * de proyecto. Devuelve { url, port, close() }.
  */
-export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, mediaRoot, patience, log = () => {} }) {
+export async function startStudio({ entry, props, port = 0, exe, cli, mediaRoot, patience, log = () => {} }) {
   const file = resolve(entry);
   const clients = new Set();
   const say = (m, to = clients) => {
@@ -163,7 +165,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, 
     const short = (f) => (f && !relative(process.cwd(), f).startsWith("..") ? relative(process.cwd(), f) : f);
     return { ...d, file: short(d.file), stack: d.stack.map((s) => ({ ...s, file: short(s.file) })) };
   };
-  const state = () => ({ t: "project", rev, name: basename(file), entry: relative(process.cwd(), file) || basename(file), root, comps: project?.comps ?? [], props: props ?? null, sound: SOUND, ranges: !!can.frames });
+  const state = () => ({ t: "project", rev, name: basename(file), entry: relative(process.cwd(), file) || basename(file), root, comps: project?.comps ?? [], props: props ?? null, sound: SOUND });
   const live = () => {
     if (project) return project.compiler;
     throw broken ?? new Error("the project is still loading");
@@ -189,35 +191,40 @@ export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, 
   // ---------- Renders: los hace la CLI, como desde la terminal ----------
 
   const renders = [];
-  function render({ comp, out, own, frame, range }) {
+  function render({ comp, out, own, frame, range, ...choice }) {
     const target = resolve(out || `out/${comp}.mp4`);
-    const still = /\.png$/i.test(target);
+    const { still, options } = renderOptions(choice, target);
+    if (still) options.push("--frame", String(frame ?? 0));
+    else if (range) options.push("--frames", range.join("-"));
+    if (own && Object.keys(own).length) options.push("--props", JSON.stringify(own));
     mkdirSync(dirname(target), { recursive: true });
-    const job = { id: renders.length + 1, comp, out: relative(process.cwd(), target) || target, file: target, state: "running", done: 0, total: 0 };
+    const job = { id: renders.length + 1, comp, out: relative(process.cwd(), target) || target, file: target, state: "running", done: 0, total: 0, left: null };
     renders.push(job);
-    const args = [cli, still ? "still" : "render", file, ...(project?.comps.length > 1 ? [comp] : []), target, "--json", "--public-dir", root, ...(still && frame ? ["--frame", String(frame)] : []), ...(can.progress && !still ? ["--progress"] : []), ...(can.frames && range && !still ? ["--frames", range.join("-")] : []), ...(own && Object.keys(own).length ? ["--props", JSON.stringify(own)] : [])];
-    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, FULLGPU_BIN: exe, FULLGPU_PROGRESS: "1" } });
+    const args = [cli, still ? "still" : "render", file, ...(project?.comps.length > 1 ? [comp] : []), target, "--json", "--progress", "--public-dir", root, ...options];
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, FULLGPU_BIN: exe } });
     job.child = child;
-    let [json, said, told] = ["", "", 0];
+    let [json, soon] = ["", null];
+    const t0 = performance.now();
+    const said = [];
     child.stdout.setEncoding("utf8").on("data", (d) => (json += d));
-    child.stderr.setEncoding("utf8").on("data", (d) => {
-      said = (said + d).slice(-4000);
-      const at = [...d.matchAll(/^(?:progress |\{"progress":.*"renderedFrames":)(\d+)/gm)].at(-1);
-      if (!at) return;
-      job.done = Number(at[1]);
-      if (performance.now() - told > 100) tellRender(job), (told = performance.now());
+    createInterface({ input: child.stderr }).on("line", (line) => {
+      if (!line.startsWith('{"progress"')) return void (said.push(line) > 3 && said.shift());
+      const { renderedFrames, totalFrames, etaSeconds } = JSON.parse(line).progress;
+      Object.assign(job, { done: renderedFrames, total: totalFrames, left: etaSeconds });
+      soon ??= setTimeout(() => ((soon = null), tellRender(job)), 100);
     });
     child.on("error", (e) => (json = JSON.stringify({ ok: false, error: e.message })));
     child.on("close", () => {
+      clearTimeout(soon);
       let r;
       try {
         r = JSON.parse(json.trim().split("\n").at(-1));
       } catch {
-        r = { ok: false, error: said.trim().split("\n").filter((l) => !/^(progress |\{"progress")/.test(l)).slice(-3).join("\n") || "the render stopped" };
+        r = { ok: false, error: said.join("\n") || "the render stopped" };
       }
       job.child = null;
       if (job.state !== "stopped") job.state = r.ok ? "done" : "failed";
-      Object.assign(job, r.ok ? { done: job.total, seconds: r.totalSeconds, bytes: existsSync(target) ? statSync(target).size : 0 } : { error: r.error });
+      Object.assign(job, r.ok ? { seconds: (performance.now() - t0) / 1000, bytes: existsSync(target) ? statSync(target).size : 0 } : { error: r.error });
       log(`render ${job.state}: ${job.out}`);
       tellRender(job);
     });
@@ -238,9 +245,9 @@ export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, 
       async select(m) {
         ws.send({ t: "selected", id: m.id, rev, info: await live().call("select", { comp: m.comp, props: m.props ?? undefined }) });
       },
-      /** { id, sel, frame, divide, live, scrub, pace, clear } → binario { t: "frame", id, frame, width, height } + RGBA */
+      /** { id, sel, frame, divide, live, scrub, pace } → binario { t: "frame", id, frame, width, height } + RGBA */
       async frame(m) {
-        const { json, ahead } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace, clear: !!m.clear });
+        const { json, ahead } = await live().call("frame", { sel: m.sel, frame: m.frame, live: !!m.live, pace: m.pace });
         if (m.id < self.stale || !ws.open) return;
         const options = `"divide":${Math.max(1, Math.round(m.divide) || 1)},"live":${!!m.live},"scrub":${!!m.scrub},"ahead":${JSON.stringify(ahead)}`;
         let out = null;
@@ -266,10 +273,9 @@ export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, 
         self.stale = Math.max(self.stale, m.before);
         if (clients.size === 1) frames.cancel();
       },
+      /** { comp, out, own: props, frame, range: [a, b] | null, format, quality, scale, alpha } (ui/formats.js) → { t: "render", job }, y otro cada vez que cambia */
       async render(m) {
-        const job = render(m);
-        job.total = m.total ?? 0;
-        tellRender(job);
+        tellRender(render(m));
       },
       async stop(m) {
         const job = renders.find((r) => r.id === m.job);
@@ -313,7 +319,7 @@ export async function startStudio({ entry, props, port = 0, exe, cli, can = {}, 
       if (asset) return res.writeHead(200, { ...secure, "Content-Type": TYPES[extname(asset)] ?? "application/octet-stream" }).end(readFileSync(asset));
       if (url.pathname === "/frame.png") {
         const frame = Number(url.searchParams.get("frame"));
-        const { json } = await live().call("frame", { sel: url.searchParams.get("sel"), frame, clear: url.searchParams.has("clear") });
+        const { json } = await live().call("frame", { sel: url.searchParams.get("sel"), frame });
         const { data } = await frames.bytes(`"layout":${json},"png":true`);
         return res.writeHead(200, { ...secure, "Content-Type": "image/png", "Content-Disposition": `attachment; filename="frame-${frame}.png"` }).end(data);
       }

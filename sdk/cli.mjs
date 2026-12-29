@@ -3,22 +3,23 @@
 // sin renderizarlo y comprueba el entorno. Con --json cada orden escribe un único objeto JSON en stdout (para agentes y
 // scripts); los avisos del motor van a stderr.
 // El binario nativo se busca en FULLGPU_BIN, en native/target/release (compilación local) y en la caché del usuario;
-// si no está, se descarga de la release de GitHub que corresponde a la versión del paquete.
-import { spawnSync, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync, realpathSync } from "node:fs";
-import { resolve, dirname, join, basename, extname } from "node:path";
-import { tmpdir, homedir } from "node:os";
-import { pathToFileURL, fileURLToPath } from "node:url";
+// si no está, se descarga de la release de GitHub que corresponde a la versión del paquete. El render está en api.mjs.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { drawCount } from "./compose.mjs";
-import { startEngine } from "./engine.mjs";
+import * as api from "./api.mjs";
+import { compileWith, defaultMediaRoot, findBinary, getCompositions, prepare, version } from "./api.mjs";
 
-const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
-const REPO = "WassimAarab08/fullgpu-render";
+export { assetName, binaryCandidates, releaseUrl, cacheDir, defaultMediaRoot, stillPath, engineMissingMessage, pickComposition } from "./api.mjs";
+
 const MAX_DRAWS = 512;
 export const USAGE = `Usage:
-  fullgpu render <entry> [CompositionId] <out.mp4>         render a video
+  fullgpu render <entry> [CompositionId] <out.mp4>         render a video, a GIF, the sound alone (out.mp3) or,
+                                                           with --sequence, a folder of images
   fullgpu still <entry> [CompositionId] <out.png> [--frame N[,N...]]
-                                                           render single frames as PNG (default: frame 0)
+                                                           render single frames as PNG, JPEG or WebP (default: frame 0)
   fullgpu studio <entry> [--port N] [--no-open]            live preview in the browser (alias: preview)
   fullgpu compositions <entry>                             list compositions (id, size, fps, duration)
   fullgpu check <entry> [CompositionId]                    compile every frame without rendering: unsupported
@@ -30,12 +31,38 @@ export const USAGE = `Usage:
 (.tsx/.jsx/.ts/.js that calls registerRoot). CompositionId is needed when the entry registers more than one.
 
 Options:
-  --props <json>        input props for a Remotion composition
+  --props <json|file>   input props for a Remotion composition, as JSON or the path of a JSON file
   --public-dir <dir>    where media paths and staticFile() resolve (alias: --media-root)
                         default: ./public for Remotion entries if it exists, otherwise the current directory
   --port <n>            studio: port to listen on (default: a free one)
   --no-open             studio: do not open the browser
   --json                print one JSON object on stdout ({ "ok": true|false, ... })
+
+Options of render and still (named as in Remotion; --name value or --name=value):
+  --scale <n>           enlarge the output; texts and SVG are drawn at that size
+  --width --height --fps --duration <n>   override the composition (duration in frames)
+  --no-overwrite        fail if the output already exists
+  --image-format <png|jpeg|webp>, --jpeg-quality <0-100>   format of stills and image sequences (quality: 80)
+  --log <error|warn|info|verbose|trace>, --quiet           how much to print
+  --progress            print the progress to stderr also without a terminal (with --json, one JSON object per line)
+
+Options of render:
+  --codec <name>        h264, h265, av1 (NVENC); vp8, vp9, prores (CPU); gif; mp3, aac, wav (only sound).
+                        Default, from the extension: .mp4 .mkv .ts h264, .mov prores, .webm vp8, .gif, .mp3, .wav, .aac .m4a
+  --crf <n>             constant quality, lower is better; or --video-bitrate <8M> (default for NVENC: 8M),
+                        with --max-rate and --buffer-size
+  --preset <p1..p7>     speed (p1) or quality (p7) of NVENC, default p4; --x264-preset names also work
+  --gop <n>             frames between keyframes (default: 2 seconds)
+  --pixel-format <f>    yuv420p, yuv444p, yuv420p10le, yuv422p10le, yuv444p10le, yuva420p, yuva444p10le (depends on the codec)
+  --color-space <s>     bt709 (default) or bt2020-ncl
+  --prores-profile <p>  proxy, light, standard, hq (default), 4444, 4444-xq (these two keep transparency)
+  --audio-codec <c>, --audio-bitrate <192K>, --sample-rate <48000>   aac, mp3, opus or pcm-16
+  --muted, --enforce-audio-track, --separate-audio-to <file>
+  --frames <range>      5, 0-59, 100- or 0-29,60-89 (inclusive)
+  --every-nth-frame <n> render one of every n frames (a GIF at 30 fps with 2 plays at 15)
+  --number-of-gif-loops <n>   0 plays once; default: forever
+  --sequence            write one image per frame into the output folder; --image-sequence-pattern "element-[frame].[ext]"
+  --metadata <key=value>      repeatable
 
 Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one`;
@@ -46,6 +73,34 @@ const COMMANDS = {
   check: { positional: [1, 2] },
   compositions: { positional: [1, 1] },
 };
+
+const LOG_LEVELS = ["error", "warn", "info", "verbose", "trace"];
+/** Opciones de render y still con un valor, y su nombre en api.mjs. Las que no valen para la salida pedida las rechaza output.mjs. */
+const VALUES = {
+  "--codec": "codec", "--crf": "crf", "--video-bitrate": "videoBitrate", "--max-rate": "maxRate", "--buffer-size": "bufferSize",
+  "--preset": "preset", "--x264-preset": "x264Preset", "--gop": "gop", "--gop-size": "gop", "--pixel-format": "pixelFormat",
+  "--color-space": "colorSpace", "--prores-profile": "proResProfile", "--audio-codec": "audioCodec", "--audio-bitrate": "audioBitrate",
+  "--sample-rate": "sampleRate", "--separate-audio-to": "separateAudioTo", "--every-nth-frame": "everyNthFrame",
+  "--number-of-gif-loops": "numberOfGifLoops", "--frames": "frames", "--image-format": "imageFormat", "--jpeg-quality": "jpegQuality",
+  "--image-sequence-pattern": "imageSequencePattern", "--scale": "scale", "--width": "width", "--height": "height", "--fps": "fps",
+  "--duration": "duration", "--log": "log",
+};
+const SWITCHES = { "--muted": "muted", "--enforce-audio-track": "enforceAudioTrack", "--sequence": "sequence", "--overwrite": "overwrite", "--progress": "progress", "--quiet": "quiet", "-q": "quiet" };
+/** Opciones de Remotion que aquí no cambian nada (navegador, licencias, varios procesos): se aceptan para poder reutilizar scripts. */
+const IGNORED = {
+  values: new Set(["concurrency", "gl", "browser-executable", "chrome-mode", "timeout", "port", "public-path", "binaries-directory", "env-file", "config", "user-agent", "hardware-acceleration", "offthreadvideo-cache-size-in-bytes", "offthreadvideo-video-threads", "media-cache-size-in-bytes", "chromium-flags", "chromium-features", "chromium-blink-features", "preferred-effect-backend", "license-key", "public-license-key"].map((n) => `--${n}`)),
+  switches: new Set(["bundle-cache", "rspack", "disable-web-security", "disable-headless", "dark-mode", "ignore-certificate-errors", "enable-multiprocess-on-linux", "disallow-parallel-encoding", "disable-shared-memory-capture", "for-seamless-aac-concatenation", "repro", "is-production"].map((n) => `--${n}`)),
+};
+
+/** --props: JSON o la ruta de un archivo JSON. */
+function readProps(value) {
+  const file = !/^\s*[{[]/.test(value) && existsSync(resolve(value));
+  try {
+    return JSON.parse(file ? readFileSync(resolve(value), "utf8") : value);
+  } catch {
+    throw new Error(file ? `--props: ${value} is not valid JSON` : "--props must be valid JSON or the path of a JSON file");
+  }
+}
 
 export function parseArgs(argv) {
   const [cmd, ...rest] = argv;
@@ -58,24 +113,44 @@ export function parseArgs(argv) {
   if (!spec) throw new Error(`Unknown command: ${cmd}`);
 
   const positional = [];
+  const extra = {};
   let mediaRoot;
   let props;
   let frames = [0];
   for (let i = 0; i < rest.length; i++) {
-    const a = rest[i];
-    if (a === "--json") continue;
-    if (a === "--media-root" || a === "--public-dir") mediaRoot = rest[++i];
-    else if (a === "--props") {
-      try {
-        props = JSON.parse(rest[++i]);
-      } catch {
-        throw new Error("--props must be valid JSON");
-      }
-    } else if (a === "--frame" || a === "--frames") {
-      frames = String(rest[++i]).split(",").map((n) => Number(n.trim()));
-      if (!frames.every((n) => Number.isInteger(n) && n >= 0)) throw new Error("--frame takes frame numbers: --frame 0 or --frame 0,45,90");
-    } else positional.push(a);
+    const [, name, inline] = /^(--[^=]+)=(.*)$/s.exec(rest[i]) ?? [null, rest[i]];
+    const value = () => {
+      const v = inline ?? rest[++i];
+      if (v == null) throw new Error(`${name} needs a value`);
+      return v;
+    };
+    if (name === "--json") continue;
+    if (name === "--media-root" || name === "--public-dir") mediaRoot = value();
+    else if (name === "--props") props = readProps(value());
+    else if (cmd === "still" && (name === "--frame" || name === "--frames")) {
+      frames = value().split(",").map((n) => Number(n.trim() || NaN));
+      if (!frames.every(Number.isInteger)) throw new Error("--frame takes frame numbers: --frame 0 or --frame 0,45,90 (negative ones count from the end)");
+    } else if (!name.startsWith("--") && name !== "-q") positional.push(rest[i]);
+    else if (cmd === "render" || cmd === "still") {
+      const no = /^--no-/.test(name) && SWITCHES[`--${name.slice(5)}`];
+      if (name === "--metadata") {
+        const [, k, v] = /^([^=]+)=(.*)$/s.exec(value()) ?? [];
+        if (!k) throw new Error("--metadata takes key=value");
+        (extra.metadata ??= {})[k] = v;
+      } else if (SWITCHES[name] || no) {
+        if (inline != null && !/^(true|false)$/.test(inline)) throw new Error(`${name} is a switch: ${name} or ${name}=false`);
+        extra[SWITCHES[name] ?? no] = (inline !== "false") === !no;
+      } else if (VALUES[name]) extra[VALUES[name]] = value();
+      else if (IGNORED.values.has(name) || IGNORED.switches.has(name)) {
+        if (IGNORED.values.has(name)) value();
+        // Una composición no se reparte entre procesos: pedir más no cambia nada, ni hace falta saberlo.
+        if (name !== "--concurrency") (extra.ignored ??= []).push(name);
+      } else throw new Error(`Unknown option: ${name}`);
+    } else throw new Error(`Unknown option: ${name}`);
   }
+  if (extra.log != null && !LOG_LEVELS.includes(extra.log)) throw new Error(`--log must be one of: ${LOG_LEVELS.join(", ")}`);
+  if (extra.quiet) extra.log = "error";
+  delete extra.quiet;
   if (!positional.length) throw new Error(`${cmd} needs an entry file`);
   const [min, max] = spec.positional;
   if (positional.length < min || positional.length > max) {
@@ -84,7 +159,7 @@ export function parseArgs(argv) {
   if (cmd === "compositions") return { command: cmd, entry: positional[0], json };
   const [entry, ...more] = positional;
   const out = spec.out ? more.pop() : undefined;
-  const base = { command: cmd, entry, compositionId: more[0], out, mediaRoot, props, json };
+  const base = { command: cmd, entry, compositionId: more[0], out, mediaRoot, props, json, ...extra };
   if (cmd === "check") delete base.out;
   if (cmd === "still") base.frames = frames;
   return base;
@@ -94,9 +169,10 @@ function studioArgs(rest) {
   const own = { port: 0, open: true };
   const others = [];
   for (let i = 0; i < rest.length; i++) {
+    const [, port] = /^--port(?:=(.*))?$/.exec(rest[i]) ?? [null, null];
     if (rest[i] === "--no-open") own.open = false;
-    else if (rest[i] === "--port") {
-      own.port = Number(rest[++i]);
+    else if (port !== null) {
+      own.port = Number((port ?? rest[++i]) || NaN);
       if (!Number.isInteger(own.port) || own.port < 0 || own.port > 65535) throw new Error("--port takes a port number: --port 3000");
     } else others.push(rest[i]);
   }
@@ -104,61 +180,14 @@ function studioArgs(rest) {
   return { command: "studio", entry, mediaRoot, props, ...own };
 }
 
-export function assetName(platform, arch) {
-  if (arch === "x64" && platform === "win32") return "fullgpu-render-windows-x64.exe";
-  if (arch === "x64" && platform === "linux") return "fullgpu-render-linux-x64";
-  throw new Error(`No prebuilt engine for ${platform}-${arch}: fullgpu-render needs an NVIDIA GPU on Windows or Linux (x64)`);
-}
-
-export function binaryCandidates({ env, root, cache, platform, arch }) {
-  const exe = platform === "win32" ? ".exe" : "";
-  const list = [];
-  if (env.FULLGPU_BIN) list.push(env.FULLGPU_BIN);
-  list.push(`${root}/native/target/release/fullgpu-render${exe}`);
-  list.push(`${cache}/${assetName(platform, arch)}`);
-  return list;
-}
-
-export const releaseUrl = (version, asset) => `https://github.com/${REPO}/releases/download/v${version}/${asset}`;
-
-export function cacheDir({ platform, env, home, version }) {
-  const base = platform === "win32" ? env.LOCALAPPDATA ?? `${home}/AppData/Local` : env.XDG_CACHE_HOME ?? `${home}/.cache`;
-  return `${base}/fullgpu-render/${version}`;
-}
-
 export function inspectFfmpeg(encoders, hwaccels) {
   return { nvenc: /\bh264_nvenc\b/.test(encoders), cuda: /^\s*cuda\s*$/m.test(hwaccels) };
 }
 
-/** Carpeta desde la que se resuelven los medios: la indicada, public/ en proyectos React (como Remotion) o la actual. */
-export function defaultMediaRoot({ mediaRoot, react, cwd, exists }) {
-  if (mediaRoot) return resolve(cwd, mediaRoot);
-  if (react && exists(join(cwd, "public"))) return join(resolve(cwd), "public");
-  return resolve(cwd);
-}
-
-/** Nombre de cada PNG de `still`: el indicado si es un solo fotograma; con varios, `nombre-<fotograma>.png`. */
-export function stillPath(out, frame, many) {
-  if (!many) return out;
-  const ext = extname(out) || ".png";
-  return `${out.slice(0, out.length - extname(out).length)}-${frame}${ext}`;
-}
-
-/** Error cuando no hay motor para esta versión: qué falta y cómo seguir. */
-export function engineMissingMessage(version, status) {
-  return `Could not download the engine for v${version} (HTTP ${status}): that release may not have binaries yet, or there is no network. Set FULLGPU_BIN to an engine binary, or build one from a checkout of the repository (npm run build)`;
-}
-
-/** La composición pedida, o la única si no se indica id. */
-export function pickComposition(comps, id) {
-  const ids = comps.map((c) => c.id).join(", ") || "none";
-  if (id == null) {
-    if (comps.length === 1) return comps[0];
-    throw new Error(`The entry registers several compositions, pass one of: ${ids}`);
-  }
-  const found = comps.find((c) => c.id === id);
-  if (!found) throw new Error(`No composition "${id}" (found: ${ids})`);
-  return found;
+/** Salidas opcionales que esta versión de ffmpeg no puede hacer. */
+export function missingOutputs(encoders) {
+  const needs = { h265: "hevc_nvenc", av1: "av1_nvenc", vp8: "libvpx", vp9: "libvpx-vp9", prores: "prores_ks", mp3: "libmp3lame", "webm sound": "libopus", webp: "libwebp" };
+  return Object.entries(needs).filter(([, e]) => !new RegExp(`\\s${e}\\s`).test(encoders)).map(([name, e]) => `${name} (${e})`);
 }
 
 /** Revisión de un layout compilado: medios que no existen y fotogramas por encima del límite de primitivas del motor. */
@@ -176,166 +205,51 @@ export function checkLayout(layout, { exists, mediaRoot }) {
   return { missing, maxDraws, errors };
 }
 
-const version = () => JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
-
-async function findBinary({ download = true } = {}) {
-  const cache = cacheDir({ platform: process.platform, env: process.env, home: homedir(), version: version() });
-  const candidates = binaryCandidates({ env: process.env, root: ROOT, cache, platform: process.platform, arch: process.arch });
-  const found = candidates.find((p) => existsSync(p));
-  if (found || !download) return found;
-  const target = candidates.at(-1);
-  const url = releaseUrl(version(), basename(target));
-  console.error(`Downloading the engine (${basename(target)}) from ${url}`);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(engineMissingMessage(version(), res.status));
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, Buffer.from(await res.arrayBuffer()));
-  if (process.platform !== "win32") chmodSync(target, 0o755);
-  return target;
+/** Barra de progreso en stderr: una línea que se reescribe en una terminal; con --json, un objeto por línea. */
+export function progressLine({ stage, renderedFrames, totalFrames, progress, fps, etaSeconds }) {
+  if (stage === "done") return "";
+  const n = Math.round(progress * 24);
+  const left = renderedFrames >= totalFrames ? "finishing" : etaSeconds == null ? "" : `${Math.round(fps)} fps, ${etaSeconds < 60 ? `${Math.ceil(etaSeconds)} s` : `${Math.floor(etaSeconds / 60)} min ${Math.round(etaSeconds % 60)} s`} left`;
+  return `${"█".repeat(n)}${"░".repeat(24 - n)} ${renderedFrames}/${totalFrames} frames  ${left}`;
 }
 
-/** Composiciones de un punto de entrada: una composición del SDK (.mjs) o un proyecto Remotion empaquetado. */
-async function loadEntry(entry) {
-  const file = resolve(entry);
-  if (!existsSync(file)) throw new Error(`Entry file not found: ${entry}`);
-  if (/\.m?js$/.test(file)) {
-    let mod = null;
-    try {
-      mod = await import(pathToFileURL(file).href);
-    } catch {
-      mod = null; // un .js de Remotion importa "remotion": se empaqueta abajo
-    }
-    if (mod?.default?.render) {
-      const c = mod.default;
-      return { kind: "sdk", comps: [{ id: basename(file, extname(file)), width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] };
-    }
-  }
-  const { loadProject } = await import("./react/project.mjs");
-  return { kind: "react", comps: await loadProject(file) };
+/** Opciones de api.mjs a partir de las de la CLI, con el progreso y los mensajes del motor. */
+function hooks(args, signal) {
+  const level = args.log ?? "info";
+  const live = process.stderr.isTTY && !args.json && LOG_LEVELS.indexOf(level) >= LOG_LEVELS.indexOf("info");
+  const clear = () => live && process.stderr.write("\r\x1b[K");
+  return {
+    ...args,
+    signal,
+    // Lo que diga ffmpeg sale siempre; los detalles del motor, desde info.
+    onLog: (line) => {
+      if (/^wgpu adapter/.test(line) && LOG_LEVELS.indexOf(level) < LOG_LEVELS.indexOf("info")) return;
+      clear();
+      console.error(line);
+    },
+    ...((live || args.progress) && {
+      onProgress: (p) => {
+        if (args.json) console.error(JSON.stringify({ progress: p }));
+        else if (live) process.stderr.write(`\r\x1b[K${progressLine(p)}`);
+        else console.error(p.stage === "done" ? "done" : progressLine(p));
+      },
+    }),
+  };
 }
 
-const estimateText = async (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
-
-/** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
-async function textMeasurer({ download, warnings }) {
-  let exe = null;
-  try {
-    exe = await findBinary({ download: true });
-  } catch (e) {
-    if (download) throw e;
-    warnings.add(`text sizes are estimated because the engine is not available, so line breaks may differ from the render (${e.message})`);
-    return { measure: estimateText, close: async () => {} };
-  }
-  const { startMeasurer } = await import("./react/measure.mjs");
-  return startMeasurer(exe);
+async function render(args, signal) {
+  const { files, ...result } = await api.render(hooks(args, signal));
+  const timing = `compiled in ${result.compileSeconds.toFixed(1)} s, rendered at ${result.renderFps} fps (total ${result.totalSeconds.toFixed(1)} s)`;
+  return { result: files ? { ...result, files } : result, text: `${args.out}: ${result.frames} frames, ${result.renderFps ? timing : `total ${result.totalSeconds.toFixed(1)} s`}` };
 }
 
-/**
- * Prepara la composición a compilar. Si falta el motor se descarga; si no se puede, `download: false` (check) sigue
- * con los textos estimados en lugar de fallar.
- */
-async function prepare(args, { download }) {
-  const { kind, comps } = await loadEntry(args.entry);
-  const info = pickComposition(comps, args.compositionId);
-  const mediaRoot = defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
-  const warnings = new Set();
-  if (kind === "sdk") {
-    // Las composiciones del SDK casi nunca miden textos: el medidor solo arranca si hace falta.
-    let m = null;
-    const measure = async (specs) => (await (m ??= textMeasurer({ download, warnings }))).measure(specs);
-    return { info, comp: info.comp, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
-  }
-
-  let props = args.props;
-  if (info.calculateMetadata) {
-    const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: info.id });
-    Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
-    if (meta?.props) props = meta.props;
-  }
-  const { reactComposition } = await import("./react/project.mjs");
-  const { probeDuration } = await import("./compose.mjs");
-  const { measure, close: done } = await textMeasurer({ download, warnings });
-  const comp = reactComposition(info, { props, measure, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(join(mediaRoot, src)) });
-  return { info, comp, mediaRoot, warnings, done };
-}
-
-async function compileWith(p, opts = {}) {
-  const { compile, probeSize } = await import("./compose.mjs");
-  try {
-    return await compile(p.comp, { sink: opts.sink, mediaRoot: p.mediaRoot, ...(opts.tolerant && { probe: async (src) => (existsSync(join(p.mediaRoot, src)) ? probeSize(join(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), range: opts.range, measure: p.measure });
-  } finally {
-    if (!opts.keepOpen) await p.done();
-  }
-}
-
-function runEngine(layout, mediaRoot, out, name) {
-  return findBinary().then((exe) => {
-    const dir = join(tmpdir(), "fullgpu-render");
-    mkdirSync(dir, { recursive: true });
-    const layoutPath = join(dir, `${name}-${process.pid}.layout.json`);
-    writeFileSync(layoutPath, JSON.stringify(layout));
-    const r = spawnSync(exe, [layoutPath, mediaRoot, resolve(out)], { stdio: ["ignore", "pipe", "inherit"] });
-    if (r.status !== 0) throw new Error(`The engine exited with code ${r.status}`);
-    return JSON.parse(String(r.stdout || "{}"));
-  });
-}
-
-const seconds = (ms) => Math.round(ms) / 1000;
-
-async function render(args) {
-  const t0 = performance.now();
-  if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
-  // El motor se abre ya: prepara la GPU mientras se carga el proyecto y pinta mientras se calcula el resto.
-  const engine = startEngine(await findBinary());
-  try {
-    const p = await prepare(args, { download: true });
-    const sink = (part) => engine.write(part.scene ? { ...part, root: p.mediaRoot, out: resolve(args.out) } : part);
-    const { scene, frameCount: frames } = await compileWith(p, { sink });
-    const compileMs = performance.now() - t0;
-    const stats = await engine.finish();
-    const { width, height, fps } = scene;
-    const totalMs = performance.now() - t0;
-    return {
-      result: { out: args.out, composition: p.info.id, frames, durationSeconds: frames / fps, width, height, fps, compileSeconds: seconds(compileMs), renderFps: Math.round(stats.fps ?? 0), totalSeconds: seconds(totalMs), warnings: [...p.warnings] },
-      text: `${args.out}: ${frames} frames, compiled in ${(compileMs / 1000).toFixed(1)} s, rendered at ${Math.round(stats.fps ?? 0)} fps (total ${(totalMs / 1000).toFixed(1)} s)`,
-    };
-  } catch (e) {
-    await engine.abort();
-    throw e;
-  }
-}
-
-async function still(args) {
-  const p = await prepare(args, { download: true });
-  const total = p.info.durationInFrames;
-  const bad = args.frames.find((f) => f >= total);
-  if (bad != null) {
-    await p.done();
-    throw new Error(`frame ${bad} is outside the composition (0-${total - 1})`);
-  }
-  const files = [];
-  const dir = join(tmpdir(), "fullgpu-render");
-  try {
-    for (const f of args.frames) {
-      const layout = await compileWith(p, { range: [f, f + 1], keepOpen: true });
-      layout.audio = null;
-      const tmp = join(dir, `still-${process.pid}-${f}.mp4`);
-      await runEngine(layout, p.mediaRoot, tmp, `${p.info.id}-still`);
-      const png = stillPath(args.out, f, args.frames.length > 1);
-      mkdirSync(dirname(resolve(png)), { recursive: true });
-      execFileSync("ffmpeg", ["-v", "error", "-y", "-i", tmp, "-frames:v", "1", resolve(png)]);
-      rmSync(tmp, { force: true });
-      files.push(png);
-    }
-  } finally {
-    await p.done();
-  }
-  return { result: { composition: p.info.id, files, frames: args.frames, warnings: [...p.warnings] }, text: files.join("\n") };
+async function still(args, signal) {
+  const { files, frames, composition, width, height, warnings } = await api.still(hooks(args, signal));
+  return { result: { composition, files, frames, width, height, warnings }, text: files.join("\n") };
 }
 
 async function compositions(args) {
-  const { comps } = await loadEntry(args.entry);
-  const list = comps.map(({ id, width, height, fps, durationInFrames }) => ({ id, width, height, fps, durationInFrames }));
+  const list = await getCompositions(args.entry);
   return { result: { compositions: list }, text: list.map((c) => `${c.id}  ${c.width}x${c.height}  ${c.fps} fps  ${c.durationInFrames} frames`).join("\n") };
 }
 
@@ -374,6 +288,8 @@ async function doctor() {
   add(!!ff, ff ? "ffmpeg found" : "ffmpeg not found", "Install ffmpeg and put it on the PATH");
   add(!!ff?.nvenc, "ffmpeg has h264_nvenc", "Use an ffmpeg build with NVENC (e.g. gyan.dev full on Windows)");
   add(!!ff?.cuda, "ffmpeg has CUDA decoding", "Use an ffmpeg build with CUDA hwaccel");
+  const without = enc ? missingOutputs(enc) : [];
+  if (ff) add(!without.length, without.length ? `ffmpeg cannot write: ${without.join(", ")}` : "ffmpeg has the encoders of every output format", "Only needed for those formats: use a full ffmpeg build", true);
   const bin = await findBinary({ download: false });
   add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
   const ok = checks.every((c) => c.ok || c.optional);
@@ -386,11 +302,10 @@ async function studio(args) {
   if (!existsSync(resolve(args.entry))) throw new Error(`Entry file not found: ${args.entry}`);
   const { runStudio } = await import("./studio/run.mjs");
   const mediaRoot = (kind) => defaultMediaRoot({ mediaRoot: args.mediaRoot, react: kind === "react", cwd: process.cwd(), exists: existsSync });
-  // El botón de renderizar usa esta misma CLI: solo se le ofrece lo que aquí se entiende.
-  const can = { frames: USAGE.includes("--frames <"), progress: USAGE.includes("--progress ") };
-  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), can, mediaRoot });
+  return runStudio({ ...args, exe: await findBinary(), cli: fileURLToPath(import.meta.url), mediaRoot });
 }
 
+const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 export async function main(argv = process.argv.slice(2)) {
@@ -404,18 +319,26 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (args.command === "help") return console.log(USAGE);
   if (args.command === "version") return console.log(version());
+  // Un Ctrl-C espera a que el motor borre lo que tiene a medias; el segundo, no.
+  const cancel = new AbortController();
+  const stop = () => {
+    if (cancel.signal.aborted) process.exit(130);
+    cancel.abort(new Error("cancelled"));
+  };
+  if (CANCELLABLE.has(args.command)) for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
   try {
-    const { ok = true, result, text } = await HANDLERS[args.command](args);
+    const { ok = true, result, text } = await HANDLERS[args.command](args, cancel.signal);
+    if (args.ignored) result.warnings.push(`${args.ignored.join(", ")}: accepted for compatibility with Remotion, without effect here`);
     if (args.json) console.log(JSON.stringify({ ok, command: args.command, ...result }));
     else {
-      for (const w of args.command === "check" ? [] : result.warnings ?? []) console.error(`warning: ${w}`);
+      for (const w of args.command === "check" || args.log === "error" ? [] : result.warnings ?? []) console.error(`warning: ${w}`);
       console.log(text);
     }
     if (!ok) process.exit(1);
   } catch (e) {
     if (args.json) console.log(JSON.stringify({ ok: false, command: args.command, error: e.message }));
-    else console.error(`Error: ${e.message}`);
-    process.exit(1);
+    else console.error(`${process.stderr.isTTY && CANCELLABLE.has(args.command) ? "\r\x1b[K" : ""}Error: ${e.message}`);
+    process.exit(cancel.signal.aborted ? 130 : 1);
   }
 }
 

@@ -96,7 +96,7 @@ input[type="range"], input[type="checkbox"] { accent-color: var(--accent); }
 
 .stage { grid-area: stage; position: relative; display: grid; grid-template-rows: minmax(0, 1fr) auto; min-width: 0; background: var(--stage); }
 .view { overflow: auto; display: grid; padding: 16px; }
-.sheet { margin: auto; background: #000; box-shadow: 0 1px 12px #0003; }
+.sheet { margin: auto; background: var(--paper, #000); box-shadow: 0 1px 12px #0003; }
 .sheet.grid { background: repeating-conic-gradient(#bbb 0 25%, #eee 0 50%) 0 0 / 20px 20px; }
 .sheet canvas { display: block; width: 100%; height: 100%; }
 .sheet.big canvas { image-rendering: pixelated; }
@@ -130,6 +130,7 @@ input[type="range"], input[type="checkbox"] { accent-color: var(--accent); }
 .field > span { color: var(--dim); }
 .field small { color: var(--dim); }
 .field input:not([type="color"], [type="checkbox"]), .field textarea, .field select { width: 100%; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .check { display: flex; align-items: center; gap: 8px; }
 .color { display: flex; gap: 6px; }
 .color input[type="color"] { width: 34px; height: 28px; padding: 2px; border: 1px solid var(--line); border-radius: 6px; background: none; flex: none; }

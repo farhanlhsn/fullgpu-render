@@ -37,10 +37,12 @@ lines.on("line", (l) => {
 chmodSync(exe, 0o755);
 const cli = write("cli.cjs", `
 const args = process.argv.slice(2);
-console.error("progress 5");
+console.error("wgpu adapter: de mentira");
+for (const renderedFrames of [0, 5]) console.error(JSON.stringify({ progress: { stage: "rendering", renderedFrames, totalFrames: 20, progress: renderedFrames / 20, fps: 50, etaSeconds: 0.3 } }));
 if (args.join(" ").includes("malo")) { console.log(JSON.stringify({ ok: false, error: "missing media: x.png" })); process.exit(1); }
 if (args.join(" ").includes("lento")) return setInterval(() => {}, 1000);
 require("fs").writeFileSync(args[3].startsWith("/") ? args[3] : args[2], args.join(" "));
+console.error(JSON.stringify({ progress: { stage: "done", renderedFrames: 20, totalFrames: 20, progress: 1, fps: 0, etaSeconds: 0 } }));
 console.log(JSON.stringify({ ok: true, frames: 20, totalSeconds: 1 }));`);
 
 const TITLE = (text, more = "") => `
@@ -193,10 +195,10 @@ test("renderiza con la CLI, cuenta cómo va y da el archivo", posix, async (t) =
   const s = await studio(t, write("index.tsx", TITLE("a")));
   const out = join(dir, "out", "video 1.mp4");
   let next = s.next((m) => m.job?.state === "done");
-  s.send({ t: "render", comp: "A", out, own: { title: "ñ" }, total: 20 });
+  s.send({ t: "render", comp: "A", out, own: { title: "ñ" } });
   const { job } = await next;
-  assert.equal(job.url, "/renders/1/video%201.mp4");
-  assert.match(readFileSync(out, "utf8"), /^render .*index\.tsx .*video 1\.mp4 --json --public-dir .*public --props {"title":"ñ"}$/);
+  assert.deepEqual([job.url, job.done, job.total], ["/renders/1/video%201.mp4", 20, 20]);
+  assert.match(readFileSync(out, "utf8"), /^render .*index\.tsx .*video 1\.mp4 --json --progress --public-dir .*public --codec h264 --props {"title":"ñ"}$/);
   const part = await get(s.port, job.url, { range: "bytes=0-5" });
   assert.deepEqual([part.status, part.body.toString(), part.headers["content-type"]], [206, "render", "video/mp4"]);
 
@@ -206,19 +208,25 @@ test("renderiza con la CLI, cuenta cómo va y da el archivo", posix, async (t) =
   next = s.next((m) => m.job?.done === 5 && m.job.out.includes("lento"));
   s.send({ t: "render", comp: "A", out: join(dir, "out", "lento.mp4") });
   const slow = (await next).job;
+  assert.deepEqual([slow.total, slow.left], [20, 0.3]);
   next = s.next((m) => m.job?.state === "stopped");
   s.send({ t: "stop", job: slow.id });
   await next;
 });
 
-test("con una CLI que entiende --frames y --progress, renderiza el tramo elegido", posix, async (t) => {
-  const s = await studio(t, write("index.tsx", TITLE("a")), { can: { frames: true, progress: true } });
-  assert.equal(s.project.ranges, true);
-  const out = join(dir, "out", "tramo.mp4");
-  const next = s.next((m) => m.job?.state === "done");
-  s.send({ t: "render", comp: "A", out, range: [5, 9], total: 5 });
-  await next;
-  assert.match(readFileSync(out, "utf8"), / --progress --frames 5-9$/);
+test("renderiza el tramo, el formato y el tamaño elegidos, y solo con opciones que existen", posix, async (t) => {
+  const s = await studio(t, write("index.tsx", TITLE("a")));
+  const done = async (m) => {
+    const next = s.next((r) => r.job?.state === "done" && m.out.endsWith(r.job.out.split("/").at(-1)));
+    s.send({ t: "render", comp: "A", ...m });
+    assert.ok((await next).job.seconds > 0);
+    return readFileSync(m.out, "utf8").replace(/^(\w+) .*public/, "$1");
+  };
+  assert.equal(await done({ out: join(dir, "out", "tramo.webm"), format: "vp9", quality: "high", scale: 0.5, alpha: true, range: [5, 9] }), "render --codec vp9 --crf 20 --pixel-format yuva420p --scale 0.5 --frames 5-9");
+  assert.equal(await done({ out: join(dir, "out", "foto.jpg"), format: "jpeg", quality: "small", scale: 2, range: [5, 9], frame: 7 }), "still --image-format jpeg --jpeg-quality 60 --scale 2 --frame 7");
+  const bad = await s.ask({ t: "render", comp: "A", out: join(dir, "out", "no.mp4"), format: "constructor" });
+  assert.deepEqual([bad.t, bad.what], ["failed", "render"]);
+  assert.match((await s.ask({ t: "render", comp: "A", out: join(dir, "out", "no.mp4"), scale: "1 --props x" })).error.message, /scale/);
 });
 
 test("al cerrar no queda ningún motor", posix, async (t) => {

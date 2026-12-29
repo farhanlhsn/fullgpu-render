@@ -1,7 +1,10 @@
 // Tests de las partes de la página que no necesitan navegador.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { videoOutput, stillOutput } from "../output.mjs";
+import { parseArgs } from "../cli.mjs";
 import { clock } from "./ui/dom.js";
+import { FORMATS, formatOf, renderOptions, withFormat } from "./ui/formats.js";
 import { changed, guess } from "./ui/props.js";
 import { steps } from "./ui/timeline.js";
 
@@ -30,4 +33,27 @@ test("el formulario adivina el tipo de cada prop y solo manda las que cambian", 
     },
   });
   assert.deepEqual(changed({ a: 1, b: [1, 2], c: "z" }, { a: 1, b: [1], c: "z" }), { b: [1, 2] });
+});
+
+test("todo lo que ofrece el cuadro de renderizar lo entiende la CLI", () => {
+  for (const [format, f] of Object.entries(FORMATS)) {
+    const out = withFormat("out/A.mp4", format);
+    assert.equal(FORMATS[formatOf(out)].ext, f.ext);
+    for (const quality of ["", "high", "medium", "small"]) {
+      for (const alpha of [false, true]) {
+        const { still, options } = renderOptions({ format, quality, alpha, scale: 2 }, out);
+        const args = parseArgs([still ? "still" : "render", "a.tsx", "A", out, ...options]);
+        assert.equal(args.out, out);
+        const plan = (still ? stillOutput : videoOutput)(args, out);
+        assert.equal(plan.codec, format);
+        if (f.alpha) assert.equal(plan.alpha("implicit"), alpha, format);
+      }
+    }
+  }
+});
+
+test("el formato y la extensión del archivo van a la par", () => {
+  assert.deepEqual([withFormat("out/a.b/v 1.mp4", "prores"), withFormat("video", "gif"), withFormat("out/v1.2", "h264"), withFormat("C:\\x\\a.PNG", "jpeg")], ["out/a.b/v 1.mov", "video.gif", "out/v1.2.mp4", "C:\\x\\a.jpg"]);
+  assert.deepEqual(["a.mp4", "a.JPEG", "a.webm", "a.xyz", "mp4"].map(formatOf), ["h264", "jpeg", "vp9", null, null]);
+  assert.deepEqual(renderOptions({}, "a.mkv"), { still: false, options: [] }, "lo que no se conoce lo decide la CLI");
 });

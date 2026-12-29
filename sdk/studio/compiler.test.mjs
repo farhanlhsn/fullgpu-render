@@ -59,6 +59,7 @@ test("un proyecto de Remotion: composiciones, props, metadatos y fotogramas", as
   const layout = JSON.parse(json);
   assert.equal(layout.scene.texts[0].text, "hola mundo!");
   assert.equal(layout.frames.length, 1);
+  assert.deepEqual([layout.scene.background, longer.background], ["#00000000", "rgb(0 0 0)"], "transparente, como en `still`; la página pone el negro");
 
   const pass = await c.until((e) => e.event === "pass" && e.finished && e.sel === longer.sel);
   assert.deepEqual(pass.tracks.map((x) => [x.name, x.from, x.duration]), [["Late", 5, 45]]);

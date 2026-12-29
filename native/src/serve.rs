@@ -10,8 +10,8 @@
 //! - { id, audio, start, samples }: tramo del sonido ya mezclado, en muestras de 48 kHz.
 //! - { cancel: id }: lo pedido antes de `id` que no haya empezado ya no hace falta.
 //!
-//! Por stdout, en el orden en que se acaban, una línea JSON { id, bytes, ... } seguida de esos bytes: RGBA (o PNG), o f32 estéreo
-//! entrelazado. Un fallo es { id, bytes: 0, error }; lo cancelado, { id, bytes: 0, cancelled: true }.
+//! Por stdout, en el orden en que se acaban, una línea JSON { id, bytes, ... } seguida de esos bytes: RGBA sin premultiplicar (o
+//! PNG), el mismo que guarda `still`, o f32 estéreo entrelazado. Un fallo es { id, bytes: 0, error }; lo cancelado, { id, bytes: 0, cancelled: true }.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -30,6 +30,7 @@ use crate::feed::{Part, Planner, Step};
 use crate::ffmpeg::{self, padded_row};
 use crate::gpu::Compositor;
 use crate::layout::{Audio, Layout, Scene, Stream};
+use crate::pixels::{Color, Pixels};
 use crate::rasters::{Rasters, BUDGET};
 #[cfg(feature = "zerocopy")]
 use crate::zerocopy::{self, Cuda, SharedBuffer};
@@ -83,6 +84,7 @@ fn failure(id: u64, e: impl std::fmt::Display) -> Reply {
 
 pub fn serve(root: &str, input: impl BufRead + Send + 'static, out: impl Write + Send + 'static) -> anyhow::Result<()> {
     let mut comp = Compositor::open()?;
+    comp.output(Pixels::Rgba, Color::default());
     let rasters = Rasters::new(comp.max_side(), BUDGET);
     let cancelled = Arc::new(AtomicU64::new(0));
     let (shot_tx, shots) = channel();
@@ -130,7 +132,7 @@ fn panic_text(e: &(dyn std::any::Any + Send)) -> String {
 
 /// Lee peticiones hasta que se cierra stdin. Las texturas se piden aquí, así que varias peticiones seguidas se preparan a la vez.
 fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &AtomicU64, shots: &Sender<Shot>, replies: &Sender<Reply>) {
-    let mut planner = Planner::new(root, rasters, Arc::new(AtomicUsize::new(0)));
+    let mut planner = Planner::new(root, 1.0, rasters, Arc::new(AtomicUsize::new(0)));
     let mut ranges: HashMap<(String, Option<SystemTime>), bool> = HashMap::new();
     for line in input.lines() {
         let Ok(line) = line else { return };
@@ -253,7 +255,7 @@ fn encode_png(rgba: &[u8], w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
     Ok(file)
 }
 
-/// Copia del lienzo, quizá reducida, a un buffer que se puede leer.
+/// Copia reducida del lienzo a un buffer que se puede leer.
 struct Preview {
     shader: wgpu::ShaderModule,
     pipes: HashMap<u32, wgpu::RenderPipeline>,
@@ -330,7 +332,7 @@ impl Preview {
 struct Painter {
     view: Preview,
     videos: Videos,
-    /// Tamaño y fondo que tiene el compositor, y dónde deja el NV12, que aquí no se usa.
+    /// Tamaño y fondo que tiene el compositor, y dónde deja el fotograma entero cuando se pide reducido.
     size: Option<(u32, u32, String, wgpu::Buffer)>,
     free: Receiver<wgpu::Buffer>,
     made: usize,
@@ -343,13 +345,13 @@ impl Painter {
         let (w, h) = (scene.width, scene.height);
         if self.size.as_ref().is_none_or(|(a, b, bg, _)| (*a, *b, bg) != (w, h, &scene.background)) {
             comp.resize(w, h, &scene.background);
-            let nv12 = comp.device().create_buffer(&wgpu::BufferDescriptor {
+            let whole = comp.device().create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: (padded_row(w) * h * 3 / 2) as u64,
+                size: Pixels::Rgba.size(w, h),
                 usage: wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.size = Some((w, h, scene.background.clone(), nv12));
+            self.size = Some((w, h, scene.background.clone(), whole));
         }
         let divide = ask.divide.unwrap_or(1).clamp(1, 16);
         let (pw, ph) = (w.div_ceil(divide), h.div_ceil(divide));
@@ -357,10 +359,15 @@ impl Painter {
         let buf = self.readback(comp, (padded_row(pw * 4) * ph) as u64);
         let uploads = self.videos.show(comp, &streams, &ask, scene.fps, n)?;
         rasters.show(comp, n, &step.needs)?;
-        let (_, _, _, nv12) = self.size.as_ref().expect("recién puesto");
+        let (_, _, _, whole) = self.size.as_ref().expect("recién puesto");
         let uploads: Vec<(&str, &wgpu::Buffer)> = uploads.iter().map(|(id, b)| (id.as_str(), b)).collect();
-        comp.submit(&step.frame.draws, &uploads, nv12);
-        let done = self.view.copy(comp, divide, pw, ph, &buf);
+        // Entero sale por el camino de `still`: es el mismo fotograma, bit a bit.
+        let done = if divide == 1 {
+            comp.submit(&step.frame.draws, &uploads, &buf)
+        } else {
+            comp.submit(&step.frame.draws, &uploads, whole);
+            self.view.copy(comp, divide, pw, ph, &buf)
+        };
         let head = json!({ "id": ask.id, "width": pw, "height": ph, "format": if ask.png { "png" } else { "rgba" } });
         self.videos.prepare(comp, &ask.ahead, scene.fps, n);
         Ok(Reply::Shot { head, buf, done, w: pw, h: ph, png: ask.png, asked })
@@ -449,7 +456,7 @@ impl Videos {
     }
 
     /// Deja en la textura de cada plano su fotograma. Devuelve los que ya están en la GPU, que se copian al pintar.
-    fn show(&mut self, comp: &mut Compositor, streams: &[Stream], ask: &Ask, fps: u32, n: usize) -> anyhow::Result<Vec<(String, wgpu::Buffer)>> {
+    fn show(&mut self, comp: &mut Compositor, streams: &[Stream], ask: &Ask, fps: f64, n: usize) -> anyhow::Result<Vec<(String, wgpu::Buffer)>> {
         // Primero se abren todos: si hay varios, sus ffmpeg arrancan a la vez.
         for s in streams {
             if !self.tapes.get(&s.id).is_some_and(|t| t.reaches(s, ask, fps)) {
@@ -498,7 +505,7 @@ impl Videos {
     }
 
     /// Abre ya los vídeos que saldrán pronto: así el corte no espera a su decodificador.
-    fn prepare(&mut self, comp: &mut Compositor, ahead: &[Stream], fps: u32, n: usize) {
+    fn prepare(&mut self, comp: &mut Compositor, ahead: &[Stream], fps: f64, n: usize) {
         for s in ahead {
             match self.tapes.get_mut(&s.id) {
                 Some(t) => t.used = n,
@@ -511,20 +518,21 @@ impl Videos {
         }
     }
 
-    fn open(&mut self, comp: &mut Compositor, s: &Stream, scrub: bool, fps: u32, n: usize) -> anyhow::Result<()> {
+    fn open(&mut self, comp: &mut Compositor, s: &Stream, scrub: bool, fps: f64, n: usize) -> anyhow::Result<()> {
         let at = s.src_start_sec;
         let source = self.source(comp, s, at, scrub, fps)?;
         let exact = !(scrub && matches!(source, Source::Pipe(_)));
         comp.add_source(&s.id, s.w, s.h, s.full_range);
-        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps as f64, source, next: at, shown: None, exact, used: n });
+        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
         Ok(())
     }
 
-    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, at: f64, scrub: bool, fps: u32) -> anyhow::Result<Source> {
+    fn source(&self, #[allow(unused)] comp: &Compositor, s: &Stream, at: f64, scrub: bool, fps: f64) -> anyhow::Result<Source> {
         let (path, dur) = (format!("{}/{}", self.root, s.file), s.src_duration(fps));
+        let every = ffmpeg::sampling(fps, s.step);
         #[cfg(feature = "zerocopy")]
         if let Some(cuda) = &self.cuda {
-            match zerocopy::Decoder::open(cuda, &path, at, dur, s.rate, s.w, s.h, fps) {
+            match zerocopy::Decoder::open(cuda, &path, at, dur, s.rate, &every, s.w, s.h) {
                 Ok(dec) => {
                     let size = (padded_row(s.w) * s.h * 3 / 2) as u64;
                     let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
@@ -534,7 +542,7 @@ impl Videos {
                 Err(e) => eprintln!("{path}: decoding through a pipe: {e:#}"),
             }
         }
-        let args = if scrub { ffmpeg::quick_args(&path, at, s.w, s.h) } else { ffmpeg::decode_args(&path, at, dur, s.rate, s.frames, s.w, s.h, fps) };
+        let args = if scrub { ffmpeg::quick_args(&path, at, s.w, s.h) } else { ffmpeg::decode_args(&path, at, dur, s.rate, &every, s.frames, s.w, s.h) };
         let mut dec = ffmpeg::Decoder::spawn(&args, s.w, s.h)?;
         let (tx, rx) = sync_channel(4);
         thread::spawn(move || {
@@ -548,7 +556,7 @@ impl Videos {
     }
 
     /// Último fotograma de un vídeo que ya ha terminado en `s.src_start_sec`: es lo que se ve en el render.
-    fn ending(&self, comp: &Compositor, s: &Stream, fps: u32) -> anyhow::Result<Option<Picture>> {
+    fn ending(&self, comp: &Compositor, s: &Stream, fps: f64) -> anyhow::Result<Option<Picture>> {
         let end = ffmpeg::probe_duration(&format!("{}/{}", self.root, s.file))?.min(s.src_start_sec);
         for back in [0.1, 0.5, 2.0, 10.0] {
             let at = (end - back).max(0.0);
@@ -583,10 +591,10 @@ impl Videos {
 
 impl Tape {
     /// Si este vídeo puede dar el fotograma de `s` sin volver a abrirse.
-    fn reaches(&self, s: &Stream, ask: &Ask, fps: u32) -> bool {
+    fn reaches(&self, s: &Stream, ask: &Ask, fps: f64) -> bool {
         // En reproducción vale otro tamaño parecido: un vídeo que crece poco a poco no se abre en cada fotograma.
         let size = (self.w, self.h) == (s.w, s.h) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
-        if !size || (self.step - s.rate / fps as f64).abs() > 1e-9 || !(self.exact || ask.scrub) {
+        if !size || (self.step - s.rate / fps).abs() > 1e-9 || !(self.exact || ask.scrub) {
             return false;
         }
         if self.shown.is_some_and(|t| (t - s.src_start_sec).abs() < self.step * 0.01) {
@@ -678,6 +686,25 @@ mod tests {
 
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
+    fn lo_transparente_sale_igual_que_en_still() {
+        // Capas a medias sobre un fondo sin pintar: con un lienzo de 8 bits los colores cambiarían en uno o dos niveles.
+        let faint = json!([square([0.9, 0.31, 0.17, 0.13]), square([0.2, 0.77, 0.53, 0.37])]);
+        let mut l = layout(faint, json!([]));
+        l["scene"]["background"] = json!("#00000000");
+        let r = ask("/tmp", &[json!({ "id": 1, "layout": l }), json!({ "id": 2, "layout": l, "divide": 2 })]);
+        let Layout { frames, .. } = serde_json::from_value(l).unwrap();
+        let mut comp = Compositor::open().unwrap();
+        comp.output(Pixels::Rgba, Color::default());
+        comp.resize(64, 32, "#00000000");
+        comp.render(&frames[0].draws, 0);
+        let whole = &r[&1].1;
+        assert!(whole == &comp.read(0).unwrap());
+        assert_eq!(pixel(whole, 64, 40, 20), [0; 4]);
+        assert_eq!(pixel(whole, 64, 4, 4), pixel(&r[&2].1, 32, 2, 2), "reducido, el mismo color");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
     fn lo_cancelado_no_se_pinta() {
         let one = |id: u64| json!({ "id": id, "layout": layout(json!([]), json!([])) });
         let r = ask("/tmp", &[json!({ "cancel": 3 }), one(1), one(2), one(3)]);
@@ -718,7 +745,7 @@ mod tests {
     #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
     fn mezcla_un_tramo_del_sonido() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
-        ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.5:s=48000:d=3", "-ac", "1", &format!("{root}/test-serve.wav")])).unwrap();
+        ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=0.5:s=48000:d=3", "-ac", "1", &format!("{root}/test-serve.wav")]), &Default::default()).unwrap();
         let audio = json!({ "file": "test-serve.wav", "clips": [{ "fromSec": 1, "srcStartSec": 0, "durationSec": 1, "volume": 0.5 }] });
         let r = ask(root, &[json!({ "id": 1, "audio": audio, "start": 24000, "samples": 48000 })]);
         let pcm: Vec<f32> = r[&1].1.chunks_exact(4).map(bytemuck::pod_read_unaligned).collect();

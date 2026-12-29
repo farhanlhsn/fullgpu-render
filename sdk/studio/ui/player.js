@@ -12,7 +12,7 @@ const LONGEST = 24; // fotogramas por delante, como mucho
 export function createPlayer({ canvas, link, sound, on, scale }) {
   const g = canvas.getContext("2d");
   const p = {
-    info: null, frame: 0, playing: false, rate: 1, loop: true, in: null, out: null, quality: "auto", clear: false, hasSound: true, soundLength: 2,
+    info: null, frame: 0, playing: false, rate: 1, loop: true, in: null, out: null, quality: "auto", hasSound: true, soundLength: 2,
     /** Primer y último fotograma que se reproducen. */
     range: () => [p.in ?? 0, p.out ?? p.info.durationInFrames - 1],
   };
@@ -40,7 +40,7 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
       pending = null;
       const { frame, scrub, sel } = still;
       try {
-        const m = await link.ask("frame", { sel, frame, scrub, clear: p.clear, divide: scrub ? divide() : 1 });
+        const m = await link.ask("frame", { sel, frame, scrub, divide: scrub ? divide() : 1 });
         if (p.playing || sel !== p.info?.sel) continue;
         paint(m);
         canvas.dataset.frame = frame;
@@ -95,7 +95,7 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
       if (frame == null) return;
       own.ask += own.pace;
       own.flight++;
-      link.ask("frame", { sel: p.info.sel, frame, live: own.dir > 0, scrub: own.dir < 0, pace: own.pace, clear: p.clear, divide: divide() }).then(
+      link.ask("frame", { sel: p.info.sel, frame, live: own.dir > 0, scrub: own.dir < 0, pace: own.pace, divide: divide() }).then(
         (m) => {
           own.flight--;
           if (run !== own) return;
@@ -238,7 +238,6 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
       show(false);
       on.state();
     },
-    refresh: () => (p.playing ? p.seek(p.frame) : show(false)),
   });
   function stop() {
     p.playing = false;

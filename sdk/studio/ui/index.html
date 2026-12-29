@@ -88,6 +88,12 @@
         <h2 id="render-title">Render</h2>
         <p id="render-what" class="dim"></p>
         <label class="field"><span>Output file</span><input id="render-out" type="text" spellcheck="false" autocomplete="off" required /></label>
+        <label class="field"><span>Format</span><select id="render-format"></select></label>
+        <div class="pair">
+          <label class="field" id="render-scale-row"><span>Size</span><select id="render-scale"></select></label>
+          <label class="field" id="render-quality-row"><span>Quality</span><select id="render-quality"><option value="">Default</option><option value="high">High</option><option value="medium">Medium</option><option value="small">Small file</option></select></label>
+        </div>
+        <label class="check" id="render-alpha-row"><input id="render-alpha" type="checkbox" /> <span>Keep the background transparent</span></label>
         <label class="check" id="render-range-row"><input id="render-range" type="checkbox" /> <span id="render-range-text"></span></label>
         <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary" id="render-ok">Render</button></div>
       </form>

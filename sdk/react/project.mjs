@@ -77,7 +77,8 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     if (!known.has(src)) known.set(src, sourceDuration(src));
     return known.get(src);
   };
-  return composition({ width, height, fps, durationInFrames, background: "#000000" }, async ({ frame }) => {
+  // Sin fondo, como en Remotion: negro en un vídeo opaco y nada en uno con transparencia.
+  return composition({ width, height, fps, durationInFrames, background: "transparent" }, async ({ frame }) => {
     const host = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration, track });
     return layoutFrame(host, { width, height, fps, measure, warn });
   });

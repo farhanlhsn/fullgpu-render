@@ -1,6 +1,8 @@
 //! Mezcla del audio: ffmpeg decodifica cada archivo a PCM estéreo de 48 kHz y aquí se suman los tramos, cada uno en su sitio y con
 //! su volumen. Con un grafo de filtros (atrim + adelay + amix), 260 tramos en 10 minutos tardaban 50 s; así, 5.
 
+use crate::export::Sound;
+use crate::feed::{Aborted, Cancel};
 use crate::ffmpeg::{self, strings};
 use crate::layout::{Audio, Clip, Volume};
 use std::io::Read;
@@ -56,23 +58,28 @@ fn length(sources: &[Source]) -> usize {
     sources.iter().flat_map(|s| &s.clips).map(|c| sample(c.from_sec + c.duration_sec)).max().unwrap_or(0)
 }
 
-/// Mezcla el audio de un layout en `out` (AAC); false si no hay nada que suene (vídeos sin pista de sonido).
-pub fn mix(root: &str, audio: &Audio, out: &str) -> anyhow::Result<bool> {
-    let sources = sources(audio, |file| probe_channels(&format!("{root}/{file}")))?;
-    let len = length(&sources);
-    if len == 0 {
+/// Mezcla el audio de un layout en `out`, con el códec y la duración de `sound`; false si no hay nada que suene (vídeos sin
+/// pista de sonido) y no se ha pedido silencio. `extra`: más argumentos de salida.
+pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &[String], cancel: &Cancel) -> anyhow::Result<bool> {
+    let sources = audio.map_or(Ok(vec![]), |a| sources(a, |file| probe_channels(&format!("{root}/{file}"))))?;
+    let heard = length(&sources);
+    if heard == 0 && !sound.silence {
         return Ok(false);
     }
-    let args = strings(&["-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "-", "-c:a", "aac", "-b:a", "192k", out]);
+    let len = sound.seconds.map_or(heard, sample);
+    let mut args = strings(&["-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "-"]);
+    args.extend(sound.args());
+    args.extend_from_slice(extra);
+    args.push(out.into());
     let mut enc = ffmpeg::Encoder::spawn(&args)?;
     for start in (0..len).step_by(WINDOW) {
         let mut pcm = vec![0f32; WINDOW.min(len - start) * 2];
         for s in &sources {
-            s.add_to(&mut pcm, start, root)?;
+            s.add_to(&mut pcm, start, root, cancel)?;
         }
         enc.write(bytemuck::cast_slice(&pcm))?;
     }
-    enc.finish()?;
+    enc.finish(cancel)?;
     Ok(true)
 }
 
@@ -80,14 +87,14 @@ pub fn mix(root: &str, audio: &Audio, out: &str) -> anyhow::Result<bool> {
 pub fn window(root: &str, audio: &Audio, start: usize, samples: usize) -> anyhow::Result<Vec<f32>> {
     let mut pcm = vec![0f32; samples * 2];
     for s in &sources(audio, |file| probe_channels(&format!("{root}/{file}")))? {
-        s.add_to(&mut pcm, start, root)?;
+        s.add_to(&mut pcm, start, root, &Cancel::default())?;
     }
     Ok(pcm)
 }
 
 impl Source<'_> {
     /// Suma a `pcm`, que empieza en la muestra `start` de la mezcla, lo que suena en él de estos tramos.
-    fn add_to(&self, pcm: &mut [f32], start: usize, root: &str) -> anyhow::Result<()> {
+    fn add_to(&self, pcm: &mut [f32], start: usize, root: &str, cancel: &Cancel) -> anyhow::Result<()> {
         let end = start + pcm.len() / 2;
         // De cada tramo: su inicio en la mezcla y en lo decodificado, y qué muestras suyas caen en esta ventana.
         let spans: Vec<_> = self
@@ -105,6 +112,11 @@ impl Source<'_> {
         let mut block = Vec::with_capacity(BLOCK);
         let mut pos = 0usize;
         loop {
+            if cancel.is_set() {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(Aborted.into());
+            }
             block.clear();
             (&mut stdout).take(BLOCK as u64).read_to_end(&mut block)?;
             let decoded: Vec<[f32; 2]> = block.chunks_exact(8).map(bytemuck::pod_read_unaligned).collect();
@@ -283,13 +295,13 @@ mod tests {
         let mut a = strings(&["-v", "error", "-y"]);
         a.extend(args.split(' ').map(String::from));
         a.push(tmp(name));
-        ffmpeg::run(&a).unwrap();
+        ffmpeg::run(&a, &Cancel::default()).unwrap();
     }
 
     /// Mezcla como el motor y devuelve el resultado decodificado (canal izquierdo, canal derecho).
     fn mixed(name: &str, json: serde_json::Value) -> [Vec<f32>; 2] {
         let out = tmp(&format!("{name}.m4a"));
-        mix(&format!("{}/target", env!("CARGO_MANIFEST_DIR")), &audio(json), &out).unwrap();
+        mix(&format!("{}/target", env!("CARGO_MANIFEST_DIR")), Some(&audio(json)), &out, &Sound::default(), &[], &Cancel::default()).unwrap();
         let raw = Command::new("ffmpeg").args(["-v", "error", "-i", &out, "-f", "f32le", "-ar", "48000", "-"]).output().unwrap().stdout;
         let s: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         [0, 1].map(|c| s.iter().skip(c).step_by(2).copied().collect())
@@ -348,9 +360,10 @@ mod tests {
         near(tone(&l, 0.5, 440.0), 0.4, "suena el que tiene sonido");
         let root = format!("{}/target", env!("CARGO_MANIFEST_DIR"));
         let only = audio(serde_json::json!({ "file": "test-mudo.mp4", "clips": [clip("test-mudo.mp4")] }));
-        assert!(!mix(&root, &only, &tmp("nada.m4a")).unwrap(), "sin nada que suene no hay mezcla");
+        let nothing = |a: &Audio| mix(&root, Some(a), &tmp("nada.m4a"), &Sound::default(), &[], &Cancel::default());
+        assert!(!nothing(&only).unwrap(), "sin nada que suene no hay mezcla");
         let gone = audio(serde_json::json!({ "file": "no-existe.mp3", "clips": [clip("no-existe.mp3")] }));
-        assert!(mix(&root, &gone, &tmp("nada.m4a")).unwrap_err().to_string().contains("no-existe.mp3"));
+        assert!(nothing(&gone).unwrap_err().to_string().contains("no-existe.mp3"));
     }
 
     #[test]
@@ -410,7 +423,7 @@ mod tests {
             let mut all = Vec::new();
             for start in (0..length(&s)).step_by(window) {
                 let mut part = vec![0.0; window.min(length(&s) - start) * 2];
-                s.iter().for_each(|s| s.add_to(&mut part, start, &root).unwrap());
+                s.iter().for_each(|s| s.add_to(&mut part, start, &root, &Cancel::default()).unwrap());
                 all.extend(part);
             }
             all

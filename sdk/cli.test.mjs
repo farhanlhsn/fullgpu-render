@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resolve as resolvePath } from "node:path";
-import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage } from "./cli.mjs";
+import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
 
 test("parseArgs: render con composición, salida y carpeta de medios opcional", () => {
   assert.deepEqual(parseArgs(["render", "video.mjs", "out.mp4"]), { command: "render", entry: "video.mjs", compositionId: undefined, out: "out.mp4", mediaRoot: undefined, props: undefined, json: false });
@@ -52,6 +52,12 @@ test("inspectFfmpeg detecta NVENC y CUDA en la salida de ffmpeg", () => {
   const hwaccels = "Hardware acceleration methods:\ncuda\nd3d11va\n";
   assert.deepEqual(inspectFfmpeg(encoders, hwaccels), { nvenc: true, cuda: true });
   assert.deepEqual(inspectFfmpeg(" V..... libx264", "Hardware acceleration methods:\nvaapi\n"), { nvenc: false, cuda: false });
+});
+
+test("missingOutputs: los formatos que ese ffmpeg no puede hacer", () => {
+  const all = ["hevc_nvenc", "av1_nvenc", "libvpx", "libvpx-vp9", "prores_ks", "libmp3lame", "libopus", "libwebp"].map((e) => ` V....D ${e}   x`);
+  assert.deepEqual(missingOutputs(all.join("\n")), []);
+  assert.deepEqual(missingOutputs(all.filter((l) => !/libvpx |av1/.test(l)).join("\n")), ["av1 (av1_nvenc)", "vp8 (libvpx)"]);
 });
 
 test("parseArgs: proyecto React/Remotion con id de composición, props JSON y carpeta public", () => {
@@ -136,6 +142,47 @@ test("engineMissingMessage explica cómo seguir cuando no hay binario para la ve
 test("parseArgs entiende studio y su alias preview", () => {
   assert.deepEqual(parseArgs(["studio", "src/index.tsx"]), { command: "studio", entry: "src/index.tsx", mediaRoot: undefined, props: undefined, port: 0, open: true });
   assert.deepEqual(parseArgs(["preview", "a.mjs", "--no-open", "--port", "4000", "--public-dir", "p", "--props", '{"a":1}']), { command: "studio", entry: "a.mjs", mediaRoot: "p", props: { a: 1 }, port: 4000, open: false });
-  assert.throws(() => parseArgs(["studio", "a.mjs", "--port", "x"]), /--port takes a port number/);
+  assert.equal(parseArgs(["studio", "a.mjs", "--port=4000"]).port, 4000);
+  for (const bad of [["--port", "x"], ["--port"], ["--port="]]) assert.throws(() => parseArgs(["studio", "a.mjs", ...bad]), /--port takes a port number/);
   assert.throws(() => parseArgs(["studio"]), /entry file/);
+});
+
+test("parseArgs: opciones de salida con los nombres de Remotion, separadas o con =", () => {
+  const a = parseArgs(["render", "a.mjs", "o.webm", "--codec=vp9", "--crf", "30", "--muted", "--overwrite=false", "--metadata", "title=Hola = tú", "--metadata=x=1", "--frames=0-9", "--gop-size", "12"]);
+  assert.deepEqual([a.out, a.codec, a.crf, a.muted, a.overwrite, a.metadata, a.frames, a.gop], ["o.webm", "vp9", "30", true, false, { title: "Hola = tú", x: "1" }, "0-9", "12"]);
+  assert.equal(parseArgs(["render", "a.mjs", "o.mp4", "--no-overwrite"]).overwrite, false);
+  assert.equal(parseArgs(["render", "a.mjs", "o.mp4", "--quiet"]).log, "error");
+  assert.deepEqual(parseArgs(["still", "a.mjs", "o.png", "--frame", "-1"]).frames, [-1]);
+});
+
+test("parseArgs: lo que no existe es un error; lo de Remotion sin sentido aquí se acepta y se dice", () => {
+  assert.throws(() => parseArgs(["render", "a.mjs", "o.mp4", "--codek", "vp9"]), /Unknown option: --codek/);
+  assert.throws(() => parseArgs(["render", "a.mjs", "o.mp4", "--crf"]), /--crf needs a value/);
+  assert.throws(() => parseArgs(["render", "a.mjs", "o.mp4", "--muted=quizá"]), /is a switch/);
+  assert.throws(() => parseArgs(["render", "a.mjs", "o.mp4", "--metadata", "x"]), /key=value/);
+  assert.throws(() => parseArgs(["render", "a.mjs", "o.mp4", "--log", "todo"]), /--log must be one of/);
+  const a = parseArgs(["render", "a.mjs", "o.mp4", "--gl", "angle", "--concurrency=4", "--disable-web-security"]);
+  assert.deepEqual([a.out, a.ignored], ["o.mp4", ["--gl", "--disable-web-security"]]);
+});
+
+test("parseArgs: --props también es la ruta de un archivo JSON", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-props-"));
+  try {
+    writeFileSync(join(dir, "p.json"), '{"a":[1]}');
+    writeFileSync(join(dir, "mal.json"), "{");
+    assert.deepEqual(parseArgs(["render", "a.tsx", "o.mp4", "--props", join(dir, "p.json")]).props, { a: [1] });
+    assert.throws(() => parseArgs(["render", "a.tsx", "o.mp4", "--props", join(dir, "mal.json")]), /mal\.json is not valid JSON/);
+    assert.throws(() => parseArgs(["render", "a.tsx", "o.mp4", "--props", join(dir, "nada.json")]), /valid JSON or the path of a JSON file/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("progressLine: fotogramas hechos, velocidad y lo que falta", () => {
+  assert.equal(progressLine({ stage: "rendering", renderedFrames: 30, totalFrames: 60, progress: 0.5, fps: 120.4, etaSeconds: 0.3 }), "████████████░░░░░░░░░░░░ 30/60 frames  120 fps, 1 s left");
+  assert.match(progressLine({ stage: "rendering", renderedFrames: 1, totalFrames: 60, progress: 0, fps: 1, etaSeconds: 130 }), /2 min 10 s left/);
+  assert.match(progressLine({ stage: "rendering", renderedFrames: 60, totalFrames: 60, progress: 1, fps: 1, etaSeconds: 0 }), /finishing/);
 });
