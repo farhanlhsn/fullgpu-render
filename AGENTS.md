@@ -26,7 +26,7 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
 | `sdk/fonts.mjs`, `media-cache.mjs`, `media-size.mjs` | Project fonts, downloads and their cache in the user's folder, natural sizes |
-| `sdk/react/` | Remotion compatibility. Core: `project.mjs` (esbuild, which package maps to what), `runtime.mjs` (JSX + hooks), `remotion.mjs`, `react.mjs`, `layout.mjs` (Yoga → SDK nodes), `grid.mjs` + `cells.mjs` (CSS grid), `measure.mjs` |
+| `sdk/react/` | Remotion compatibility. Core: `project.mjs` (esbuild, which package maps to what), `runtime.mjs` (JSX + hooks), `remotion.mjs`, `react.mjs`, `layout.mjs` (Yoga → SDK nodes), `grid.mjs` + `cells.mjs` (CSS grid), `table.mjs` + `table-sizes.mjs` (tables), `measure.mjs` |
 | `sdk/react/`, CSS | `values.mjs` (`calc()`, units), `css.mjs`, `paint.mjs`, `effects.mjs` (transforms), `lists.mjs`, `svg.mjs`; stylesheets: `stylesheet.mjs`, `styles.mjs`, `css-bundle.mjs`, `tailwind.mjs` |
 | `sdk/react/`, packages | One file per `@remotion/*` package that needs its own version (`transitions.mjs`, `lottie.mjs`, `gif.mjs`...); canvases: `canvases.mjs`, `three.mjs`, `skia.mjs`, `rive.mjs`, `image.mjs` (2D), `effect-chain.mjs` |
 | `sdk/bundle.mjs`, `browser/player/` | `fullgpu bundle` and the web player: `element.mjs` (`<fullgpu-player>`), `react.mjs` (`Player`), `core.mjs`, `draw.mjs` + `gpu.mjs` (the compositor in WebGPU), `text.mjs`, `media.mjs`. `sdk/platform.mjs` is what differs between Node and a browser (`platform.browser.mjs`) |

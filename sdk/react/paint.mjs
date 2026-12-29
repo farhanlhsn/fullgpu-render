@@ -48,19 +48,22 @@ const RELIEF = new Set(["inset", "outset"]);
 function shaded(css, dark) {
   const [r, g, b, a] = color(css);
   const far = (to) => (r - to) ** 2 + (g - to) ** 2 + (b - to) ** 2;
-  // Casi negro, lo aclara por los dos lados; y casi blanco, no lo aclara más.
-  if (far(0) <= 3072) return `rgba(${[r, g, b].map((c) => Math.min(255, Math.round(c) + (dark ? 84 : 168))).join(", ")}, ${a})`;
-  if (!dark && far(255) <= 1200) return css;
-  const v = Math.max(r, g, b) / 255;
-  const out = v ? [r, g, b].map((c) => Math.round(c * (dark ? Math.max(0, v - 0.33) : Math.min(1, v + 0.33)) / v)) : [84, 84, 84];
+  if (!dark && far(255) <= 1200) return css; // ya es casi blanco
+  const shift = (rgb, by) => {
+    const v = Math.max(...rgb) / 255;
+    return v ? rgb.map((c) => Math.round((c * Math.min(1, Math.max(0, v + by))) / v)) : [84, 84, 84];
+  };
+  const rgb = [r, g, b];
+  // Lo casi negro se aclara por los dos lados.
+  const out = far(0) > 3072 ? shift(rgb, dark ? -0.33 : 0.33) : dark ? shift(rgb, 0.33) : shift(shift(rgb, 0.33), 0.33);
   return `rgba(${out.join(", ")}, ${a})`;
 }
 
 /**
- * Borde de una caja: { width, style, color } de cada lado, leyendo las propiedades en el orden en que están escritas (un atajo
- * pisa lo de antes). null si no hay ninguno. `warn(mensaje)` para lo que se pinta de otra manera.
+ * Lo que dice un estilo del borde de cada lado, { width, style, color }, leyendo las propiedades en el orden en que están escritas (un
+ * atajo pisa lo de antes): [arriba, derecha, abajo, izquierda], o null si no dice nada.
  */
-export function bordersOf(style, ts, warn = () => {}) {
+export function saidBorders(style, ts, warn = () => {}) {
   let sides = null;
   const set = (names, part, v) => {
     sides ??= Object.fromEntries(SIDES.map((s) => [s, { width: 3, style: "none", color: "currentColor" }]));
@@ -84,9 +87,12 @@ export function bordersOf(style, ts, warn = () => {}) {
       warn(`${k}: ${e.message}`);
     }
   }
-  if (!sides) return null;
-  const all = SIDES.map((s, i) => {
-    const { width, style: look, color: c } = sides[s];
+  return sides && SIDES.map((s) => sides[s]);
+}
+
+/** Borde de una caja como se pinta: { width, style, color } de cada lado. null si no hay ninguno. `warn(mensaje)` para lo que se pinta de otra manera. */
+export function bordersOf(style, ts, warn = () => {}) {
+  const all = saidBorders(style, ts, warn)?.map(({ width, style: look, color: c }, i) => {
     if (look === "none" || look === "hidden" || !STYLES.has(look) || !(width > 0)) return { width: 0, style: "solid", color: "transparent" };
     const out = { width: whole(width), style: look, color: "transparent" };
     try {
@@ -104,7 +110,7 @@ export function bordersOf(style, ts, warn = () => {}) {
     }
     return out;
   });
-  return all.some((s) => s.width) ? all : null;
+  return all?.some((s) => s.width) ? all : null;
 }
 
 /** El borde de bordersOf como lo toma un rect del SDK: un solo valor si los cuatro lados son iguales. */

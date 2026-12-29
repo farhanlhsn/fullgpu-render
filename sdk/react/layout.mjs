@@ -17,12 +17,14 @@ import { Cells } from "./cells.mjs";
 import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } from "./effects.mjs";
 import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
 import { frameStyle, natural as naturalFrame, pageNode } from "./iframe.mjs";
+import * as tables from "./table.mjs";
 
 /** Estilo de texto inicial, y con él las propiedades que se heredan. */
 export const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal",
   WebkitTextFillColor: null, WebkitTextStrokeWidth: 0, WebkitTextStrokeColor: null, paintOrder: null, wordSpacing: 0, textIndent: 0, visibility: "visible", overflowWrap: "normal", wordBreak: "normal", textWrap: "wrap",
   fontVariant: null, fontVariantNumeric: null, fontVariantCaps: null, fontVariantLigatures: null, fontFeatureSettings: null, fontKerning: null,
-  listStyleType: "disc", listStylePosition: "outside", listStyleImage: "none", accentColor: "auto", colorScheme: "normal" };
+  listStyleType: "disc", listStylePosition: "outside", listStyleImage: "none", accentColor: "auto", colorScheme: "normal",
+  borderCollapse: "separate", borderSpacing: [0, 0], captionSide: "top", emptyCells: "show" };
 const INHERITED = Object.keys(ROOT_TEXT);
 // Hoja de estilos del navegador para las etiquetas que más se usan en vídeos (ver uaStyle).
 const UA = {
@@ -74,11 +76,12 @@ const INLINE = new Set(["span", "strong", "b", "em", "i", "a", "small", "code", 
 export const LISTS = new Set(["ul", "ol", "menu"]);
 
 /**
- * Estilos del navegador de una etiqueta. `depth`: dentro de cuántas listas está; `off`: si está en un <fieldset disabled>. Las hojas
- * de estilos (styles.mjs) van encima de ellos.
+ * Estilos del navegador de una etiqueta. `depth`: dentro de cuántas listas está; `off`: si está en un <fieldset disabled>;
+ * `cells`: lo que su tabla dice de sus celdas (ver cellHints en table.mjs). Las hojas de estilos (styles.mjs) van encima de ellos.
  */
-export function uaStyle(n, depth = 0, off = false) {
+export function uaStyle(n, depth = 0, off = false, cells = null) {
   const { type, props } = n;
+  if (type in tables.UA) return tables.uaOf(n, cells);
   if (type === "a") return props?.href == null ? undefined : UA["a[href]"];
   if (type === "iframe") return frameStyle(props ?? {});
   if (!LISTS.has(type)) return UA[type] ?? forms.formStyle(n, off);
@@ -102,7 +105,7 @@ const LAYOUT_PROPS = new Set([
   "margin", "marginTop", "marginRight", "marginBottom", "marginLeft",
   "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", ...Object.keys(LOGICAL),
   "flex", "flexGrow", "flexShrink", "flexBasis", "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignSelf", "alignContent", "order",
-  "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign", ...GRID_PROPS,
+  "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign", "tableLayout", ...GRID_PROPS,
 ]);
 const DECORATION = ["textDecoration", "textDecorationLine", "textDecorationColor", "textDecorationStyle", "textDecorationThickness"];
 const sidesOf = (...names) => names.flatMap((n) => ["", "Width", "Style", "Color"].map((w) => `border${n}${w}`));
@@ -121,7 +124,7 @@ const INLINE_BOX = [/^(margin|padding)(Top|Right|Bottom|Left|Inline|Block)?$/, /
 const isBoxProp = (k) => INLINE_BOX.some((r) => r.test(k));
 
 // Etiquetas que un navegador pinta de una manera que aquí no se sabe: sin avisar faltaría algo en el vídeo.
-const UNDRAWN = new Set(["object", "embed", "math", "picture", "table", "ruby"]);
+const UNDRAWN = new Set(["object", "embed", "math", "picture", "ruby"]);
 const EMPTY = new Set(["object", "embed"]); // ni su contenido
 
 const MEDIA = new Set(["img", "video", "canvas", "svg", "iframe"]);
@@ -160,7 +163,7 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
     author = undefined;
     calculate(node, late, width, height);
     const stack = shuffled(root) ? [] : null;
-    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, tell, sizeOf, scale, pages, turn: 0 }, stack)));
+    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, tell, sizeOf, scale, pages, turn: 0, paint }, stack)));
     for (const n of texts.nodes.splice(0)) n.free();
     if (!(await texts.flush())) return out;
   }
@@ -316,7 +319,15 @@ const MEASURED = {
     if (/%/.test(v)) throw new Error("percentages are not supported yet");
     return fixed(v, ts);
   },
+  borderSpacing: (v, ts) => {
+    if (Array.isArray(v)) return v;
+    const [x, y = x] = (typeof v === "number" ? [v] : css.splitTop(String(v), " ")).map((l) => Math.max(0, fixed(l, ts)));
+    return [x, y];
+  },
 };
+
+// El atributo `align` de HTML mueve también las cajas que no llenan la suya.
+const PUSH = { "-webkit-center": Align.Center, "-webkit-right": Align.FlexEnd };
 
 /** Un elemento con `lang` lo pone en su texto y en el de dentro. */
 const langOf = (n, ts) => (typeof n.props?.lang === "string" ? { ...ts, lang: n.props.lang } : ts);
@@ -325,7 +336,11 @@ function inherit(parentTs, style, warn) {
   const ts = { ...parentTs };
   for (const k of INHERITED) {
     if (style[k] == null) continue;
-    if (k === "color") {
+    if (k === "textAlign") {
+      // Un <th> se centra si nadie de fuera ha dicho cómo se alinea.
+      if (style.textAlign === "-internal-center") ts.textAlign = ts.aligned ? ts.textAlign : "center";
+      else Object.assign(ts, { textAlign: String(style.textAlign).replace("-webkit-", ""), aligned: true, push: PUSH[style.textAlign] });
+    } else if (k === "color") {
       if (/^currentcolor$/i.test(style.color)) continue;
       try {
         // currentColor dentro de otro color es el que se hereda.
@@ -605,7 +620,7 @@ function box(n, parent, warn) {
   author = n.owner;
   let style;
   try {
-    style = normalize(n.props.style, uaStyle(n, parent.ts.lists, parent.ts.off), parent.style, warn);
+    style = normalize(n.props.style, uaStyle(n, parent.ts.lists, parent.ts.off, parent.ts.cells), parent.style, warn);
   } catch (e) {
     warn(e.message);
     style = {};
@@ -613,6 +628,8 @@ function box(n, parent, warn) {
   if (style.display === "none") return [];
   const form = forms.isForm(n) && forms.control(n, style, parent, inherit(parent.ts, style, warn), warn);
   if (form) ({ n, style } = form);
+  const tabular = /table/.test(style.display);
+  if (tabular) style = tables.blockified(style, isOut(style) || parent.tag === "#root" || (parent.kind != null && (isFlex(parent.style) || isGrid(parent.style))));
   if (UNDRAWN.has(n.type)) warn(EMPTY.has(n.type) ? `<${n.type}> is not drawn yet: only its box is` : `<${n.type}> is laid out like a plain <div>: its default look is not supported yet`);
   if (n.type === "audio") return [{ kind: "audio", host: n, style, children: [] }];
   const isSvg = n.type === "svg";
@@ -636,6 +653,13 @@ function box(n, parent, warn) {
   if (MEDIA.has(n.type) || EMPTY.has(n.type)) return [b];
   const flex = isFlex(style) || isGrid(style);
   const inside = quoted(n, b.ts);
+  if (n.type === "table") b.ts.cells = tables.cellHints(n.props);
+  const parts = tabular ? tables.partsOf(style.display, inside) : null;
+  if (parts) {
+    b.children = parts.flatMap((c) => box(c, b, warn));
+    if (tables.isTable(style)) tables.shape(b, holds(style), warn);
+    return [b];
+  }
   if (!flex && inside.length && inside.every(isInlineText)) {
     line(b, inside, warn);
     return [b];
@@ -728,7 +752,7 @@ function flow(nodes, b, warn) {
     }
     row = [];
   };
-  for (const n of nodes) {
+  for (const n of tables.adopt(nodes, b)) {
     if (isInlineText(n)) row.push(n);
     else {
       close();
@@ -862,8 +886,8 @@ function flowOf(b) {
   const { style: s } = b;
   const own = b.margin ?? [0, 0];
   const display = s.display ?? "block";
-  const block = b.kind === "element" && b.text == null && !b.sole && !MEDIA.has(b.tag) && !EMPTY.has(b.tag) && !/flex|grid/.test(display);
-  if (!block) return { block, own, leaf: b.grid != null };
+  const block = b.kind === "element" && b.text == null && !b.sole && !MEDIA.has(b.tag) && !EMPTY.has(b.tag) && !/flex|grid/.test(display) && !b.table && !b.part;
+  if (!block) return { block, own, leaf: b.grid != null || b.part };
   // Un contexto de formato propio guarda dentro los márgenes de sus hijos.
   const apart = !inBlock(b) || clips(s) || /^(flow-root|inline-|table)/.test(display);
   const pad = boxSides(s, "padding");
@@ -1086,10 +1110,11 @@ const isColumn = (s) => /^column/.test(s.flexDirection);
 function contentWidth(b, texts, max, loose = false, own = true) {
   if (b.kind === "text") return textWidth(b, texts, max, loose);
   const { style: s, ts } = b;
+  if (b.elastic && !max) return sizeAt(s.minWidth, ts) ?? 0;
   const edges = insetOf(b, 0);
   let w = own ? sizeAt(s.width, ts) : null;
-  if (w != null) w = Math.max(w, edges);
-  else if (MEDIA.has(b.tag)) w = /%/.test(s.width) ? 0 : b.node.getComputedWidth();
+  if (w != null) w = Math.max(w, edges, b.table ? edges + b.grid.across(false) : 0);
+  else if (MEDIA.has(b.tag)) w = !/%/.test(s.width) ? b.node.getComputedWidth() : b.elastic ? naturalWidth(b, texts) : 0;
   else if (b.grid) w = edges + b.grid.across(max);
   else if (b.text != null) w = edges + textWidth(b, texts, max, loose);
   else {
@@ -1103,7 +1128,8 @@ function contentWidth(b, texts, max, loose = false, own = true) {
 
 /** Lo que mide de largo un texto entero, o su palabra más larga. */
 function textWidth(b, texts, max, loose) {
-  const all = measureText(b, texts, null).width;
+  let all = measureText(b, texts, null).width;
+  for (const { box } of b.runs ?? []) if (max && box?.elastic) all = Math.max(all, contentWidth(box, texts, true));
   if (max || nowrap(b.ts) || (loose && all <= b.node.getComputedWidth() - insetOf(b, 0) + 0.01)) return all;
   const boxes = (b.runs ?? []).filter((r) => r.box).map((r) => contentWidth(r.box, texts, false) + marginsOf(r.box, 0));
   // Un poco más, en 1/64 px como Chrome: que al redondear no se parta la palabra.
@@ -1116,9 +1142,9 @@ function contentHeight(b, texts, own = true) {
   const edges = b.kind === "text" ? 0 : insetOf(b, 1);
   const px = own && b.kind !== "text" && !(b.parentFlex && s.flex != null && along(b) && fromZero(b) && heightBy(b.parent) !== true) ? sizeAt(s.height, ts) : null;
   let h;
-  if (px != null) h = Math.max(px, edges);
+  if (px != null && !b.table) h = Math.max(px, edges);
   else if (MEDIA.has(b.tag)) h = b.high ? edges + Math.max(0, b.high()) : node.getComputedHeight();
-  else if (b.grid) h = edges + b.grid.size(Math.max(0, node.getComputedWidth() - insetOf(b, 0)), null).height;
+  else if (b.grid) h = Math.max(px ?? 0, edges + b.grid.size(Math.max(0, node.getComputedWidth() - insetOf(b, 0)), b.table && !own ? 0 : null).height);
   else if (b.text != null) h = edges + measureText(b, texts, nowrap(ts) ? null : node.getComputedWidth() - (b.kind === "text" ? 0 : insetOf(b, 0))).height;
   else {
     const all = inFlow(b).map((c) => contentHeight(c, texts) + c.node.getComputedMargin(Edge.Top) + c.node.getComputedMargin(Edge.Bottom));
@@ -1437,6 +1463,7 @@ function applyStyle(node, b, warn, late) {
     set(prop, () => putLength(b, v, axis, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late, { px }));
   }
   const margin = boxSides(s, "margin");
+  if (block && b.parent.ts.push && (b.table || !/^(auto|undefined)$/.test(s.width))) node.setAlignSelf(b.parent.ts.push);
   if (block) {
     // Los de arriba y abajo se funden con los de las cajas vecinas (ver margins.mjs); los automáticos son 0.
     b.margin = [0, 0];
@@ -1450,7 +1477,7 @@ function applyStyle(node, b, warn, late) {
     }
     if (!nothing(s.minHeight) && !flex && b.text == null) watch(b, late);
     // Sin ancho, una caja en bloque llena la suya aunque sus márgenes sean automáticos: solo la centran si max-width la encoge.
-    if ((s.width == null || s.width === "auto") && (margin.Left === "auto" || margin.Right === "auto")) {
+    if (!b.table && (s.width == null || s.width === "auto") && (margin.Left === "auto" || margin.Right === "auto")) {
       const other = [margin.Left, margin.Right].find((v) => v != null && v !== "auto");
       set("margin", () => putLength(b, other == null ? "100%" : `calc(100% - ${typeof other === "number" ? `${other}px` : other})`, 0, (l) => node.setWidth(l), late));
     }
@@ -1485,6 +1512,12 @@ function applyStyle(node, b, warn, late) {
     if (w > 0 && h > 0) node.setAspectRatio(w / h);
     else warn(`aspectRatio "${s.aspectRatio}" is not supported`);
   }
+}
+
+/** Ancho de una imagen, un vídeo o un dibujo sin que nada lo diga: lo que pide a una tabla aunque el suyo sea un %. */
+function naturalWidth({ tag, host }, texts) {
+  const size = tag === "svg" ? svgNatural(host.props) : tag === "canvas" ? canvasSize(host) : texts.sizeOf(host.props.src);
+  return size?.w ?? 300;
 }
 
 /** Un <img>, un <video> o un <canvas> sin ancho o sin alto: lo que falta sale del tamaño de su archivo o de sus píxeles, sin deformarlo. */
@@ -1742,8 +1775,11 @@ function baselineOf(b, texts) {
   }
   const flow = b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
   b.grid?.settle();
+  if (b.table) return b.grid.baseline();
+  // En un bloque cuenta la última línea, y una tabla no lo es.
   if (!/flex$|grid$/.test(b.style.display)) flow.reverse();
   for (const c of flow) {
+    if (c.table && !/flex$|grid$/.test(b.style.display)) continue;
     const y = baselineOf(c, texts);
     if (y != null) return (c.cell?.[1] ?? 0) + c.node.getComputedTop() + y;
   }
@@ -1867,6 +1903,14 @@ function yogaTree(b, texts, warn, late) {
     node.setMeasureFunc((...given) => b.grid.measure(...given));
     return node;
   }
+  if (b.table && b.tag !== "#rows") {
+    const grid = new tables.Table(b, texts, warn, { yogaTree, hang, calculate, measureText, contentWidth, boxSides, nowrap, heightBy, holder, sizeAt });
+    node.setMeasureFunc((...given) => grid.measure(...given));
+    // En un bloque no lo llena: mide lo que su contenido.
+    if (inBlock(b) && (b.style.width ?? "auto") === "auto" && !b.parent.ts.push) node.setAlignSelf(Align.FlexStart);
+    late.push({ b, check: () => grid.grow() });
+    return node;
+  }
   const flex = isFlex(b.style);
   b.children.forEach((c, i) => {
     c.parentFlex = flex;
@@ -1900,7 +1944,7 @@ function radiusOf({ style, ts }, w, h, warn) {
  * esquina de la caja respecto del píxel del que sale.
  */
 function filled(b, { x, y, width, height, radius }, rest) {
-  if (b.text != null) return false;
+  if (b.text != null || b.extra) return false;
   b.grid?.settle();
   return b.children.every((c) => {
     if (c.kind === "audio") return true;
@@ -2001,6 +2045,7 @@ function shuffled(root) {
       if ((c.layer?.own || paints(c)) && late(key)) return true;
       if (!c.layer?.own && visit(c, key)) return true;
     }
+    if (b.joined && b.extra && late(owner)) return true; // los bordes fundidos van encima de las celdas
     return false;
   };
   return visit(root, [0, 0]);
@@ -2076,7 +2121,7 @@ function emitBox(b, corners, texts, opts, stack) {
   // Una caja oculta no pinta lo suyo, pero guarda su sitio y se ven los hijos que digan `visible`.
   const hidden = b.ts.visibility !== "visible";
   if (hidden) delete group.backdrop;
-  const { behind, front, through } = hidden || !(has & PAINTED || b.host?.skin) ? { behind: [], front: [], through: [] } : b.host?.skin ? skinned(b, w, h, dy, opts) : paint(b, w, h, radius, opts);
+  const { behind, front, through } = hidden || !(has & PAINTED || b.host?.skin) ? { behind: [], front: [], through: [] } : b.host?.skin ? skinned(b, w, h, dy, opts) : (b.paint ?? paint)(b, w, h, radius, opts, rest);
   kids.push(...behind);
   if (b.host?.art && !hidden) kids.push(...b.host.art(w, h));
 
@@ -2090,11 +2135,12 @@ function emitBox(b, corners, texts, opts, stack) {
     return [group];
   }
   const hides = ["overflow", "overflowX", "overflowY"].some((k) => s[k] != null && !/^visible\b/.test(s[k]));
-  const [bl, bt, br, bb] = edges;
+  const [bl, bt, br, bb] = b.trim ?? edges;
   const pad = { x: bl, y: bt, width: w - bl - br, height: h - bt - bb, radius: look.insetRadius(radius, w, h, [bt, br, bb, bl]) };
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
   const inherits = hides ? filled(b, { ...pad, width: W - bl - br, height: H - bt - bb }, rest) : look.isRound(corners);
-  const inner = [];
+  const extra = hidden ? null : b.extra?.(b, rest, opts);
+  const inner = extra ? [...extra.under] : [];
   if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
   b.looks = viewOf(s, W, H, b.ts, warn);
   if (b.looks) Object.assign(b.looks, { x: b.looks.x + dx, y: b.looks.y + dy });
@@ -2108,6 +2154,7 @@ function emitBox(b, corners, texts, opts, stack) {
   const from = layers?.length;
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts, undefined, layers));
   for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers));
+  if (extra) inner.push(...extra.over);
   const clips = hides && !inherits;
   if (own) inner.splice(0, inner.length, ...stacked(layers, inner));
   // Las capas que salen de aquí para ordenarse fuera se llevan el sitio de la caja, y lo que recorta.

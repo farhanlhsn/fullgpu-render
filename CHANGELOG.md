@@ -71,6 +71,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - CSS grid.
 - Form elements in React components: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<fieldset>`, `<progress>`, `<meter>`, `<details>`, `<dialog open>`...
   They look as in Chrome until a style says otherwise, and stylesheets can use `::placeholder`, `:checked`, `:disabled` and the like.
+- Tables: `<table>` and its parts, and `display: table` and `table-*`, laid out as in Chrome: automatic and fixed columns, spans, collapsed borders, captions, `verticalAlign`,
+  and `opacity`, `transform` and `filter` on rows and cells.
 - 2D and 3D transforms (`skew`, `rotateX`, `rotateY`, `perspective`, `preserve-3d`, `backfaceVisibility`, `matrix3d`), all the `filter` functions, `backdropFilter`, blend
   modes and `isolation`, in React components and on SDK groups and nodes.
 - Layout JSON: optional `times` on streams and audio clips, and the `transition` draw.
@@ -135,6 +137,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Text on Linux: a missing font (including the default Segoe UI) took its spaces from the emoji font, which made them over
   four times too wide. It now falls back to one installed sans-serif, and generic families, Arial, Times New Roman and
   Courier New resolve to the same fonts as in Chrome.
+- `inset` and `outset` borders of a color close to black are lighter on both sides, as in Chrome.
 - Shadows are blurred with a Gaussian (sigma = blur / 2), like CSS `box-shadow`, instead of a shorter smoothstep ramp.
   Existing shadows look softer and reach farther.
 

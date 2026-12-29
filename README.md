@@ -115,7 +115,7 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
   `calculateMetadata`, `delayRender`...
 - Packages: `@remotion/transitions`, `media`, `media-utils`, `motion-blur`, `layout-utils`, `google-fonts`, `fonts`, `gif`, `lottie`, `noise`, `paths`, `shapes`, `captions`,
   `light-leaks`, `gsap`, `rough-notation`, `three`, `skia`, `rive`, `effects` and more, and icon and chart packages such as lucide-react or d3.
-- CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox and grid, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
+- CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox, grid and tables, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
 - `<svg>`, `<canvas>` (2D and WebGPU), web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
@@ -132,7 +132,7 @@ npm install @remotion/rive @napi-rs/canvas                         # Rive
 npm install @remotion/effects webgpu @napi-rs/canvas               # effects
 ```
 
-**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `effects` on `<HtmlInCanvas>`, and `<table>`.
+**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, and `effects` on `<HtmlInCanvas>`.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
 [`docs/llms-full.txt`](docs/llms-full.txt).
 

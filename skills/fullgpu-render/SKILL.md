@@ -108,7 +108,7 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Audio: any number of `<Audio>` files play together, with `volume` (a number, or a function of the frame for fades),
   `playbackRate` and `loop`. A `<Video>` plays its own sound: pass `muted` if you do not want it, and do not add an `<Audio>`
   with the same file on top. In the SDK, `video()` is silent unless you pass `volume`.
-- 3D transforms, filters, `backdropFilter`, blend modes and CSS grid work as in a browser. A blur or a backdrop as large as the frame is the most
+- 3D transforms, filters, `backdropFilter`, blend modes, CSS grid and `<table>` work as in a browser. A blur or a backdrop as large as the frame is the most
   expensive thing you can draw; dozens of them slow the render down.
 - Icons, lines and charts: use `<svg>` (icon packages such as lucide-react, `@remotion/shapes`, `@remotion/paths` and d3 scales
   work), or `svg({ svg: "<svg viewBox=...>", x, y, width, height })` in the SDK. To make a line draw itself, animate
