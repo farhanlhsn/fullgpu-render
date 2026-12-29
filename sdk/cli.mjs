@@ -312,6 +312,11 @@ async function doctor() {
   if (ff) add(!without.length, without.length ? `ffmpeg cannot write: ${without.join(", ")}` : "ffmpeg has the encoders of every output format", "Only needed for those formats: use a full ffmpeg build", true);
   const bin = await findBinary({ download: false });
   add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
+  const { glMissing, glName, hasGl } = await import("./react/gl.mjs");
+  if (hasGl()) {
+    const why = glMissing();
+    add(!why, why ? `WebGL does not work: @kmamal/gl ${why}` : `WebGL: ${glName()}`, "Only needed by projects that use it: update the GPU driver", true);
+  }
   const ok = checks.every((c) => c.ok || c.optional);
   const text = checks.map((c) => `${c.ok ? "ok  " : c.optional ? "note" : "fail"}  ${c.label}${c.ok ? "" : `\n      ${c.fix}`}`).join("\n");
   return { ok, result: { checks }, text };

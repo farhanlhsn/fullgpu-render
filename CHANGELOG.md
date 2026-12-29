@@ -44,6 +44,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Warnings for video files that are damaged, cut short, slow to decode, without a picture or with colors that are not supported. `check` finds most of them without
   rendering, and the Studio lists them with their component until the file is fixed.
 - `onVideoFrame` on `<Video>` and `<OffthreadVideo>`, and `drawImage()` with a `<video>`, to paint a video in a canvas.
+- WebGL and GLSL, with the optional package `@kmamal/gl` (ANGLE, the WebGL of Chrome): `getContext("webgl" | "webgl2")` on `<canvas>`, `OffscreenCanvas` and
+  `document.createElement("canvas")`, `ShaderMaterial`, `RawShaderMaterial`, `onBeforeCompile` and your own `WebGLRenderer` in `@remotion/three`, `postprocessing` and
+  `@react-three/postprocessing`, and the effects that only have a WebGL version. It needs a GPU, but no browser and no display. `fullgpu doctor` says whether it works.
+- HTML in a canvas: the `effects`, `onInit` and `onPaint` of `<HtmlInCanvas>`, shader transitions of your own with `makeHtmlInCanvasPresentation()`, the `effects` of a
+  transition, and the blur of `blurSlide()`. Also in the web player and the Studio.
 - Images, videos and sounds from `https://` and `data:` URLs, and `<Gif>` / `<AnimatedImage>`.
 - Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
 - Inline children (`<span>`) with `background`, `padding`, `margin`, `border`, `borderRadius` or `boxShadow`. `verticalAlign`
@@ -116,6 +121,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Videos in Three.js textures, in canvases, with `effects` and inside `<Freeze>` look like the ones that the engine draws: BT.601, full range, HDR, rotated and
   mirrored files, pixels that are not square, transparency, and the same frame at any frame rate or speed. Damaged and cut-short files give the same warnings.
 - Videos in compositions that are not 30 fps played at the wrong speed.
+- React components: texts that follow each other in a flex or grid container (`Frame {frame}`) are one text, as in CSS, and not one item each. A `<canvas>` in a flex
+  container does not shrink below the size of its pixels.
 - A render or a still that starts after the end of a clip shows its last frame instead of green.
 - A video that starts before frame 0 (`<Sequence from={-15}>`) or whose length is not a whole number of frames
   (`trimAfter` with a `playbackRate`) no longer makes the engine reject the layout.

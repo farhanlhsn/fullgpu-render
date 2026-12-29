@@ -266,7 +266,7 @@ DOM. Any other package (d3, lucide-react, react-icons, zod...) bundles normally 
 | Package | Notes |
 |---|---|
 | `@remotion/media`, `media-utils`, `preload`, `gif`, `layout-utils`, `motion-blur`, `fonts`, `google-fonts`, `noise`, `paths`, `shapes`, `captions`, `animation-utils`, `rounded-text-box`, `rough-notation`, `animated-emoji`, `sfx`, `zod-types`, `openai-whisper`, `elevenlabs`, `starburst` | Work as they are |
-| `@remotion/transitions` | `TransitionSeries`, timings and all the presentations, also those that are a shader. With a warning: the `effects` of a presentation are left out, `blurSlide()` slides without blur, and `makeHtmlInCanvasPresentation()` cross-fades |
+| `@remotion/transitions` | `TransitionSeries`, timings and all the presentations, also those that are a shader, with their `effects`. Your own `makeHtmlInCanvasPresentation()` needs a package (see Canvases): without it the two scenes cross-fade, with a warning |
 | `@remotion/light-leaks` | `<LightLeak>` has the timing and colors of Remotion, but its own pattern: a `seed` gives another shape |
 | `@remotion/gsap` | Needs `gsap` in the project. `useGsapTimeline()` animates styles, transforms and SVG attributes. What depends on a size that only the layout knows is taken as 0, with a warning: give the element a size in px. CSS custom properties (`--x`) are not animated |
 | `@remotion/media-parser` | `parseMedia()` and `downloadAndParseMedia()`, with URLs and `staticFile()` |
@@ -306,20 +306,30 @@ What the project paints by itself needs packages that fullgpu-render does not in
 | To use | Install in the project | Notes |
 |---|---|---|
 | `<canvas ref>` with `getContext("2d")` | `npm install @napi-rs/canvas` | Paint in an effect that depends on the frame |
-| `<canvas ref>` with `getContext("webgpu")` | `npm install webgpu` | The same. There is no WebGL |
-| `@remotion/three` | `npm install @remotion/three three @react-three/fiber webgpu` | `three` 0.167 or later, drawn with its WebGPU renderer. What is written in GLSL (`ShaderMaterial`, `onBeforeCompile`, `@react-three/postprocessing`) is skipped with a warning: use node materials (TSL) |
+| `<canvas ref>` with `getContext("webgl")` or `"webgl2"` | `npm install @napi-rs/canvas @kmamal/gl@next` | The same. It is ANGLE, the WebGL of Chrome, and needs a GPU but no display |
+| `<canvas ref>` with `getContext("webgpu")` | `npm install @napi-rs/canvas webgpu` | The same |
+| `@remotion/three` | `npm install @remotion/three three @react-three/fiber @kmamal/gl@next` | Drawn with the `WebGLRenderer` of Three.js, as in Remotion: `ShaderMaterial`, `RawShaderMaterial`, `onBeforeCompile`, `postprocessing`, `@react-three/postprocessing`, and a renderer that you make yourself |
+| `@remotion/three` on WebGPU | `npm install @remotion/three three @react-three/fiber webgpu` | `three` 0.167 or later. For node materials (TSL), a `WebGPURenderer` of yours, and every scene if `@kmamal/gl` is not installed: then what is written in GLSL is skipped with a warning |
+| `<HtmlInCanvas>` with `effects` or `onPaint`, `makeHtmlInCanvasPresentation()`, `effects` on a transition | `npm install @napi-rs/canvas @kmamal/gl@next` | What you paint with: `2d` needs the first, WebGL the second (`webgpu`, for WebGPU and `@remotion/effects`) |
 | `@remotion/skia` | `npm install @remotion/skia @shopify/react-native-skia` | Drawn on the CPU, the slowest of these. Give the size with `width` and `height`: there is no `onSize` |
 | `@remotion/rive` | `npm install @remotion/rive @napi-rs/canvas` | Images deformed by a mesh are not drawn |
-| `@remotion/effects`, and `effects` on `<Img>`, `<CanvasImage>`, `<Video>` and `<Solid>` | `npm install @remotion/effects webgpu @napi-rs/canvas` | Without them the content is drawn without effects, with a warning. Your own `createEffect()` can use `2d` or `webgpu`, not WebGL |
+| `@remotion/effects`, and `effects` on `<Img>`, `<CanvasImage>`, `<Video>` and `<Solid>` | `npm install @remotion/effects webgpu @napi-rs/canvas` | Without them the content is drawn without effects, with a warning. An effect that only has a WebGL version, or your own `createEffect()` with `webgl2`, needs `@kmamal/gl@next` too |
 
-- Each canvas is copied through the CPU on every frame: use CSS and `<svg>` for what they can draw.
-- To paint a video in a 2D or WebGPU canvas, use `onVideoFrame` of `<Video>` or `<OffthreadVideo>`, or `drawImage()` with the `ref` of an `<Html5Video>`. Its colors
+- Each canvas is copied through the CPU on every frame (about 1.5 ms at 1080p with WebGL): use CSS and `<svg>` for what they can draw.
+- HTML that goes through a canvas (`<HtmlInCanvas>`, your own shader transitions, `blurSlide()`) is drawn first by a second engine process, and costs about 15-20 ms per
+  frame at 1080p. The transitions of `@remotion/transitions` that are a shader do not: they run inside the engine, unless they have `effects`.
+- `@kmamal/gl` is a prerelease and needs Node 22. On Linux it uses the libraries `libX11`, `libXext` and `libxcb`, without a display, and there is no version for Alpine.
+  `HEADLESS_GL_BACKEND=vulkan` (or `opengl`, `opengles`, `swiftshader`) chooses how it reaches the GPU, and `fullgpu doctor` says whether it works.
+- As in a browser, a WebGL canvas is emptied before it is painted again, unless it was made with `preserveDrawingBuffer: true`. Paint every frame from
+  `useCurrentFrame()`, not from the frame before: a render can be split between servers.
+- To paint a video in a canvas, use `onVideoFrame` of `<Video>` or `<OffthreadVideo>`, or `drawImage()` with the `ref` of an `<Html5Video>`. Its colors
   (HDR too), rotation, transparency and timing are the same as in a video that is not in a canvas.
 - `window.devicePixelRatio` is the `--scale` of the render, and 1 in the Studio. Three.js and Skia use it by themselves; for a sharp 2D canvas, multiply its
   `width` and `height` by it and keep the size in `style`.
 - The fonts of the project (see Fonts) also work in the texts of 2D and Skia canvases. `local()` fonts, `size-adjust` and `ascent-override`, `descent-override` and
   `line-gap-override` do not, and give a warning. `matchFont()` of Skia draws a variable font with its default weight.
-- `<HtmlInCanvas>` draws its children as normal HTML, without its `effects` or `onPaint`, and gives a warning.
+- The canvas of `<HtmlInCanvas>` keeps what `onPaint` painted in the frame before, as in Remotion: clear it first. It has `width` × `height` × `pixelDensity` pixels,
+  whatever the `--scale`.
 
 ### CSS
 
@@ -404,8 +414,8 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
   a render draws.
   The layout is the one of the video, whatever the size of the player.
 - **Canvases** use the 2D, WebGL and WebGPU of the browser: `<canvas>`, `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `effects` and `bitmap()`. They do
-  not need the npm packages `webgpu` and `@napi-rs/canvas`, and only Skia paints on the CPU. Three.js uses its WebGL renderer, so a page also shows the GLSL
-  materials that a render skips: check them with `fullgpu still`. While a composition has canvases, no frame is prepared ahead.
+  not need the npm packages `webgpu`, `@kmamal/gl` and `@napi-rs/canvas`, and only Skia paints on the CPU. Three.js uses its WebGL renderer, so without `@kmamal/gl` a
+  page also shows the GLSL materials that a render skips: check them with `fullgpu still`. While a composition has canvases, no frame is prepared ahead.
 - **Videos** are decoded by the browser, with their rotation and transparency, also when their speed changes or they go backwards, and so are their sounds. A file that it cannot decode (ProRes, MPEG-4 Part 2, MJPEG, HEVC in some browsers) is not
   shown, and an `error` event gives its name: H.264, VP9 and AV1 are safe. HDR and BT.2020 videos are shown with the colors of the browser, and a warning says that
   they are not the ones of the render.

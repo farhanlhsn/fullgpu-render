@@ -97,6 +97,9 @@ export function glMissing() {
   }
 }
 
+/** La GPU con la que pinta y por qué API: "NVIDIA... (opengles)". */
+export const glName = () => `${open().renderer} (${open().backend})`;
+
 let told = false;
 /** El lienzo de WebGL de `el` (un <canvas> de image.mjs), o null con un aviso si no se puede. */
 export function openGl(el, kind, attributes) {
