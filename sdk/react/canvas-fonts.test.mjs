@@ -81,6 +81,24 @@ test("report() avisa de las familias de un <canvas> que no tiene nadie", async (
   assert.deepEqual(warnings, [`font "Nadie" is not installed and the project does not load it: its texts in a <canvas> are drawn with another font`]);
 });
 
+test("files() avisa una vez de lo que un <canvas> no entiende de las fuentes: local() y los ajustes de sus medidas", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-test-"));
+  writeFileSync(join(dir, "a.ttf"), new Uint8Array([0, 1, 0, 0]));
+  const warnings = [];
+  const book = new FontBook({ mediaRoot: dir, warn: (m) => warnings.push(m) })
+    .add({ family: "Uno", src: "a.ttf", sizeAdjust: "90%", ascentOverride: "80%" })
+    .add({ family: "Dos", src: [{ local: "Dos Regular" }, "a.ttf"] })
+    .add({ family: "Tres", src: "a.ttf", unicodeRange: "U+0-FF" })
+    .add({ family: "Suplente", src: { local: "Arial" }, sizeAdjust: "107%" });
+  book.wrap(async ([{ locals }]) => [{ locals: locals.map(() => true) }]);
+  const files = async (font) => (await book.files([{ font, weight: 400, italic: false, text: "x" }])).map((f) => f.family);
+  assert.deepEqual([await files("Uno"), await files("Uno, serif"), await files("Dos"), await files("Tres, Suplente")], [["Uno"], ["Uno"], [], ["Tres"]]);
+  assert.deepEqual(warnings, [
+    'the font "Uno" has ascent-override, size-adjust, which a <canvas> ignores: its texts there have the size and the metrics of the file',
+    'the font "Dos" is local("Dos Regular"), which does not work in a <canvas>: its texts there are drawn with another font. Load its file instead',
+  ]);
+});
+
 test("isVariable() mira las tablas de un ttf, un woff y un woff2", () => {
   const plain = (tag) => Buffer.concat([Buffer.from([0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]), Buffer.from(tag), Buffer.alloc(12)]);
   assert.deepEqual([plain("fvar"), plain("glyf")].map(isVariable), [true, false]);

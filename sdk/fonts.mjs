@@ -161,9 +161,17 @@ export class FontBook {
     return (this.#copy ??= this.#faces.map(({ family, src, weight, italic, unicodeRange, ...f }) => ({ family, src, weight, style: italic ? "italic" : "normal", unicodeRange, ...Object.fromEntries(OVERRIDES.map((k) => [k, f[k]])) })));
   }
 
-  /** Como need(), con la ruta absoluta de cada archivo y solo las que tienen uno. */
+  /** Como need(), para un <canvas>: con la ruta absoluta de cada archivo y solo las que tienen uno. Avisa de lo que allí no se puede. */
   async files(specs) {
-    return (await this.need(specs)).filter((f) => f.file).map((f) => ({ ...f, file: resolve(this.mediaRoot, f.file) })).filter((f) => existsSync(f.file));
+    const found = await this.need(specs);
+    const asked = new Set(specs.flatMap(runs).map((r) => families(r.font)[0]?.toLowerCase())); // las demás son por si falta
+    for (const f of found) {
+      if (!asked.has(f.family.toLowerCase())) continue;
+      const ignored = OVERRIDES.filter((k) => f[k] != null).map((k) => k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`));
+      if (f.local) this.warn(`the font "${f.family}" is local("${f.local}"), which does not work in a <canvas>: its texts there are drawn with another font. Load its file instead`);
+      else if (ignored.length) this.warn(`the font "${f.family}" has ${ignored.join(", ")}, which a <canvas> ignores: its texts there have the size and the metrics of the file`);
+    }
+    return found.filter((f) => f.file).map((f) => ({ ...f, file: resolve(this.mediaRoot, f.file) })).filter((f) => existsSync(f.file));
   }
 
   /** Un @font-face, con sus descriptores en minúsculas. */
