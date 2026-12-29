@@ -13,6 +13,10 @@ struct Draw {
   extra: vec4f,  // forma: dirección del degradado (x, y), 1 si hay degradado o 2 si color2 es un recorte, y ancho del trazo
   canvas: vec4f, // ancho y alto del destino, y punto del lienzo que cae en su esquina
   turn: vec4f,   // giro del grupo (coseno, seno) y desplazamiento: p' = R p + t
+  clip: vec4f,      // rectángulo que recorta (x, y, w, h), sin girar
+  clip_turn: vec4f, // su giro, como turn
+  clip_extra: vec4f, // su radio y 1 si hay recorte (0: no se recorta)
+  points: array<vec4f, 16>, // paradas (posición, opacidad) o vértices de la máscara de una capa, de dos en dos
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -42,6 +46,22 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
 fn sd_round_rect(p: vec2f, r: vec4f, radius: f32) -> f32 {
   let q = abs(p - (r.xy + r.zw * 0.5)) - r.zw * 0.5 + vec2f(radius);
   return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// Punto del lienzo en las coordenadas sin girar de un grupo.
+fn unturned(p: vec2f, turn: vec4f) -> vec2f {
+  let q = p - turn.zw;
+  return vec2f(turn.x * q.x + turn.y * q.y, turn.x * q.y - turn.y * q.x);
+}
+
+// Parte del píxel que deja ver el recorte del grupo.
+fn clip_coverage(pos: vec4f) -> f32 {
+  if (d.clip_extra.y < 0.5) {
+    return 1.0;
+  }
+  let q = unturned(pos.xy + d.canvas.zw, d.clip_turn);
+  // Uno más estrecho que un píxel no lo cubre entero.
+  return clamp(0.5 - sd_round_rect(q, d.clip, d.clip_extra.x), 0.0, min(1.0, min(d.clip.z, d.clip.w)));
 }
 
 fn coverage(px: vec2f) -> f32 {
@@ -107,7 +127,7 @@ fn shape_coverage(px: vec2f) -> f32 {
 @fragment
 fn fs_shape(v: VOut) -> @location(0) vec4f {
   let c = fill(v.px);
-  var a = c.a * d.params.z * shape_coverage(v.px);
+  var a = c.a * d.params.z * shape_coverage(v.px) * clip_coverage(v.pos);
   if (d.extra.z > 1.5) {
     a *= 1.0 - clamp(0.5 - sd_round_rect(v.px, d.color2, d.params.x), 0.0, 1.0);
   }
@@ -119,7 +139,7 @@ fn fs_shape(v: VOut) -> @location(0) vec4f {
 // Texto o imagen ya rasterizados (premultiplicados) en una textura que cubre el quad; d.params.x redondea esquinas.
 @fragment
 fn fs_image(v: VOut) -> @location(0) vec4f {
-  return textureSample(img, samp, v.uv) * d.params.z * coverage(v.px);
+  return textureSample(img, samp, v.uv) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
 }
 
 // Coordenada de la fuente de vídeo dentro de la parte mostrada (d.color2), para recortar como object-fit: cover.
@@ -128,16 +148,82 @@ fn video_uv(uv: vec2f) -> vec2f {
 }
 
 // Pantalla: color del vídeo recortado con el rectángulo redondeado.
-fn screen_out(rgb: vec3f, px: vec2f) -> vec4f {
-  let a = d.params.z * coverage(px);
+fn screen_out(rgb: vec3f, v: VOut) -> vec4f {
+  let a = d.params.z * coverage(v.px) * clip_coverage(v.pos);
   return vec4f(rgb * a, a);
+}
+
+fn point(i: i32) -> vec2f {
+  let two = d.points[i / 2];
+  return select(two.zw, two.xy, i % 2 == 0);
+}
+
+// Opacidad de un degradado en t: lineal entre dos paradas, y la de la primera o la última por fuera.
+fn stop_opacity(t: f32, n: i32) -> f32 {
+  var a = point(0);
+  for (var i = 1; i < n; i++) {
+    let b = point(i);
+    if (t < b.x) {
+      return mix(a.y, b.y, clamp((t - a.x) / max(b.x - a.x, 1e-6), 0.0, 1.0));
+    }
+    a = b;
+  }
+  return a.y;
+}
+
+fn inside(sd: f32) -> f32 {
+  return clamp(0.5 - sd, 0.0, 1.0);
+}
+
+// Distancia a un polígono, negativa dentro (con la regla nonzero de CSS).
+fn sd_polygon(p: vec2f, n: i32) -> f32 {
+  var dist = 1e9;
+  var winding = 0;
+  for (var i = 0; i < n; i++) {
+    let a = point(i);
+    let b = point((i + 1) % n);
+    let e = b - a;
+    let w = p - a;
+    dist = min(dist, length(w - e * clamp(dot(w, e) / max(dot(e, e), 1e-9), 0.0, 1.0)));
+    let side = e.x * w.y - e.y * w.x;
+    if (a.y <= p.y && b.y > p.y && side > 0.0) {
+      winding++;
+    } else if (a.y > p.y && b.y <= p.y && side < 0.0) {
+      winding--;
+    }
+  }
+  return select(dist, -dist, winding != 0);
+}
+
+// Máscara de una capa: d.extra.x es la clase (0, ninguna) y d.extra.y, cuántos puntos lleva; d.color es el giro del grupo y
+// d.rect, los dos extremos del degradado lineal o el centro y los radios.
+fn mask_opacity(pos: vec4f) -> f32 {
+  let kind = i32(d.extra.x);
+  if (kind == 0) {
+    return 1.0;
+  }
+  let n = i32(d.extra.y);
+  let p = unturned(pos.xy + d.canvas.zw, d.color);
+  let axis = d.rect.zw - d.rect.xy;
+  let q = p - d.rect.xy;
+  switch (kind) {
+    case 1: { return stop_opacity(dot(q, axis) / max(dot(axis, axis), 1e-6), n); }
+    case 2: { return stop_opacity(length(q / max(d.rect.zw, vec2f(1e-3))), n); }
+    case 3: {
+      // Distancia aproximada a la elipse: la función partida por lo que crece por píxel.
+      let r = max(d.rect.zw, vec2f(1e-3));
+      let f = length(q / r);
+      return inside((f - 1.0) * f / max(length(q / (r * r)), 1e-6));
+    }
+    default: { return inside(sd_polygon(p, n)); }
+  }
 }
 
 // Capa ya compuesta (premultiplicada); d.color2 es la parte de la textura que cubre el quad. También reduce a la mitad:
 // el muestreo lineal en la esquina de cuatro texels es su media.
 @fragment
 fn fs_layer(v: VOut) -> @location(0) vec4f {
-  return textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * d.params.z;
+  return textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * d.params.z * mask_opacity(v.pos) * clip_coverage(v.pos);
 }
 
 // Una pasada de gaussiana separable: d.params.xy es el paso de un texel y d.params.w, sigma en texels. Cada muestra

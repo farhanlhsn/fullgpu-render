@@ -1,0 +1,361 @@
+//! Texturas de textos e imágenes hechas cuando hacen falta. Varios hilos rasterizan lo que van a pedir los próximos
+//! fotogramas y, al pasar de `budget` bytes, se sueltan las texturas que llevan más tiempo sin usarse. Así un texto que
+//! cambia en cada fotograma no guarda una textura por fotograma. El raster es trabajo de CPU: solo sube a la GPU el resultado.
+
+use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use crate::ffmpeg;
+use crate::layout::{Draw, SvgSpec, TextSpec};
+use crate::sharp;
+use crate::svg;
+use crate::text::{TextImage, TextRasterizer};
+
+/// Bytes de GPU para textos e imágenes. Un fotograma que necesita más los tiene igualmente.
+pub const BUDGET: u64 = 512 << 20;
+
+/// Lo que se dibuja con una textura propia; los textos, con su ampliación (`sharp::step`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Key {
+    Text(String, u32),
+    Image(String),
+    /// Con su escalón (`svg::step`).
+    Svg(String, i32),
+}
+
+/// Texturas que usa una lista de dibujo, sin repetir.
+pub fn needs(draws: &[Draw]) -> Vec<Key> {
+    fn walk(draws: &[Draw], out: &mut Vec<Key>) {
+        for d in draws {
+            let key = match d {
+                Draw::Text { id, scale, .. } => Key::Text(id.clone(), sharp::step(*scale)),
+                Draw::Image { id, .. } => Key::Image(id.clone()),
+                Draw::Svg { id, scale, .. } => Key::Svg(id.clone(), svg::step(*scale)),
+                Draw::Group { draws, .. } => {
+                    walk(draws, out);
+                    continue;
+                }
+                Draw::Shape { .. } | Draw::Video { .. } => continue,
+            };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(draws, &mut out);
+    out
+}
+
+/// Un raster listo para subir.
+pub struct Raster {
+    pub image: TextImage,
+    /// Tamaño que tendría sin ampliar.
+    pub size: [u32; 2],
+    /// Cuánto está ampliado.
+    pub k: f32,
+    /// Dónde cae su esquina dentro de lo que dibuja, sin ampliar (un SVG solo guarda la parte pintada).
+    pub at: [f32; 2],
+}
+
+impl From<TextImage> for Raster {
+    fn from(image: TextImage) -> Self {
+        Self { size: [image.w, image.h], image, k: 1.0, at: [0.0; 2] }
+    }
+}
+
+/// De qué sale un raster.
+pub enum Job {
+    Text(Arc<TextSpec>, u32),
+    Image(String),
+    /// Con su escalón y la carpeta de los medios.
+    Svg(Arc<SvgSpec>, i32, String),
+}
+
+impl Job {
+    fn run(self, fonts: &mut Option<TextRasterizer>, max_side: u32) -> anyhow::Result<Raster> {
+        match self {
+            Self::Text(spec, step) => {
+                let fonts = fonts.get_or_insert_with(TextRasterizer::new);
+                let normal = fonts.raster_at(&spec, 1.0);
+                let (size, k) = ([normal.w, normal.h], sharp::enlarge(step, [normal.w, normal.h], max_side));
+                Ok(Raster { image: if k == 1.0 { normal } else { fonts.raster_at(&spec, k) }, size, k, at: [0.0; 2] })
+            }
+            Self::Svg(spec, step, root) => svg::raster(&spec, step, &root, fonts.get_or_insert_with(TextRasterizer::new), max_side),
+            Self::Image(path) => Ok(ffmpeg::load_image(&path)?.into()),
+        }
+    }
+}
+
+/// Donde acaban los rasters (el compositor).
+pub trait Gpu {
+    fn add(&mut self, key: &Key, raster: &Raster);
+    fn remove(&mut self, key: &Key);
+}
+
+enum What {
+    Pending,
+    Ready(anyhow::Result<Raster>),
+    OnGpu,
+}
+
+struct Entry {
+    /// Último fotograma previsto que la usa.
+    last: usize,
+    bytes: u64,
+    what: What,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<Key, Entry>,
+    queue: VecDeque<(Key, Job)>,
+    pending: usize,
+    /// Bytes de lo ya rasterizado, esté o no en la GPU.
+    bytes: u64,
+    /// Fotogramas ya pintados.
+    painted: usize,
+    closed: bool,
+}
+
+impl State {
+    /// Bytes que hacen falta para los fotogramas previstos y aún sin pintar.
+    fn ahead(&self) -> u64 {
+        self.entries.values().filter(|e| e.last >= self.painted).map(|e| e.bytes).sum()
+    }
+}
+
+pub struct Rasters {
+    state: Mutex<State>,
+    changed: Condvar,
+    budget: u64,
+    max_side: u32,
+    threads: usize,
+}
+
+impl Rasters {
+    pub fn new(max_side: u32, budget: u64) -> Arc<Self> {
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 6);
+        let all = Arc::new(Self { state: Mutex::default(), changed: Condvar::new(), budget, max_side, threads });
+        for _ in 0..threads {
+            let all = all.clone();
+            std::thread::spawn(move || all.work());
+        }
+        all
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("estado de los rasters")
+    }
+
+    fn wait<'a>(&self, s: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        self.changed.wait(s).expect("estado de los rasters")
+    }
+
+    fn work(&self) {
+        let mut fonts = None;
+        loop {
+            let (key, job) = {
+                let mut s = self.lock();
+                loop {
+                    if s.closed {
+                        return;
+                    }
+                    if let Some(next) = s.queue.pop_front() {
+                        break next;
+                    }
+                    s = self.wait(s);
+                }
+            };
+            // Un fallo del hilo dejaría al pintor esperando para siempre: sale como error de su fotograma.
+            let done = catch_unwind(AssertUnwindSafe(|| job.run(&mut fonts, self.max_side))).unwrap_or_else(|_| Err(anyhow::anyhow!("could not rasterize {key:?}")));
+            let mut s = self.lock();
+            let bytes = done.as_ref().map_or(0, |r| r.image.rgba.len() as u64);
+            s.pending -= 1;
+            s.bytes += bytes;
+            let e = s.entries.get_mut(&key).expect("lo pendiente no se suelta");
+            (e.bytes, e.what) = (bytes, What::Ready(done));
+            self.changed.notify_all();
+        }
+    }
+
+    /// Prevé lo que usa el fotograma `f` (van en orden) y pide lo que falte. Se adelanta al pintor mientras quepa en
+    /// `budget`; si no, espera. false si ya no hace falta seguir.
+    pub fn plan(&self, f: usize, needs: &[Key], mut job: impl FnMut(&Key) -> anyhow::Result<Job>) -> anyhow::Result<bool> {
+        let mut s = self.lock();
+        while !s.closed && f > s.painted && (s.pending > 2 * self.threads || s.ahead() > self.budget) {
+            s = self.wait(s);
+        }
+        for key in needs {
+            if let Some(e) = s.entries.get_mut(key) {
+                e.last = f;
+                continue;
+            }
+            let job = job(key)?;
+            s.entries.insert(key.clone(), Entry { last: f, bytes: 0, what: What::Pending });
+            s.queue.push_back((key.clone(), job));
+            s.pending += 1;
+        }
+        self.changed.notify_all();
+        Ok(!s.closed)
+    }
+
+    /// Deja en la GPU lo que usa el fotograma `f`, ya previsto, y suelta lo que sobre.
+    pub fn show(&self, gpu: &mut impl Gpu, f: usize, needs: &[Key]) -> anyhow::Result<()> {
+        let mut s = self.lock();
+        while s.bytes > self.budget {
+            let old = s.entries.iter().filter(|(_, e)| e.last < f && matches!(e.what, What::OnGpu)).min_by_key(|(_, e)| e.last);
+            let Some(key) = old.map(|(k, _)| k.clone()) else { break };
+            s.bytes -= s.entries.remove(&key).map_or(0, |e| e.bytes);
+            gpu.remove(&key);
+        }
+        for key in needs {
+            let raster = loop {
+                let e = s.entries.get_mut(key).expect("fotograma sin prever");
+                match std::mem::replace(&mut e.what, What::OnGpu) {
+                    What::OnGpu => break None,
+                    What::Ready(r) => break Some(r?),
+                    What::Pending => e.what = What::Pending,
+                }
+                s = self.wait(s);
+            };
+            if let Some(r) = raster {
+                drop(s);
+                gpu.add(key, &r);
+                s = self.lock();
+            }
+        }
+        Ok(())
+    }
+
+    /// Ya están pintados los primeros `n` fotogramas.
+    pub fn painted(&self, n: usize) {
+        self.lock().painted = n;
+        self.changed.notify_all();
+    }
+
+    /// Nadie va a pedir nada más.
+    pub fn close(&self) {
+        self.lock().closed = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Una GPU de mentira que comprueba que nada se sube dos veces ni se suelta sin estar.
+    #[derive(Default)]
+    struct Fake {
+        now: HashMap<Key, u64>,
+        peak: u64,
+        added: Vec<Key>,
+    }
+
+    impl Gpu for Fake {
+        fn add(&mut self, key: &Key, r: &Raster) {
+            assert!(self.now.insert(key.clone(), r.image.rgba.len() as u64).is_none(), "{key:?} ya estaba");
+            self.added.push(key.clone());
+            self.peak = self.peak.max(self.now.values().sum());
+        }
+        fn remove(&mut self, key: &Key) {
+            assert!(self.now.remove(key).is_some(), "{key:?} no estaba");
+        }
+    }
+
+    fn job(key: &Key) -> anyhow::Result<Job> {
+        match key {
+            Key::Text(id, step) => Ok(Job::Text(Arc::new(TextSpec { text: id.clone(), font_size: 40.0, ..Default::default() }), *step)),
+            Key::Image(path) => Ok(Job::Image(path.clone())),
+            Key::Svg(..) => unreachable!(),
+        }
+    }
+
+    /// Pinta `frames` (lo que usa cada uno) con un hilo que prevé por delante.
+    fn run(frames: Vec<Vec<Key>>, budget: u64) -> (Fake, anyhow::Result<()>) {
+        let rasters = Rasters::new(8192, budget);
+        let (tx, rx) = std::sync::mpsc::sync_channel(48);
+        let (plan, all) = (rasters.clone(), frames.clone());
+        let planner = std::thread::spawn(move || {
+            for (f, needs) in all.into_iter().enumerate() {
+                if !plan.plan(f, &needs, job).unwrap() || tx.send(needs).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut gpu = Fake::default();
+        let mut paint = || -> anyhow::Result<()> {
+            for (f, needs) in rx.iter().enumerate() {
+                rasters.show(&mut gpu, f, &needs)?;
+                assert!(needs.iter().all(|k| gpu.now.contains_key(k)), "el fotograma {f} tiene lo suyo");
+                rasters.painted(f + 1);
+            }
+            Ok(())
+        };
+        let painted = paint();
+        rasters.close();
+        drop(rx);
+        planner.join().unwrap();
+        (gpu, painted)
+    }
+
+    fn text(id: &str) -> Key {
+        Key::Text(id.into(), 1)
+    }
+
+    #[test]
+    fn busca_los_textos_y_las_imagenes_tambien_dentro_de_grupos() {
+        let draws: Vec<Draw> = serde_json::from_str(
+            r#"[ { "kind": "text", "id": "a", "cx": 0, "cy": 0, "opacity": 1, "scale": 1.25 },
+                 { "kind": "text", "id": "a", "cx": 9, "cy": 0, "opacity": 1 },
+                 { "kind": "image", "id": "i", "quad": [0,0,8,8], "radius": 2, "opacity": 1 },
+                 { "kind": "svg", "id": "s", "x": 0, "y": 0, "scale": 2, "opacity": 1 },
+                 { "kind": "group", "rotate": [1, 0, 0], "draws": [ { "kind": "group", "blur": 2, "draws": [ { "kind": "text", "id": "a", "cx": 0, "cy": 0, "opacity": 1, "scale": 3 } ] } ] } ]"#,
+        )
+        .unwrap();
+        assert_eq!(needs(&draws), [text("a"), Key::Image("i".into()), Key::Svg("s".into(), 4), Key::Text("a".into(), 4)]);
+    }
+
+    #[test]
+    fn un_texto_distinto_en_cada_fotograma_no_acumula_texturas() {
+        let title = text("Título");
+        let one = Job::Text(Arc::new(TextSpec { text: "100".into(), font_size: 40.0, ..Default::default() }), 1).run(&mut None, 8192).unwrap().image.rgba.len() as u64;
+        let budget = 20 * one;
+        let (gpu, painted) = run((0..300).map(|f| vec![title.clone(), text(&format!("{}", 100 + f))]).collect(), budget);
+        painted.unwrap();
+        assert_eq!(gpu.added.len(), 301, "cada texto se hace una vez");
+        assert!(gpu.peak < budget + 4 * one, "{} bytes con un límite de {budget}", gpu.peak);
+        assert!(gpu.now.contains_key(&title), "lo que se usa siempre se queda");
+    }
+
+    #[test]
+    fn con_sitio_no_se_suelta_nada_y_lo_que_se_solto_se_rehace_cuando_vuelve() {
+        let loops = |budget| run((0..60).map(|f| vec![text(&format!("n{}", f % 20))]).collect(), budget).0.added.len();
+        assert_eq!(loops(BUDGET), 20);
+        assert!(loops(1) > 20);
+    }
+
+    #[test]
+    fn un_fotograma_que_necesita_mas_que_el_limite_se_pinta_igual() {
+        let (gpu, painted) = run((0..5).map(|f| (0..40).map(|i| text(&format!("{f}-{i}"))).collect()).collect(), 1);
+        painted.unwrap();
+        assert_eq!(gpu.added.len(), 200);
+        assert_eq!(gpu.now.len(), 40, "solo queda lo del último");
+    }
+
+    #[test]
+    fn una_ampliacion_guarda_el_tamano_normal() {
+        let [one, four] = [1, 4].map(|step| job(&Key::Text("Ab".into(), step)).unwrap().run(&mut None, 8192).unwrap());
+        assert_eq!((one.k, four.k, one.size), (1.0, 4.0, four.size));
+        assert_eq!([four.image.w, four.image.h], [one.image.w * 4, one.image.h * 4]);
+    }
+
+    #[test]
+    fn una_imagen_que_no_se_puede_leer_es_un_error_de_su_fotograma() {
+        let (gpu, painted) = run(vec![vec![text("a")], vec![Key::Image("/no/existe.png".into())], vec![text("b")]], BUDGET);
+        assert!(painted.unwrap_err().to_string().contains("/no/existe.png"));
+        assert_eq!(gpu.added, [text("a")]);
+    }
+}

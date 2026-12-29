@@ -2,8 +2,10 @@
 //! usa el navegador), convierte a NV12 en la GPU y lo lee de vuelta para NVENC con un anillo de buffers.
 
 use crate::ffmpeg::{padded_row, strip_rows};
-use crate::layout::{hex_color, Draw};
-use crate::sharp::SOFT_FROM;
+use crate::layout::{hex_color, ClipRect, Draw, Mask};
+use crate::rasters::{Gpu, Key, Raster};
+use crate::sharp;
+use crate::svg;
 use crate::text::TextImage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +14,7 @@ use std::sync::Arc;
 const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
-const SLOT: u64 = 256;
+const SLOT: u64 = 512;
 const MAX_DRAWS: u64 = 512;
 pub const RING: usize = 3;
 
@@ -27,17 +29,37 @@ struct DrawUniform {
     extra: [f32; 4],
     canvas: [f32; 4],
     turn: [f32; 4],
+    clip: [f32; 4],
+    clip_turn: [f32; 4],
+    clip_extra: [f32; 4],
+    points: [[f32; 2]; Mask::MAX_POINTS],
 }
 
 impl DrawUniform {
-    /// `canvas` y `turn` los pone `Compositor::push` según dónde se dibuje.
+    /// `canvas`, `turn` y el recorte los pone `Compositor::push` según dónde se dibuje.
     fn new(quad: [f32; 4], rect: [f32; 4], color: [f32; 4], params: [f32; 4]) -> Self {
-        Self { quad, rect, color, color2: [0.0; 4], params, extra: [0.0; 4], canvas: [0.0; 4], turn: [0.0; 4] }
+        Self { quad, rect, color, params, ..bytemuck::Zeroable::zeroed() }
+    }
+
+    /// Máscara de una capa, en las coordenadas del grupo girado `turn` (ver mask_opacity en compose.wgsl).
+    fn mask(&mut self, mask: &Mask, turn: Turn) {
+        let two = |a: [f32; 2], b: [f32; 2]| [a[0], a[1], b[0], b[1]];
+        let (kind, rect, points): (_, _, &[_]) = match mask {
+            Mask::Linear { from, to, stops } => (1.0, two(*from, *to), stops),
+            Mask::Radial { center, radius, stops } => (2.0, two(*center, *radius), stops),
+            Mask::Ellipse { center, radius } => (3.0, two(*center, *radius), &[]),
+            Mask::Polygon { points } => (4.0, [0.0; 4], points),
+        };
+        let n = points.len().min(Mask::MAX_POINTS);
+        self.points[..n].copy_from_slice(&points[..n]);
+        self.rect = rect;
+        self.color = turn.uniform();
+        self.extra = [kind, n as f32, 0.0, 0.0];
     }
 }
 
 /// Giro y desplazamiento acumulados de los grupos: p' = R p + t.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Turn {
     cos: f32,
     sin: f32,
@@ -52,6 +74,17 @@ impl Turn {
         [self.cos * x - self.sin * y + self.x, self.sin * x + self.cos * y + self.y]
     }
 
+    fn uniform(self) -> [f32; 4] {
+        [self.cos, self.sin, self.x, self.y]
+    }
+
+    /// Caja del lienzo (x0, y0, x1, y1) que ocupa girado un rectángulo (x, y, w, h).
+    fn bounds(self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        let c = [self.apply(x, y), self.apply(x + w, y), self.apply(x, y + h), self.apply(x + w, y + h)];
+        let edge = |k: usize, pick: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(pick).unwrap();
+        [edge(0, f32::min), edge(1, f32::min), edge(0, f32::max), edge(1, f32::max)]
+    }
+
     /// Un giro de `angle` en torno a (px, py) dentro de este.
     fn around(self, [angle, px, py]: [f32; 3]) -> Self {
         let (sin, cos) = angle.sin_cos();
@@ -60,26 +93,70 @@ impl Turn {
     }
 }
 
-/// Texturas de un texto: la de su tamaño y las ampliadas (con su ampliación, de menor a mayor), para cuando se dibuja
-/// más grande.
-struct Text {
-    size: [u32; 2],
-    view: wgpu::TextureView,
-    /// Ver TextImage::bleed.
-    bleed: [u32; 2],
-    enlarged: Vec<(f32, [u32; 2], wgpu::TextureView)>,
+/// Recorte en vigor: un rectángulo redondeado en las coordenadas de un grupo girado.
+#[derive(Clone, Copy)]
+struct Clip {
+    rect: [f32; 4],
+    radius: f32,
+    turn: Turn,
 }
 
-impl Text {
-    /// Textura ampliada con la que se dibuja a escala `scale` y su tamaño en pantalla: la menor que no haya que ampliar
-    /// o, si no la hay, la más grande. None si basta la normal.
-    fn enlarged(&self, scale: f32) -> Option<(&wgpu::TextureView, [f32; 2])> {
-        if scale <= SOFT_FROM {
+/// Lo que comparten dos cajas (x0, y0, x1, y1).
+fn overlap(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+impl Clip {
+    fn new(c: &ClipRect, turn: Turn) -> Self {
+        let r = c.rect;
+        Self { rect: [r[0], r[1], r[2].max(0.0), r[3].max(0.0)], radius: c.radius.min(r[2] / 2.0).min(r[3] / 2.0).max(0.0), turn }
+    }
+
+    /// Caja (x0, y0, x1, y1) sin girar.
+    fn sides(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.rect;
+        [x, y, x + w, y + h]
+    }
+
+    /// Si `other` cabe entero aquí dentro, también en las esquinas.
+    fn holds(&self, other: &Self) -> bool {
+        let (a, b) = (self.sides(), other.sides());
+        let fits = |m: f32| b[0] >= a[0] + m && b[1] >= a[1] + m && b[2] <= a[2] - m && b[3] <= a[3] - m;
+        // El cuadrado que queda en la diagonal de cada esquina redondeada, o la misma caja con esquinas más redondas.
+        fits(0.0) && (fits(self.radius * 0.2929) || (a == b && other.radius >= self.radius))
+    }
+
+    /// Un solo recorte que hace lo que estos dos, si lo hay.
+    fn and(self, other: Self) -> Option<Self> {
+        if self.turn != other.turn {
             return None;
         }
-        let (k, [w, h], view) = self.enlarged.iter().find(|(k, ..)| *k >= scale).or(self.enlarged.last())?;
-        Some((view, [*w as f32 / k * scale, *h as f32 / k * scale]))
+        if self.holds(&other) {
+            return Some(other);
+        }
+        if other.holds(&self) {
+            return Some(self);
+        }
+        let [x0, y0, x1, y1] = overlap(self.sides(), other.sides());
+        (self.radius == 0.0 && other.radius == 0.0).then_some(Self { rect: [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)], ..self })
     }
+}
+
+/// Textura de un texto, quizá ampliada para cuando se dibuja más grande (ver sharp.rs).
+struct Text {
+    /// Tamaño que tendría sin ampliar.
+    size: [u32; 2],
+    /// Ver TextImage::bleed.
+    bleed: [u32; 2],
+    view: wgpu::TextureView,
+    raster: [u32; 2],
+    k: f32,
+}
+
+/// Parte pintada de un SVG: su textura y dónde cae dentro de su caja, a tamaño natural.
+struct Svg {
+    view: wgpu::TextureView,
+    rect: [f32; 4],
 }
 
 /// Destino de una lista de dibujo: el lienzo o la textura de una capa.
@@ -89,6 +166,20 @@ struct Target {
     canvas: [f32; 4],
     /// Parte del lienzo que hace falta pintar (x0, y0, x1, y1).
     area: [f32; 4],
+    clip: Option<Clip>,
+}
+
+/// Cómo se mezcla una capa ya pintada.
+struct Layer<'a> {
+    sigma: f32,
+    opacity: f32,
+    mask: Option<&'a Mask>,
+}
+
+impl Default for Layer<'_> {
+    fn default() -> Self {
+        Self { sigma: 0.0, opacity: 1.0, mask: None }
+    }
 }
 
 /// Textura reutilizable de una capa; puede ser mayor que lo que se usa de ella.
@@ -152,14 +243,73 @@ pub struct Compositor {
     to_uv: wgpu::RenderPipeline,
     ubuf: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    canvas: wgpu::Texture,
-    out_y: wgpu::Texture,
-    out_uv: wgpu::Texture,
+    frame: Output,
     sources: HashMap<String, SourceTex>,
-    texts: HashMap<String, Text>,
+    /// Por id, con cada ampliación (sharp::step) que esté en uso.
+    texts: HashMap<String, Vec<(u32, Text)>>,
     images: HashMap<String, (u32, u32, wgpu::TextureView)>,
-    ring: Vec<Readback>,
+    svgs: HashMap<(String, i32), Svg>,
     layers: LayerPool,
+}
+
+/// Lo que depende del tamaño del vídeo: el lienzo, su conversión a NV12 y los huecos para leerla.
+struct Output {
+    canvas: wgpu::Texture,
+    y: wgpu::Texture,
+    uv: wgpu::Texture,
+    ring: Vec<Readback>,
+}
+
+impl Output {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        use wgpu::TextureFormat as F;
+        use wgpu::TextureUsages as U;
+        let readback = || Readback {
+            buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (padded_row(w) * h + padded_row(w) * h / 2) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            ready: Arc::new(AtomicBool::new(false)),
+            submission: None,
+        };
+        Self {
+            canvas: texture(device, w, h, F::Rgba8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING),
+            y: texture(device, w, h, F::R8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC),
+            uv: texture(device, w / 2, h / 2, F::Rg8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC),
+            ring: (0..RING).map(|_| readback()).collect(),
+        }
+    }
+}
+
+impl Gpu for Compositor {
+    fn add(&mut self, key: &Key, r: &Raster) {
+        match key {
+            Key::Text(id, step) => self.add_text(id, *step, r),
+            Key::Image(id) => self.add_image(id, &r.image),
+            Key::Svg(id, step) => self.add_svg(id, *step, r),
+        }
+    }
+
+    fn remove(&mut self, key: &Key) {
+        match key {
+            Key::Text(id, step) => {
+                if let Some(all) = self.texts.get_mut(id) {
+                    all.retain(|(s, _)| s != step);
+                    if all.is_empty() {
+                        self.texts.remove(id);
+                    }
+                }
+            }
+            Key::Image(id) => {
+                self.images.remove(id);
+            }
+            Key::Svg(id, step) => {
+                self.svgs.remove(&(id.clone(), *step));
+            }
+        }
+    }
 }
 
 fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs: &str, format: wgpu::TextureFormat, blend: bool) -> wgpu::RenderPipeline {
@@ -199,7 +349,15 @@ fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, u
 }
 
 impl Compositor {
+    #[cfg(test)]
     pub fn new(w: u32, h: u32, background: &str) -> anyhow::Result<Self> {
+        let mut c = Self::open()?;
+        c.resize(w, h, background);
+        Ok(c)
+    }
+
+    /// Prepara la GPU sin saber aún el tamaño del vídeo, que se pone con `resize`.
+    pub fn open() -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -222,7 +380,6 @@ impl Compositor {
             source: wgpu::ShaderSource::Wgsl(RGB_TO_NV12.into()),
         });
         use wgpu::TextureFormat as F;
-        use wgpu::TextureUsages as U;
         let s = Self {
             shape: pipeline(&device, &compose, "vs", "fs_shape", F::Rgba8Unorm, true),
             image: pipeline(&device, &compose, "vs", "fs_image", F::Rgba8Unorm, true),
@@ -243,31 +400,18 @@ impl Compositor {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            canvas: texture(&device, w, h, F::Rgba8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING),
-            out_y: texture(&device, w, h, F::R8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC),
-            out_uv: texture(&device, w / 2, h / 2, F::Rg8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC),
-            ring: (0..RING)
-                .map(|_| Readback {
-                    buf: device.create_buffer(&wgpu::BufferDescriptor {
-                        label: None,
-                        size: (padded_row(w) * h + padded_row(w) * h / 2) as u64,
-                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    ready: Arc::new(AtomicBool::new(false)),
-                    submission: None,
-                })
-                .collect(),
+            frame: Output::new(&device, 2, 2),
             sources: HashMap::new(),
             texts: HashMap::new(),
             images: HashMap::new(),
+            svgs: HashMap::new(),
             layers: HashMap::new(),
             adapter: info,
-            background: hex_color(background),
+            background: [0.0; 4],
             device,
             queue,
-            w,
-            h,
+            w: 2,
+            h: 2,
         };
         if let Some(e) = pollster::block_on(scope.pop()) {
             anyhow::bail!("shaders inválidos: {e}");
@@ -283,6 +427,11 @@ impl Compositor {
     #[cfg(all(test, feature = "zerocopy"))]
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32, background: &str) {
+        (self.w, self.h, self.background) = (w, h, hex_color(background));
+        self.frame = Output::new(&self.device, w, h);
     }
 
     pub fn add_source(&mut self, name: &str, w: u32, h: u32, full_range: bool) {
@@ -304,10 +453,11 @@ impl Compositor {
         (img.w, img.h, tex.create_view(&Default::default()))
     }
 
-    /// Texto ya rasterizado (RGBA premultiplicado).
-    pub fn add_text(&mut self, id: &str, img: &TextImage) {
-        let (w, h, view) = self.rgba_texture(img);
-        self.texts.insert(id.into(), Text { size: [w, h], view, bleed: img.bleed, enlarged: vec![] });
+    /// Texto ya rasterizado (RGBA premultiplicado) para los dibujos que piden la ampliación `step`.
+    pub fn add_text(&mut self, id: &str, step: u32, r: &Raster) {
+        let (w, h, view) = self.rgba_texture(&r.image);
+        let text = Text { size: r.size, bleed: r.image.bleed, view, raster: [w, h], k: r.k };
+        self.texts.entry(id.into()).or_default().push((step, text));
     }
 
     /// Imagen (RGBA premultiplicado), dibujada en el quad que indique cada fotograma.
@@ -316,19 +466,23 @@ impl Compositor {
         self.images.insert(id.into(), t);
     }
 
-    /// El mismo texto rasterizado `k` veces más grande, para los dibujos que lo amplían.
-    pub fn add_enlarged(&mut self, id: &str, k: f32, img: &TextImage) {
-        let (w, h, view) = self.rgba_texture(img);
-        let all = &mut self.texts.get_mut(id).expect("texto sin raster normal").enlarged;
-        all.push((k, [w, h], view));
-        all.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Los datos se copian ya: si no, se acumulan en RAM hasta el primer fotograma.
-        self.queue.submit([]);
+    /// SVG rasterizado para los dibujos del escalón `step`.
+    pub fn add_svg(&mut self, id: &str, step: i32, r: &Raster) {
+        let (w, h, view) = self.rgba_texture(&r.image);
+        self.svgs.insert((id.into(), step), Svg { view, rect: [r.at[0], r.at[1], w as f32 / r.k, h as f32 / r.k] });
     }
 
-    /// Tamaño del raster normal de un texto.
-    pub fn text_size(&self, id: &str) -> [u32; 2] {
-        self.texts.get(id).map_or([0, 0], |t| t.size)
+    /// Textura de un SVG y dónde va en el lienzo.
+    fn svg(&self, d: &Draw) -> (&wgpu::TextureView, [f32; 4]) {
+        let Draw::Svg { id, x, y, scale, .. } = d else { unreachable!("no es un SVG") };
+        let Svg { view, rect } = self.svgs.get(&(id.clone(), svg::step(*scale))).expect("SVG sin raster");
+        let [rx, ry, w, h] = rect.map(|v| v * scale);
+        (view, [x + rx, y + ry, w, h])
+    }
+
+    fn text(&self, id: &str, scale: f32) -> &Text {
+        let step = sharp::step(scale);
+        self.texts.get(id).and_then(|all| all.iter().find(|(s, _)| *s == step)).map(|(_, t)| t).expect("texto sin raster")
     }
 
     /// Lado máximo de una textura.
@@ -368,22 +522,22 @@ impl Compositor {
 
     /// Compone un fotograma en el hueco `slot` del anillo y encola su lectura.
     pub fn render(&mut self, draws: &[Draw], slot: usize) {
-        let buf = self.ring[slot].buf.clone();
+        let buf = self.frame.ring[slot].buf.clone();
         let submission = self.submit(draws, &[], &buf);
-        let rb = &self.ring[slot];
+        let rb = &self.frame.ring[slot];
         let ready = rb.ready.clone();
         ready.store(false, Ordering::Release);
         rb.buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             r.expect("map_async");
             ready.store(true, Ordering::Release);
         });
-        self.ring[slot].submission = Some(submission);
+        self.frame.ring[slot].submission = Some(submission);
     }
 
     /// Rectángulos de un texto en el lienzo: el del raster y el de su píldora, si la tiene.
     fn text_quads(&self, d: &Draw) -> ([f32; 4], Option<[f32; 4]>) {
         let Draw::Text { id, cx, cy, bg, anchor_bottom, scale, align_left, .. } = d else { unreachable!("no es un texto") };
-        let Text { size: [w, h], bleed, .. } = &self.texts[id];
+        let Text { size: [w, h], bleed, .. } = self.text(id, *scale);
         // La caja del texto, sin la tinta que sobresale: con ella se coloca y se mide la píldora.
         let (bx, by) = (bleed[0] as f32 * scale, bleed[1] as f32 * scale);
         let (w, h) = (*w as f32 * scale - 2.0 * bx, *h as f32 * scale - 2.0 * by);
@@ -399,31 +553,37 @@ impl Compositor {
     /// Caja del lienzo (x0, y0, x1, y1) que pueden tocar unos dibujos, o None si no hay ninguno.
     fn bounds(&self, draws: &[Draw], turn: Turn) -> Option<[f32; 4]> {
         let union = |a: [f32; 4], b: [f32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-        let turned = |[x, y, w, h]: [f32; 4]| {
-            let c = [turn.apply(x, y), turn.apply(x + w, y), turn.apply(x, y + h), turn.apply(x + w, y + h)];
-            let edge = |k: usize, pick: fn(f32, f32) -> f32| c.iter().map(|p| p[k]).reduce(pick).unwrap();
-            [edge(0, f32::min) - 1.0, edge(1, f32::min) - 1.0, edge(0, f32::max) + 1.0, edge(1, f32::max) + 1.0]
+        let turned = |rect: [f32; 4]| {
+            let [x0, y0, x1, y1] = turn.bounds(rect);
+            [x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]
         };
         draws
             .iter()
             .filter_map(|d| match d {
                 Draw::Shape { quad, .. } | Draw::Video { quad, .. } | Draw::Image { quad, .. } => Some(turned(*quad)),
+                Draw::Svg { .. } => Some(turned(self.svg(d).1)),
                 Draw::Text { .. } => {
                     let (quad, pill) = self.text_quads(d);
                     Some(pill.map_or(turned(quad), |p| union(turned(quad), turned(p))))
                 }
-                Draw::Group { draws, rotate, blur, .. } => {
+                Draw::Group { draws, rotate, blur, clip, .. } => {
                     let m = 3.0 * blur;
-                    self.bounds(draws, rotate.map_or(turn, |r| turn.around(r))).map(|b| [b[0] - m, b[1] - m, b[2] + m, b[3] + m])
+                    let turn = rotate.map_or(turn, |r| turn.around(r));
+                    let all = self.bounds(draws, turn).map(|b| [b[0] - m, b[1] - m, b[2] + m, b[3] + m])?;
+                    let [x0, y0, x1, y1] = clip.map_or(all, |c| overlap(all, turn.bounds(c.rect)));
+                    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
                 }
             })
             .reduce(union)
     }
 
     /// Añade un dibujo a la pasada en curso.
-    fn push(&self, rec: &mut Recording, pipe: &wgpu::RenderPipeline, mut u: DrawUniform, turn: Turn, canvas: [f32; 4], extra: &[(u32, wgpu::BindingResource)]) {
-        u.canvas = canvas;
-        u.turn = [turn.cos, turn.sin, turn.x, turn.y];
+    fn push(&self, rec: &mut Recording, pipe: &wgpu::RenderPipeline, mut u: DrawUniform, turn: Turn, to: &Target, extra: &[(u32, wgpu::BindingResource)]) {
+        u.canvas = to.canvas;
+        u.turn = turn.uniform();
+        if let Some(c) = to.clip {
+            (u.clip, u.clip_turn, u.clip_extra) = (c.rect, c.turn.uniform(), [c.radius, 1.0, 0.0, 0.0]);
+        }
         let group = self.bind(pipe, rec.uniforms.len() as u64, extra);
         rec.uniforms.push(u);
         rec.passes.last_mut().expect("sin pasada").draws.push((pipe.clone(), group));
@@ -445,7 +605,7 @@ impl Compositor {
                         u.color2 = *c;
                         u.extra[2] = 2.0;
                     }
-                    self.push(rec, &self.shape, u, turn, to.canvas, &[]);
+                    self.push(rec, &self.shape, u, turn, to, &[]);
                 }
                 Draw::Video { source, quad, rect, radius, softness, opacity, uv } => {
                     let (y_plane, uv_plane) = rec.videos[source.as_str()].clone();
@@ -453,52 +613,68 @@ impl Compositor {
                     let mut u = DrawUniform::new(*quad, *rect, [0.0; 4], [*radius, *softness, *opacity, full]);
                     u.color2 = *uv;
                     let extra = [(1, samp.clone()), (4, wgpu::BindingResource::TextureView(&y_plane)), (5, wgpu::BindingResource::TextureView(&uv_plane))];
-                    self.push(rec, &self.video, u, turn, to.canvas, &extra);
+                    self.push(rec, &self.video, u, turn, to, &extra);
                 }
                 Draw::Text { id, opacity, bg, scale, .. } => {
                     let (mut quad, pill) = self.text_quads(d);
                     if let (Some(b), Some(pill)) = (bg, pill) {
                         let u = DrawUniform::new(pill, pill, b.color, [b.radius, 1.0, *opacity, 0.0]);
-                        self.push(rec, &self.shape, u, turn, to.canvas, &[]);
+                        self.push(rec, &self.shape, u, turn, to, &[]);
                     }
-                    let text = &self.texts[id];
-                    let mut view = &text.view;
-                    if let Some((larger, size)) = text.enlarged(*scale) {
-                        view = larger;
-                        [quad[2], quad[3]] = size;
+                    let text = self.text(id, *scale);
+                    if text.k != 1.0 {
+                        [quad[2], quad[3]] = text.raster.map(|v| v as f32 / text.k * scale);
                     }
                     let u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, *opacity, 0.0]);
-                    let extra = [(1, samp.clone()), (2, wgpu::BindingResource::TextureView(view))];
-                    self.push(rec, &self.image, u, turn, to.canvas, &extra);
+                    let extra = [(1, samp.clone()), (2, wgpu::BindingResource::TextureView(&text.view))];
+                    self.push(rec, &self.image, u, turn, to, &extra);
                 }
                 Draw::Image { id, quad, radius, opacity } => {
                     let u = DrawUniform::new(*quad, *quad, [0.0; 4], [*radius, 1.0, *opacity, 0.0]);
                     let extra = [(1, samp.clone()), (2, wgpu::BindingResource::TextureView(&self.images[id].2))];
-                    self.push(rec, &self.image, u, turn, to.canvas, &extra);
+                    self.push(rec, &self.image, u, turn, to, &extra);
                 }
-                Draw::Group { draws, rotate, blur, opacity } => {
-                    let turn = rotate.map_or(turn, |r| turn.around(r));
-                    if *blur > MIN_SIGMA || *opacity < 1.0 {
-                        self.record_layer(rec, draws, turn, *blur, *opacity, to, depth);
+                Draw::Svg { opacity, .. } => {
+                    let (view, quad) = self.svg(d);
+                    let u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, *opacity, 0.0]);
+                    self.push(rec, &self.image, u, turn, to, &[(1, samp.clone()), (2, wgpu::BindingResource::TextureView(view))]);
+                }
+                Draw::Group { draws, rotate, blur, opacity, clip, mask } => {
+                    let inner = rotate.map_or(turn, |r| turn.around(r));
+                    let own = clip.as_ref().map(|c| Clip::new(c, inner));
+                    let clip = match (to.clip, own) {
+                        (Some(a), Some(b)) => match a.and(b) {
+                            None => {
+                                // No hay un solo recorte que valga por los dos: el de fuera se aplica a una capa con este grupo.
+                                self.record_layer(rec, std::slice::from_ref(d), turn, &Layer::default(), to, depth);
+                                continue;
+                            }
+                            both => both,
+                        },
+                        (a, b) => a.or(b),
+                    };
+                    let to = Target { clip, view: to.view.clone(), ..*to };
+                    if *blur > MIN_SIGMA || *opacity < 1.0 || mask.is_some() {
+                        self.record_layer(rec, draws, inner, &Layer { sigma: *blur, opacity: *opacity, mask: mask.as_ref() }, &to, depth);
                     } else {
-                        self.record(rec, draws, turn, to, depth);
+                        self.record(rec, draws, inner, &to, depth);
                     }
                 }
             }
         }
     }
 
-    /// Pinta `draws` en su propia textura, la difumina y la mezcla sobre `to`. Todo en px del lienzo: el giro ya está
-    /// aplicado (una gaussiana es igual en todas las direcciones).
-    #[allow(clippy::too_many_arguments)]
-    fn record_layer(&self, rec: &mut Recording, draws: &[Draw], turn: Turn, sigma: f32, opacity: f32, to: &Target, depth: usize) {
+    /// Pinta `draws` en su propia textura, la difumina y la mezcla sobre `to` con su máscara y su recorte. Todo en px del
+    /// lienzo: el giro ya está aplicado (una gaussiana es igual en todas las direcciones).
+    fn record_layer(&self, rec: &mut Recording, draws: &[Draw], turn: Turn, layer: &Layer, to: &Target, depth: usize) {
+        let Layer { sigma, opacity, mask } = *layer;
         let Some(b) = self.bounds(draws, turn) else { return };
         let levels = if sigma > MAX_SIGMA { (sigma / MAX_SIGMA).log2().ceil() as u32 } else { 0 };
         let f = (1u32 << levels) as f32;
         // Hace falta lo que se ve más 3 sigmas alrededor: lo que queda fuera del lienzo también tiñe el borde. La esquina
         // va a múltiplos de `f` para que la reducción no tiemble cuando el contenido se mueve.
         let limit = self.device.limits().max_texture_dimension_2d as f32;
-        let (reach, a) = (3.0 * sigma, to.area);
+        let (reach, a) = (3.0 * sigma, to.clip.map_or(to.area, |c| overlap(to.area, c.turn.bounds(c.rect))));
         let span = |k: usize| {
             let m = reach.min((limit - (a[k + 2] - a[k])) / 2.0 - f).max(0.0);
             let lo = (b[k] - reach).max(a[k] - m);
@@ -511,7 +687,7 @@ impl Compositor {
         }
         let mut dims = [(x1 - x0) as u32, (y1 - y0) as u32];
         let mut src = self.layer_tex(rec, (depth, 0, 0), dims);
-        let inner = Target { view: src.view.clone(), canvas: [src.w as f32, src.h as f32, x0, y0], area: [x0, y0, x1, y1] };
+        let inner = Target { view: src.view.clone(), canvas: [src.w as f32, src.h as f32, x0, y0], area: [x0, y0, x1, y1], clip: None };
         rec.passes.push(Pass { view: src.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
         self.record(rec, draws, turn, &inner, depth + 1);
 
@@ -536,7 +712,10 @@ impl Compositor {
         let quad = [x0, y0, x1 - x0, y1 - y0];
         let mut u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, opacity, 0.0]);
         u.color2 = [0.0, 0.0, dims[0] as f32 / src.w as f32, dims[1] as f32 / src.h as f32];
-        self.push(rec, &self.layer, u, Turn::NONE, to.canvas, &self.sampled(&src));
+        if let Some(m) = mask {
+            u.mask(m, turn);
+        }
+        self.push(rec, &self.layer, u, Turn::NONE, to, &self.sampled(&src));
     }
 
     /// Una pasada que llena la parte `to.1` de una textura leyendo la parte `from.1` de otra.
@@ -544,8 +723,9 @@ impl Compositor {
         let quad = [0.0, 0.0, to.1[0] as f32, to.1[1] as f32];
         let mut u = DrawUniform::new(quad, quad, [0.0; 4], params);
         u.color2 = [0.0, 0.0, from.1[0] as f32 / from.0.w as f32, from.1[1] as f32 / from.0.h as f32];
-        rec.passes.push(Pass { view: to.0.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
-        self.push(rec, pipe, u, Turn::NONE, [to.0.w as f32, to.0.h as f32, 0.0, 0.0], &self.sampled(from.0));
+        let target = Target { view: to.0.view.clone(), canvas: [to.0.w as f32, to.0.h as f32, 0.0, 0.0], area: quad, clip: None };
+        rec.passes.push(Pass { view: target.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
+        self.push(rec, pipe, u, Turn::NONE, &target, &self.sampled(from.0));
     }
 
     fn sampled<'a>(&'a self, tex: &'a LayerTex) -> [(u32, wgpu::BindingResource<'a>); 2] {
@@ -570,7 +750,7 @@ impl Compositor {
     /// que ya están en la GPU (mismo formato) y se copian antes a la textura de su fuente.
     pub fn submit(&mut self, draws: &[Draw], uploads: &[(&str, &wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
         let layers = std::mem::take(&mut self.layers);
-        let canvas_view = self.canvas.create_view(&Default::default());
+        let canvas_view = self.frame.canvas.create_view(&Default::default());
         let [r, g, b, a] = self.background.map(|v| v as f64);
         let videos = self
             .sources
@@ -580,7 +760,7 @@ impl Compositor {
         let background = Pass { view: canvas_view.clone(), clear: Some(wgpu::Color { r, g, b, a }), draws: Vec::new() };
         let mut rec = Recording { videos, uniforms: Vec::new(), passes: vec![background], layers };
         let (w, h) = (self.w as f32, self.h as f32);
-        let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h] };
+        let to = Target { view: canvas_view.clone(), canvas: [w, h, 0.0, 0.0], area: [0.0, 0.0, w, h], clip: None };
         self.record(&mut rec, draws, Turn::NONE, &to, 0);
         let Recording { uniforms, passes, layers, .. } = rec;
         assert!(uniforms.len() as u64 <= MAX_DRAWS, "demasiadas primitivas en un fotograma: {}", uniforms.len());
@@ -630,7 +810,7 @@ impl Compositor {
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&canvas_view) }],
             })
         };
-        for (pipe, target) in [(&self.to_y, &self.out_y), (&self.to_uv, &self.out_uv)] {
+        for (pipe, target) in [(&self.to_y, &self.frame.y), (&self.to_uv, &self.frame.uv)] {
             let view = target.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nv12"),
@@ -647,7 +827,7 @@ impl Compositor {
             pass.draw(0..3, 0..1);
         }
         let row = padded_row(self.w);
-        for (tex, offset, h) in [(&self.out_y, 0u64, self.h), (&self.out_uv, (row * self.h) as u64, self.h / 2)] {
+        for (tex, offset, h) in [(&self.frame.y, 0u64, self.h), (&self.frame.uv, (row * self.h) as u64, self.h / 2)] {
             enc.copy_texture_to_buffer(
                 tex.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -664,7 +844,7 @@ impl Compositor {
 
     /// Espera la lectura del hueco `slot` y devuelve el NV12 compacto (sin relleno de fila).
     pub fn read(&mut self, slot: usize) -> anyhow::Result<Vec<u8>> {
-        let rb = &mut self.ring[slot];
+        let rb = &mut self.frame.ring[slot];
         let idx = rb.submission.take().expect("hueco sin render");
         while !rb.ready.load(Ordering::Acquire) {
             self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx.clone()), timeout: None })?;
@@ -767,7 +947,7 @@ mod tests {
     #[ignore = "necesita una GPU NVIDIA"]
     fn dibuja_la_pildora_del_texto_anclada_abajo() {
         let mut c = Compositor::new(64, 32, "#F4F1EC").unwrap();
-        c.add_text("t", &TextImage { w: 20, h: 8, rgba: vec![0; 20 * 8 * 4], bleed: [0, 0] });
+        c.add_text("t", 1, &TextImage { w: 20, h: 8, rgba: vec![0; 20 * 8 * 4], bleed: [0, 0] }.into());
         let pill = Draw::Text {
             id: "t".into(),
             cx: 32.0,
@@ -791,7 +971,7 @@ mod tests {
         // Textura de 20x16 con 6 columnas y 4 filas de más por lado: la caja mide 8x8.
         let mut c = Compositor::new(64, 32, "#FFFFFF").unwrap();
         let ink = |x: usize| if x < 6 { [255u8; 4] } else { [0u8; 4] }; // blanca solo en el margen izquierdo
-        c.add_text("t", &TextImage { w: 20, h: 16, rgba: (0..20 * 16).flat_map(|i| ink(i % 20)).collect(), bleed: [6, 4] });
+        c.add_text("t", 1, &TextImage { w: 20, h: 16, rgba: (0..20 * 16).flat_map(|i| ink(i % 20)).collect(), bleed: [6, 4] }.into());
         let bg = crate::layout::TextBg { color: [0.0, 0.0, 0.0, 1.0], pad_x: 10.0, pad_y: 0.0, radius: 0.0 };
         c.render(&[Draw::Text { id: "t".into(), cx: 20.0, cy: 32.0, opacity: 1.0, bg: Some(bg), anchor_bottom: true, scale: 1.0, align_left: true }], 0);
         let out = c.read(0).unwrap();
@@ -861,7 +1041,7 @@ mod tests {
     #[ignore = "necesita una GPU NVIDIA"]
     fn escala_el_texto_y_redondea_las_imagenes() {
         let mut c = Compositor::new(64, 32, "#000000").unwrap();
-        c.add_text("t", &TextImage { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4], bleed: [0, 0] });
+        c.add_text("t", 2, &TextImage { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4], bleed: [0, 0] }.into());
         c.add_image("img", &TextImage { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4], bleed: [0, 0] });
         let text = Draw::Text { id: "t".into(), cx: 16.0, cy: 16.0, opacity: 1.0, bg: None, anchor_bottom: false, scale: 2.0, align_left: false };
         let img = Draw::Image { id: "img".into(), quad: [40.0, 4.0, 24.0, 24.0], radius: 12.0, opacity: 1.0 };
@@ -875,12 +1055,13 @@ mod tests {
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
     fn un_texto_ampliado_usa_su_raster_grande_en_el_mismo_sitio() {
-        // El normal es gris y los grandes, blancos; los dos ocupan lo mismo en pantalla.
-        let flat = |w: u32, h: u32, v: u8| TextImage { w, h, rgba: [v, v, v, 255].repeat((w * h) as usize), bleed: [0, 0] };
+        // El normal es gris y los grandes, claros; todos ocupan lo mismo en pantalla.
+        let flat = |w: u32, h: u32, v: u8, k: f32| Raster { image: TextImage { w, h, rgba: [v, v, v, 255].repeat((w * h) as usize), bleed: [0, 0] }, size: [9, 9], k, at: [0.0; 2] };
         let mut c = Compositor::new(64, 64, "#000000").unwrap();
-        c.add_text("t", &flat(9, 9, 128));
-        c.add_enlarged("t", 1.5, &flat(14, 14, 255)); // 9 x 1,5 = 13,5: el raster se redondea hacia arriba
-        c.add_enlarged("t", 3.0, &flat(27, 27, 200));
+        c.add_text("t", 1, &flat(9, 9, 128, 1.0));
+        c.add_text("t", 2, &flat(18, 18, 255, 2.0));
+        c.add_text("t", 4, &flat(32, 32, 200, 3.5)); // no cabía a x4; 9 x 3,5 = 31,5: el raster se redondea hacia arriba
+        c.add_text("t", 8, &flat(32, 32, 200, 3.5));
         let mut at = |scale: f32| {
             c.render(&[Draw::Text { id: "t".into(), cx: 10.0, cy: 32.0, opacity: 1.0, bg: None, anchor_bottom: false, scale, align_left: true }], 0);
             let out = c.read(0).unwrap();
@@ -892,20 +1073,35 @@ mod tests {
         let (gray, w) = at(1.2);
         assert!((100..160).contains(&gray) && (10..=11).contains(&w), "a 1,2 aún basta el normal: {gray}, {w} px");
         let (white, w) = at(1.5);
-        assert!(white > 225 && (13..=14).contains(&w), "a 1,5, el de 1,5: {white}, {w} px");
+        assert!(white > 225 && (13..=14).contains(&w), "a 1,5, el doble: {white}, {w} px");
         let (light, w) = at(3.0);
-        assert!((170..200).contains(&light) && w == 27, "a 3, el de 3: {light}, {w} px");
-        let (light, w) = at(2.0);
-        assert!((170..200).contains(&light) && w == 18, "a 2, el siguiente más grande: {light}, {w} px");
+        assert!((170..200).contains(&light) && (27..=28).contains(&w), "a 3, el siguiente más grande: {light}, {w} px");
         let (light, w) = at(5.0);
-        assert!((170..200).contains(&light) && w == 45, "más allá del último, el último: {light}, {w} px");
+        assert!((170..200).contains(&light) && (45..=46).contains(&w), "también si hay que ampliarlo: {light}, {w} px");
+        c.remove(&Key::Text("t".into(), 1));
+        assert_eq!(c.texts["t"].len(), 3);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_svg_se_pinta_donde_cae_su_tinta_dentro_de_la_caja() {
+        let mut c = Compositor::new(64, 64, "#000000").unwrap();
+        // Al doble, 16 px de raster son 8 de la caja, desde (4, 2).
+        let r = Raster { at: [4.0, 2.0], k: 2.0, ..TextImage { w: 16, h: 16, rgba: vec![255; 16 * 16 * 4], bleed: [0, 0] }.into() };
+        c.add(&Key::Svg("s".into(), 4), &r);
+        c.render(&[Draw::Svg { id: "s".into(), x: 10.0, y: 20.0, scale: 2.0, opacity: 1.0 }], 0);
+        let out = c.read(0).unwrap();
+        let at = |x, y| luma(&out, 64, x, y) > 128;
+        assert_eq!([at(18, 24), at(33, 39), at(17, 30), at(34, 30), at(25, 23), at(25, 40)], [true, true, false, false, false, false]);
+        c.remove(&Key::Svg("s".into(), 4));
+        assert!(c.svgs.is_empty());
     }
 
     #[test]
     #[ignore = "necesita una GPU NVIDIA"]
     fn el_texto_alineado_a_la_izquierda_empieza_en_cx() {
         let mut c = Compositor::new(64, 32, "#000000").unwrap();
-        c.add_text("t", &TextImage { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4], bleed: [0, 0] });
+        c.add_text("t", 1, &TextImage { w: 8, h: 8, rgba: vec![255; 8 * 8 * 4], bleed: [0, 0] }.into());
         let left = Draw::Text { id: "t".into(), cx: 40.0, cy: 16.0, opacity: 1.0, bg: None, anchor_bottom: false, scale: 1.0, align_left: true };
         c.render(&[left], 0);
         let out = c.read(0).unwrap();
@@ -1077,5 +1273,129 @@ mod tests {
         let side = |x: f32| format!(r#"{{"kind":"group","blur":2,"draws":[{}]}}"#, black(x, 40.0, 20.0, 20.0));
         let got = ink(&mut c, &format!("[{},{}]", side(10.0), side(90.0)));
         assert!(got[50 * N + 20] > 0.98 && got[50 * N + 100] > 0.98 && got[50 * N + 60] < 0.01);
+    }
+
+    // ---------- Recortes y máscaras de un group ----------
+
+    /// Área de `outer` (x, y, w, h) que cubre el píxel (x, y), para bordes a medias.
+    fn covered([ax, ay, aw, ah]: [f32; 4], x: usize, y: usize) -> f32 {
+        let axis = |o: f32, l: f32, p: usize| ((o + l).min(p as f32 + 1.0) - o.max(p as f32)).clamp(0.0, 1.0);
+        axis(ax, aw, x) * axis(ay, ah, y)
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn clip_recorta_los_dibujos_de_un_group_con_su_radio_y_medio_pixel() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let got = ink(&mut c, &format!(r#"[{{"kind":"group","clip":{{"rect":[20,30.5,40,50]}},"draws":[{}]}}]"#, black(0.0, 0.0, 128.0, 128.0)));
+        for (x, y) in [(19, 50), (20, 50), (59, 50), (60, 50), (40, 29), (40, 30), (40, 31), (40, 79), (40, 80), (40, 81), (0, 0), (127, 127)] {
+            let want = covered([20.0, 30.5, 40.0, 50.0], x, y);
+            assert!((got[y * N + x] - want).abs() < 0.01, "({x}, {y}): {} en vez de {want}", got[y * N + x]);
+        }
+        let got = ink(&mut c, &format!(r#"[{{"kind":"group","clip":{{"rect":[20,20,80,80],"radius":40}},"draws":[{}]}}]"#, black(0.0, 0.0, 128.0, 128.0)));
+        let area: f32 = got.iter().sum();
+        assert!((area - std::f32::consts::PI * 1600.0).abs() < 12.0, "un círculo de radio 40 mide {area}");
+        assert!(got[24 * N + 24] < 0.01 && got[60 * N + 21] > 0.99);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn clip_gira_con_su_group_y_recorta_tambien_capas_textos_e_imagenes() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        // 45 grados en torno a (64, 64): el cuadrado de 40 pasa a ser un rombo de semidiagonal 28,3.
+        let turned = |inner: &str| format!(r#"[{{"kind":"group","rotate":[0.7853982,64,64],"clip":{{"rect":[44,44,40,40]}},"draws":[{inner}]}}]"#);
+        let full = black(-50.0, -50.0, 228.0, 228.0);
+        c.add_image("i", &TextImage { w: 1, h: 1, rgba: vec![0, 0, 0, 255], ..Default::default() });
+        let image = r#"{"kind":"image","id":"i","quad":[-50,-50,228,228],"radius":0,"opacity":1}"#.to_string();
+        for (name, inner) in [("forma", full.clone()), ("imagen", image), ("capa", format!(r#"{{"kind":"group","opacity":0.999,"draws":[{full}]}}"#))] {
+            let got = ink(&mut c, &turned(&inner));
+            let area: f32 = got.iter().sum();
+            assert!((area - 1600.0).abs() < 12.0, "{name}: el área se conserva al girar, {area}");
+            assert!(got[64 * N + 37] > 0.98 && got[64 * N + 34] < 0.02 && got[46 * N + 46] < 0.02, "{name}: es un rombo");
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_clip_dentro_de_otro_deja_lo_que_cabe_en_los_dos() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let clip = |rect: &str, rotate: &str, inner: &str| format!(r#"{{"kind":"group",{rotate}"clip":{{"rect":{rect}}},"draws":[{inner}]}}"#);
+        let full = black(-50.0, -50.0, 228.0, 228.0);
+        let got = ink(&mut c, &format!("[{}]", clip("[10,10,60,60]", "", &clip("[40,40,60,60]", "", &full))));
+        assert!((got.iter().sum::<f32>() - 900.0).abs() < 1.0, "rectos: su intersección");
+        let got = ink(&mut c, &format!("[{}]", clip("[0,0,64,128]", "", &clip("[44,44,40,40]", r#""rotate":[0.7853982,64,64],"#, &full))));
+        assert!((got.iter().sum::<f32>() - 800.0).abs() < 8.0, "uno girado: media rombo, {}", got.iter().sum::<f32>());
+        assert!(got[64 * N + 40] > 0.98 && got[64 * N + 66] < 0.02);
+        let round = format!(r#"[{{"kind":"group","clip":{{"rect":[20,20,80,80],"radius":40}},"draws":[{{"kind":"group","clip":{{"rect":[20,20,80,80],"radius":10}},"draws":[{full}]}}]}}]"#);
+        assert!((ink(&mut c, &round).iter().sum::<f32>() - 5026.5).abs() < 14.0, "redondos: el círculo cabe en el otro");
+        let got = ink(&mut c, &format!("[{},{}]", clip("[10,10,20,20]", "", &full), black(100.0, 100.0, 10.0, 10.0)));
+        assert!(got[105 * N + 105] > 0.99, "después del group ya no se recorta");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn el_blur_se_difumina_antes_de_recortar() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let r = [30.0, 30.0, 60.0, 60.0];
+        let got = ink(&mut c, &format!(r#"[{{"kind":"group","blur":5,"clip":{{"rect":[0,0,64,128]}},"draws":[{}]}}]"#, black(r[0], r[1], r[2], r[3])));
+        assert!((got[60 * N + 30] - blurred(r, 5.0, 30, 60)).abs() < 0.015);
+        assert!(got[60 * N + 63] > 0.98 && got[60 * N + 64] < 0.01, "el corte es limpio");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn mask_multiplica_la_capa_por_un_degradado_lineal_o_radial() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let masked = |mask: &str| format!(r#"[{{"kind":"group","mask":{mask},"draws":[{}]}}]"#, black(0.0, 0.0, 128.0, 128.0));
+        let got = ink(&mut c, &masked(r#"{"kind":"linear","from":[20,0],"to":[120,0],"stops":[[0,0],[0.5,1],[0.8,0.25]]}"#));
+        for (x, want) in [(5, 0.0), (44, 0.49), (69, 0.99), (84, 0.6375), (99, 0.2625), (120, 0.25)] {
+            assert!((got[64 * N + x] - want).abs() < 0.015, "x = {x}: {} en vez de {want}", got[64 * N + x]);
+        }
+        let got = ink(&mut c, &masked(r#"{"kind":"radial","center":[64,64],"radius":[50,25],"stops":[[0.4,1],[1,0]]}"#));
+        for (x, y, want) in [(64, 64, 1.0), (80, 64, 1.0), (98, 64, 0.516), (64, 81, 0.5), (118, 64, 0.0), (64, 92, 0.0)] {
+            assert!((got[y * N + x] - want).abs() < 0.02, "({x}, {y}): {} en vez de {want}", got[y * N + x]);
+        }
+        // Dos paradas en el mismo sitio: un corte.
+        let got = ink(&mut c, &masked(r#"{"kind":"linear","from":[0,0],"to":[128,0],"stops":[[0.5,1],[0.5,0]]}"#));
+        assert!(got[64 * N + 62] > 0.99 && got[64 * N + 65] < 0.01);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn mask_recorta_con_un_poligono_o_una_elipse() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let mut area = |mask: &str| -> (f32, Vec<f32>) {
+            let got = ink(&mut c, &format!(r#"[{{"kind":"group","mask":{mask},"draws":[{}]}}]"#, black(0.0, 0.0, 128.0, 128.0)));
+            (got.iter().sum(), got)
+        };
+        let (a, got) = area(r#"{"kind":"polygon","points":[[10,10],[110,10],[10,110]]}"#);
+        assert!((a - 5000.0).abs() < 10.0, "triángulo {a}");
+        assert!(got[20 * N + 20] > 0.99 && got[100 * N + 100] < 0.01);
+        // Una estrella con 10 vértices, dada la vuelta: el sentido no importa.
+        let star: Vec<String> = (0..10).map(|i| { let (r, a) = (if i % 2 == 0 { 50.0 } else { 20.0 }, -(i as f32) * std::f32::consts::PI / 5.0); format!("[{},{}]", 64.0 + r * a.sin(), 64.0 - r * a.cos()) }).collect();
+        let (a, _) = area(&format!(r#"{{"kind":"polygon","points":[{}]}}"#, star.join(",")));
+        assert!((a - 10.0 * 0.5 * 50.0 * 20.0 * (std::f32::consts::PI / 5.0).sin()).abs() < 12.0, "estrella {a}");
+        let (a, got) = area(r#"{"kind":"ellipse","center":[64,64],"radius":[50,20]}"#);
+        assert!((a - std::f32::consts::PI * 1000.0).abs() < 10.0, "elipse {a}");
+        assert!(got[64 * N + 16] > 0.98 && got[64 * N + 12] < 0.02);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn mask_gira_con_su_group_y_respeta_su_opacidad() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        // Un cuarto de vuelta horario: lo que se desvanece hacia la derecha pasa a desvanecerse hacia abajo.
+        let got = ink(&mut c, &format!(r#"[{{"kind":"group","rotate":[1.5707964,64,64],"opacity":0.5,"mask":{{"kind":"linear","from":[0,0],"to":[128,0],"stops":[[0,1],[1,0]]}},"draws":[{}]}}]"#, black(0.0, 0.0, 128.0, 128.0)));
+        for (x, y) in [(64, 10), (20, 64), (100, 64), (64, 120)] {
+            let want = 0.5 * (1.0 - (y as f32 + 0.5) / 128.0);
+            assert!((got[y * N + x] - want).abs() < 0.015, "({x}, {y}): {} en vez de {want}", got[y * N + x]);
+        }
     }
 }

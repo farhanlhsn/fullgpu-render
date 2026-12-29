@@ -10,6 +10,8 @@ pub struct Layout {
     pub audio: Option<Audio>,
     #[serde(default)]
     pub images: Vec<ImageSpec>,
+    #[serde(default)]
+    pub svgs: Vec<SvgSpec>,
     pub frames: Vec<Frame>,
 }
 
@@ -18,6 +20,19 @@ pub struct Layout {
 pub struct ImageSpec {
     pub id: String,
     pub file: String,
+}
+
+/// SVG como marcado (`svg`) o como archivo, en una caja de `width` x `height` px.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SvgSpec {
+    pub id: String,
+    pub svg: Option<String>,
+    pub file: Option<String>,
+    pub width: f32,
+    pub height: f32,
+    /// También se ve lo que se sale de la caja.
+    pub overflow: bool,
 }
 
 /// Degradado lineal: de `color` a `to` en la dirección `dir` (vector unitario en px de pantalla).
@@ -41,6 +56,7 @@ pub struct Scene {
     pub height: u32,
     pub fps: u32,
     pub background: String,
+    #[serde(default)]
     pub texts: Vec<TextSpec>,
 }
 
@@ -74,6 +90,12 @@ pub struct TextSpec {
     /// Tramos con estilo propio, en orden. Si los hay, el texto es su unión (`text` solo es informativo).
     #[serde(default)]
     pub spans: Vec<TextSpan>,
+    /// Líneas bajo, sobre o a través del texto (`text-decoration` de CSS), también de sus tramos.
+    #[serde(default)]
+    pub decorations: Vec<Decoration>,
+    /// Pinta la silueta de los emojis con el color del texto (la sombra de un texto).
+    #[serde(default)]
+    pub flat: bool,
 }
 
 /// Tramo de un texto: lo que no diga lo toma del TextSpec.
@@ -93,6 +115,36 @@ pub struct TextSpan {
     /// su sitio en la línea y no se pinta; `--measure` dice dónde queda. Su `text` es un solo carácter, U+FFFC.
     #[serde(rename = "box")]
     pub hole: Option<[f32; 3]>,
+    /// Líneas propias, además de las del texto.
+    #[serde(default)]
+    pub decorations: Vec<Decoration>,
+    /// Hueco antes de su primera letra y después de la última (`padding` de un elemento en línea), pegado a ellas. Con
+    /// él, aunque sea [0, 0], `--measure` dice qué ocupa el tramo en cada línea.
+    pub pad: Option<[f32; 2]>,
+}
+
+/// Una línea de `text-decoration`. Lo que no diga lo pone como Chrome.
+#[derive(Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Decoration {
+    pub line: Line,
+    /// Por defecto, el color de quien la lleva.
+    pub color: Option<String>,
+    /// Grosor en px; por defecto, un décimo del tamaño de letra.
+    pub thickness: Option<f32>,
+    /// Distancia de la línea base al subrayado, en px; por defecto, medio grosor.
+    pub offset: Option<f32>,
+    /// Tamaño de letra de quien la lleva, si no es el del tramo.
+    pub font_size: Option<f32>,
+}
+
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum Line {
+    #[default]
+    Underline,
+    Overline,
+    LineThrough,
 }
 
 fn white() -> String {
@@ -115,6 +167,8 @@ impl Default for TextSpec {
             letter_spacing: 0.0,
             normal_line_height: false,
             spans: vec![],
+            decorations: vec![],
+            flat: false,
         }
     }
 }
@@ -135,6 +189,9 @@ pub struct Stream {
     pub frames: usize,
     pub w: u32,
     pub h: u32,
+    /// Si la fuente es de rango completo; lo averigua el motor.
+    #[serde(skip)]
+    pub full_range: bool,
 }
 
 impl Stream {
@@ -250,6 +307,15 @@ pub enum Draw {
         align_left: bool,
     },
     Image { id: String, quad: [f32; 4], radius: f32, opacity: f32 },
+    /// La esquina de su caja en (x, y), a `scale` veces su tamaño.
+    Svg {
+        id: String,
+        x: f32,
+        y: f32,
+        #[serde(default = "one")]
+        scale: f32,
+        opacity: f32,
+    },
     /// Dibujos que giran juntos o se mezclan como una sola capa (en CSS: `rotate` y `filter: blur` de un elemento).
     Group {
         draws: Vec<Draw>,
@@ -262,7 +328,36 @@ pub enum Draw {
         /// Opacidad de la capa ya compuesta.
         #[serde(default = "one")]
         opacity: f32,
+        /// Solo se ve lo que cae dentro (`overflow: hidden`), en las coordenadas sin girar de `draws`.
+        #[serde(default)]
+        clip: Option<ClipRect>,
+        /// Lo que se ve de cada punto (`mask-image`, `clip-path`), en las mismas coordenadas.
+        #[serde(default)]
+        mask: Option<Mask>,
     },
+}
+
+#[derive(Deserialize, Clone, Copy)]
+pub struct ClipRect {
+    pub rect: [f32; 4],
+    #[serde(default)]
+    pub radius: f32,
+}
+
+/// Con más puntos o paradas de color que `MAX_POINTS`, sobran los últimos.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Mask {
+    /// Degradados de opacidad: `stops` son [posición, opacidad], en orden.
+    Linear { from: [f32; 2], to: [f32; 2], stops: Vec<[f32; 2]> },
+    Radial { center: [f32; 2], radius: [f32; 2], stops: Vec<[f32; 2]> },
+    /// Formas: se ve lo de dentro.
+    Ellipse { center: [f32; 2], radius: [f32; 2] },
+    Polygon { points: Vec<[f32; 2]> },
+}
+
+impl Mask {
+    pub const MAX_POINTS: usize = 32;
 }
 
 impl Layout {
@@ -271,10 +366,10 @@ impl Layout {
     }
 }
 
-/// "#RRGGBB" -> [r, g, b, 1] en 0..1.
+/// "#RRGGBB" o "#RRGGBBAA" -> [r, g, b, a] en 0..1.
 pub fn hex_color(hex: &str) -> [f32; 4] {
     let c = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0) as f32 / 255.0;
-    [c(1), c(3), c(5), 1.0]
+    [c(1), c(3), c(5), if hex.len() >= 9 { c(7) } else { 1.0 }]
 }
 
 #[cfg(test)]
@@ -392,7 +487,7 @@ mod tests {
                  { "kind": "group", "blur": 4, "opacity": 0.5, "draws": [] } ]"#,
         )
         .unwrap();
-        assert!(matches!(&d[0], Draw::Group { draws, rotate: Some([_, x, y]), blur, opacity } if draws.len() == 1 && (*x, *y, *blur, *opacity) == (10.0, 20.0, 0.0, 1.0)));
+        assert!(matches!(&d[0], Draw::Group { draws, rotate: Some([_, x, y]), blur, opacity, .. } if draws.len() == 1 && (*x, *y, *blur, *opacity) == (10.0, 20.0, 0.0, 1.0)));
         assert!(matches!(&d[1], Draw::Group { rotate: None, blur, opacity, .. } if (*blur, *opacity) == (4.0, 0.5)));
     }
 

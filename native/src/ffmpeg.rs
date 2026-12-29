@@ -74,10 +74,10 @@ pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path])
         .output()?;
     let dims = String::from_utf8_lossy(&probe.stdout);
-    let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("no se pudo leer el tamaño de {path}"))?;
+    let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("could not read the size of {path}"))?;
     let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
     let out = Command::new("ffmpeg").args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
-    anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg no pudo decodificar {path}");
+    anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
     for p in rgba.chunks_mut(4) {
         let a = p[3] as u32;

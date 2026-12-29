@@ -2,7 +2,7 @@
 name = "fullgpu-render"
 version = "0.5.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 resolver = "3"
 description = "Programmatic video rendering that stays on the GPU end to end: NVDEC -> wgpu -> NVENC"
 license = "MIT OR Apache-2.0"
@@ -17,6 +17,8 @@ bytemuck = { version = "1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cosmic-text = "0.17.0"
+resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"] }
+swash = "0.2"
 anyhow = "1"
 ash = { version = "0.38", optional = true, default-features = false }
 

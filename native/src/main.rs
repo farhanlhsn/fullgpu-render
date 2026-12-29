@@ -1,79 +1,105 @@
 //! Motor nativo: NVDEC (ffmpeg, un proceso por plano) -> wgpu (shader compartido con el navegador) -> NVENC (ffmpeg),
 //! con el audio mezclado aparte (audio.rs) y unido al final sin recodificar.
 //! Uso: fullgpu-render <layout.json> <carpeta raíz de medios> <salida.mp4>
+//!      fullgpu-render --stream    (el layout por stdin, línea a línea, mientras se calcula: ver feed.rs)
 //!      fullgpu-render --measure   (mide textos para el layout: una línea JSON por texto)
 //! Imprime en stdout un JSON con las métricas.
 
 mod audio;
+mod feed;
 mod ffmpeg;
 mod gpu;
 mod layout;
+mod rasters;
 mod sharp;
+mod svg;
 mod text;
 #[cfg(feature = "zerocopy")]
 mod zerocopy;
 
-use std::collections::HashMap;
+use std::io::BufRead;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Fotogramas de antelación con que se lanza el ffmpeg de un plano (oculta su arranque, ~0,3 s).
-const LOOKAHEAD: usize = 150;
+use feed::Feed;
+use layout::Stream;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--measure") {
-        return Ok(text::serve_measure(&mut text::TextRasterizer::new(), std::io::stdin().lock(), std::io::stdout().lock())?);
-    }
-    anyhow::ensure!(args.len() == 4, "usage: fullgpu-render <layout.json> <media root> <out.mp4>
+    match args.get(1).map(String::as_str) {
+        Some("--measure") => Ok(text::serve_measure(&mut text::TextRasterizer::new(), std::io::stdin().lock(), std::io::stdout().lock())?),
+        Some("--stream") => match stream() {
+            // Quien lo ha cancelado ya cuenta por qué.
+            Err(e) if e.is::<feed::Aborted>() => std::process::exit(1),
+            other => other,
+        },
+        _ => {
+            anyhow::ensure!(args.len() == 4, "usage: fullgpu-render <layout.json> <media root> <out.mp4>
+       fullgpu-render --stream   (layout as JSON lines on stdin)
        fullgpu-render --measure  (TextSpec JSON lines on stdin)");
-    let root = &args[2];
-    let t_init = Instant::now();
-    let layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;
-    let sc = &layout.scene;
-    let n = layout.frames.len();
-
-    let mut comp = gpu::Compositor::new(sc.width, sc.height, &sc.background)?;
-    eprintln!("wgpu adapter: {} ({:?}, vendor {:#06x})", comp.adapter.name, comp.adapter.backend, comp.adapter.vendor);
-
-    let mut texts = text::TextRasterizer::new();
-    for t in &sc.texts {
-        let img = texts.raster_spec(t);
-        comp.add_text(&t.id, &img);
-    }
-    // Los textos que se dibujan ampliados llevan además un raster a ese tamaño, para que se vean nítidos.
-    let (enlarged, skipped) = sharp::plan(&sharp::needs(&layout.frames), |id| comp.text_size(id), comp.max_side(), sharp::BUDGET);
-    if !enlarged.is_empty() {
-        let specs: std::collections::HashMap<_, _> = sc.texts.iter().map(|t| (t.id.as_str(), t)).collect();
-        for (id, k) in enlarged {
-            comp.add_enlarged(id, k, &texts.raster_at(specs[id], k));
+            let t = Instant::now();
+            let layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;
+            let mut comp = open_gpu()?;
+            comp.resize(layout.scene.width, layout.scene.height, &layout.scene.background);
+            let feed = Feed::whole(layout, &args[2], comp.max_side(), rasters::BUDGET);
+            render(comp, feed, &args[3], t)
         }
     }
-    if skipped > 0 {
-        eprintln!("warning: {skipped} enlarged texts are scaled up from their normal size to save GPU memory, so they look softer");
-    }
-    for img in &layout.images {
-        comp.add_image(&img.id, &ffmpeg::load_image(&format!("{root}/{}", img.file))?);
-    }
-    // El audio se mezcla en paralelo; el vídeo va a NVENC y al final se unen sin recodificar.
-    let video_out = if layout.audio.is_some() { format!("{}.video.mp4", args[3]) } else { args[3].clone() };
-    let voice_out = format!("{}.voice.m4a", args[3]);
-    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+}
+
+/// El layout llega por stdin mientras se calcula. La GPU y las fuentes se preparan antes de saber nada de él.
+fn stream() -> anyhow::Result<()> {
+    let t = Instant::now();
+    thread::spawn(text::TextRasterizer::new);
+    let mut comp = open_gpu()?;
+    let mut input = std::io::BufReader::new(std::io::stdin());
+    let mut first = String::new();
+    input.read_line(&mut first)?;
+    let header: feed::Header = match serde_json::from_str(&first) {
+        Ok(h) => h,
+        Err(_) if first.is_empty() || first.contains("\"abort\"") => return Err(feed::Aborted.into()),
+        Err(e) => anyhow::bail!("invalid layout header: {e}"),
+    };
+    comp.resize(header.scene.width, header.scene.height, &header.scene.background);
+    let out = header.out.clone();
+    let feed = Feed::lines(input, header, comp.max_side(), rasters::BUDGET);
+    render(comp, feed, &out, t)
+}
+
+fn open_gpu() -> anyhow::Result<gpu::Compositor> {
+    let comp = gpu::Compositor::open()?;
+    eprintln!("wgpu adapter: {} ({:?}, vendor {:#06x})", comp.adapter.name, comp.adapter.backend, comp.adapter.vendor);
+    Ok(comp)
+}
+
+/// Renderiza en archivos temporales junto a `out`, que solo aparece (o cambia) si todo sale bien.
+fn render(mut comp: gpu::Compositor, mut feed: Feed, out: &str, started: Instant) -> anyhow::Result<()> {
+    let (video_out, voice_out) = (format!("{out}.video.mp4"), format!("{out}.voice.m4a"));
+    let init_ms = started.elapsed().as_secs_f64() * 1000.0;
     let t0 = Instant::now();
     let zero_copy = std::env::var("FULLGPU_ZEROCOPY").map_or(true, |v| v != "0");
-    let (stats, audible) = thread::scope(|scope| -> anyhow::Result<_> {
-        let mixer = layout.audio.as_ref().map(|a| scope.spawn(|| audio::mix(root, a, &voice_out)));
-        let stats = render_video(&mut comp, &layout, root, &video_out, zero_copy)?;
-        Ok((stats, mixer.map_or(Ok(false), |m| m.join().expect("hilo de audio"))?))
-    })?;
-    if audible {
-        ffmpeg::run(&ffmpeg::mux_args(&video_out, &voice_out, &args[3]))?;
-        std::fs::remove_file(&video_out)?;
-        std::fs::remove_file(&voice_out)?;
-    } else if layout.audio.is_some() {
-        std::fs::rename(&video_out, &args[3])?;
+    // El audio se mezcla en paralelo; el vídeo va a NVENC y al final se unen sin recodificar.
+    let (root, audio, voice) = (feed.root.clone(), feed.take_audio(), voice_out.clone());
+    let mixer = thread::spawn(move || -> anyhow::Result<(bool, usize)> {
+        let Some(a) = audio() else { return Ok((false, 0)) };
+        Ok((audio::mix(&root, &a, &voice)?, a.clips.len()))
+    });
+    let work = || -> anyhow::Result<_> {
+        let stats = render_video(&mut comp, &mut feed, &video_out, zero_copy)?;
+        let (audible, clips) = mixer.join().expect("hilo de audio")?;
+        if audible {
+            ffmpeg::run(&ffmpeg::mux_args(&video_out, &voice_out, out))?;
+        } else {
+            std::fs::rename(&video_out, out)?;
+        }
+        Ok((stats, clips))
+    };
+    let done = work();
+    for temp in [&video_out, &voice_out] {
+        let _ = std::fs::remove_file(temp); // lo normal es que ya no esté
     }
+    let (stats, clips) = done?;
     let render_s = t0.elapsed().as_secs_f64();
 
     println!(
@@ -81,15 +107,16 @@ fn main() -> anyhow::Result<()> {
         serde_json::json!({
             "variant": "b-native-rust-wgpu-nvdec-nvenc",
             "adapter": { "name": comp.adapter.name, "backend": format!("{:?}", comp.adapter.backend), "vendor": comp.adapter.vendor },
-            "frames": n,
-            "streams": layout.streams.len(),
+            "frames": feed.frames,
+            "streams": feed.shots,
             "maxConcurrentStreams": stats.max_active,
-            "texts": sc.texts.len(),
-            "audioClips": layout.audio.as_ref().map_or(0, |a| a.clips.len()),
+            "texts": feed.texts(),
+            "audioClips": clips,
             "initMs": init_ms,
             "renderMs": render_s * 1000.0,
-            "fps": n as f64 / render_s,
+            "fps": feed.frames as f64 / render_s,
             "zeroCopy": stats.zero_copy,
+            "layoutWaitMs": feed.wait.as_secs_f64() * 1000.0,
             "decodeWaitMs": stats.decode_wait.as_secs_f64() * 1000.0,
             "encodeWaitMs": stats.encode_wait.as_secs_f64() * 1000.0,
         })
@@ -107,29 +134,21 @@ pub struct Stats {
 }
 
 /// Renderiza el vídeo (sin voz) en `out`: por la GPU de punta a punta si se puede y si no por tuberías de ffmpeg.
-fn render_video(comp: &mut gpu::Compositor, layout: &layout::Layout, root: &str, out: &str, zero_copy: bool) -> anyhow::Result<Stats> {
-    let mut full_range: HashMap<&str, bool> = HashMap::new();
-    for s in &layout.streams {
-        if !full_range.contains_key(s.file.as_str()) {
-            full_range.insert(&s.file, ffmpeg::probe_full_range(&format!("{root}/{}", s.file))?);
-        }
-    }
-
+fn render_video(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str, zero_copy: bool) -> anyhow::Result<Stats> {
     #[cfg(feature = "zerocopy")]
     if zero_copy {
-        match zerocopy::Session::open(comp, &layout.scene, out) {
-            Ok(session) => return session.render(comp, layout, root, &full_range),
+        match zerocopy::Session::open(comp, &feed.scene, out) {
+            Ok(session) => return session.render(comp, feed),
             Err(e) => eprintln!("zero-copy unavailable, using ffmpeg pipes: {e:#}"),
         }
     }
     let _ = zero_copy;
-    render_pipes(comp, layout, root, &full_range, out)
+    render_pipes(comp, feed, out)
 }
 
-fn render_pipes(comp: &mut gpu::Compositor, layout: &layout::Layout, root: &str, full_range: &HashMap<&str, bool>, out: &str) -> anyhow::Result<Stats> {
-    let sc = &layout.scene;
-    let n = layout.frames.len();
-    let eargs = ffmpeg::encode_args(sc.width, sc.height, sc.fps, out);
+fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, out: &str) -> anyhow::Result<Stats> {
+    let fps = feed.scene.fps;
+    let eargs = ffmpeg::encode_args(feed.scene.width, feed.scene.height, fps, out);
     let (to_enc, enc_rx) = sync_channel::<Vec<u8>>(4);
     let writer = thread::spawn(move || -> anyhow::Result<()> {
         let mut enc = ffmpeg::Encoder::spawn(&eargs)?;
@@ -138,71 +157,72 @@ fn render_pipes(comp: &mut gpu::Compositor, layout: &layout::Layout, root: &str,
         }
         enc.finish()
     });
-    let mut order: Vec<usize> = (0..layout.streams.len()).collect();
-    order.sort_by_key(|&i| layout.streams[i].from);
-    let mut next = 0;
-    let mut active: Vec<(usize, Receiver<Vec<u8>>)> = Vec::new();
+    let mut active: Vec<(Stream, Receiver<Vec<u8>>)> = Vec::new();
     let mut max_active = 0;
 
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
-    let mut send = |frame: Vec<u8>| -> anyhow::Result<()> {
-        let t = Instant::now();
-        to_enc.send(frame)?;
-        encode_wait += t.elapsed();
+    // En un cierre para que cualquier error pase también por el join de abajo: el ffmpeg que escribe `out` tiene que acabar.
+    let mut paint = || -> anyhow::Result<()> {
+        let mut send = |frame: Vec<u8>| -> anyhow::Result<()> {
+            let t = Instant::now();
+            to_enc.send(frame)?;
+            encode_wait += t.elapsed();
+            Ok(())
+        };
+        while let Some(step) = feed.next()? {
+            let f = feed.frames - 1;
+            // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
+            for s in feed.starting(f) {
+                comp.add_source(&s.id, s.w, s.h, s.full_range);
+                let dargs = ffmpeg::decode_args(&format!("{}/{}", feed.root, s.file), s.src_start_sec, s.src_duration(fps), s.rate, s.frames, s.w, s.h);
+                let (w, h) = (s.w, s.h);
+                let (tx, rx) = sync_channel(4);
+                thread::spawn(move || {
+                    let mut dec = ffmpeg::Decoder::spawn(&dargs, w, h).expect("lanzar ffmpeg (NVDEC)");
+                    while let Ok(Some(frame)) = dec.next_frame() {
+                        if tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                });
+                active.push((s, rx));
+            }
+            // Libera los planos terminados (cierra su ffmpeg al soltar el receptor).
+            active.retain(|(s, _)| {
+                let alive = f < s.from + s.frames;
+                if !alive {
+                    comp.remove_source(&s.id);
+                }
+                alive
+            });
+            max_active = max_active.max(active.len());
+            feed.load(comp, &step)?;
+            for (s, rx) in active.iter().filter(|(s, _)| f >= s.from) {
+                let t = Instant::now();
+                // Si un plano da menos fotogramas de los previstos, se queda en el último.
+                if let Ok(frame) = rx.recv() {
+                    comp.upload(&s.id, &frame);
+                }
+                decode_wait += t.elapsed();
+            }
+            let slot = f % gpu::RING;
+            if f >= gpu::RING {
+                send(comp.read(slot)?)?;
+            }
+            comp.render(&step.frame.draws, slot);
+        }
+        for i in feed.frames.saturating_sub(gpu::RING)..feed.frames {
+            send(comp.read(i % gpu::RING)?)?;
+        }
         Ok(())
     };
-    for (f, fr) in layout.frames.iter().enumerate() {
-        // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
-        while next < order.len() && layout.streams[order[next]].from <= f + LOOKAHEAD {
-            let s = &layout.streams[order[next]];
-            comp.add_source(&s.id, s.w, s.h, full_range[s.file.as_str()]);
-            let dargs = ffmpeg::decode_args(&format!("{root}/{}", s.file), s.src_start_sec, s.src_duration(sc.fps), s.rate, s.frames, s.w, s.h);
-            let (w, h) = (s.w, s.h);
-            let (tx, rx) = sync_channel(4);
-            thread::spawn(move || {
-                let mut dec = ffmpeg::Decoder::spawn(&dargs, w, h).expect("lanzar ffmpeg (NVDEC)");
-                while let Ok(Some(frame)) = dec.next_frame() {
-                    if tx.send(frame).is_err() {
-                        break;
-                    }
-                }
-            });
-            active.push((order[next], rx));
-            next += 1;
-        }
-        // Libera los planos terminados (cierra su ffmpeg al soltar el receptor).
-        active.retain(|(i, _)| {
-            let s = &layout.streams[*i];
-            let alive = f < s.from + s.frames;
-            if !alive {
-                comp.remove_source(&s.id);
-            }
-            alive
-        });
-        max_active = max_active.max(active.len());
-        for (i, rx) in &active {
-            let s = &layout.streams[*i];
-            if f < s.from {
-                continue;
-            }
-            let t = Instant::now();
-            // Si un plano da menos fotogramas de los previstos, se queda en el último.
-            if let Ok(frame) = rx.recv() {
-                comp.upload(&s.id, &frame);
-            }
-            decode_wait += t.elapsed();
-        }
-        let slot = f % gpu::RING;
-        if f >= gpu::RING {
-            send(comp.read(slot)?)?;
-        }
-        comp.render(&fr.draws, slot);
-    }
-    for i in n.saturating_sub(gpu::RING)..n {
-        send(comp.read(i % gpu::RING)?)?;
-    }
-    drop(send);
+    let painted = paint();
     drop(to_enc);
-    writer.join().expect("hilo NVENC")?;
+    let written = writer.join().expect("hilo NVENC");
+    // Si falla NVENC, este es el error de origen; pero un layout a medias manda sobre lo que diga ffmpeg al cerrarse.
+    if let Err(e) = painted {
+        return Err(written.err().filter(|_| !e.is::<feed::Aborted>()).unwrap_or(e));
+    }
+    written?;
     Ok(Stats { zero_copy: false, max_active, decode_wait, encode_wait })
 }

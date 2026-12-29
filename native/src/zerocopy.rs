@@ -6,11 +6,11 @@
 
 use crate::ffmpeg::{self, padded_row};
 use crate::gpu::Compositor;
-use crate::layout::{Layout, Scene, Stream};
-use crate::{Stats, LOOKAHEAD};
+use crate::feed::Feed;
+use crate::layout::{Scene, Stream};
+use crate::Stats;
 use anyhow::{anyhow, bail, ensure, Context};
 use ash::vk;
-use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
@@ -234,7 +234,7 @@ enum Decoded {
 }
 
 struct Source {
-    index: usize,
+    stream: Stream,
     frames: Receiver<Decoded>,
     free: Sender<usize>,
     bufs: Arc<Vec<SharedBuffer>>,
@@ -292,7 +292,7 @@ impl Session {
         Ok(Self { cuda, enc, out, row: padded_row(sc.width) })
     }
 
-    pub fn render(self, comp: &mut Compositor, layout: &Layout, root: &str, full_range: &HashMap<&str, bool>) -> anyhow::Result<Stats> {
+    pub fn render(self, comp: &mut Compositor, feed: &mut Feed) -> anyhow::Result<Stats> {
         let Self { cuda, mut enc, out, row } = self;
         let (jobs, job_rx) = channel::<Job>();
         let (free_tx, free_out) = channel();
@@ -313,26 +313,23 @@ impl Session {
         let mut workers = Vec::new();
         // En un cierre para que cualquier error pase también por los join de abajo.
         let mut paint = || -> anyhow::Result<Stats> {
-            let mut order: Vec<usize> = (0..layout.streams.len()).collect();
-            order.sort_by_key(|&i| layout.streams[i].from);
-            let mut order = order.into_iter().peekable();
             let mut active: Vec<Source> = Vec::new();
             let mut stats = Stats { zero_copy: true, ..Default::default() };
             let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
-            for (f, fr) in layout.frames.iter().enumerate() {
-                while let Some(index) = order.next_if(|&i| layout.streams[i].from <= f + LOOKAHEAD) {
-                    let s = &layout.streams[index];
-                    comp.add_source(&s.id, s.w, s.h, full_range[s.file.as_str()]);
+            while let Some(step) = feed.next()? {
+                let f = feed.frames - 1;
+                for s in feed.starting(f) {
+                    comp.add_source(&s.id, s.w, s.h, s.full_range);
                     let bufs = nv12_buffers(comp.device(), &cuda, s.w, s.h, DEC_SLOTS)?;
                     let (free, free_rx) = channel();
                     (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
-                    let (cuda, stream, path, fps, b) = (cuda.clone(), s.clone(), format!("{root}/{}", s.file), layout.scene.fps, bufs.clone());
+                    let (cuda, stream, path, fps, b) = (cuda.clone(), s.clone(), format!("{}/{}", feed.root, s.file), feed.scene.fps, bufs.clone());
                     workers.push(thread::spawn(move || decode(cuda, stream, path, fps, b, free_rx, tx)));
-                    active.push(Source { index, frames, free, bufs });
+                    active.push(Source { stream: s, frames, free, bufs });
                 }
                 active.retain(|a| {
-                    let s = &layout.streams[a.index];
+                    let s = &a.stream;
                     let alive = f < s.from + s.frames;
                     if !alive {
                         comp.remove_source(&s.id);
@@ -340,11 +337,12 @@ impl Session {
                     alive
                 });
                 stats.max_active = stats.max_active.max(active.len());
+                feed.load(comp, &step)?;
 
                 let (mut uploads, mut release) = (Vec::new(), Vec::new());
                 let t = Instant::now();
-                for a in active.iter().filter(|a| f >= layout.streams[a.index].from) {
-                    let id = layout.streams[a.index].id.as_str();
+                for a in active.iter().filter(|a| f >= a.stream.from) {
+                    let id = a.stream.id.as_str();
                     // Si un plano da menos fotogramas de los previstos, se queda en el último.
                     match a.frames.recv() {
                         Ok(Decoded::Shared(slot)) => {
@@ -360,7 +358,7 @@ impl Session {
                 let t = Instant::now();
                 let Ok(slot) = free_out.recv() else { break }; // NVENC ha fallado: el error sale en el join
                 encode_wait += t.elapsed();
-                let submission = comp.submit(&fr.draws, &uploads, &out[slot].buf);
+                let submission = comp.submit(&step.frame.draws, &uploads, &out[slot].buf);
                 if jobs.send(Job { submission, slot, release }).is_err() {
                     break;
                 }
@@ -384,6 +382,8 @@ impl Session {
 mod tests {
     use super::*;
     use crate::ffmpeg::{nv12_size, strip_rows};
+    use crate::layout::Layout;
+    use crate::rasters::BUDGET;
 
     fn media(name: &str) -> String {
         format!("{}/../media/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -466,11 +466,11 @@ mod tests {
                 {{"id":"b","file":"tablet.mp4","srcStartSec":98.5,"rate":1.5,"from":30,"frames":90,"w":432,"h":300}}],"frames":[{}]}}"##,
             frames.join(",")
         );
-        let layout = Layout::parse(&json).unwrap();
         let md5 = [false, true].map(|zero| {
             let out = format!("{}/target/test-zerocopy-{zero}.mp4", env!("CARGO_MANIFEST_DIR"));
             let mut comp = Compositor::new(642, 360, "#F4F1EC").unwrap();
-            let stats = crate::render_video(&mut comp, &layout, &media(""), &out, zero).unwrap();
+            let mut feed = Feed::whole(Layout::parse(&json).unwrap(), &media(""), comp.max_side(), BUDGET);
+            let stats = crate::render_video(&mut comp, &mut feed, &out, zero).unwrap();
             assert_eq!((stats.zero_copy, stats.max_active), (zero, 2));
             frame_md5(&out)
         });
@@ -491,9 +491,10 @@ mod tests {
         .unwrap();
         let mut comp = Compositor::new(320, 180, "#000000").unwrap();
         let out = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-hilos.mp4");
-        let session = Session::open(&comp, &layout.scene, out).unwrap();
+        let mut feed = Feed::whole(layout, &media(""), comp.max_side(), BUDGET);
+        let session = Session::open(&comp, &feed.scene, out).unwrap();
         let cuda = session.cuda.clone();
-        session.render(&mut comp, &layout, &media(""), &HashMap::from([("phone.mp4", false)])).unwrap();
+        session.render(&mut comp, &mut feed).unwrap();
         assert_eq!(Arc::strong_count(&cuda), 1);
     }
 
