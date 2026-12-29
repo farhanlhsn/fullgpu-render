@@ -1055,7 +1055,7 @@ sum += mix(prev(a * z.x + 0.5), next(b * z.y + 0.5), t);\n\
 return shown(sum / 32.0, v);\n\
 }\n\
 fn dice(c: vec2f, seed: f32) -> f32 {\n\
-var h = bitcast<u32>(i32(c.x)) * 1597334677u ^ bitcast<u32>(i32(c.y)) * 3812015801u ^ bitcast<u32>(seed) * 2654435769u;\n\
+var h = (bitcast<u32>(i32(c.x)) * 1597334677u) ^ (bitcast<u32>(i32(c.y)) * 3812015801u) ^ (bitcast<u32>(seed) * 2654435769u);\n\
 h = (h ^ (h >> 15u)) * 2246822519u;\n\
 h = (h ^ (h >> 13u)) * 3266489917u;\n\
 return f32((h ^ (h >> 16u)) >> 8u) / 16777215.0;\n\

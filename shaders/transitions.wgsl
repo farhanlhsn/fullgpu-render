@@ -284,7 +284,7 @@ fn tr_zoom_blur(v: VOut) -> @location(0) vec4f {
 
 // De 0 a 1, según dos enteros y la semilla. Con enteros: un seno redondea distinto en cada celda y se vería la rejilla.
 fn dice(c: vec2f, seed: f32) -> f32 {
-  var h = bitcast<u32>(i32(c.x)) * 1597334677u ^ bitcast<u32>(i32(c.y)) * 3812015801u ^ bitcast<u32>(seed) * 2654435769u;
+  var h = (bitcast<u32>(i32(c.x)) * 1597334677u) ^ (bitcast<u32>(i32(c.y)) * 3812015801u) ^ (bitcast<u32>(seed) * 2654435769u);
   h = (h ^ (h >> 15u)) * 2246822519u;
   h = (h ^ (h >> 13u)) * 3266489917u;
   return f32((h ^ (h >> 16u)) >> 8u) / 16777215.0;
