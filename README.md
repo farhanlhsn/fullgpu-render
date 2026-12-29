@@ -110,20 +110,16 @@ How close it gets, measured with SSIM against Remotion 4.0.539 stills of the sam
 The remaining differences are anti-aliasing and font fallback: for CJK in a CSS font list, Chrome picks the next
 family in the list (Microsoft YaHei) while the engine uses its own fallback.
 
-**Supported:** `AbsoluteFill`, `Sequence`, `Series`, `Loop`, `Freeze`, `Img`, `Video` / `OffthreadVideo` and
-`@remotion/media` `Video` (`trimBefore`, `trimAfter`, `playbackRate`, `objectFit`, and its sound),
-`Audio` (several files at once), with `volume` as a number or a function, `playbackRate`, `preservePitch`, `loop` and `muted`,
-`staticFile`, `Composition` with `defaultProps` and `calculateMetadata`, `useCurrentFrame`, `useVideoConfig`,
-`interpolate`, `spring`, `Easing`, `interpolateColors`, `random`; React hooks, context, `memo`, `forwardRef`.
-CSS: block and flex layout (direction, wrap, justify, align, gap, grow/shrink/basis), absolute positioning, margin,
-padding, width/height in px, %, em and rem, colors (hex, rgb, hsl, names), `linear-gradient`, `borderRadius`,
-`border`, `boxShadow`, `opacity`, `transform` with `translate`, `scale` and `rotate`, `filter: blur()`, fonts (`font` shorthand, family lists,
-weight, size, italic, `letterSpacing`, line height, `textAlign`, `textTransform`, `whiteSpace`), inline children with their own text styles
-(`<span style>`, `<strong>`, `<em>`), with their own background, padding and border, `textShadow`, `textDecoration`, `inline-block` /
-`inline-flex` boxes inside a line of text (words that scale, move or rotate on their own), `overflow: hidden`, `clipPath` with basic
-shapes and `maskImage` with a gradient. `<svg>`: icons, lines and charts, including lucide-react, react-icons, d3,
-`@remotion/shapes` and `@remotion/paths`.
+**Supported:**
+- `remotion`: every export. `Sequence`, `Series`, `Loop`, `Freeze`, `Img`, `Video`, `Audio` (several at once, with volume curves, speed and loops),
+  `calculateMetadata`, `delayRender`...
+- Packages: `@remotion/transitions`, `media`, `media-utils`, `motion-blur`, `layout-utils`, `google-fonts`, `fonts`, `gif`, `lottie`, `noise`, `paths`, `shapes`, `captions`,
+  `three`, `skia`, `rive`, `effects` and more, and icon and chart packages such as lucide-react or d3.
+- CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox and grid, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
+  2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
+- `<svg>`, `<canvas>` (2D and WebGPU), web fonts, media from URLs.
 
+**Not supported:** `@keyframes` and `transition` (animate from the frame), WebGL and GLSL shaders, `<iframe>` and form elements.
 Anything unsupported is reported once as a warning and skipped, so the render still finishes. The full list is in
 [`docs/llms-full.txt`](docs/llms-full.txt).
 

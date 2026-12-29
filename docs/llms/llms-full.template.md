@@ -140,9 +140,9 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `fonts: [{ family, src, weight, style }]` adds font files (see Fonts). `background: "transparent"` keeps transparency in the formats that have it.
   `render({ frame, fps, width, height, durationInFrames })` returns a node, an array (nested arrays are fine) or a
   Promise of them. Falsy children (`null`, `false`, `""`, `0`) are ignored. Must be pure: same frame, same output.
-- `rect({ x, y, width, height, radius, color | gradient: { from, to, angle }, shadow: { x, y, blur, color, clip }, border: { width, color }, opacity })`.
-  `x, y` is the top-left corner. Colors are CSS strings (hex, `rgb()`, `rgba()`, basic names). Angles are CSS angles
-  (`90` = left to right). The radius is clamped to half the shorter side. `shadow.blur` is a CSS `box-shadow` blur radius.
+- `rect({ x, y, width, height, radius, color | gradient, shadow: { x, y, blur, spread, color, inset, clip }, border: { width, color }, opacity })`.
+  `x, y` is the top-left corner. Colors are any CSS color. `gradient` is `{ from, to, angle }`, or `{ type: "linear" | "radial" | "conic", stops: [[0, "#f00"], [1, "#00f"]], angle,
+  center, radius, repeat }`. Angles are CSS angles (`90` = left to right). `radius` is a number or a list of four corners, clamped to half the shorter side. `shadow` can be a list. `shadow.blur` is a CSS `box-shadow` blur radius.
   `shadow.clip: true` hides the shadow under the box like CSS; without it the shadow also shows under a translucent box (handy for glows). With `border` and no
   `color`/`gradient` only the border is drawn.
 - `text({ text, x, y, size = 48, weight = 600, color = "#ffffff", font, align, maxWidth, lineHeight, textAlign, italic, letterSpacing, shadow, decoration, anchor, background, scale, opacity })`.
@@ -156,9 +156,11 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `scale`, `rotate` or `blur` moves on its own around its center without shifting the other words:
   `{ text: "40%", scale: spring({ frame, fps }) }`. Such a piece never breaks across lines; `opacity` alone does not need it. `anchor: "bottom"` makes `y` the bottom
   edge. `background: { color, padX, padY, radius }` draws a pill behind it. Bidi, Arabic and CJK work.
-  `shadow: { x, y, blur, color }`, or a list with the first one on top, is CSS `text-shadow`. `decoration` is `"underline"`,
+  `shadow: { x, y, blur, color }`, or a list with the first one on top, is CSS `text-shadow`. `stroke: { width, color, under }` outlines the letters and
+  `gradient` paints them. `maxLines` with `ellipsis`, `balance`, `indent`, `wordSpacing` and `features` (`{ tnum: 1 }`) are the CSS properties of the same idea. `decoration` is `"underline"`,
   `"overline"`, `"line-through"`, `{ line, color, thickness, offset }` or a list of them. Pieces take both too.
-- `image({ src, x, y, width, height, radius, opacity })`: PNG, JPEG or WebP, stretched to the box. An `.svg` file or a
+- `image({ src, x, y, width, height, fit, position, radius, opacity })`: PNG, JPEG or WebP, a file or a URL. `fit` is `"fill"` (default, stretched), `"cover"`, `"contain"`,
+  `"none"` or `"scale-down"`, and `position` is the CSS `object-position`. An `.svg` file or a
   `data:image/svg+xml` URL is drawn like `svg()`.
 - `svg({ svg | src, x, y, width, height, radius, opacity, overflow })`: `svg` is the markup (`"<svg viewBox=...>...</svg>"`), `src` an
   `.svg` file. It is drawn at the size it is shown, so it stays sharp at any `scale`. Give it a `viewBox`. What leaves the box is cut
@@ -189,6 +191,8 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
     filter string.
   - `blend`: `"multiply"`, `"screen"`, `"overlay"`... (the CSS blend modes and `"plus-lighter"`), and `isolate: true` so that the children only blend with each
     other. An `opacity` below 1 multiplies into the children; add `isolate: true` to fade them together as one layer.
+- `bitmap({ data, pixelWidth, pixelHeight, x, y, width, height, radius, opacity })`: RGBA pixels made in JavaScript, 4 bytes per pixel. `data` is a `Uint8Array`, or a function
+  or promise that gives it.
 - `sequence({ from, durationInFrames, name }, render)`: `render(localFrame)` runs only inside its span. `name` is for the Studio's timeline.
 - `compile(comp, { mediaRoot, range, measure })`: turns a composition into the engine's layout JSON (used by the CLI).
   `measure` is only needed for text pieces that move on their own; the CLI passes it.
@@ -215,9 +219,19 @@ Fonts installed on the machine work by name. To bring your own, which also makes
 npx fullgpu render src/index.tsx MyComposition out.mp4 --public-dir public --props '{"title":"Hi"}'
 ```
 
-`react`, `react/jsx-runtime`, `remotion` and `@remotion/media` are replaced at bundle time (esbuild) by fullgpu-render's
-own modules. `@remotion/paths`, `@remotion/shapes` and any other package (d3, lucide-react, react-icons...) bundle normally from the
-project's `node_modules`. `react-dom` is a stub without a DOM. Other `@remotion/*` packages are rejected with a clear error.
+`react`, `react/jsx-runtime` and `remotion` are replaced at bundle time (esbuild) by fullgpu-render's own modules. `react-dom` is a stub without a
+DOM. Any other package (d3, lucide-react, react-icons, zod...) bundles normally from the project's `node_modules`.
+
+| Package | Notes |
+|---|---|
+| `@remotion/media`, `media-utils`, `preload`, `gif`, `layout-utils`, `motion-blur`, `fonts`, `google-fonts`, `noise`, `paths`, `shapes`, `captions`, `animation-utils`, `rounded-text-box`, `zod-types`, `openai-whisper`, `elevenlabs`, `starburst` | Work as they are |
+| `@remotion/transitions` | `TransitionSeries`, timings and presentations. A shader presentation that is not supported cross-fades, with a warning |
+| `@remotion/lottie` | Needs `lottie-web` in the project |
+| `@remotion/three` | Needs `three`, `@react-three/fiber` and `webgpu` in the project. Drawn with three's WebGPU renderer: materials and helpers written in GLSL (`ShaderMaterial`, `@react-three/postprocessing`) are skipped with a warning |
+| `@remotion/skia` | Needs `@shopify/react-native-skia` and `canvaskit-wasm`. Drawn on the CPU, the slowest of these |
+| `@remotion/rive` | Needs `@rive-app/canvas-advanced` and `@napi-rs/canvas` |
+| `@remotion/effects`, and the `effects` prop | Need `webgpu` and `@napi-rs/canvas`; without them the content is drawn without effects, with a warning |
+| `@remotion/renderer`, `lambda`, `cloudrun`, `bundler`, `cli`... | They are for Node programs, not for compositions: the error names them |
 
 Exports of `remotion`: {{REMOTION_EXPORTS}}.
 
@@ -225,9 +239,8 @@ Exports of `react`: {{REACT_EXPORTS}}.
 
 Semantics to keep in mind:
 
-- Each frame is rendered from scratch. `useState` returns its initial value, `useRef` starts fresh, effects never run.
-  Animate from `useCurrentFrame()`, as Remotion recommends anyway.
-- `delayRender`/`continueRender` are accepted and do nothing: load data in `calculateMetadata` instead (it is awaited).
+- Animate from `useCurrentFrame()`, as Remotion recommends anyway: frames may be rendered in any order. State and refs live as long as the component is mounted.
+- Data can be loaded in `calculateMetadata`, or with `useEffect` + `delayRender` / `continueRender`: the frame waits, and the load runs once per composition.
 - `<Video>`/`<OffthreadVideo>`/`@remotion/media` `<Video>`: `trimBefore`/`trimAfter` (or `startFrom`/`endAt`) in
   frames, `playbackRate`, `objectFit` (`cover`, `contain` (the default), `fill`), `muted`. Give it a size, for example
   `style={{ width: "100%", height: "100%" }}`. Its sound is mixed unless it is `muted`.
@@ -236,6 +249,10 @@ Semantics to keep in mind:
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
   keeps the pitch in `remotion`'s components and changes it in `@remotion/media`'s; set `preservePitch` to choose.
   A sound plays only on the frames where its component is mounted. Mono files play at full level on both channels.
+- `src` of images, videos, sounds, GIFs and Lottie files can be an `https://` or `data:` URL. Downloads are kept for 14 days in the user's cache folder
+  (`FULLGPU_MEDIA_CACHE` changes it).
+- `<canvas ref>` works with `getContext("2d")` (needs `@napi-rs/canvas`) and `getContext("webgpu")` (needs `webgpu`), drawn from an effect that depends on the frame.
+  There is no WebGL. Each canvas is copied through the CPU on every frame, so prefer CSS and `<svg>` for what they can draw.
 - `<Sequence>` wraps children in an `AbsoluteFill` unless `layout="none"`, like Remotion, and `useCurrentFrame()`
   inside it starts at 0 at the sequence's `from`. `useVideoConfig().durationInFrames` is the sequence's duration.
 

@@ -30,6 +30,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `transformOrigin` and `transformBox: "fill-box"` on its elements. In the SDK, `svg()` takes markup or a file, and `image()` and
   `<Img>` accept `.svg` files and `data:image/svg+xml` URLs. It is drawn with resvg at the size it is shown, so it is sharp at any scale.
 - `@remotion/paths` and `@remotion/shapes` work, and packages that import `react-dom` no longer fail to bundle.
+- More packages: `@remotion/transitions`, `motion-blur`, `layout-utils`, `gif`, `lottie`, `media-utils`, `preload`, `noise`, `captions`, `animation-utils`,
+  `rounded-text-box`, `starburst` and others. Every export of `remotion` exists.
+- `<canvas>` (2D and WebGPU), `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects` and the `effects` prop, with optional packages that the project
+  installs. SDK: `bitmap()` draws pixels made in JavaScript.
+- React components: effects run, state lasts between frames, and `delayRender` waits, so data can be loaded with `useEffect`.
+- Images, videos and sounds from `https://` and `data:` URLs, and `<Gif>` / `<AnimatedImage>`.
 - Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
 - Inline children (`<span>`) with `background`, `padding`, `margin`, `border`, `borderRadius` or `boxShadow`. `verticalAlign`
   (`middle` or a length) on boxes and icons inside a line of text.
