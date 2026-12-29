@@ -11,6 +11,7 @@ mod ffmpeg;
 mod gpu;
 mod layout;
 mod paint;
+mod picture;
 mod rasters;
 mod sharp;
 mod svg;

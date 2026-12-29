@@ -1,6 +1,7 @@
 //! ffmpeg como E/S de vídeo por hardware: NVDEC (+ scale_cuda) para leer y NVENC para escribir.
 //! Los fotogramas cruzan por tuberías en NV12 crudo; la composición la hace wgpu.
 
+use crate::picture;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -68,7 +69,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Carga una imagen (PNG, JPEG, WebP...) con ffmpeg como RGBA premultiplicado.
+/// Carga una imagen (PNG, JPEG, WebP...) con ffmpeg como RGBA premultiplicado, derecha y con sus versiones reducidas detrás
+/// (ver picture.rs).
 pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path])
@@ -76,7 +78,9 @@ pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let dims = String::from_utf8_lossy(&probe.stdout);
     let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("could not read the size of {path}"))?;
     let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
-    let out = Command::new("ffmpeg").args(["-v", "error", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
+    // Girarla según su EXIF es cosa nuestra: no todos los ffmpeg lo hacen, y ffprobe da el tamaño sin girar.
+    let turn = std::fs::read(path).map_or(1, |bytes| picture::orientation(&bytes));
+    let out = Command::new("ffmpeg").args(["-v", "error", "-noautorotate", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
     anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
     for p in rgba.chunks_mut(4) {
@@ -85,7 +89,7 @@ pub fn load_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
             *c = ((*c as u32 * a + 127) / 255) as u8;
         }
     }
-    Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })
+    Ok(picture::with_levels(picture::upright(crate::text::TextImage { w, h, rgba, bleed: [0, 0] }, turn)))
 }
 
 /// true si la fuente es de rango completo (color_range=pc, p. ej. yuvj420p).
@@ -243,6 +247,23 @@ mod tests {
 
     #[test]
     #[ignore = "necesita ffmpeg"]
+    fn carga_derecha_una_foto_guardada_de_lado() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-exif.jpg");
+        // Roja a la izquierda y azul a la derecha, y luego un EXIF que dice que hay que girarla 90 grados.
+        let args = ["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=16x16[a];color=c=blue:s=16x16[b];[a][b]hstack", "-frames:v", "1", "-q:v", "1", path];
+        assert!(Command::new("ffmpeg").args(args).status().unwrap().success());
+        let mut bytes = std::fs::read(path).unwrap();
+        let exif = b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        bytes.splice(2..2, exif.iter().copied());
+        std::fs::write(path, bytes).unwrap();
+        let img = load_image(path).unwrap();
+        assert_eq!((img.w, img.h), (16, 32));
+        let at = |y: usize| &img.rgba[(y * 16 + 8) * 4..][..3];
+        assert!(at(4)[0] > 200 && at(4)[2] < 60 && at(28)[2] > 200 && at(28)[0] < 60, "{:?} {:?}", at(4), at(28));
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
     fn carga_una_imagen_como_rgba_premultiplicado() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-half-red.png");
         let ok = Command::new("ffmpeg")
@@ -251,7 +272,7 @@ mod tests {
             .unwrap();
         assert!(ok.success());
         let img = load_image(path).unwrap();
-        assert_eq!((img.w, img.h, img.rgba.len()), (4, 2, 32));
+        assert_eq!((img.w, img.h, img.rgba.len()), (4, 2, 32 + 8)); // y la mitad, 2 x 1
         let p = &img.rgba[..4];
         assert!((p[3] as i32 - 128).abs() <= 1, "alfa {}", p[3]);
         assert!((p[0] as i32 - p[3] as i32).abs() <= 1, "rojo premultiplicado {}", p[0]);

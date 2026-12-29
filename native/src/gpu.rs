@@ -5,6 +5,7 @@ use crate::ffmpeg::{padded_row, strip_rows};
 use crate::layout::{hex_color, ClipRect, Draw, Mask};
 use crate::paint::{self, Paint, PaintUniform};
 use crate::rasters::{Gpu, Key, Raster};
+use crate::picture;
 use crate::sharp;
 use crate::svg;
 use crate::text::TextImage;
@@ -342,10 +343,15 @@ pub fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, vs: &str, fs
 }
 
 fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    layered(device, w, h, 1, format, usage)
+}
+
+/// Textura con `levels` niveles, cada uno la mitad del anterior.
+fn layered(device: &wgpu::Device, w: u32, h: u32, levels: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
+        mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -455,8 +461,16 @@ impl Compositor {
 
     fn rgba_texture(&self, img: &TextImage) -> (u32, u32, wgpu::TextureView) {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let tex = texture(&self.device, img.w, img.h, wgpu::TextureFormat::Rgba8Unorm, usage);
-        self.write(&tex, &img.rgba, img.w * 4, img.w, img.h);
+        // Una imagen trae detrás sus versiones reducidas; un texto o un SVG, no.
+        let sizes: Vec<_> = if img.rgba.len() > (img.w * img.h * 4) as usize { picture::levels(img.w, img.h).collect() } else { vec![[img.w, img.h]] };
+        let tex = layered(&self.device, img.w, img.h, sizes.len() as u32, wgpu::TextureFormat::Rgba8Unorm, usage);
+        let mut from = 0;
+        for (level, [w, h]) in sizes.into_iter().enumerate() {
+            let to = wgpu::TexelCopyTextureInfo { mip_level: level as u32, ..tex.as_image_copy() };
+            let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None };
+            self.queue.write_texture(to, &img.rgba[from..], rows, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+            from += (w * h * 4) as usize;
+        }
         (img.w, img.h, tex.create_view(&Default::default()))
     }
 
@@ -1290,6 +1304,31 @@ mod tests {
         // (44, 16) gira 90° en torno a (32, 16) -> (32, 28); y 90° en torno a (32, 32) -> (36, 32).
         assert!(got[32 * 64 + 36] > 0.95, "centro girado {}", got[32 * 64 + 36]);
         assert!(got[16 * 64 + 44] < 0.05, "sin girar {}", got[16 * 64 + 44]);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn una_imagen_a_menos_de_la_mitad_usa_su_version_reducida() {
+        let mut c = Compositor::new(64, 64, "#FFFFFF").unwrap();
+        // Una raya negra de un píxel de cada cuatro: reducida a la cuarta parte es un 25 % en todas partes.
+        let rgba: Vec<u8> = (0..128 * 128).flat_map(|i| if i % 4 == 0 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+        let stripes = TextImage { w: 128, h: 128, rgba, ..Default::default() };
+        c.add_image("plain", &stripes);
+        c.add_image("i", &picture::with_levels(stripes));
+        let image = |id: &str, [x, y, w, h]: [f32; 4]| format!(r#"[{{"kind":"image","id":"{id}","quad":[{x},{y},{w},{h}],"radius":0,"opacity":1}}]"#);
+        let paint = |id: &str, [x, y, w, h]: [f32; 4]| format!(r#"[{{"kind":"paint","rect":[{x},{y},{w},{h}],"image":"{id}","tile":[0,0,{w},{h}]}}]"#);
+        for draw in [&image as &dyn Fn(&str, [f32; 4]) -> String, &paint] {
+            for x in [0.0, 0.25, 0.5] {
+                let got = ink(&mut c, &draw("i", [x, 0.0, 32.0, 32.0]));
+                for px in 2..30 {
+                    assert!((got[16 * 64 + px] - 0.25).abs() < 0.02, "en {px} con x = {x}: {}", got[16 * 64 + px]);
+                }
+            }
+            // Desde la mitad de su tamaño, lo de siempre.
+            for side in [64.0, 90.0, 200.0] {
+                assert_eq!(ink(&mut c, &draw("i", [0.3, 0.0, side, side])), ink(&mut c, &draw("plain", [0.3, 0.0, side, side])), "{side}");
+            }
+        }
     }
 
     #[test]

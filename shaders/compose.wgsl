@@ -136,10 +136,18 @@ fn fs_shape(v: VOut) -> @location(0) vec4f {
 
 @group(0) @binding(2) var img: texture_2d<f32>;
 
+// Nivel de una textura que toca leer donde un píxel del lienzo avanza `dx` y `dy` texels: el normal hasta la mitad de su tamaño
+// y, por debajo, el más pequeño que aún tiene un texel por píxel, como en Chrome.
+fn level(dx: vec2f, dy: vec2f) -> f32 {
+  let step = min(length(dx), length(dy));
+  return select(0.0, floor(log2(step) + 1e-3), step > 2.002);
+}
+
 // Texto o imagen ya rasterizados (premultiplicados) en una textura que cubre el quad; d.params.x redondea esquinas.
 @fragment
 fn fs_image(v: VOut) -> @location(0) vec4f {
-  return textureSample(img, samp, v.uv) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  let texel = v.uv * vec2f(textureDimensions(img));
+  return textureSampleLevel(img, samp, v.uv, level(dpdx(texel), dpdy(texel))) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
 }
 
 // Coordenada de la fuente de vídeo dentro de la parte mostrada (d.color2), para recortar como object-fit: cover.
