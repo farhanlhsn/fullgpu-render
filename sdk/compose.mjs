@@ -987,7 +987,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       if (box) seen.push({ ...p, node: { ...p.node, box }, points: mat.corners(p.m, box) });
       else await unseen(p.node.children, p.ctx);
     }
-    for (const i of mat.paintOrder(seen.map((p) => p.points))) {
+    const crossed = () => warn?.("3D planes that pass through each other are drawn one in front of the other, not cut where they meet");
+    for (const i of mat.paintOrder(seen.map((p) => p.points), crossed)) {
       const p = seen[i];
       await warped(p.node, mat.flatten(p.m), p.ctx, draws);
     }

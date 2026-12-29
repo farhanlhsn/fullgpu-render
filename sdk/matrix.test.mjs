@@ -78,6 +78,22 @@ test("paintOrder: un cubo se pinta de atrás adelante desde cualquier lado", () 
   }
 });
 
+test("paintOrder avisa de los planos que se atraviesan, y no de los que se tocan ni de los que pasan al lado", () => {
+  const box = [-50, -50, 100, 100];
+  const crossed = (...ms) => {
+    let n = 0;
+    const scene = multiply(perspective(600), rotation(-25, 1, 0, 0), rotation(35, 0, 1, 0));
+    paintOrder(ms.map((m) => corners(multiply(scene, m), box)), () => n++);
+    return n;
+  };
+  const turn = (deg) => rotation(deg, 0, 1, 0);
+  assert.equal(crossed(translation(0, 0, 40), multiply(translation(0, 0, 40), turn(90))), 1, "una cruz");
+  const faces = [[0, 0, 1, 0], [180, 0, 1, 0], [90, 0, 1, 0], [-90, 0, 1, 0], [90, 1, 0, 0], [-90, 1, 0, 0]];
+  assert.equal(crossed(...faces.map((f) => multiply(rotation(...f), translation(0, 0, 50)))), 0, "un cubo");
+  assert.equal(crossed(IDENTITY, multiply(translation(0, 0, 60), turn(90))), 0, "una T que no llega a tocar");
+  assert.equal(crossed(IDENTITY, multiply(translation(0, 120, 0), turn(90))), 0, "se cruzan los planos, no los rectángulos");
+});
+
 test("paintOrder: respeta el orden del documento entre los que no se tapan o están en el mismo plano", () => {
   const card = (x, z) => corners(translation(x, 0, z), [0, 0, 100, 100]);
   assert.deepEqual(paintOrder([card(0, 0), card(10, 0), card(20, 0)]), [0, 1, 2]);

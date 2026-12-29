@@ -137,6 +137,24 @@ function sideOf(plane, points) {
   return hi <= EPS ? -1 : null;
 }
 
+/** Si dos polígonos se atraviesan: los trozos que cada uno corta del plano del otro coinciden en parte. */
+function cross(a, b) {
+  const cut = (points, plane) => {
+    const d = points.map((p) => p.reduce((s, v, k) => s + v * plane.unit[k], 0) - plane.at);
+    return points.flatMap((p, i) => {
+      const j = (i + 1) % points.length;
+      return d[i] < 0 === d[j] < 0 ? [] : [p.map((v, k) => v + ((points[j][k] - v) * d[i]) / (d[i] - d[j]))];
+    });
+  };
+  // Las caras de un cubo solo comparten una arista: cada una tiene que pasar de verdad al otro lado.
+  if (!a.plane || !b.plane || sideOf(b.plane, a.points) != null || sideOf(a.plane, b.points) != null) return false;
+  const [m, n] = [a.plane.unit, b.plane.unit];
+  const line = [0, 1, 2].map((k) => m[(k + 1) % 3] * n[(k + 2) % 3] - m[(k + 2) % 3] * n[(k + 1) % 3]);
+  const size = Math.hypot(...line);
+  const [s, t] = [cut(a.points, b.plane), cut(b.points, a.plane)].map((ps) => ps.map((p) => p.reduce((sum, v, k) => sum + (v * line[k]) / size, 0)));
+  return s.length > 1 && t.length > 1 && Math.min(Math.max(...s), Math.max(...t)) - Math.max(Math.min(...s), Math.min(...t)) > EPS;
+}
+
 const depth = (points) => points.reduce((n, p) => n + p[2], 0) / points.length;
 
 /** Quién va delante: > 0 si `a`, < 0 si `b` y 0 si da igual. Dos planos que se cruzan van por la profundidad de su centro. */
@@ -151,15 +169,17 @@ function inFront(a, b) {
 
 /**
  * Orden en que se pintan unos polígonos del espacio (listas de puntos, ver `corners`), de atrás adelante: índices. Los que
- * están en el mismo plano o no se tapan conservan su orden.
+ * están en el mismo plano o no se tapan conservan su orden. `crossed()`: se le llama si hay dos que se atraviesan, que habría que
+ * partir por donde se cortan.
  */
-export function paintOrder(polygons) {
+export function paintOrder(polygons, crossed = () => {}) {
   const all = polygons.map((points) => ({ points, plane: points.length > 2 ? planeOf(points) : null, box: [0, 1].map((k) => Math.min(...points.map((p) => p[k]))).concat([0, 1].map((k) => Math.max(...points.map((p) => p[k])))) }));
   const before = all.map(() => new Set());
   for (let i = 0; i < all.length; i++) {
     for (let j = i + 1; j < all.length; j++) {
       if (!all[i].points.length || !all[j].points.length) continue;
       const f = inFront(all[i], all[j]);
+      if (cross(all[i], all[j])) crossed();
       if (f > 0) before[i].add(j);
       else if (f < 0) before[j].add(i);
     }

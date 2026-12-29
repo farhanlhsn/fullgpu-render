@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { composition, rect, text, image, svg, video, audio, group, sequence, compile, drawCount, measureSpec } from "./compose.mjs";
+import * as mat from "./matrix.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
 const comp = (render, opts = {}) => composition({ width: 200, height: 100, fps: 30, durationInFrames: 10, background: "#101010", ...opts }, render);
@@ -604,6 +605,29 @@ test("filter, backdrop y blend: en un group o en un nodo suelto, a la escala con
   await assert.rejects(one(rect({ ...box, blend: "add" })), /blend "add" is not supported/);
   await assert.rejects(one(rect({ ...box, filter: "glow(3px)" })), /filter glow\(3px\): it is not supported/);
   assert.deepEqual(await one(rect({ ...box, blend: "normal", filter: "none" })), await one(rect(box)), "lo que no hace nada no cambia nada");
+});
+
+test("planos 3D que se atraviesan: se avisa, porque no se parten por donde se cortan", async () => {
+  const said = new Set();
+  const face = (deg) => group({ matrix: mat.rotation(deg, 0, 1, 0), box: [-20, -20, 40, 40] }, [rect({ x: -20, y: -20, width: 40, height: 40 })]);
+  const scene = (...faces) => compile(composition({ width: 100, height: 100, durationInFrames: 3 }, () => group({ matrix: mat.rotation(30, 1, 0, 0), preserve3d: true }, faces)), { warn: (m) => said.add(m) });
+  await scene(face(10));
+  assert.equal(said.size, 0);
+  await scene(face(10), face(80));
+  assert.deepEqual([...said], ["3D planes that pass through each other are drawn one in front of the other, not cut where they meet"]);
+});
+
+test("compile con scale: un group en 3D, filtrado y con lo de detrás, como si estuviera escrito a ese tamaño", async () => {
+  const at = (k) => composition({ width: 200 * k, height: 100 * k, durationInFrames: 1 }, () => [
+    group({ matrix: mat.multiply(mat.around(mat.perspective(300 * k), 100 * k, 50 * k), mat.translation(130 * k, 50 * k), mat.around(mat.rotation(-50, 0, 1, 0), 30 * k, 20 * k)), box: [0, 0, 60 * k, 40 * k], filter: `drop-shadow(${3 * k}px ${4 * k}px ${2 * k}px red) hue-rotate(20deg)` }, [rect({ x: 0, y: 0, width: 60 * k, height: 40 * k, radius: 6 * k })]),
+    group({ matrix: mat.around(mat.skewing(20), 10 * k, 5 * k), backdrop: { filter: `blur(${5 * k}px)`, x: 5 * k, y: 6 * k, width: 70 * k, height: 30 * k, radius: 8 * k }, mask: { kind: "linear", from: [5 * k, 0], to: [70 * k, 0], stops: [[0, 1], [1, 0]] } }, [rect({ x: 5 * k, y: 6 * k, width: 9 * k, height: 9 * k })]),
+  ]);
+  const flat = (v) => (typeof v === "object" && v ? Object.entries(v).flatMap(([k, x]) => flat(x).map(([p, y]) => [`${k}.${p}`, y])) : [["", v]]);
+  for (const k of [2, 0.5]) {
+    const [a, b] = [(await compile(at(1), { scale: k })).frames[0].draws, (await compile(at(k))).frames[0].draws].map(flat);
+    assert.deepEqual(a.map(([p]) => p), b.map(([p]) => p));
+    a.forEach(([p, v], i) => (typeof v === "number" ? close(v, b[i][1], 1e-6) : assert.equal(v, b[i][1], p)));
+  }
 });
 
 test("drawCount: filtros, mezclas y lo de detrás", () => {
