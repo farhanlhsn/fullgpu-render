@@ -32,12 +32,16 @@ await renderOnServer({
   without encoding again. That works with h264, h265 and av1; one server renders the other formats whole. Splitting only helps with more than one GPU: on a single one it is slower than one render.
 - `--allow-bundles` runs the code that clients upload, so give the token only to people you would give a shell on that machine. To render
   only your own projects use `--entry promo=src/index.tsx` and `entry: "promo"` instead of `bundle`.
-- Media that comes as a URL in `props` is refused, because it would let a client reach whatever the server can reach. With
-  `--allow-remote-media` it is downloaded, but only from public internet addresses. URLs written in the code of an `--entry` project
-  always work. This covers images, videos and sounds, not code of yours that calls `fetch()` with something from the props.
+- A request that brings `props` could use them to make the server read any address that it can reach. So a URL of an image, a video, a sound,
+  a font or a stylesheet only loads if it is whole in the code or the stylesheets of an `--entry` project. With `--allow-remote-media` the others load too,
+  but only from public internet addresses.
+- `fetch()` in the code of an `--entry` project can complete a URL with the props if the site is written in the code and is public. For an address of
+  this machine or its network (`http://localhost:3000/...`, `http://10.0.0.5/...`) the whole URL must be in the code. Redirects follow the same rules.
+- These rules do not cover other ways to use the network or the disk from Node, such as `node:http` or `node:fs` in your own code.
 - The server speaks plain HTTP. Across the internet put it behind HTTPS (a reverse proxy) or in a VPN; otherwise the token travels in the
   clear.
-- Texts use the fonts installed on each server. Install the same ones everywhere, or lines may break differently from one part to the next.
+- Fonts of the project (`@font-face`, Google Fonts, `fonts` of an SDK composition) work on every server, also inside a bundle. For the other ones, install
+  the same fonts on every server, or lines may break differently from one part to the next.
 
 ## Docker
 

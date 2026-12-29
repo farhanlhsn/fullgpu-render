@@ -206,17 +206,25 @@ impl Rasters {
     pub fn show(&self, gpu: &mut impl Gpu, f: usize, needs: &[Key]) -> anyhow::Result<()> {
         let mut s = self.lock();
         while s.bytes > self.budget {
-            let old = s.entries.iter().filter(|(_, e)| e.last < f && matches!(e.what, What::OnGpu)).min_by_key(|(_, e)| e.last);
+            // Lo rasterizado para un fotograma que al final no se pintó (serve.rs) tampoco se queda.
+            let old = s.entries.iter().filter(|(_, e)| e.last < f && !matches!(e.what, What::Pending)).min_by_key(|(_, e)| e.last);
             let Some(key) = old.map(|(k, _)| k.clone()) else { break };
-            s.bytes -= s.entries.remove(&key).map_or(0, |e| e.bytes);
-            gpu.remove(&key);
+            let Some(e) = s.entries.remove(&key) else { break };
+            s.bytes -= e.bytes;
+            if matches!(e.what, What::OnGpu) {
+                gpu.remove(&key);
+            }
         }
         for key in needs {
             let raster = loop {
                 let e = s.entries.get_mut(key).expect("fotograma sin prever");
                 match std::mem::replace(&mut e.what, What::OnGpu) {
                     What::OnGpu => break None,
-                    What::Ready(r) => break Some(r?),
+                    What::Ready(Ok(r)) => break Some(r),
+                    What::Ready(Err(e)) => {
+                        s.entries.remove(key); // no está en la GPU: quien vuelva a pedirlo lo intenta otra vez
+                        return Err(e);
+                    }
                     What::Pending => e.what = What::Pending,
                 }
                 s = self.wait(s);
@@ -344,6 +352,40 @@ mod tests {
         painted.unwrap();
         assert_eq!(gpu.added.len(), 200);
         assert_eq!(gpu.now.len(), 40, "solo queda lo del último");
+    }
+
+    #[test]
+    fn lo_previsto_que_no_se_pinta_tambien_se_suelta() {
+        let rasters = Rasters::new(8192, 1);
+        let mut gpu = Fake::default();
+        for (f, id) in ["a", "b", "c"].into_iter().enumerate() {
+            rasters.plan(f, &[text(id)], job).unwrap();
+            if id != "a" {
+                rasters.show(&mut gpu, f, &[text(id)]).unwrap(); // el de "a" se ha cancelado
+            }
+            rasters.painted(f + 1);
+        }
+        while rasters.lock().pending > 0 {
+            std::thread::yield_now();
+        }
+        rasters.plan(3, &[text("c")], job).unwrap();
+        rasters.show(&mut gpu, 3, &[text("c")]).unwrap();
+        assert_eq!(rasters.lock().entries.keys().collect::<Vec<_>>(), [&text("c")]);
+        assert_eq!(gpu.added, [text("b"), text("c")]);
+        rasters.close();
+    }
+
+    #[test]
+    fn lo_que_no_se_pudo_leer_se_vuelve_a_intentar() {
+        let rasters = Rasters::new(8192, BUDGET);
+        let mut gpu = Fake::default();
+        let key = Key::Image("/no/existe.png".into());
+        for f in 0..2 {
+            rasters.plan(f, std::slice::from_ref(&key), job).unwrap();
+            assert!(rasters.show(&mut gpu, f, std::slice::from_ref(&key)).is_err());
+            rasters.painted(f + 1);
+        }
+        rasters.close();
     }
 
     #[test]

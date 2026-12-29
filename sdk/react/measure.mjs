@@ -3,25 +3,34 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { isMainThread, MessageChannel, receiveMessageOnPort, Worker, workerData } from "node:worker_threads";
+import { FontBook } from "../fonts.mjs";
+import { rulesSpec, setRules } from "../media-cache.mjs";
 
-const TIMEOUT = 30_000;
+const TIMEOUT = 60_000; // con las descargas de las fuentes que falten
 
 /**
  * Medidor para measureText() y compañía, que tienen que responder sin esperar: otro motor en un hilo aparte, y este hilo
- * parado hasta que contesta. Arranca con la primera medida.
+ * parado hasta que contesta. Arranca con la primera medida. Las fuentes del proyecto las busca ese hilo, con su propio FontBook y
+ * las reglas de este (setRules en media-cache.mjs).
  */
-function syncMeasurer(exe) {
+export function syncMeasurer(exe) {
   let worker = null;
   const signal = new Int32Array(new SharedArrayBuffer(4));
   const { port1: port, port2 } = new MessageChannel();
+  let told = null; // las caras que ya conoce el hilo
   return {
-    ask(specs) {
+    /** `what`: { specs } para medirlos, o { need: specs } para saber dónde están sus fuentes. `book`: el FontBook del proyecto. */
+    ask(what, book) {
+      const faces = book?.faces();
+      const fonts = faces && faces !== told ? { faces, mediaRoot: book.mediaRoot, cache: book.cache, timeout: book.timeout, rules: rulesSpec() } : undefined;
+      told = faces ?? told;
       worker ??= new Worker(new URL(import.meta.url), { workerData: { measure: exe, port: port2, signal }, transferList: [port2] });
       worker.unref();
       Atomics.store(signal, 0, 0);
-      port.postMessage(specs);
+      port.postMessage({ ...what, fonts });
       if (Atomics.wait(signal, 0, 0, TIMEOUT) === "timed-out") throw new Error(`the text measurer did not answer in ${TIMEOUT / 1000} s`);
-      const { error, res } = receiveMessageOnPort(port).message;
+      const { error, res, warnings = [] } = receiveMessageOnPort(port).message;
+      warnings.forEach((m) => book?.warn(m));
       if (error) throw new Error(error);
       return res;
     },
@@ -35,8 +44,19 @@ function syncMeasurer(exe) {
 if (!isMainThread && workerData?.measure) {
   const { measure: exe, port, signal } = workerData;
   const { measure } = startMeasurer(exe);
-  port.on("message", async (specs) => {
-    port.postMessage(await measure(specs).then((res) => ({ res }), (e) => ({ error: e.message })));
+  let warnings = [];
+  let [book, own] = [null, measure];
+  port.on("message", async ({ specs, need, fonts }) => {
+    if (fonts) {
+      if (fonts.rules) setRules((await import("../media-rules.mjs")).mediaRules(fonts.rules.remote, fonts.rules));
+      book = new FontBook({ ...fonts, warn: (m) => warnings.push(m) });
+      for (const f of fonts.faces) book.add(f);
+      own = book.wrap(measure);
+    }
+    const answer = need ? (book?.files(need) ?? Promise.resolve([])) : own(specs);
+    const said = await answer.then((res) => ({ res }), (e) => ({ error: e.message }));
+    port.postMessage({ ...said, warnings });
+    warnings = [];
     Atomics.store(signal, 0, 1);
     Atomics.notify(signal, 0);
   });
@@ -60,27 +80,21 @@ export function startMeasurer(exe) {
       waiting.push({ resolve, reject });
       child.stdin.write(JSON.stringify(spec) + "\n");
     }).then((r) => {
-      if (r.error) throw new Error(`measuring "${spec.text?.slice(0, 30)}": ${r.error}`);
+      if (r.error) throw new Error(spec.text == null ? r.error : `measuring "${spec.text.slice(0, 30)}": ${r.error}`);
       return r;
     });
 
-  // Lo que no es un texto prepara el motor (sus fuentes): también vale para el otro, en el mismo orden.
   const sync = syncMeasurer(exe);
-  const setup = [];
   return {
-    measure: (specs) => {
-      setup.push(...specs.filter((s) => s.text == null));
-      return Promise.all(specs.map(one));
-    },
-    /** Lo mismo sin promesas. */
-    measureNow: (specs) => {
-      const before = setup.splice(0);
-      return sync.ask([...before, ...specs]).slice(before.length);
-    },
+    measure: (specs) => Promise.all(specs.map(one)),
+    /** Lo mismo sin promesas, con las fuentes de `book` (un FontBook). */
+    measureNow: (specs, book) => sync.ask({ specs }, book),
+    /** Las fuentes de `book` que piden unos textos, con la ruta de cada archivo (ver FontBook.files), también sin promesas. */
+    fontsNow: (specs, book) => sync.ask({ need: specs }, book),
     close: async () => {
       await sync.close();
+      if (failure) return; // ya se ha cerrado solo
       await new Promise((resolve) => {
-        if (failure) return resolve(); // ya se ha cerrado solo
         child.removeAllListeners("exit");
         child.on("exit", resolve);
         child.stdin.end();

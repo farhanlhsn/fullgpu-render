@@ -2,8 +2,9 @@
 // la composición, sin dependencias), assets/ con los medios que usa y un index.html de muestra. No necesita GPU ni el motor.
 import { build } from "esbuild";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { FontFiles } from "./font-files.mjs";
 import { givenMedia, mediaCache, mediaPath, setRules } from "./media-cache.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
@@ -13,7 +14,7 @@ export const USAGE = `Usage: fullgpu bundle <entry> [CompositionId...] --out <di
 
 Makes a folder that plays the composition in a web page, drawn in the visitor's browser with WebGPU:
   player.js    the player and the composition, without dependencies
-  assets/      the media it uses
+  assets/      the media and the font files it uses
   index.html   an example page
 
 Options:
@@ -63,7 +64,7 @@ function entryModule({ file, kind, ids }) {
   const at = (name) => quoted(join(PLAYER, name));
   const own = kind === "sdk"
     ? [`import { sdkEntry } from ${at("compositions.mjs")};`, `import comp from ${quoted(file)};`, `const all = [sdkEntry(comp, ${JSON.stringify(basename(file, extname(file)))})];`]
-    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(join(ROOT, "sdk/react/stubs.mjs"))};`, `import ${JSON.stringify(PROJECT)};`, "const all = getCompositions().map(reactEntry);"];
+    : [`import { reactEntry } from ${at("react-composition.mjs")};`, `import { getCompositions } from ${quoted(join(ROOT, "sdk/react/runtime.mjs"))};`, `import ${quoted(join(ROOT, "sdk/react/stubs.mjs"))};`, `import ${JSON.stringify(PROJECT)};`, `import css from ${JSON.stringify(STYLES)};`, "const all = getCompositions().map((c) => reactEntry({ ...c, css }));"];
   return [
     `import { registerCompositions } from ${at("compositions.mjs")};`,
     ...own,
@@ -77,24 +78,34 @@ function entryModule({ file, kind, ids }) {
 }
 
 const PROJECT = "fullgpu-project";
+const STYLES = "fullgpu-styles";
 
-/** Empaqueta para el navegador: { warnings, bytes, assets }, con los medios que importa el código (ver webProject en project.mjs). */
+/** Empaqueta para el navegador: { warnings, bytes, assets }, con los archivos que importan el código y sus hojas de estilos (ver webProject en project.mjs). */
 export async function bundleForWeb({ file, kind, ids = [], outfile, minify = true }) {
   const notes = [];
   const [plugins, assets] = [[nodeModules], []];
   if (kind === "react") {
     const { webProject } = await import("./react/project.mjs");
     const project = await webProject(file, { plugins: [nodeModules], note: (w) => notes.push(w) });
-    assets.push(...project.assets);
+    assets.push(...new Map(project.assets.map((a) => [a.name, a])).values());
     plugins.unshift(project.own, {
       name: "fullgpu-project",
       setup(b) {
-        b.onResolve({ filter: new RegExp(`^${PROJECT}$`) }, () => ({ path: PROJECT, namespace: PROJECT }));
+        b.onResolve({ filter: new RegExp(`^(${PROJECT}|${STYLES})$`) }, ({ path }) => ({ path, namespace: path }));
+        b.onLoad({ filter: /./, namespace: STYLES }, () => ({ contents: project.css, loader: "text" }));
         // Con un eval() dentro (lottie-web lo trae) y sin exportar nada, esbuild lo tomaría por CommonJS, que no admite await.
         b.onLoad({ filter: /./, namespace: PROJECT }, () => ({ contents: `${project.code}\nexport {};`, resolveDir: ROOT, loader: "js" }));
       },
     });
   }
+  // Lo pide postcss-selector-parser: su versión web mira localStorage, y al renderizar el paquete en Node eso saca un aviso.
+  plugins.push({
+    name: "fullgpu-deprecate",
+    setup(b) {
+      b.onResolve({ filter: /^util-deprecate$/ }, ({ path }) => ({ path, namespace: "fullgpu-deprecate" }));
+      b.onLoad({ filter: /./, namespace: "fullgpu-deprecate" }, () => ({ contents: "module.exports = (fn) => fn;" }));
+    },
+  });
   const { warnings, metafile } = await build({
     stdin: { contents: entryModule({ file, kind, ids }), resolveDir: ROOT, sourcefile: "fullgpu-bundle.mjs" },
     outfile,
@@ -107,7 +118,6 @@ export async function bundleForWeb({ file, kind, ids = [], outfile, minify = tru
     legalComments: "linked",
     define: { "process.env.NODE_ENV": '"production"' },
     plugins,
-    loader: { ".css": "empty" },
     logLevel: "silent",
     metafile: true,
   });
@@ -122,38 +132,47 @@ const nodeModules = {
   },
 };
 
+/** Los archivos de fuentes que declara una composición, también los que no usa: con otras props puede hacer falta otro peso u otra escritura. */
+function fontsOf(comp, mediaRoot) {
+  const files = new FontFiles({ mediaRoot });
+  return (comp.fonts?.faces ? (comp.fonts.faces() ?? []) : (comp.fonts ?? []))
+    .flatMap((f) => f.src)
+    .filter((s) => typeof s === "string" && !/^([a-z][a-z\d+.-]+:|\/\/)/i.test(s))
+    .map((s) => files.path(files.local(s)))
+    .filter((f) => existsSync(f));
+}
+
 /**
  * Archivos que usa una composición en todos sus fotogramas: los que pinta y los que abren sus componentes. Los textos se estiman: su
  * tamaño no cambia qué archivos salen. Lo que en la página se lee de otro sitio (una URL) o se decodifica allí no cuenta.
  */
 async function usedFiles(info, { kind, mediaRoot, props, estimateText, warn }) {
   const { compile, probeSize, probeDuration } = await import("./compose.mjs");
+  const { withMetadata } = await import("./api.mjs");
   const at = (src) => mediaPath(mediaRoot, src);
   let comp = info.comp;
   let own = info;
   const env = await import("./react/env.mjs");
   if (kind === "react") {
     env.enter({ measurer: estimateText });
-    if (info.calculateMetadata) {
-      const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: new AbortController().signal, compositionId: info.id });
-      own = { ...info, ...Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")) };
-      props = meta?.props ?? props;
-    }
+    ({ info: own, props } = await withMetadata(info, props));
     const { reactComposition } = await import("./react/project.mjs");
     comp = reactComposition(own, { props, warn, measure: async (specs) => estimateText(specs), measureNow: estimateText, sourceDuration: (src) => (existsSync(at(src)) ? probeDuration(at(src)) : null) });
   }
-  const layout = await compile(comp, { mediaRoot, measure: async (specs) => estimateText(specs), probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
+  const layout = await compile(comp, { mediaRoot, warn, measure: async (specs) => estimateText(specs), probe: async (src) => (existsSync(at(src)) ? probeSize(at(src)) : { w: 1920, h: 1080 }) });
   const hrefs = (layout.svgs ?? []).flatMap((v) => [...(v.svg ?? "").matchAll(/<image\b[^>]*?\shref=["']([^"']+)["']/g)].map((m) => m[1]));
+  const fonts = fontsOf(comp, mediaRoot);
   comp.close?.();
   const drawn = [
     ...layout.streams.map((s) => s.file),
     ...(layout.images ?? []).map((i) => i.file),
     ...(layout.svgs ?? []).flatMap((v) => v.file ?? []),
+    ...(layout.fonts ?? []).flatMap((f) => f.file ?? []),
     ...hrefs,
     ...(layout.audio ? [layout.audio.file, ...(layout.audio.clips ?? []).map((c) => c.file)] : []),
   ].filter((f) => f && !/^data:/i.test(f));
   const cached = givenMedia();
-  return [...drawn.map((f) => resolve(at(f))), ...(kind === "react" ? env.filesRead() : [])].filter((f) => !cached.some((c) => f === c || f.startsWith(c + sep)));
+  return [...drawn.map((f) => resolve(isAbsolute(f) ? f : at(f))), ...fonts, ...(kind === "react" ? env.filesRead() : [])].filter((f) => !cached.some((c) => f === c || f.startsWith(c + sep)));
 }
 
 const escaped = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -205,7 +224,8 @@ export async function bundle(args) {
   else {
     // Un archivo de internet que no llega no impide hacer el paquete: lo pide cada página.
     setRules({
-      download: (url, cached) => cached().catch((e) => (note(`${e.message}: the page will load it by itself`), join(mediaCache(), "missing"))),
+      // Las fuentes y las hojas de estilos de la web las pide cada página.
+      download: (url, cached, kind) => kind !== "media" ? null : cached().catch((e) => (note(`${e.message}: the page will load it by itself`), join(mediaCache(), "missing"))),
       file() {},
       fetch: (...a) => fetch(...a),
     });
@@ -218,10 +238,9 @@ export async function bundle(args) {
     for (const a of imported) used.delete(a.file);
     for (const from of [...used].sort()) {
       const f = relative(mediaRoot, from).split(sep).join("/");
-      files.push(f);
       if (!from.startsWith(mediaRoot + sep)) note(`${f} is outside the media folder: copy it by hand`);
       else if (!existsSync(from)) note(`missing media: ${f} (looked in ${mediaRoot})`);
-      else copy(from, f);
+      else copy(from, f), files.push(f);
     }
   }
   for (const { file, name } of imported) {

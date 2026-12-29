@@ -3,12 +3,15 @@
 // SDK cuyo render calcula el layout de cada fotograma (composition.mjs).
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { explain, reactComposition as compose } from "./composition.mjs";
+import { explain, projectFonts, reactComposition as compose } from "./composition.mjs";
+import { bundledCss, cssBundle, webCss } from "./css-bundle.mjs";
 import { resetEnv, warn as note, watchRejections } from "./env.mjs";
+import { FONT_PACKAGES, fontBundle } from "./font-bundle.mjs";
+import { resetFonts } from "./fonts.mjs";
 import { getCompositions, setRoot } from "./runtime.mjs";
 import "./stubs.mjs";
 
@@ -71,7 +74,7 @@ const reactShims = ({ web = false, note, onAsset }) => ({
       if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };
       const [name] = a.path.match(/^@[^/]+\/[^/]+/) ?? [];
       if (name === "@remotion/effects") return { path: name, namespace: "fullgpu-effects" };
-      if (!name || BUNDLED.has(name) || a.pluginData === "real") return null;
+      if (!name || BUNDLED.has(name) || FONT_PACKAGES.test(name) || a.pluginData === "real") return null;
       if (SERVER.test(a.path)) return { errors: [{ text: `${name} is not supported by fullgpu-render: it runs on a server or in the terminal, not in a composition` }] };
       if (!a.importer.includes("node_modules")) note(`${name} is not supported by fullgpu-render: it is used as it is, so it may fail or draw something else`);
       return null;
@@ -95,36 +98,41 @@ const reactShims = ({ web = false, note, onAsset }) => ({
     }));
     // `import foto from "./foto.png"` da su ruta, como en Remotion; en la web, la que tendrá entre los medios.
     b.onLoad({ filter: ASSETS }, ({ path: file }) => {
-      const ext = extname(file);
-      const name = web ? `imported/${basename(file, ext)}-${createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 8)}${ext}` : pathToFileURL(file).href;
+      const name = web ? importedName(file) : pathToFileURL(file).href;
       onAsset({ file, name });
       return { contents: `export default ${JSON.stringify(name)};`, loader: "js" };
     });
   },
 });
 
-/** Opciones de esbuild para el código de un proyecto. */
-const projectBuild = (entry, plugins) => ({
+/** Opciones de esbuild para el código de un proyecto. `read(archivo)`: ver cssBundle(). */
+const projectBuild = (entry, { web = false, read, note, onAsset, plugins = [] }) => ({
   entryPoints: [resolve(entry)],
   bundle: true,
   format: "esm",
-  charset: "utf8", // las URL quedan como están escritas: un servidor las busca en el código (mediaRules en job.mjs)
+  charset: "utf8", // las URL quedan como están escritas: un servidor las busca en el código (media-rules.mjs)
   jsx: "automatic",
-  plugins,
+  plugins: [fontBundle(web ? `${OWN}fonts.mjs` : null), reactShims({ web, note, onAsset }), cssBundle(read), ...plugins],
   inject: [join(HERE, "globals.mjs")],
-  loader: { ".css": "empty" },
   define: { "process.env.NODE_ENV": '"production"' },
   logLevel: "silent",
 });
 
+/** Nombre en assets/ de un archivo que trae el propio código, que puede estar fuera de la carpeta de los medios. */
+function importedName(file) {
+  const ext = extname(file);
+  return `imported/${basename(file, ext)}-${createHash("sha256").update(readFileSync(file)).digest("hex").slice(0, 8)}${ext}`;
+}
+
 /**
- * El código de un proyecto para una página, con los sustitutos aún por juntar: { code, assets, own }. `own` es el plugin de esbuild que
- * los encuentra. Va aparte del reproductor porque cambia fetch() en todo lo que empaqueta. `plugins`: otros de esbuild; `note(aviso)`.
+ * El código de un proyecto para una página, con los sustitutos aún por juntar: { code, css, assets, own }. `css`: sus hojas de estilos ya
+ * compiladas; `assets`: los archivos que importan el código y las hojas; `own` es el plugin de esbuild que encuentra los sustitutos. Va
+ * aparte del reproductor porque cambia fetch() en todo lo que empaqueta. `plugins`: otros de esbuild; `note(aviso)`.
  */
 export async function webProject(entry, { plugins = [], note = () => {} } = {}) {
   const assets = [];
   const { outputFiles, warnings } = await build({
-    ...projectBuild(entry, [reactShims({ web: true, note, onAsset: (a) => assets.push(a) }), ...plugins]),
+    ...projectBuild(entry, { web: true, note, onAsset: (a) => assets.push(a), plugins }),
     outfile: "project.js",
     write: false,
     platform: "browser",
@@ -138,13 +146,20 @@ export async function webProject(entry, { plugins = [], note = () => {} } = {}) 
       return name.endsWith(".mjs") ? { path: join(HERE, name) } : b.resolve(name, { resolveDir: HERE, kind });
     }),
   };
-  return { code: outputFiles[0].text, assets, own };
+  const text = (ext) => outputFiles.find((f) => f.path.endsWith(ext))?.text ?? "";
+  const css = webCss(text(".css"), (file) => {
+    const name = importedName(file);
+    assets.push({ file, name });
+    return name;
+  });
+  return { code: text(".js"), css, assets, own };
 }
 
 /** De qué archivo o paquete viene un error del bundle, según su pila y los comentarios que pone esbuild delante de cada módulo. */
 function origin(error) {
   const [, file, line] = String(error?.stack ?? "").match(/(file:\/\/\S*fullgpu-render\/bundle-[\w-]+\.mjs):(\d+)/) ?? [];
   if (!file) return null;
+  if (!existsSync(fileURLToPath(file))) return null; // el Studio lo borra al cargarlo
   const lines = readFileSync(fileURLToPath(file), "utf8").split("\n").slice(0, Number(line));
   const module = lines.findLast((l) => /^\/\/ \S.*\.[cm]?[jt]sx?$/.test(l))?.slice(3);
   return module?.match(/node_modules\/((?:@[^/]+\/)?[^/]+)\/(?!.*node_modules\/)/)?.[1] ?? module ?? null;
@@ -153,32 +168,45 @@ function origin(error) {
 const explained = (error) => explain(error, origin(error));
 
 /**
- * Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra. `mediaRoot`: la carpeta de staticFile(). `onCode`
- * recibe, antes de ejecutarlo, { code, assets }: el archivo con todo su código y los medios que importa.
+ * Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra, cada una con las hojas de estilos del
+ * proyecto en `css`. `mediaRoot`: la carpeta de staticFile(), que también llevan. Antes de ejecutarlo, `onCode` recibe { code, css, assets }: el
+ * archivo con todo su código, las hojas y los archivos que importan los dos; y `onBuild(archivos, salidas)`, de qué archivos sale el bundle
+ * (si falla, los que se sepan) y cuáles ha dejado escritos. `sourcemap` hace que los errores señalen el código original (para el Studio).
  */
-export async function loadProject(entry, { mediaRoot, inputProps, onCode = () => {} } = {}) {
+export async function loadProject(entry, { mediaRoot, inputProps, onCode = () => {}, onBuild, sourcemap = false } = {}) {
   resetEnv({ mediaRoot, inputProps });
   watchRejections();
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
   const assets = [];
-  await build({
-    ...projectBuild(entry, [reactShims({ note, onAsset: (a) => assets.push(a.file) })]),
+  const more = new Set(); // lo que leen Sass y Tailwind, que esbuild no ve
+  const built = await build({
+    ...projectBuild(entry, { note, onAsset: (a) => assets.push(a.file), read: (file) => more.add(file) }),
     outfile,
     platform: "node",
     // Los paquetes que se empaquetan pueden pedir módulos de Node con require().
     banner: { js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);' },
+    metafile: !!onBuild,
+    sourcemap: sourcemap && "inline",
+  }).catch((e) => {
+    // Para saber qué mirar hasta que se arregle.
+    onBuild?.([...(e.errors ?? []).flatMap((x) => x.location?.file ? [resolve(x.location.file)] : []), ...more], []);
+    throw e;
   });
-  onCode({ code: outfile, assets });
+  onBuild?.([...Object.keys(built.metafile.inputs).map((f) => resolve(f)), ...more], Object.keys(built.metafile.outputs).map((f) => resolve(f)));
   setRoot(null);
+  resetFonts();
+  const css = bundledCss(outfile, mediaRoot, (file) => existsSync(file) && assets.push(file, realpathSync(file)));
+  onCode({ code: outfile, css, assets });
   try {
     await import(pathToFileURL(outfile).href);
-    return getCompositions();
+    return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
   } catch (e) {
     throw explained(e);
   }
 }
 
+export { projectFonts };
 /** La de composition.mjs, con los errores explicados según el archivo del que salen. */
 export const reactComposition = (info, help) => compose(info, { explained, ...help });

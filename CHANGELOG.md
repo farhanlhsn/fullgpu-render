@@ -30,15 +30,48 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `transformOrigin` and `transformBox: "fill-box"` on its elements. In the SDK, `svg()` takes markup or a file, and `image()` and
   `<Img>` accept `.svg` files and `data:image/svg+xml` URLs. It is drawn with resvg at the size it is shown, so it is sharp at any scale.
 - `@remotion/paths` and `@remotion/shapes` work, and packages that import `react-dom` no longer fail to bundle.
+- More packages: `@remotion/transitions`, `motion-blur`, `layout-utils`, `gif`, `lottie`, `media-utils`, `preload`, `noise`, `captions`, `animation-utils`,
+  `rounded-text-box`, `starburst` and others. Every export of `remotion` exists.
+- `<canvas>` (2D and WebGPU), `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `@remotion/effects` and the `effects` prop, with optional packages that the project
+  installs. SDK: `bitmap()` draws pixels made in JavaScript.
+- React components: effects run, state lasts between frames, and `delayRender` waits, so data can be loaded with `useEffect`.
+- Images, videos and sounds from `https://` and `data:` URLs, and `<Gif>` / `<AnimatedImage>`.
 - Text shadows and underlines: `textShadow` and `textDecoration` in React components, `shadow` and `decoration` on SDK texts and pieces.
 - Inline children (`<span>`) with `background`, `padding`, `margin`, `border`, `borderRadius` or `boxShadow`. `verticalAlign`
   (`middle` or a length) on boxes and icons inside a line of text.
 - Clipping and masking: CSS `clipPath` (`inset`, `circle`, `ellipse`, `polygon`) and `maskImage` with a gradient; `clip` and `mask` on
   SDK groups.
+- Output formats: H.265, AV1, VP8, VP9, ProRes, GIF, sound alone (MP3, WAV, AAC) and image sequences, chosen by the extension or `--codec`.
+  Quality (`--crf`, `--video-bitrate`, `--preset`, `--pixel-format`, 10 bits), transparency, `--frames`, `--every-nth-frame`, `--scale`, `--width`, `--height`,
+  `--fps`, `--metadata`, `--no-overwrite`, progress, and sound options, with Remotion's names. `still` also writes JPEG and WebP.
+- JavaScript API: `render()`, `still()` and `getCompositions()`, with progress and cancelling. The CLI is built on it.
+- `fullgpu studio`: a live preview in the browser, drawn by the native engine, with a timeline, a form for the props, reload on save, and a Render button.
+- Web player: `fullgpu bundle` writes a composition as a web page, `<fullgpu-player>` plays it with WebGPU, and `fullgpu-render/player` has a React `Player` and
+  `Thumbnail` with the props of `@remotion/player`.
+- `fullgpu serve` renders on request over HTTP, and `renderOnServer()` uses one or several servers from another machine.
+- Stylesheets in React components: imported `.css`, CSS modules, Sass, `<style>`, `className`, pseudo-elements, custom properties, and Tailwind 3 and 4.
+- Fonts of the project: `composition({ fonts })`, `@font-face`, `@remotion/fonts`, `@remotion/google-fonts` and the `FontFace` API, with woff2 and variable fonts.
+- React components, boxes: gradients with any stops (linear, radial, conic, repeating), several backgrounds, background images, borders per side (dashed, dotted,
+  double...), a radius per corner, several and inset shadows, `outline`, `objectFit`, `objectPosition`, `zIndex` with stacking contexts, `visibility`, and every CSS
+  color. In the SDK: `gradient` with `stops`, and `fit` and `position` on images.
+- React components, text: gradient text, outlines, ellipsis, line clamping, justified and balanced lines, font features, small caps, `sub` and `sup`, list markers.
+- `calc()`, `min()`, `max()`, `clamp()`, viewport units and logical sides wherever a length is read.
+- CSS grid.
+- 2D and 3D transforms (`skew`, `rotateX`, `rotateY`, `perspective`, `preserve-3d`, `backfaceVisibility`, `matrix3d`), all the `filter` functions, `backdropFilter`, blend
+  modes and `isolation`, in React components and on SDK groups and nodes.
+- Layout JSON: optional `output`, `fonts`, `scene.scale`, the `paint` draw, `matrix`, `filters`, `backdrop`, `blend` and `isolate` on groups, and more text fields. Engine
+  modes `--serve` and `--audio`.
 - Engine: `--stream` reads the layout from stdin while it is being compiled. Layout JSON: optional `svgs`, the `svg` draw, `clip` and
   `mask` on groups, and `decorations` on texts.
 
 ### Changed
+- A `.mov` output is now ProRes, as in Remotion. Pass `--codec h264` for the old kind of file.
+- `still` writes the pixels without loss (they used to go through H.264), and a React composition without a background gives a transparent PNG.
+- There is no limit of 512 draws per frame.
+- React components follow CSS where they used to differ: positioned, transformed and translucent boxes are painted above the others; links, lists, headings, `sub`,
+  `sup` and `hr` have their browser look; a word longer than its box sticks out of it; `opacity` fades a box and its children as one layer.
+- An unknown color gives a warning in React components instead of stopping the render.
+- A font family that is neither installed nor declared gives a warning.
 - React components: styles on inline children, which used to be ignored with a warning, are now drawn (`<strong>` is
   bold, `<em>` is italic). An inline child with `display: block` or `flex`, or positioned absolutely, is its own box, and `display: none` hides it.
 - React components: a `<Video>` without `muted` is now heard. If you added an `<Audio>` with the same file to get its sound,
@@ -56,6 +89,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- Videos in compositions that are not 30 fps played at the wrong speed.
+- A render or a still that starts after the end of a clip shows its last frame instead of green.
 - A video that starts before frame 0 (`<Sequence from={-15}>`) or whose length is not a whole number of frames
   (`trimAfter` with a `playbackRate`) no longer makes the engine reject the layout.
 - Text enlarged with `scale` (above 1.25x) is drawn at that size instead of stretching its normal raster, so it is as

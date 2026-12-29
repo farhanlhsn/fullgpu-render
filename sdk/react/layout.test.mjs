@@ -18,9 +18,9 @@ export async function fakeMeasure(specs) {
   });
 }
 
-async function draw(el, { frame = 0, warnings = [] } = {}) {
+async function draw(el, { frame = 0, warnings = [], measure = fakeMeasure } = {}) {
   const host = renderFrame(el, { ...CONFIG, frame });
-  return resolve(await layoutFrame(host, { ...CONFIG, measure: fakeMeasure, warn: (m) => warnings.push(m) }));
+  return resolve(await layoutFrame(host, { ...CONFIG, measure, warn: (m) => warnings.push(m) }));
 }
 
 /** Aplana los grupos del SDK a coordenadas absolutas para comparar. */
@@ -655,4 +655,11 @@ test("un <svg> con el alto en % llena su caja si tiene alto; si no, sale de su p
   assert.deepEqual(await size({ width: 300 }), [300, 150]);
   assert.deepEqual(await size({ position: "absolute", top: 0, bottom: 0, width: 50 }), [50, 1080]);
   assert.deepEqual(await size({ flex: 1 }, (x) => h("div", { style: { display: "flex", width: 400, height: 90 } }, x)), [400, 90]);
+});
+
+test("una caja tan ancha como su línea más larga no la parte otra vez al redondear", async () => {
+  // El motor mide 421,9000244, y con un límite de 421,90 la primera línea ya no cabe.
+  const measure = async (specs) => specs.map((s) => ({ width: !s.maxWidth ? 609.48 : s.maxWidth > 421.9001 ? 421.9000244140625 : 385.84, lines: s.maxWidth ? 2 : 1, normalLineHeight: 27 }));
+  const [t] = await draw(h("div", { style: { display: "flex" } }, h("p", { style: { maxWidth: 448, margin: 0 } }, "un texto que ocupa dos líneas")), { measure });
+  assert.equal(t.maxWidth, 421.91);
 });

@@ -135,15 +135,15 @@ export function checkContent(file, url) {
   if (/<!ENTITY|@import/i.test(svg) || [...svg.matchAll(/\bhref\s*=\s*(["'])(.*?)\1/gs)].some(([, , href]) => !/^\s*(#|data:)/i.test(href))) throw refused(url, "is an SVG that links to other files");
 }
 
-/** Descarga `url` en la carpeta `dir` y da la ruta del archivo. `maxBytes`: lo más que puede ocupar. `get`: quien la pide (fetchPublic). */
-export async function downloadMedia(url, dir, { maxBytes = 1e9, signal, get = fetchPublic } = {}) {
+/** Descarga `url` en la carpeta `dir` y da la ruta del archivo. `maxBytes`: lo más que puede ocupar. `get`: quien la pide (fetchPublic); `check`: quien la mira. */
+export async function downloadMedia(url, dir, { maxBytes = 1e9, signal, get = fetchPublic, check = checkContent } = {}) {
   const res = await get(url, { signal });
   const type = TYPES[String(res.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase()];
   const named = extname(new URL(url).pathname).toLowerCase();
   const file = join(dir, createHash("sha256").update(url).digest("hex").slice(0, 24) + (type ?? (EXTENSIONS.has(named) ? named : "")));
   await save(res, file, { maxBytes, signal, tooBig: () => tooBig(url, maxBytes) });
   try {
-    checkContent(file, url);
+    check(file, url);
   } catch (e) {
     rmSync(file, { force: true });
     throw e;
@@ -151,8 +151,8 @@ export async function downloadMedia(url, dir, { maxBytes = 1e9, signal, get = fe
   return file;
 }
 
-/** Si una URL está escrita tal cual, entre comillas, en el código de un proyecto. */
-export const isWritten = (url, code) => ['"', "'", "`"].some((q) => code.includes(q + url + q));
+/** Si una URL está escrita tal cual, entre comillas o en un url() de CSS, en el código de un proyecto. Con `https:` o sin él. */
+export const isWritten = (url, code) => [url, url.replace(/^https:(?=\/\/)/, "")].some((u) => ['""', "''", "``", "()"].some(([a, b]) => code.includes(a + u + b)));
 
 /** Si en el código de un proyecto sale un sitio ("https://api.example.com"), con lo que sea detrás de la barra. */
 export const namesSite = (origin, code) => code.split(origin).slice(1).some((rest) => !/^[\w.:@-]/.test(rest));

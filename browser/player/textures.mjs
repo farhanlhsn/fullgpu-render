@@ -38,12 +38,13 @@ export class Textures {
 
   /**
    * Prepara lo que usa un fotograma y devuelve { text(id, escala), image(id), svg(id, escala) } para record(). `unit` es la escala
-   * de salida: lo que se dibuja a esa escala es lo que en el motor iría a tamaño natural.
+   * de salida: lo que se dibuja a esa escala es lo que en el motor iría a tamaño natural. `own`: el PageFonts de la composición.
    */
-  async prepare({ scene, images = [], svgs = [], frames: [{ draws }] }, unit = 1) {
+  async prepare({ scene, images = [], svgs = [], fonts = [], frames: [{ draws }] }, unit = 1, own = null) {
     const used = needs(draws);
     const by = (list) => new Map(list.map((s) => [s.id, s]));
-    const [texts, pictures, drawings] = [by(scene.texts), by(images), by(svgs)];
+    if (fonts.length && used.texts.length) await own?.load(fonts);
+    const [texts, pictures, drawings] = [by(own ? scene.texts.map((s) => own.own(s)) : scene.texts), by(images), by(svgs)];
     this.tick++;
     const jobs = new Map();
     const want = (name, key, make) => {
@@ -70,7 +71,8 @@ export class Textures {
     for (const [id, scale] of used.svgs) {
       const { id: _, ...spec } = drawings.get(id);
       const step = svgStep(scale);
-      want(`svg/${id}/${step}`, `svg/${step}/${JSON.stringify(spec)}`, () => this.rasterSvg(spec, 2 ** (step / 4)));
+      const key = spec.svg != null && fonts.length ? (own?.svgKey(spec.svg, fonts) ?? "") : "";
+      want(`svg/${id}/${step}`, `svg/${step}/${JSON.stringify(spec)}${key}`, async () => this.rasterSvg(spec, 2 ** (step / 4), key && (await own.svgSheet(spec.svg, fonts))));
     }
     await Promise.all([...jobs.values()].map((e) => e.job));
     return {
@@ -137,10 +139,11 @@ export class Textures {
     return out;
   }
 
-  /** Dibuja un SVG `k` veces ampliado. `rect`: dónde cae la textura en su caja, sin ampliar. */
-  async rasterSvg(spec, k) {
+  /** Dibuja un SVG `k` veces ampliado, con las fuentes de `sheet`. `rect`: dónde cae la textura en su caja, sin ampliar. */
+  async rasterSvg(spec, k, sheet = "") {
     const markup = spec.svg ?? (await this.svgFile(spec.file));
     const [root, box] = await this.svgDocument(markup, spec);
+    if (sheet) root.prepend(Object.assign(root.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "style"), { textContent: sheet }));
     const side = this.renderer.maxSide - 2;
     k = Math.min(k, side / box[2], side / box[3], Math.sqrt(MAX_RASTER / (box[2] * box[3] * 4)));
     const [w, h] = [Math.ceil(box[2] * k), Math.ceil(box[3] * k)];

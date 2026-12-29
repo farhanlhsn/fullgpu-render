@@ -30,21 +30,27 @@ const hash = (...parts) => createHash("sha256").update(parts.join("\0")).digest(
 const used = (file) => (utimesSync(file, new Date(), new Date()), file);
 
 const given = new Set();
-const give = (path) => (given.add(path), path);
-/** Lo que este proceso ha sacado de la caché: archivos, y las carpetas de las imágenes animadas. */
+export const give = (path) => (given.add(path), path);
+/** Lo que este proceso ha sacado de la caché (también la de fuentes): archivos, y las carpetas de las imágenes animadas. */
 export const givenMedia = () => [...given];
 
 let rules = null;
 /**
  * Un servidor (job.mjs) no puede traer ni leer todo lo que le pidan. Sus reglas:
- *   download(url, cached): el archivo de una URL; se le pregunta antes de mirar la caché, y `cached(límites)` es lo que se hace aquí.
+ *   download(url, cached, kind): el archivo de una URL; se le pregunta antes de mirar la caché, y `cached(límites)` es lo que se hace
+ *     aquí. `kind`: "media", "font" o "css" (una hoja de estilos, de la que solo se usan las fuentes). null: no hace falta.
+ *   vouch(url, otras): una hoja de estilos nombra las fuentes `otras`.
  *   file(ruta): lanza un error si ese archivo no se puede leer.
  *   fetch(...): el fetch() del código del proyecto.
+ *   spec(): lo que otro hilo necesita para tener las mismas (media-rules.mjs).
  */
 export function setRules(own) {
   rules = own;
   downloads.clear();
 }
+export const ruled = (url, kind, cached) => (rules ? rules.download(url, cached, kind) : cached());
+export const vouch = (url, others) => rules?.vouch?.(url, others);
+export const rulesSpec = () => rules?.spec?.() ?? null;
 export const checkFile = (file) => (rules?.file(file), file);
 export const fetchUrl = (...args) => (rules ? rules.fetch(...args) : fetch(...args));
 
@@ -84,7 +90,7 @@ const downloads = new Map();
  */
 export function download(url) {
   const cached = async (limits) => give(await fetchFile(url, limits));
-  if (!downloads.has(url)) downloads.set(url, rules ? (async () => rules.download(url, cached))() : cached());
+  if (!downloads.has(url)) downloads.set(url, (async () => ruled(url, "media", cached))());
   return downloads.get(url);
 }
 

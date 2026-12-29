@@ -8,7 +8,8 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkFile } from "./media-cache.mjs";
 
-export { animation, dataFile, download, fetchUrl, fromRoot, isData, isRemote, mediaPath, videoStill } from "./media-cache.mjs";
+export { FontFiles } from "./font-files.mjs";
+export { animation, dataFile, download, fetchUrl, fromRoot, isData, isRemote, mediaPath, videoStill, vouch } from "./media-cache.mjs";
 export { audioInfo, decodeAudio, pictureInfo, readText } from "./media-info.mjs";
 
 /** Salida de ffprobe con esos argumentos. */

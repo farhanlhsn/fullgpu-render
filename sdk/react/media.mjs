@@ -11,9 +11,10 @@ const component = (tag, name) => (props) =>
     props,
     ({ style, effects, effectsOutputSize, ...rest }, crop) => {
       if (effects?.length) warn(`effects on <${name}> are not supported yet: it is drawn without them`);
-      return h(Media, { ...rest, tag, ...((style || crop) && { style: { ...style, ...crop?.(style) } }) });
+      return h(Media, { ...rest, name: props.name, showInTimeline: props.showInTimeline, tag, ...((style || crop) && { style: { ...style, ...crop?.(style) } }) });
     },
     OWN,
+    { showInTimeline: false }, // ya se apunta el propio vídeo
   );
 
 export const Video = component("video", "Video");

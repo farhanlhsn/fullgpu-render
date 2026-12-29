@@ -7,6 +7,7 @@
 //   ]);
 import { dataFile, decodeBase64, download, ffprobe, fromRoot, isData, isRemote, mediaPath } from "#platform";
 import { parseColor } from "./animation.mjs";
+import { FontBook } from "./fonts.mjs";
 
 export const composition = (config, render) => ({ fps: 30, background: "#000000", ...config, render });
 
@@ -49,8 +50,8 @@ export const audio = (props) => ({ type: "audio", ...props });
  * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto) y blur.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
-/** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. */
-export const sequence = ({ from = 0, durationInFrames = Infinity }, render) => ({ type: "sequence", from, durationInFrames, render });
+/** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. `name`: cómo sale en el Studio. */
+export const sequence = ({ from = 0, durationInFrames = Infinity, name }, render) => ({ type: "sequence", from, durationInFrames, render, ...(name && { name }) });
 
 const rgba = (css) => {
   const [r, g, b, a] = parseColor(css);
@@ -358,8 +359,16 @@ function oneClip(a, b) {
  * Con `sink(parte)` no devuelve el layout: lo entrega según se sabe, para pintarlo mientras se calcula (ver startEngine en
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn, loadFonts = true } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
+  // Una composición React trae ya las suyas, y mide con ellas. En una página su FontBook puede ser de otra copia del SDK.
+  const book = comp.fonts?.wrap ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
+  if (book === comp.fonts) measure ??= comp.measure;
+  else {
+    for (const f of comp.fonts ?? []) book.add(f);
+    if (measure) measure = book.wrap(measure);
+  }
+  const fonts = new Set();
   const texts = [];
   const textIds = new Map();
   const images = [];
@@ -438,9 +447,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   const frames = [];
   let frameCount = 0;
   const sent = { texts: 0, images: 0, svgs: 0, streams: new Set() };
+  /** Las fuentes del proyecto que piden unos textos y que no habían salido antes. */
+  const newFonts = async (specs) => (await book.need(specs)).filter((f) => !fonts.has(f) && fonts.add(f));
   /** Entrega lo que ya no va a cambiar después del fotograma `f`; un fotograma espera a que se sepan sus planos. */
   const deliver = async (f) => {
     const part = {};
+    const fresh = await newFonts([...texts.slice(sent.texts), ...svgs.slice(sent.svgs)]);
+    if (fresh.length) part.fonts = fresh;
     for (const [k, all] of [["texts", texts], ["images", images], ["svgs", svgs]]) {
       if (all.length > sent[k]) part[k] = all.slice(sent[k]);
       sent[k] = all.length;
@@ -660,10 +673,12 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   });
   const file = sounds[0]?.src;
   const audio = file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null;
+  await book.report([...texts, ...svgs], measure);
   if (sink) {
     await deliver(Infinity);
     await sink({ audio, end: true });
     return { scene, frameCount };
   }
-  return { scene: { ...scene, texts }, streams: [...streams.values()].map(placed), audio, images, ...(svgs.length && { svgs }), frames };
+  await newFonts([...texts, ...svgs]);
+  return { scene: { ...scene, texts }, ...(fonts.size && { fonts: [...fonts] }), streams: [...streams.values()].map(placed), audio, images, ...(svgs.length && { svgs }), frames };
 }

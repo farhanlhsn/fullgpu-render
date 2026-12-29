@@ -1,6 +1,7 @@
 // Sustituto de `remotion` para el bundle de fullgpu-render: componentes y hooks de la API de Remotion 4 evaluados
 // por el runtime propio. Los vídeos, audios e imágenes salen como nodos anfitrión que la capa de layout traduce al motor.
 import { createElement as h, Fragment, Children, cloneElement, createContext, useContext, Timeline, CompositionCollector, setRoot, isValidElement, lazy } from "./runtime.mjs";
+import { childName } from "../studio/timeline.mjs";
 import { listFiles, videoStill } from "#platform";
 import * as env from "./env.mjs";
 import { localMedia, once } from "./assets.mjs";
@@ -41,8 +42,20 @@ export const staticFile = (path) => {
 export const getStaticFiles = () => listFiles(env.mediaRoot(), warn).map(({ name, size, mtimeMs }) => ({ src: staticFile(name), name, sizeInBytes: size, lastModified: mtimeMs }));
 export const watchStaticFile = () => ({ cancel: () => {} });
 
+const FILL = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column" };
+// Las clases de Tailwind que dicen lo mismo que alguno de los estilos de AbsoluteFill: un style propio no las dejaría mandar.
+const FILL_CLASS = {
+  top: /^(top|inset)-/, right: /^(right|inset)-/, bottom: /^(bottom|inset)-/, left: /^(left|inset)-/,
+  width: /^w-/, height: /^h-/, flexDirection: /^flex-(row|col)/, display: /^(block|inline-block|inline|flex|inline-flex|flow-root|grid|inline-grid|contents|list-item|hidden)$/,
+};
+function fillStyle(className) {
+  if (!className) return FILL;
+  const names = String(className).split(/\s+/).map((c) => c.replace(/^.*:/, "").replace(/^!/, ""));
+  return Object.fromEntries(Object.entries(FILL).filter(([k]) => !names.some((n) => FILL_CLASS[k]?.test(n))));
+}
+
 export const AbsoluteFill = ({ style, children, ...rest }) =>
-  timed(rest, (own, crop) => h("div", { ...own, style: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, width: "100%", height: "100%", display: "flex", flexDirection: "column", ...style, ...crop?.(style) } }, children));
+  timed(rest, (own, crop) => h("div", { ...own, style: { ...fillStyle(own.className), ...style, ...crop?.(style) } }, children));
 export const absoluteFillSchema = {};
 
 // ---------- Tiempo ----------
@@ -113,6 +126,16 @@ function span(t, { from = 0, durationInFrames = Infinity, trimBefore = 0, playba
   };
 }
 
+/** Apunta una <Sequence> en la línea de tiempo del Studio, se vea o no en este fotograma. Da la función que apunta lo de dentro. */
+function noted(t, { from = 0, durationInFrames = Infinity, playbackRate = 1, loop, loopBehavior, times = Infinity }, { name, showInTimeline }, children) {
+  const outer = t.rate ?? 1;
+  const begin = t.start + from / outer;
+  const endless = loop && typeof playbackRate === "function" && loopBehavior === "extend";
+  const to = endless ? t.end : begin + (lasting(playbackRate, durationInFrames) * (loop ? times : 1)) / outer;
+  const label = loop ? `${name ?? "Loop"}${Number.isFinite(times) ? ` ×${times}` : ""}` : (name ?? childName(children) ?? "Sequence");
+  return t.track({ kind: loop ? "loop" : "sequence", name: label, from: Math.max(t.first, begin), to: Math.min(t.end, to), hidden: showInTimeline === false });
+}
+
 const TIMING = ["from", "durationInFrames", "trimBefore", "playbackRate", "loop", "loopBehavior", "freeze", "hidden"];
 const CROP = ["cropTop", "cropRight", "cropBottom", "cropLeft"];
 // Cosas del Studio y del Player: al renderizar no hacen nada.
@@ -128,9 +151,10 @@ function cropStyle(props) {
 
 /**
  * Lo que comparten casi todos los componentes de Remotion: los props de tiempo (como si fueran dentro de una <Sequence>), los de
- * recorte y los del Studio. `render(resto, recorte)` recibe los demás. `keep`: props de tiempo que el componente entiende él solo.
+ * recorte y los del Studio. `render(resto, recorte)` recibe los demás. `keep`: props de tiempo que el componente entiende él solo;
+ * `name` y `showInTimeline`, los de su tramo en la línea de tiempo.
  */
-export function timed(props, render, keep = []) {
+export function timed(props, render, keep = [], { name = props.name, showInTimeline = props.showInTimeline } = {}) {
   const [rest, time, crop] = [{ ...props }, {}, {}];
   let any = false;
   for (const k of TIMING) {
@@ -142,7 +166,7 @@ export function timed(props, render, keep = []) {
   for (const k of CROP) if (k in rest) (crop[k] = rest[k]), delete rest[k];
   for (const k of STUDIO) delete rest[k];
   const el = render(rest, cropStyle(crop));
-  return any ? h(Sequence, { ...time, layout: "none" }, el) : el;
+  return any ? h(Sequence, { ...time, name, showInTimeline, layout: "none" }, el) : el;
 }
 
 const withTimeline = (value, layout, style, children, rest = {}) =>
@@ -151,8 +175,12 @@ const withTimeline = (value, layout, style, children, rest = {}) =>
 export function Sequence({ from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, freeze, hidden, times, layout = "absolute-fill", width, height, style, children, ...props }) {
   const t = timeline();
   if (hidden) return null;
-  const value = span(t, { from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, times });
+  const time = { from, durationInFrames, trimBefore, playbackRate, loop, loopBehavior, times };
+  const track = t.track && noted(t, time, props, children);
+  const value = span(t, time);
   if (!value) return null;
+  // Todas las vueltas llevan lo mismo dentro: a la línea de tiempo va la primera. Con la velocidad cambiando no hay un tramo que apuntar.
+  if (track) value.track = value.loop?.iteration || value.ramp ? undefined : track;
   if (freeze != null) Object.assign(value, { frame: freeze, frozen: true });
   if (width != null || height != null) value.config = { ...t.config, ...(width != null && { width }), ...(height != null && { height }) };
   const { ref, ...rest } = props;
@@ -258,7 +286,7 @@ function volumeAt(volume, frame) {
 
 /** Nodo anfitrión de vídeo o audio con su tramo absoluto y el punto de inicio en la fuente. */
 export function media(tag, props) {
-  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
+  const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, loop, loopVolumeCurveBehavior = "repeat", name: label, showInTimeline, ...rest } = props;
   const t = timeline();
   const { fps } = t.config;
   const name = tag === "video" ? "Video" : "Audio";
@@ -277,6 +305,7 @@ export function media(tag, props) {
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor((t.now - began) / length + 1e-9) : 0;
   let start = began + (turn ? turn * length : 0);
   const end = Math.min(t.end, start + length);
+  t.track?.({ kind: tag, name: label ?? file.split("/").pop(), src: file, from: Math.max(t.first, began), to: loop ? t.end : end, hidden: showInTimeline === false });
   if (t.now >= end || t.now < start) return null;
   // El volumen cuenta desde el primer fotograma que se oye del tramo, no desde un `from` negativo.
   const heard = t.now - t.first;
@@ -305,14 +334,20 @@ export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
-export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema }) {
+export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {
   const found = useContext(CompositionCollector);
-  if (found) found.push({ id, component: component ?? lazy(lazyComponent), durationInFrames, fps, width, height, defaultProps, calculateMetadata });
+  const folder = useContext(FolderContext);
+  if (found) found.push({ id, component: component ?? lazy(lazyComponent), durationInFrames, fps, width, height, defaultProps, calculateMetadata, ...(schema && { schema }), ...(still && { still }), ...(folder.path && { folder: folder.path }) });
   return null;
 }
-export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, ...props });
+export const Still = (props) => h(Composition, { durationInFrames: 1, fps: 1, still: true, ...props });
+/** Carpetas del Studio. `path`: los nombres de fuera adentro. */
 export const FolderContext = createContext({ folderName: null, parentName: null });
-export const Folder = ({ children }) => h(Fragment, null, children);
+export function Folder({ name, children }) {
+  const parent = useContext(FolderContext);
+  const value = name ? { folderName: name, parentName: parent.path?.join("/") ?? null, path: [...(parent.path ?? []), name] } : parent;
+  return h(FolderContext.Provider, { value }, children);
+}
 export const registerRoot = setRoot;
 
 // random() determinista de Remotion: mismo valor para la misma semilla.

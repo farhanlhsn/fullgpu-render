@@ -10,7 +10,7 @@ import { measureSpec, HOLE } from "../compose.mjs";
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal" };
 const INHERITED = Object.keys(ROOT_TEXT);
 // Hoja de estilos del navegador para las etiquetas que más se usan en vídeos.
-const UA = {
+export const UA = {
   h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" },
   h2: { fontSize: "1.5em", fontWeight: 700, marginTop: "0.83em", marginBottom: "0.83em" },
   h3: { fontSize: "1.17em", fontWeight: 700, marginTop: "1em", marginBottom: "1em" },
@@ -62,11 +62,12 @@ const ROUNDS = 20;
  * `measure(specs)` -> Promise<[{ width, lines, normalLineHeight }]> para specs { text, fontSize, weight, font, maxWidth? }.
  * Con cursiva, espaciado o trozos, la spec es la de `textSpec` (sin colores) y la respuesta trae además `height`,
  * `baseline` (de la última línea) y `boxes` (dónde queda cada hueco).
+ * `text`: estilo de texto que la página da a la composición (letra, color...).
  */
-export async function layoutFrame(host, { width, height, fps, measure, warn = () => {} }) {
+export async function layoutFrame(host, { width, height, fps, measure, warn = () => {}, text }) {
   if (!caches.has(measure)) caches.set(measure, new Map());
   const texts = new TextCache(measure, caches.get(measure), warn);
-  const root = { kind: "element", tag: "#root", style: { width, height }, tall: true, ts: { ...ROOT_TEXT }, children: [] };
+  const root = { kind: "element", tag: "#root", style: { width, height }, tall: true, ts: text ? inherit(ROOT_TEXT, text, warn) : { ...ROOT_TEXT }, children: [] };
   root.children = host.flatMap((n) => box(n, root, warn));
   // Cada nivel de cajas dentro de un texto gasta dos o tres rondas: primero se miden ellas y luego el texto que las lleva.
   for (let round = 0; round < ROUNDS; round++) {
@@ -633,7 +634,9 @@ function yogaTree(b, texts, warn) {
       // Una caja que se ajusta a un <svg> con el ancho en %: el ancho de su atributo.
       if (natural > 0 && wMode === MeasureMode.AtMost) w = Math.min(w, natural);
       const m = measureText(b, texts, wMode === MeasureMode.Undefined ? null : w);
-      const width = wMode === MeasureMode.Exactly ? w : wMode === MeasureMode.AtMost ? Math.min(w, m.width) : m.width;
+      // El límite que se da al motor lleva dos decimales: una caja tan ancha como su línea más larga no puede perder nada, que se partiría otra vez.
+      const own = m.wraps ? Math.ceil(m.width * 100) / 100 : m.width;
+      const width = wMode === MeasureMode.Exactly ? w : wMode === MeasureMode.AtMost ? Math.min(w, own) : m.width;
       return { width, height: m.height };
     });
     return node;

@@ -2,7 +2,9 @@
 // al layout JSON del motor con el mismo sdk/compose.mjs, se preparan sus texturas y sus fotogramas de vídeo, y se pinta con el
 // mismo shader. Mientras suena va unos fotogramas por delante; si no llega a tiempo se salta los que ya no toca ver.
 import { compile, group } from "../../sdk/compose.mjs";
+import { FontBook } from "../../sdk/fonts.mjs";
 import { asEntry } from "./compositions.mjs";
+import { PageFonts } from "./fonts.mjs";
 import { openDevice, Renderer } from "./gpu.mjs";
 import { Media } from "./media.mjs";
 import { Mixer } from "./mixer.mjs";
@@ -97,19 +99,26 @@ export class Player extends EventTarget {
     if (!entry) throw new Error("the player needs a composition: the result of composition(...) or one made by `fullgpu bundle`");
     this.pause();
     this.base = base ?? entry.base ?? this.base;
+    if (entry !== this.entry) this.fonts = new PageFonts(document, { text: this.text, warn: this.warn });
     Object.assign(this, { entry, props });
     await this.open();
   }
 
   async open() {
-    const { entry, props } = this;
-    const measure = (specs) => this.text.measure(specs);
-    const measureNow = (specs, options) => this.text.measureNow(specs, options);
-    const comp = await entry.open({ props, measure, measureNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src) });
+    const { entry, props, fonts } = this;
+    const { measure, measureNow } = fonts;
+    let comp = await entry.open({ props, measure, measureNow, mediaRoot: this.base, warn: this.warn, sourceDuration: (src) => this.duration(src) });
     if (entry !== this.entry || props !== this.props || this.destroyed) return comp.close?.();
+    if (comp.fonts && !comp.fonts.wrap) {
+      // Una del SDK trae una lista; el mismo FontBook para todos sus fotogramas.
+      const book = new FontBook({ mediaRoot: this.base, warn: this.warn });
+      comp.fonts.forEach((f) => book.add(f));
+      comp = { ...comp, fonts: book, measure: book.wrap(measure) };
+    }
     this.closeComposition();
+    if (this.drawnFonts !== fonts) this.drawnFonts?.close();
     // Lo que se mira por adelantado va en una copia: en la misma, los componentes se montarían y desmontarían una y otra vez.
-    Object.assign(this, { comp, scouted: comp.again?.() ?? comp, measure });
+    Object.assign(this, { comp, scouted: comp.again?.() ?? comp, drawnFonts: fonts, measure: comp.measure ?? measure });
     this.frame = clamp(this.frame, this.first, this.last);
     const { width, height, fps, durationInFrames } = comp;
     this.emit("loadedmetadata", { width, height, fps, durationInFrames });
@@ -132,6 +141,7 @@ export class Player extends EventTarget {
   /** Vuelve a medir y a pintar: han cambiado las fuentes, la GPU o las props. */
   refresh() {
     this.text.clear();
+    this.fonts?.installed.clear();
     this.gpu?.then(({ textures }) => textures.clearTexts(), () => {});
     this.reopen().catch((e) => this.fail(e));
   }
@@ -173,7 +183,7 @@ export class Player extends EventTarget {
     const sized = scale === 1 ? comp : { ...comp, width, height, render: async (at) => group({ scale }, await comp.render({ ...at, width: comp.width, height: comp.height })) };
     for (;;) {
       try {
-        return await compile(sized, { range: [frame, frame + 1], probe: (src) => this.probe(src), measure: this.measure });
+        return await compile(sized, { range: [frame, frame + 1], probe: (src) => this.probe(src), measure: this.measure, warn: this.warn });
       } catch (e) {
         if (typeof e?.then !== "function") throw e;
         await e;
@@ -207,7 +217,7 @@ export class Player extends EventTarget {
         this.problem(e);
       }
     });
-    const [resolved] = await Promise.all([textures.prepare(layout, size.scale), ...loads]);
+    const [resolved] = await Promise.all([textures.prepare(layout, size.scale, this.drawnFonts), ...loads]);
     const clips = (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c }));
     return { frame, turn, size, layout, textures: resolved, videos, clips };
   }
@@ -396,7 +406,7 @@ export class Player extends EventTarget {
       const layout = await this.compile(at.frame, size, this.scouted);
       if (!wanted()) return;
       const sounds = this.mixer.context ? (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })) : [];
-      await Promise.all([textures.prepare(layout, size.scale), this.mixer.prepare(sounds, this.playbackRate), ...layout.streams.map((s) => this.media.info(s.file))]);
+      await Promise.all([textures.prepare(layout, size.scale, this.drawnFonts), this.mixer.prepare(sounds, this.playbackRate), ...layout.streams.map((s) => this.media.info(s.file))]);
     } catch {
       // cuando le toque a ese fotograma se verá qué pasa
     }
@@ -518,6 +528,8 @@ export class Player extends EventTarget {
     document.removeEventListener("visibilitychange", this.onVisible);
     for (const name of ["pointerdown", "keydown"]) document.removeEventListener(name, this.onGesture, { capture: true });
     this.media.close();
+    this.fonts?.close();
+    this.drawnFonts?.close();
     this.text.destroy();
     this.mixer.close();
     this.gpu?.then(({ device, renderer, textures }) => {

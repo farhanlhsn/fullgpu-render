@@ -1,0 +1,137 @@
+// Línea de tiempo: regla, tramo elegido, cursor y una fila por secuencia, vídeo y sonido.
+import { clock, h } from "./dom.js";
+
+/** Fotogramas entre marcas de la regla: siempre enteros, y en segundos redondos en cuanto caben. */
+export function steps(fps, perFrame) {
+  const all = [1, 2, 5, 10, ...(fps % 2 ? [] : [fps / 2]), ...[1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600].map((s) => Math.round(s * fps))].filter((n) => Number.isInteger(n));
+  all.sort((a, b) => a - b);
+  const major = all.find((n) => n * perFrame >= 64) ?? all.at(-1);
+  const minor = all.find((n) => n * perFrame >= 7 && major % n === 0) ?? major;
+  return { major, minor };
+}
+
+/** on.seek(frame, { scrub }), on.range(in, out): un extremo null es "sin límite". */
+export function createTimeline(root, on) {
+  const cursor = h("div", { class: "cursor" });
+  const handle = h("b", {});
+  const before = h("div", { class: "out" });
+  const after = h("div", { class: "out" });
+  const ticks = h("div", { class: "ticks", id: "ruler", role: "slider", tabindex: "0", "aria-label": "Current frame", "aria-valuemin": "0" });
+  const zoom = h("input", { type: "range", min: "0", max: "5", step: "0.1", value: "0", "aria-label": "Timeline zoom", title: "Timeline zoom", oninput: () => setZoom(2 ** Number(zoom.value)) });
+  const rows = h("div", { class: "rows" });
+  const note = h("p", { class: "note" });
+  rows.append(note);
+  const inner = h("div", { class: "inner" }, h("div", { class: "ruler" }, h("div", { class: "corner" }, zoom), ticks), rows, h("div", { class: "head" }, before, after, cursor));
+  root.replaceChildren(inner);
+
+  let info = null;
+  let frame = 0;
+  let range = [null, null];
+  let shown = "";
+  const pct = (f) => `${(f / info.durationInFrames) * 100}%`;
+
+  function setZoom(v) {
+    // El cursor se queda donde está en pantalla.
+    const x = () => cursor.getBoundingClientRect().left;
+    const was = x();
+    inner.style.setProperty("--zoom", v);
+    drawTicks();
+    root.scrollLeft += x() - was;
+  }
+
+  function drawTicks() {
+    if (!info) return;
+    const { fps, durationInFrames } = info;
+    const { major, minor } = steps(fps, ticks.clientWidth / durationInFrames);
+    const out = [];
+    for (let f = 0; f < durationInFrames && out.length < 4000; f += minor) {
+      const big = f % major === 0;
+      const mark = h("i", { class: big && "major", "data-label": big && clock(f, fps).replace(/\.00$/, "") });
+      mark.style.left = pct(f);
+      out.push(mark);
+    }
+    ticks.replaceChildren(...out, handle);
+  }
+
+  const frameAt = (e) => {
+    const box = ticks.getBoundingClientRect();
+    return Math.max(0, Math.min(info.durationInFrames - 1, Math.floor(((e.clientX - box.left) / box.width) * info.durationInFrames)));
+  };
+  function drag(e) {
+    if (!info || e.button) return;
+    e.preventDefault();
+    ticks.focus({ preventScroll: true });
+    let last = frameAt(e);
+    on.seek(last, { scrub: true });
+    const move = (m) => {
+      const f = frameAt(m);
+      if (f !== last) on.seek((last = f), { scrub: true });
+    };
+    const up = () => {
+      removeEventListener("pointermove", move);
+      removeEventListener("pointerup", up);
+      removeEventListener("pointercancel", up);
+    };
+    addEventListener("pointermove", move);
+    addEventListener("pointerup", up);
+    addEventListener("pointercancel", up);
+  }
+  ticks.addEventListener("pointerdown", drag);
+  rows.addEventListener("pointerdown", (e) => e.target.classList.contains("track") && drag(e));
+  root.addEventListener("wheel", (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    zoom.value = Number(zoom.value) - Math.sign(e.deltaY) * 0.3;
+    setZoom(2 ** Number(zoom.value));
+  }, { passive: false });
+  new ResizeObserver(drawTicks).observe(root);
+
+  function row(t) {
+    const end = t.from + t.duration;
+    const label = `${t.name}, frames ${t.from} to ${Math.ceil(end) - 1}`;
+    const bar = h("button", { class: `bar ${t.kind}`, title: `${label}${t.src ? `\n${t.src}` : ""}`, "aria-label": `${t.kind} ${label}`, onclick: () => on.seek(Math.ceil(t.from)) }, t.name);
+    bar.style.left = pct(t.from);
+    bar.style.width = pct(t.duration);
+    const name = h("div", { class: "name", title: t.name }, h("span", {}, t.name));
+    name.style.paddingLeft = `${10 + Math.min(t.depth, 6) * 12}px`;
+    return h("div", { class: "lane" }, name, h("div", { class: "track" }, bar));
+  }
+
+  const api = {
+    load(next) {
+      const other = !info || info.durationInFrames !== next.durationInFrames || info.fps !== next.fps;
+      info = next;
+      ticks.setAttribute("aria-valuemax", info.durationInFrames - 1);
+      if (other) (shown = ""), drawTicks();
+      api.range(...range);
+    },
+    /** `tracks` como los da timeline.mjs; `reading`: todavía se está repasando la composición. */
+    tracks(list, reading) {
+      const key = JSON.stringify(list);
+      if (key !== shown) rows.replaceChildren(...list.map(row), note);
+      shown = key;
+      note.textContent = list.length ? "" : reading ? "Reading the composition…" : "No sequences, videos or sounds: everything is on screen the whole time.";
+      note.hidden = !note.textContent;
+    },
+    frame(f, { follow = false } = {}) {
+      frame = f;
+      cursor.style.left = handle.style.left = pct(f + 0.5);
+      ticks.setAttribute("aria-valuenow", f);
+      ticks.setAttribute("aria-valuetext", `Frame ${f}, ${clock(f, info.fps)}`);
+      if (!follow || root.scrollWidth <= root.clientWidth) return;
+      // Ampliada, la vista pasa de página cuando el cursor se sale.
+      const box = root.getBoundingClientRect();
+      const names = rows.parentElement.querySelector(".corner").offsetWidth;
+      const x = cursor.getBoundingClientRect().left;
+      if (x > box.right - 24 || x < box.left + names) root.scrollLeft += x - box.left - names - 24;
+    },
+    range(a, b) {
+      range = [a, b];
+      if (!info) return;
+      before.style.cssText = `left:0;width:${pct(a ?? 0)}`;
+      after.style.cssText = `right:0;width:${pct(info.durationInFrames - 1 - (b ?? info.durationInFrames - 1))}`;
+      api.frame(frame);
+    },
+  };
+  return api;
+}

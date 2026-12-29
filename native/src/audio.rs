@@ -83,6 +83,15 @@ pub fn mix(root: &str, audio: Option<&Audio>, out: &str, sound: &Sound, extra: &
     Ok(true)
 }
 
+/// Muestras [start, start + samples) de la mezcla de un layout, en estéreo f32 de 48 kHz (la vista previa la pide por tramos).
+pub fn window(root: &str, audio: &Audio, start: usize, samples: usize) -> anyhow::Result<Vec<f32>> {
+    let mut pcm = vec![0f32; samples * 2];
+    for s in &sources(audio, |file| probe_channels(&ffmpeg::media_path(root, file)))? {
+        s.add_to(&mut pcm, start, root, &Cancel::default())?;
+    }
+    Ok(pcm)
+}
+
 impl Source<'_> {
     /// Suma a `pcm`, que empieza en la muestra `start` de la mezcla, lo que suena en él de estos tramos.
     fn add_to(&self, pcm: &mut [f32], start: usize, root: &str, cancel: &Cancel) -> anyhow::Result<()> {

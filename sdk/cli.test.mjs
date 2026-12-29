@@ -139,6 +139,14 @@ test("engineMissingMessage explica cómo seguir cuando no hay binario para la ve
   assert.match(m, /FULLGPU_BIN/);
 });
 
+test("parseArgs entiende studio y su alias preview", () => {
+  assert.deepEqual(parseArgs(["studio", "src/index.tsx"]), { command: "studio", entry: "src/index.tsx", mediaRoot: undefined, props: undefined, port: 0, open: true });
+  assert.deepEqual(parseArgs(["preview", "a.mjs", "--no-open", "--port", "4000", "--public-dir", "p", "--props", '{"a":1}']), { command: "studio", entry: "a.mjs", mediaRoot: "p", props: { a: 1 }, port: 4000, open: false });
+  assert.equal(parseArgs(["studio", "a.mjs", "--port=4000"]).port, 4000);
+  for (const bad of [["--port", "x"], ["--port"], ["--port="]]) assert.throws(() => parseArgs(["studio", "a.mjs", ...bad]), /--port takes a port number/);
+  assert.throws(() => parseArgs(["studio"]), /entry file/);
+});
+
 test("parseArgs: opciones de salida con los nombres de Remotion, separadas o con =", () => {
   const a = parseArgs(["render", "a.mjs", "o.webm", "--codec=vp9", "--crf", "30", "--muted", "--overwrite=false", "--metadata", "title=Hola = tú", "--metadata=x=1", "--frames=0-9", "--gop-size", "12"]);
   assert.deepEqual([a.out, a.codec, a.crf, a.muted, a.overwrite, a.metadata, a.frames, a.gop], ["o.webm", "vp9", "30", true, false, { title: "Hola = tú", x: "1" }, "0-9", "12"]);

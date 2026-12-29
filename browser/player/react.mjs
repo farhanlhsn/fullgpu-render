@@ -6,7 +6,8 @@
 //     controls loop ref={player} style={{ width: "100%" }} />
 //
 // La composición no se monta en la página: la evalúa el runtime propio, con su estado y sus efectos, como al renderizar. Los contextos de
-// fuera del Player no llegan dentro: lo que necesite va en inputProps.
+// fuera del Player no llegan dentro: lo que necesite va en inputProps. Los estilos de la página tampoco: `css` es el texto de una hoja de
+// estilos ya compilada para la composición (con Vite, `import css from "./video.css?inline"`). Las fuentes que cargue la página sí valen.
 import * as React from "react";
 import { explain } from "../../sdk/react/composition.mjs";
 import { statics } from "../../sdk/react/env.mjs";
@@ -46,10 +47,21 @@ const explainHost = (e) => {
   return e;
 };
 
+/** Una hoja de estilos de la página: `/x` es desde su raíz, no desde la carpeta de los medios. */
+const fromPage = (css) => css?.replace(/url\(\s*(["']?)\/(?!\/)/g, (_, quote) => `url(${quote}${location.origin}/`);
+
 /** Una composición con componentes del React de la página como entrada de compositions.mjs. */
 export function hostEntry(info) {
-  const entry = reactEntry(info);
-  return { ...entry, open: (help) => entry.open({ ...help, around: withHooks, explained: (e) => explainHost(explain(e)) }) };
+  return {
+    ...reactEntry(info),
+    open: (help) =>
+      reactEntry({ ...info, css: fromPage(info.css) }).open({
+        ...help,
+        around: withHooks,
+        explained: (e) => explainHost(explain(e)),
+        unstyled: () => help.warn("className does nothing here: the styles of the page do not reach the composition. Pass its compiled stylesheet in the `css` prop, or put a <style> in it"),
+      }),
+  };
 }
 
 const same = (a, b) => a === b || (a && b && Object.keys(a).length === Object.keys(b).length && Object.keys(a).every((k) => Object.is(a[k], b[k])));
@@ -66,7 +78,7 @@ const warned = new Set();
 export const Player = forwardRef(function Player(props, ref) {
   const {
     component, lazyComponent, inputProps, durationInFrames, fps, compositionWidth: width, compositionHeight: height, id = "player",
-    controls = false, loop = false, autoPlay = false, initiallyMuted = false, volume, playbackRate = 1, initialFrame = 0, inFrame = null, outFrame = null,
+    controls = false, loop = false, autoPlay = false, initiallyMuted = false, volume, playbackRate = 1, initialFrame = 0, inFrame = null, outFrame = null, css,
     clickToPlay = controls, spaceKeyToPlayOrPause = true, moveToBeginningWhenEnded = true, resolution, base, errorFallback, renderLoading, style, className, children, ...rest
   } = props;
   const element = useRef(null);
@@ -74,7 +86,7 @@ export const Player = forwardRef(function Player(props, ref) {
   const [loaded, setLoaded] = React.useState(false);
   const lazy = useMemo(() => (lazyComponent ? React.lazy(lazyComponent) : null), [lazyComponent]);
   const own = useStable(inputProps ?? {});
-  const entry = useMemo(() => hostEntry({ id, component: component ?? lazy, width, height, fps, durationInFrames, defaultProps: {} }), [id, component, lazy, width, height, fps, durationInFrames]);
+  const entry = useMemo(() => hostEntry({ id, component: component ?? lazy, width, height, fps, durationInFrames, css, defaultProps: {} }), [id, component, lazy, width, height, fps, durationInFrames, css]);
 
   for (const name of Object.keys(rest)) {
     if (SILENT.has(name) || /^(aria|data)-/.test(name) || warned.has(name)) continue;

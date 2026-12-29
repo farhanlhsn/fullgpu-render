@@ -5,7 +5,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mediaRules, startJob } from "./job.mjs";
+import { startJob } from "./job.mjs";
+import { FontFiles } from "./font-files.mjs";
+import { setRules } from "./media-cache.mjs";
+import { mediaRules } from "./media-rules.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fullgpu-job-"));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -64,6 +67,39 @@ test("lo de la caché también se revisa: una lista de reproducción haría leer
   const list = join(dir, "list.mp4");
   writeFileSync(list, "#EXTM3U\n/etc/passwd\n");
   await assert.rejects(rulesFor({ trusted: true }).download("https://a.invalid/v.mp4", async () => list), /is not an image, a video or a sound/);
+});
+
+test("las fuentes y las hojas de estilos siguen las mismas reglas, también en el hilo que mide", async () => {
+  const code = entry("fonts", "const x = 1;");
+  const css = "@import url(https://sheets.invalid/a.css); @font-face { font-family: A; src: url('https://fonts.invalid/a.woff2') }";
+  const rules = rulesFor({ trusted: true }, { x: 1 }, { code, css });
+  const other = structuredClone(rules.spec());
+  const ask = async (own, url, kind) => own.download(url, async () => "cache", kind).catch((e) => e.message);
+  const all = (url, kind) => Promise.all([rules, mediaRules(other.remote, other)].map((r) => ask(r, url, kind)));
+  assert.deepEqual(await all("https://fonts.invalid/a.woff2", "font"), ["cache", "cache"]);
+  assert.deepEqual(await all("https://sheets.invalid/a.css", "css"), ["cache", "cache"]);
+  for (const text of await all("https://cdn.invalid/b.woff2", "font")) assert.match(text, DENIED);
+  // Las que nombra una hoja de las suyas también valen; las de una elegida por el cliente, no.
+  rules.vouch("https://sheets.invalid/a.css", ["https://cdn.invalid/b.woff2"]);
+  rules.vouch("https://evil.invalid/a.css", ["https://cdn.invalid/c.woff2"]);
+  assert.equal(await ask(rules, "https://cdn.invalid/b.woff2", "font"), "cache");
+  assert.match(await ask(rules, "https://cdn.invalid/c.woff2", "font"), DENIED);
+  const again = rules.spec();
+  assert.equal(await ask(mediaRules(again.remote, again), "https://cdn.invalid/b.woff2", "font"), "cache");
+});
+
+test("una fuente que el encargo no puede usar es un aviso", async (t) => {
+  const outside = join(dir, "outside.ttf");
+  writeFileSync(outside, Buffer.from("\0\x01\0\0resto", "latin1"));
+  setRules(rulesFor({ trusted: false, allow: true }, { x: 1 }));
+  t.after(() => setRules(null));
+  const warnings = [];
+  const files = new FontFiles({ mediaRoot: join(dir, "public"), cache: join(dir, "faces"), timeout: 1000 });
+  const source = (src) => files.source({ family: "F", src: [src] }, { installed: () => false, warn: (m) => warnings.push(m) });
+  assert.equal(await source(outside), null);
+  assert.equal(await source("http://127.0.0.1:9/a.woff2"), null); // ni la descarga ni la dirección privada
+  assert.match(warnings[0], /"F" is not used: /);
+  assert.match(warnings[1], /could not be downloaded from .*(refused|public address)/);
 });
 
 test("un componente solo abre archivos de la carpeta de medios y los que importa el código", () => {

@@ -85,7 +85,8 @@ export function pickComposition(comps, id) {
   return found;
 }
 
-const sdkEntry = (c, id) => ({ kind: "sdk", comps: [{ id, width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] });
+/** Una composición del SDK, con la misma forma que las de un proyecto React. */
+export const sdkEntry = (c, id) => ({ kind: "sdk", comps: [{ id, width: c.width, height: c.height, fps: c.fps, durationInFrames: c.durationInFrames, comp: c }] });
 
 /** Si es una carpeta hecha con `fullgpu bundle`. */
 export const isBundle = (path) => existsSync(join(path, "player.js"));
@@ -138,7 +139,7 @@ export async function getCompositions(entry, { publicDir, props } = {}) {
   return comps.map(({ id, width, height, fps, durationInFrames }) => ({ id, width, height, fps, durationInFrames }));
 }
 
-export const estimateText = (specs) => specs.map((s) => ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
+export const estimateText = (specs) => specs.map((s) => s.text == null ? {} : ({ width: s.text.length * s.fontSize * 0.55, lines: 1, normalLineHeight: s.fontSize * 1.2, height: s.lineHeight ?? s.fontSize * 1.2, baseline: s.fontSize }));
 
 /** Medidor de textos con el motor (o una estimación si falta y se tolera, con su aviso). */
 export async function textMeasurer({ download, warnings }) {
@@ -154,6 +155,15 @@ export async function textMeasurer({ download, warnings }) {
   return startMeasurer(exe);
 }
 
+/** Lo que decide calculateMetadata() de una composición React: { info, props }, las props que hay que darle al componente. */
+export async function withMetadata(from, props, signal = new AbortController().signal) {
+  const info = { ...from };
+  if (!info.calculateMetadata) return { info, props };
+  const meta = await info.calculateMetadata({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: signal, compositionId: info.id });
+  Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
+  return { info, props: meta?.props ?? props };
+}
+
 /** --width, --height, --fps y --duration: lo que se diga manda sobre la composición. */
 function override(info, args) {
   for (const [option, key, whole] of [["width", "width", true], ["height", "height", true], ["fps", "fps", false], ["duration", "durationInFrames", true]]) {
@@ -166,12 +176,12 @@ function override(info, args) {
 
 /**
  * Prepara la composición a compilar. Si falta el motor se descarga; si no se puede, `download: false` (check) sigue
- * con los textos estimados en lugar de fallar.
+ * con los textos estimados en lugar de fallar. `loadFonts: false`: sin las fuentes del proyecto, para sacar solo el sonido.
  */
-export async function prepare(args, { download }) {
+export async function prepare(args, { download, loadFonts = true }) {
   const { probeDuration } = await import("./compose.mjs");
   const { kind, comps } = args.composition ? sdkEntry(args.composition, args.compositionId ?? "composition") : await loadEntry(args.entry, args);
-  const info = { ...pickComposition(comps, args.compositionId) };
+  const picked = pickComposition(comps, args.compositionId);
   const mediaRoot = mediaRootFor(args, kind);
   const warnings = new Set();
   const react = { mediaRoot, warn: (msg) => warnings.add(msg), sourceDuration: (src) => probeDuration(mediaPath(mediaRoot, src)) };
@@ -187,16 +197,18 @@ export async function prepare(args, { download }) {
     }
   };
   if (kind === "bundle") {
-    let { comp, measure, done } = await measured((m) => info.open({ ...react, ...m, props: args.props, override: (own) => override(own, args) }));
+    const info = { ...picked };
+    let { comp, measure, done } = await measured((m) => info.open({ ...react, ...m, signal: args.signal, loadFonts, props: args.props, override: (own) => override(own, args) }));
     if (comp.info) Object.assign(info, comp.info);
     else {
       override(info, args);
       const { width, height, fps, durationInFrames } = info;
       comp = { ...comp, width, height, fps, durationInFrames };
     }
-    return { info, comp, mediaRoot, warnings, measure, done, react: info.kind === "react" };
+    return { info, comp, mediaRoot, warnings, measure: comp.measure ?? measure, done, react: info.kind === "react" };
   }
   if (kind === "sdk") {
+    const info = { ...picked };
     override(info, args);
     const { width, height, fps, durationInFrames } = info;
     // Las composiciones del SDK casi nunca miden textos: el medidor solo arranca si hace falta.
@@ -205,16 +217,17 @@ export async function prepare(args, { download }) {
     return { info, comp: { ...info.comp, width, height, fps, durationInFrames }, mediaRoot, warnings, measure, done: async () => (await m)?.close() };
   }
 
-  const { reactComposition } = await import("./react/project.mjs");
+  const { projectFonts, reactComposition } = await import("./react/project.mjs");
   const { enter } = await import("./react/env.mjs");
-  const { comp, done } = await measured(async (m) => {
-    enter({ measurer: m.measureNow }); // calculateMetadata también puede medir textos
-    let { props } = args;
-    const meta = await info.calculateMetadata?.({ defaultProps: info.defaultProps, props: { ...info.defaultProps, ...props }, abortSignal: args.signal ?? new AbortController().signal, compositionId: info.id });
-    Object.assign(info, Object.fromEntries(Object.entries(meta ?? {}).filter(([k, v]) => v != null && k !== "props")));
-    if (meta?.props) props = meta.props;
+  const help = { ...react, signal: args.signal, loadFonts };
+  let info;
+  const { comp, done } = await measured(async ({ measure, measureNow }) => {
+    const fonts = await projectFonts(picked, help);
+    enter({ measurer: (specs) => measureNow(specs, fonts) }); // calculateMetadata también puede medir textos
+    const found = await withMetadata(picked, args.props, args.signal);
+    ({ info } = found);
     override(info, args);
-    return reactComposition(info, { ...react, ...m, props });
+    return reactComposition(info, { ...help, measure, measureNow, props: found.props, fonts });
   });
   return { info, comp, mediaRoot, warnings, done, react: true };
 }
@@ -222,7 +235,7 @@ export async function prepare(args, { download }) {
 export async function compileWith(p, { tolerant, keepOpen, ...opts } = {}) {
   const { compile, probeSize } = await import("./compose.mjs");
   try {
-    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(mediaPath(p.mediaRoot, src)) ? probeSize(mediaPath(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, ...opts });
+    return await compile(p.comp, { mediaRoot: p.mediaRoot, ...(tolerant && { probe: async (src) => (existsSync(mediaPath(p.mediaRoot, src)) ? probeSize(mediaPath(p.mediaRoot, src)) : { w: 1920, h: 1080 }) }), measure: p.measure, warn: (msg) => p.warnings.add(msg), ...opts });
   } finally {
     if (!keepOpen) await p.done();
   }
@@ -275,7 +288,7 @@ async function run(options, plan, out, choose) {
   try {
     if (!options.composition) release = await takeTurn();
     signal?.throwIfAborted();
-    const p = await prepare(options, { download: true });
+    const p = await prepare(options, { download: true, loadFonts: !soundOnly });
     if (!p.react) release();
     if (plan.kind === "video" || plan.kind === "gif") plan = withDefaults(plan, options, out, p.info, (w) => p.warnings.add(w));
     if (options.part) plan = partOf(plan, options.part);
@@ -317,7 +330,7 @@ async function run(options, plan, out, choose) {
     const { probeSize } = await import("./compose.mjs");
     const probe = async (src) => (inspect({ streams: [{ file: src }] }, p.mediaRoot), probeSize(mediaPath(p.mediaRoot, src)));
     const whole = !options.frames && every === 1 && spans.length === 1 && !config.partial && spans[0][0] === 0 && spans[0][1] === p.comp.durationInFrames - 1;
-    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, ...(inspect && { probe }), ...(!whole && { frames: spans }) });
+    await compileWith(p, { sink, signal: signal ?? new AbortController().signal, every, scale: options.scale ?? 1, size: config.size, alpha: config.alpha, loadFonts: !soundOnly, ...(inspect && { probe }), ...(!whole && { frames: spans }) });
     release();
     const compileMs = performance.now() - t0;
     if (silent) await engine.abort();

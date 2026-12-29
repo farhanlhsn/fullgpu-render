@@ -36,7 +36,7 @@ export function splitSpans(spans, every, parts, gop = 1) {
 }
 
 /** Archivos de medios que nombra un trozo de layout. Si el layout gana otro campo con archivos, va aquí. */
-export const mediaFiles = (part) => [...(part.images ?? []), ...(part.streams ?? []), ...(part.svgs ?? []), ...(part.audio ? [part.audio, ...part.audio.clips] : [])].map((m) => m.file).filter((f) => f != null);
+export const mediaFiles = (part) => [...(part.images ?? []), ...(part.streams ?? []), ...(part.svgs ?? []), ...(part.fonts ?? []), ...(part.audio ? [part.audio, ...part.audio.clips] : [])].map((m) => m.file).filter((f) => f != null);
 
 /** Lanza un error si un archivo no está entre `allowed` (carpetas y archivos). `name`: cómo se le llama en el error. */
 export function checkInside(file, allowed, name = file) {

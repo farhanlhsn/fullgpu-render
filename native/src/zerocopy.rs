@@ -472,17 +472,19 @@ mod tests {
         let c = Compositor::new(64, 32, "#000000").unwrap();
         let cuda = Cuda::open(c.device()).unwrap();
         // (archivo, inicio, velocidad, fotogramas, tamaño): normal, inicio entre keyframes, acelerado, lento y final del archivo.
-        for (file, start, rate, frames, w, h) in [
-            ("phone.mp4", 60.0, 1.0, 40, 380u32, 824u32),
-            ("tablet.mp4", 30.51, 1.0, 40, 1240, 862),
-            ("phone.mp4", 7.03, 1.3888, 40, 360, 780),
-            ("tablet.mp4", 0.0, 0.5, 40, 960, 668),
-            ("tablet.mp4", 99.5, 1.0, 40, 960, 668),
+        for (file, start, rate, frames, w, h, fps) in [
+            ("phone.mp4", 60.0, 1.0, 40, 380u32, 824u32, 30.0f64),
+            ("tablet.mp4", 30.51, 1.0, 40, 1240, 862, 30.0),
+            ("phone.mp4", 7.03, 1.3888, 40, 360, 780, 30.0),
+            ("tablet.mp4", 0.0, 0.5, 40, 960, 668, 30.0),
+            ("tablet.mp4", 99.5, 1.0, 40, 960, 668, 30.0),
+            ("phone.mp4", 3.0, 1.0, 40, 360, 780, 60.0),
         ] {
             let path = media(file);
-            let dur = frames as f64 / 30.0 * rate + 0.5;
-            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, "fps=30/1", frames, w, h), w, h).unwrap();
-            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, "fps=30/1", w, h).unwrap();
+            let dur = frames as f64 / fps * rate + 0.5;
+            let fps = ffmpeg::sampling(fps, 1);
+            let mut cli = ffmpeg::Decoder::spawn(&ffmpeg::decode_args(&path, start, dur, rate, &fps, frames, w, h), w, h).unwrap();
+            let mut dec = Decoder::open(&cuda, &path, start, dur, rate, &fps, w, h).unwrap();
             let row = padded_row(w);
             let shared = SharedBuffer::new(c.device(), &cuda, (row * h * 3 / 2) as u64).unwrap();
             for f in 0..frames {

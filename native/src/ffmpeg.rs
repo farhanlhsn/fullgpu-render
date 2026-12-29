@@ -55,6 +55,11 @@ pub fn media_path(root: &str, file: &str) -> String {
     }
 }
 
+/// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
+pub fn quick_args(path: &str, start: f64, w: u32, h: u32) -> Vec<String> {
+    strings(&["-v", "error", "-ss", &start.to_string(), "-i", path, "-an", "-vf", &format!("scale={w}:{h}:flags=bicubic,format=nv12"), "-frames:v", "1", "-f", "rawvideo", "-"])
+}
+
 pub fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -183,6 +188,7 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait(); // en un proceso que dura (serve.rs) se acumularían los terminados
     }
 }
 
@@ -276,6 +282,8 @@ mod tests {
         // lanczos de scale_cuda (ffmpeg 8.0.1) deja fantasmas en texto pequeño; bicubic queda como el escalado por CPU.
         assert!(a.contains("setpts=(PTS-STARTPTS)/1.3888,fps=30/1,scale_cuda=w=360:h=796:interp_algo=bicubic"));
         assert!(a.ends_with("-frames:v 162 -f rawvideo -"));
+        // A otros fps que los de la composición, el vídeo iría más rápido o más lento de la cuenta.
+        assert!(decode_args("in.mp4", 0.0, 1.0, 1.0, &sampling(60.0, 1), 60, 360, 796).join(" ").contains(",fps=60/1,"));
         assert_eq!(sampling(30.0 / 7.0, 7), "fps=30/1,framestep=7");
     }
 

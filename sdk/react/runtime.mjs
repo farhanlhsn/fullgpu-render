@@ -460,12 +460,16 @@ export class Root {
   }
 }
 
-function frameContexts({ frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration }) {
+/**
+ * `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. `track(tramo)` recibe
+ * las secuencias, vídeos y audios que van saliendo (la línea de tiempo del Studio; ver studio/timeline.mjs).
+ */
+function frameContexts({ frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration, track }) {
   const config = { id, width, height, fps, durationInFrames, defaultProps, props: props ?? defaultProps };
-  return new Map([[Timeline, { frame, now: frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration }]]);
+  return new Map([[Timeline, { frame, now: frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration, track }]]);
 }
 
-/** Un fotograma suelto, sin efectos. `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. */
+/** Un fotograma suelto, sin efectos. */
 export function renderFrame(el, options) {
   const root = new Root();
   const host = root.evaluate(el, frameContexts(options));
