@@ -341,11 +341,12 @@ function frozen(file, at, { style, ...rest }) {
 }
 
 export const Video = (props) => media("video", props);
-export const OffthreadVideo = Video;
 export const Html5Video = Video;
+/** Como en Remotion, sin `transparent` un vídeo con transparencia sale opaco. */
+export const OffthreadVideo = ({ transparent = false, ...props }) => media("video", { ...props, transparent });
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
-passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, Audio);
+passThrough(AbsoluteFill, Sequence, Track, Series, Loop, Freeze, Img, LocalImg, CanvasImage, Solid, IFrame, Artifact, Video, OffthreadVideo, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
 export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {

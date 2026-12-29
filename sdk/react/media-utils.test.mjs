@@ -91,3 +91,7 @@ test("medidas de audios, vídeos e imágenes", opts, async () => {
   assert.deepEqual(await getVideoMetadata(staticFile("v.mp4")), { durationInSeconds: 2, width: 64, height: 36, aspectRatio: 64 / 36, isRemote: false });
   assert.deepEqual(await getImageDimensions(staticFile("a.svg")), { width: 100, height: 50 });
 });
+
+test("getVideoMetadata() de un archivo que solo tiene sonido lo dice", opts, async () => {
+  await assert.rejects(getVideoMetadata(staticFile("a.wav")), /getVideoMetadata\(\): .*a\.wav has no video track/);
+});

@@ -6,7 +6,7 @@ const hash = (...parts) => createHash("sha1").update(JSON.stringify(parts)).dige
 const round = (v) => Math.round(v * 1e4) / 1e4;
 
 /** Id de un vídeo que en el fotograma `frame` va por `srcStartSec`: el mismo en todos sus fotogramas. */
-export const streamId = ({ file, rate, srcStartSec }, { frame, fps, stamp }) => hash("v", file, stamp(file), rate, round(srcStartSec - (frame * rate) / fps));
+export const streamId = ({ file, rate, srcStartSec, opaque = false, raw = false }, { frame, fps, stamp }) => hash("v", file, stamp(file), rate, round(srcStartSec - (frame * rate) / fps), opaque, raw);
 
 /**
  * Layout de un fotograma, `compile(comp, { range: [frame, frame + 1] })`, listo para el motor: { json, streams, files }. `json` son los

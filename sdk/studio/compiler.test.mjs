@@ -1,6 +1,7 @@
 // Tests del hilo que calcula: carga de proyectos de los dos tipos, fotogramas, repaso, sonido y proyectos que se portan mal.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,6 +45,16 @@ registerRoot(() => <>
   <Still id="B" component={Title} width={100} height={100} defaultProps={{ title: "b", size: 9 }} />
 </>);
 `;
+
+test("un vídeo sin imagen avisa también aquí", { skip: spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false }, async (t) => {
+  spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=0.2", join(dir, "public", "solo.wav")]);
+  const c = await open(write("solo.tsx", `import React from "react"; import { Composition, OffthreadVideo, registerRoot, staticFile } from "remotion";
+    registerRoot(() => <Composition id="A" component={() => <OffthreadVideo src={staticFile("solo.wav")} style={{ width: 9, height: 9 }} />} durationInFrames={2} fps={10} width={64} height={36} />);`), t);
+  await c.ready;
+  const { sel } = await c.call("select", { comp: "A" });
+  const pass = await c.until((e) => e.event === "pass" && e.finished && e.sel === sel);
+  assert.deepEqual([pass.warnings, pass.errors], [["solo.wav has no video track, so it shows nothing"], []]);
+});
 
 test("un proyecto de Remotion: composiciones, props, metadatos y fotogramas", async (t) => {
   write("label.ts", 'export const LABEL = "!";');

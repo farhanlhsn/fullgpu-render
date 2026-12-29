@@ -154,7 +154,9 @@ export const getAudioDuration = getAudioDurationInSeconds;
 export const getVideoMetadata = (src) =>
   remember(`video ${src}`, async () => {
     const file = await fileOf(src, "getVideoMetadata");
-    const { w: width, h: height } = probeSize(file);
+    const size = probeSize(file);
+    if (!size) throw new Error(`getVideoMetadata(): ${src} has no video track`);
+    const { w: width, h: height } = size;
     return { durationInSeconds: Number((await ffprobe(file)).format.duration), width, height, aspectRatio: width / height, isRemote: isRemote(src) };
   });
 

@@ -60,7 +60,9 @@ export const svg = (props) => ({ type: "svg", ...props });
 export const bitmap = (props) => ({ type: "bitmap", ...props });
 /**
  * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
- * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio.
+ * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio. Si el
+ * archivo tiene transparencia (WebM con alfa, ProRes 4444, GIF) se ve lo de detrás; transparent: false la quita. El HDR se pasa a
+ * SDR, salvo con toneMapped: false.
  */
 export const video = (props) => ({ type: "video", ...props });
 /**
@@ -374,10 +376,28 @@ function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileSh
 
 const even = (v) => Math.max(2, Math.ceil(v / 2) * 2);
 
+/** Tamaño { w, h } con el que se ve un vídeo, o null si solo tiene sonido. */
 export function probeSize(file) {
-  const out = execFileSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", file]);
-  const [w, h] = String(out).trim().split("x").map(Number);
-  return { w, h };
+  try {
+    return shownSize(JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-select_streams", "v", "-of", "json", file], { stdio: ["ignore", "pipe", "pipe"] })));
+  } catch (e) {
+    const why = String(e.stderr ?? "").trim().split("\n").at(-1).replace(`${file}: `, "");
+    throw new Error(`could not read the video ${file}: ${why || e.message}`);
+  }
+}
+
+/**
+ * El tamaño, de lo que dice ffprobe: con el giro del archivo (los vídeos de móvil en vertical) y con la forma de sus píxeles. La
+ * pista es la primera que no es una carátula, la misma que decodifica el motor (native/src/source.rs).
+ */
+export function shownSize({ streams = [] }) {
+  const track = streams.find((s) => (s.codec_type ?? "video") === "video" && !s.disposition?.attached_pic);
+  if (!track) return null;
+  let { width: w, height: h } = track;
+  const [n, d] = (track.sample_aspect_ratio ?? "1:1").split(":").map(Number);
+  if (n > 0 && d > 0) [w, h] = n > d ? [(w * n) / d, h] : [w, (h * d) / n];
+  const angle = track.side_data_list?.find((s) => s.rotation != null)?.rotation ?? 0;
+  return Math.abs(Math.round(angle / 90)) % 2 ? { w: h, h: w } : { w, h };
 }
 
 /** Segundos que dura un vídeo o un audio; null si ffprobe no lo sabe leer. */
@@ -475,7 +495,7 @@ async function pixelsOf(node) {
 
 /**
  * Compila una composición. `mediaRoot` es la carpeta desde la que se resuelven `src`; `probe(src)` devuelve el tamaño
- * de un vídeo (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
+ * de un vídeo, o null si no tiene imagen (por defecto ffprobe) y `sizeOf(src)`, el de una imagen con `fit`. `warn(mensaje)` oye lo que no va a salir. `range: [inicio, fin)` compila solo esos fotogramas (fotogramas sueltos, tramos):
  * vídeo y audio se reajustan para que el fotograma `inicio` sea el 0 de la salida. `measure(specs)` mide textos (startMeasurer
  * en react/measure.mjs); solo hace falta para los trozos de texto que se mueven solos.
  * `frames: [[inicio, fin], ...]` (con el fin incluido) compila varios tramos, uno detrás de otro, y `every: n`, uno de cada n
@@ -488,7 +508,7 @@ async function pixelsOf(node) {
  * cierra con dispose() cuando el motor acaba. Sin él, los archivos duran lo que el proceso; con null ni se calculan (solo se
  * quiere el sonido).
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn, loadFonts = true, bitmaps = bitmapStore() } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSize(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore() } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   // Una composición React trae ya las suyas, y mide con ellas.
   const book = comp.fonts instanceof FontBook ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
@@ -833,11 +853,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (absFrame < from || absFrame >= from + frames - 1e-6) return;
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
-        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}`}`;
+        const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }) };
+        const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${rate}|${Object.keys(look)}`}`;
         if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
         if (!sizes.has(node.src)) sizes.set(node.src, await probe(node.src));
         const src = sizes.get(node.src);
+        if (!src) return warn(`${node.src} has no video track, so it shows nothing`);
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];
@@ -862,7 +884,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
         if (!streams.has(key)) {
-          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, srcW: src.w, srcH: src.h, span });
+          streams.set(key, { id: `v${streams.size}`, file: node.src, srcStartSec: startFrom, rate, from, frames, w: 2, h: 2, ...look, srcW: src.w, srcH: src.h, span });
         }
         const s = streams.get(key);
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.

@@ -1525,7 +1525,8 @@ function fitOf(b, fallback, warn) {
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
+  const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }) };
+  return { type: "video", src: props.src, x, y, width: w, height: h, radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {

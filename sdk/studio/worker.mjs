@@ -266,7 +266,7 @@ async function frame(p, f) {
   painted = p;
   const bitmaps = pixels && { ...pixels, begin: () => pixels.begin(f) };
   const told = p.warnings.size;
-  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, probe, sizeOf, bitmaps }).catch((e) => {
+  const layout = await compile(p.comp, { mediaRoot, range: [f, f + 1], alpha: true, probe, sizeOf, bitmaps, warn: p.warn }).catch((e) => {
     forgetFailure(); // también los hay al pintar un lienzo, cuando ya ha pasado su turno
     throw e;
   });
@@ -353,7 +353,7 @@ async function review(p) {
       share();
     };
     const comp = { ...p.full, render: async (ctx) => ((p.done = ctx.frame + 1), look(ctx.frame)) };
-    await compile(comp, { mediaRoot, probe, sizeOf, sink, bitmaps: null }); // sin pintar los lienzos: eso, al verlos
+    await compile(comp, { mediaRoot, probe, sizeOf, sink, bitmaps: null, warn: p.warn }); // sin pintar los lienzos: eso, al verlos
     for (const c of p.audio?.clips ?? []) files.add(c.file ?? p.audio.file);
     for (const m of missing([...files])) p.errors.set(m, null);
     if (worst[0] > MAX_DRAWS) p.errors.set(`${worst[0]} draws in frame ${worst[1]}: the engine draws at most ${MAX_DRAWS} per frame`, worst[1]);
