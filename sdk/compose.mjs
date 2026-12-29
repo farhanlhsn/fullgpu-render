@@ -788,7 +788,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (node.volume != null) hear(`video|${key}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
         const src = await sizeOfVideo(node.src);
-        if (!src) return warn(`${node.src} has no video track, so it shows nothing`);
+        if (!src) return warn(`${node.src} has no video track, so it shows nothing`, node.src);
         let r = box(node);
         let uv = [0, 0, 1, 1];
         let visible = [1, 1];

@@ -133,7 +133,7 @@ export const Html5Video = Video;
 export const OffthreadVideo = ({ transparent = false, ...props }) => media("video", { ...props, transparent });
 export const Audio = (props) => media("audio", props);
 export const Html5Audio = Audio;
-passThrough(AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video, Audio);
+passThrough(AbsoluteFill, Sequence, Series, Loop, Freeze, Img, Video, OffthreadVideo, Audio);
 
 /** Durante getCompositions() registra la composición; al renderizar no pinta nada. */
 export function Composition({ id, component, lazyComponent, durationInFrames, fps, width, height, defaultProps = {}, calculateMetadata, schema, still }) {

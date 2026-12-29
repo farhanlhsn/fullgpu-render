@@ -64,9 +64,12 @@ test("loadProject empaqueta un proyecto TSX de Remotion y devuelve sus composici
 test("reactComposition avisa de los vídeos nuevos de un fotograma, todos juntos, antes de que el layout pregunte su tamaño", async () => {
   const log = [];
   const at = (from, src) => createElement(Sequence, { key: src, from }, createElement(Video, { src }));
-  const component = () => [at(0, "a.mp4"), at(0, "b.mp4"), at(2, "c.mp4")];
-  const comp = reactComposition({ id: "V", component, width: 100, height: 100, fps: 30, durationInFrames: 4 }, { measure: fakeMeasure, sourceAhead: async (list) => log.push(list), sourceSize: (src) => (log.push(src), { w: 10, h: 10, ratio: 1 }) });
+  const component = function V() {
+    return [at(0, "a.mp4"), at(0, "b.mp4"), at(2, "c.mp4")];
+  };
+  const comp = reactComposition({ id: "V", component, width: 100, height: 100, fps: 30, durationInFrames: 4 }, { measure: fakeMeasure, sourceAhead: async (list, authors) => log.push(list, authors), sourceSize: (src) => (log.push(src), { w: 10, h: 10, ratio: 1 }) });
   await compile(comp, { probe: async () => ({ w: 10, h: 10 }) });
+  assert.deepEqual(log.splice(1, 1), [new Map([["a.mp4", "V"], ["b.mp4", "V"]])], "y quién los ha escrito");
   assert.deepEqual(log.slice(0, 3), [["a.mp4", "b.mp4"], "a.mp4", "b.mp4"]);
   assert.deepEqual(log.filter(Array.isArray), [["a.mp4", "b.mp4"], ["c.mp4"]]);
 });

@@ -1,7 +1,7 @@
 // Tests del hilo que calcula: carga de proyectos de los dos tipos, fotogramas, repaso, sonido y proyectos que se portan mal.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, mkdirSync, realpathSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -110,6 +110,36 @@ export default composition({ width: 640, height: 360, fps: 30, durationInFrames:
   const { sel } = await c.call("select", { comp: "videos" });
   await c.call("frame", { sel, frame: 0 });
   await assert.rejects(c.call("frame", { sel, frame: 1 }), /could not read a\.mp4 as a video/);
+});
+
+test("los problemas de los vídeos son avisos con su archivo y su componente, sin repetir lo que también dice el motor", async (t) => {
+  const file = join(dir, "public", "corto.gif");
+  writeFileSync(file, Buffer.from("47494638396104000200800000ff00000000ff21f904000a0000002c0000000004000200000203848f050021f904000a0000002c0000000004000200000203848f05003b", "hex"));
+  writeFileSync(join(dir, "public", "roto.mp4"), "x");
+  const c = await open(write("medios.tsx", `
+import { Composition, OffthreadVideo, registerRoot, staticFile } from "remotion";
+const Clip = ({ src }: { src: string }) => <OffthreadVideo src={staticFile(src)} transparent style={{ width: 40, height: 20 }} />;
+const Film = () => <><Clip src="corto.gif" /><Clip src="roto.mp4" /></>;
+registerRoot(() => <Composition id="A" component={Film} durationInFrames={9} fps={10} width={64} height={36} />);`), t);
+  await c.ready;
+  await c.call("select", { comp: "A" });
+  const pass = await c.until((e) => e.event === "pass" && e.finished);
+  const slow = "corto.gif (gif bgra) is decoded on the CPU, which is slower: it is stored as RGB (in <Clip>)";
+  assert.deepEqual(pass.warnings, [slow]);
+  assert.deepEqual(pass.errors, [{ message: "could not read roto.mp4: Invalid data found when processing input", frame: null }], "y se revisa lo demás");
+
+  const { mtimeMs, size } = statSync(file);
+  const note = (message, more) => ({ file: "corto.gif", stamp: `${mtimeMs}-${size}`, message, ...more });
+  c.events.length = 0;
+  await c.call("noted", { notes: [
+    note("corto.gif (gif bgra) is decoded on the CPU, which is slower: the GPU cannot decode it"),
+    note("corto.gif is damaged, so some of its pictures may be wrong: uno"),
+    note("corto.gif is damaged, so some of its pictures may be wrong: dos"),
+    note("corto.gif is cut short: de antes", { stamp: "otro" }),
+    note("ajeno.mp4 is cut short: no sale aquí", { file: "ajeno.mp4" }),
+  ] });
+  const { warnings } = await c.until((e) => e.event === "pass");
+  assert.deepEqual(warnings, [slow, "corto.gif is damaged, so some of its pictures may be wrong: uno (in <Clip>)"]);
 });
 
 test("un error al cargar, un bucle sin fin y un process.exit no tumban a nadie", async (t) => {

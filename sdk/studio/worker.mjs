@@ -4,15 +4,16 @@
 // Recibe { id, do, ... } y contesta { id, ok } o { id, error }. Por su cuenta manda { event, ... }: "inputs" (archivos de los que
 // sale el proyecto), "media" (los que usan sus fotogramas), "ready", "failed", "tracks", "pass" (repaso de toda la composición: avisos,
 // sonido) y "measure" (textos por medir).
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parentPort, workerData } from "node:worker_threads";
 import { parseColor } from "../animation.mjs";
 import { pickComposition, sdkEntry, withMetadata } from "../api.mjs";
-import { compile, drawCount, probeDuration, probeSize } from "../compose.mjs";
+import { compile, drawCount, probeDuration, probeSize, probeSizeLater } from "../compose.mjs";
 import { FontBook } from "../fonts.mjs";
 import { sizeReader } from "../media-size.mjs";
+import { checkMedia, probeAhead, stampOf } from "../probe.mjs";
 import { describeError } from "./errors.mjs";
 import { describeFields } from "./fields.mjs";
 import { packFrame, soundWindow, streamId } from "./frame.mjs";
@@ -58,19 +59,12 @@ const once = (fn) => {
   return (k) => (known.has(k) ? known.get(k) : known.set(k, fn(k)).get(k));
 };
 const pathOf = (file) => (isAbsolute(file) && existsSync(file) ? file : join(mediaRoot, file));
-const stamp = once((file) => {
-  try {
-    const s = statSync(pathOf(file));
-    return `${s.mtimeMs}-${s.size}`;
-  } catch {
-    return null;
-  }
-});
+const stamp = once((file) => stampOf(pathOf(file)));
 // Un vídeo que no está se avisa por su nombre al pedir el fotograma, como `check`: aquí no puede romper el resto.
 const probe = once(async (src) => {
   if (!existsSync(pathOf(src))) return { w: 1920, h: 1080 };
   try {
-    return probeSize(pathOf(src));
+    return await probeSizeLater(pathOf(src));
   } catch {
     throw new Error(`could not read ${src} as a video`);
   }
@@ -148,6 +142,11 @@ async function select({ comp: id, props }) {
     if (!warnings.has(m)) warnings.set(m, new Set());
     if (component) warnings.get(m).add(component);
   };
+  const authors = new Map(); // vídeo -> componente que lo ha escrito
+  const sourceAhead = (srcs, by) => {
+    for (const [src, who] of by) authors.set(src, who);
+    return probeAhead(srcs.map(pathOf));
+  };
   const list = tracks(info.durationInFrames);
   const book = new FontBook({ mediaRoot, timeout: DOWNLOAD, warn });
   const measure = ruler(book);
@@ -156,7 +155,7 @@ async function select({ comp: id, props }) {
   if (kind === "react") book.follow((await import("../react/fonts.mjs")).declaredFonts);
   else for (const f of info.comp.fonts ?? []) book.add(f);
   const make = (track) => {
-    if (kind === "react") return inTurn(reactComposition(info, { props: own, measure, warn, sourceDuration, sourceSize: sizeOf, track, fonts: book }));
+    if (kind === "react") return inTurn(reactComposition(info, { props: own, measure, warn, sourceDuration, sourceSize: sizeOf, sourceAhead, track, fonts: book }));
     const c = { ...info.comp, fonts: book, measure: book.wrap(measure) };
     if (!track) return inTurn(c);
     const render = async (ctx) => {
@@ -168,7 +167,8 @@ async function select({ comp: id, props }) {
   };
   const comp = make();
   const p = {
-    key, warnings, list, comp, book,
+    key, warnings, list, comp, book, authors,
+    warn: (m, file) => warn(m, authors.get(file)),
     fonts: null, // con qué fuentes están calculados los de `frames`
     full: make(list.root),
     frames: new Map(),
@@ -287,7 +287,8 @@ async function review(p) {
     if (p.list.news() || f % 10 === 0) tell(p);
     return p.full.render({ frame: f, fps, width: p.info.width, height: p.info.height, durationInFrames: total });
   };
-  const files = new Set();
+  const files = (p.files = new Set());
+  const streams = [];
   let posted = 0;
   /** Los archivos que se van viendo, para vigilarlos sin esperar al final. */
   const share = () => {
@@ -306,7 +307,7 @@ async function review(p) {
     let worst = [0, 0];
     const sink = (part) => {
       for (const [k, v] of Object.entries(part)) if (Array.isArray(v) && k !== "frames") for (const x of v) if (x.file) files.add(x.file);
-      for (const s of part.streams ?? []) grow(p, streamId(s, { frame: s.from, fps, stamp }), s);
+      for (const s of part.streams ?? []) (grow(p, streamId(s, { frame: s.from, fps, stamp }), s), streams.push(s));
       for (const { draws } of part.frames ?? []) {
         const n = drawCount(draws);
         if (n > worst[0]) worst = [n, p.counted ?? 0];
@@ -316,7 +317,11 @@ async function review(p) {
       share();
     };
     const comp = { ...p.full, render: async (ctx) => ((p.done = ctx.frame + 1), look(ctx.frame)) };
-    await compile(comp, { mediaRoot, probe, sizeOf, sink });
+    // Un vídeo que no se puede leer no impide revisar lo demás.
+    await compile(comp, { mediaRoot, probe: (src) => probe(src).catch(() => ({ w: 1920, h: 1080 })), sizeOf, sink, warn: p.warn });
+    const media = await checkMedia({ scene: { fps }, streams, audio: p.audio }, { mediaRoot });
+    for (const [m, file] of media.about) p.warn(m, file);
+    for (const m of media.errors) p.errors.set(m, null);
     for (const c of p.audio?.clips ?? []) files.add(c.file ?? p.audio.file);
     for (const m of missing([...files])) p.errors.set(m, null);
     if (worst[0] > MAX_DRAWS) p.errors.set(`${worst[0]} draws in frame ${worst[1]}: the engine draws at most ${MAX_DRAWS} per frame`, worst[1]);
@@ -330,6 +335,25 @@ async function review(p) {
   tell(p, true);
 }
 
+let notes = []; // lo que ha dicho el motor de cada archivo: { file, stamp, message }
+async function noted({ notes: all }) {
+  notes = all;
+  if (current) tell(current, true);
+}
+
+/** Los avisos del repaso y los del motor sobre los mismos archivos, sin cambiar desde entonces. De cada archivo y problema, uno. */
+function problems(p) {
+  const what = (m) => m.split(": ")[0]; // lo de detrás son detalles
+  const all = new Map(p.warnings);
+  const seen = new Set([...all.keys()].map(what));
+  for (const n of notes) {
+    if (!p.files?.has(n.file) || n.stamp !== stamp(n.file) || seen.has(what(n.message))) continue;
+    seen.add(what(n.message));
+    all.set(n.message, new Set([p.authors.get(n.file)].filter(Boolean)));
+  }
+  return [...all].map(([m, who]) => (who.size ? `${m} (in ${[...who].slice(0, 3).map((c) => `<${c}>`).join(", ")}${who.size > 3 ? "…" : ""})` : m));
+}
+
 let told = 0;
 /** Cuenta cómo va el repaso; sin `now`, como mucho cinco veces por segundo. */
 function tell(p, now = false) {
@@ -337,7 +361,7 @@ function tell(p, now = false) {
   told = performance.now();
   post({
     event: "pass", sel: p.key, done: p.finished ? p.info.durationInFrames : (p.done ?? 0), total: p.info.durationInFrames, finished: !!p.finished, audio: p.audio === undefined ? null : !!p.audio,
-    tracks: p.list.all(), warnings: [...p.warnings].map(([m, who]) => (who.size ? `${m} (in ${[...who].slice(0, 3).map((c) => `<${c}>`).join(", ")}${who.size > 3 ? "…" : ""})` : m)), errors: [...p.errors].map(([message, frame]) => ({ message, frame })),
+    tracks: p.list.all(), warnings: problems(p), errors: [...p.errors].map(([message, frame]) => ({ message, frame })),
   });
 }
 
@@ -407,7 +431,7 @@ parentPort.on("message", (m) => {
     return m.error ? w.bad(new Error(m.error)) : w.ok(m.results);
   }
   // Elegir composición y el sonido no hacen cola detrás de los fotogramas.
-  const direct = { select, sound }[m.do];
+  const direct = { select, sound, noted }[m.do];
   if (direct) return void direct(m).then((ok) => post({ id: m.id, ok }), (e) => post({ id: m.id, error: describeError(e) }));
   queue.push(m);
   pump();

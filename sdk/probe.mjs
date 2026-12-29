@@ -11,7 +11,8 @@ const MAX = { maxBuffer: 1 << 28 };
 
 const known = new Map(); // archivo -> { stamp, info | error | later }
 
-function stampOf(file) {
+/** Distinto en cuanto cambia el archivo; null si no está. */
+export function stampOf(file) {
   try {
     const { mtimeMs, size } = statSync(file);
     return `${mtimeMs}-${size}`;

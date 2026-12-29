@@ -78,13 +78,14 @@ export async function loadProject(entry, { mediaRoot, onBuild, sourcemap = false
   return getCompositions().map((c) => ({ ...c, css, mediaRoot }));
 }
 
-/** Los archivos de los vídeos de unos nodos anfitriones. */
-const videosIn = (nodes) => nodes.flatMap((n) => (n.type === "video" ? (n.props.src ?? []) : videosIn(n.children ?? [])));
+/** Los vídeos de unos nodos anfitriones: [archivo, componente que lo ha escrito]. */
+const videosIn = (nodes) => nodes.flatMap((n) => (n.type !== "video" ? videosIn(n.children ?? []) : n.props.src ? [[n.props.src, n.owner]] : []));
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
  * da los segundos de un archivo, o null; hace falta para `loop`. `sourceSize(src)` da el tamaño natural de una imagen o un
- * vídeo ({ w, h, ratio }), o null (ver media-size.mjs); `sourceAhead(srcs)`, antes, los vídeos nuevos de un fotograma, para mirarlos a la vez. `track`: ver renderFrame. Con `loadFonts: false` no se cargan las fuentes
+ * vídeo ({ w, h, ratio }), o null (ver media-size.mjs); `sourceAhead(srcs, autores)`, antes, los vídeos nuevos de
+ * un fotograma, para mirarlos a la vez, y el componente que ha escrito cada uno. `track`: ver renderFrame. Con `loadFonts: false` no se cargan las fuentes
  * del proyecto; `fonts`: el FontBook con las que ya se han buscado, si se comparte con otra.
  */
 export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, sourceSize = () => null, sourceAhead, track, signal, loadFonts = true, fonts = new FontBook({ mediaRoot: info.mediaRoot, warn, signal, off: !loadFonts }).follow(declaredFonts) }) {
@@ -97,9 +98,9 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
   };
   const met = new Set();
   const meet = (nodes) => {
-    const fresh = [...new Set(videosIn(nodes))].filter((src) => !met.has(src));
-    fresh.forEach((src) => met.add(src));
-    return fresh.length && sourceAhead(fresh);
+    const fresh = new Map(videosIn(nodes).filter(([src]) => !met.has(src)));
+    for (const src of fresh.keys()) met.add(src);
+    return fresh.size && sourceAhead([...fresh.keys()], fresh);
   };
   if (measure) measure = fonts.wrap(measure);
   const styled = frameStyles({ css: info.css, width, height, warn, fonts });
