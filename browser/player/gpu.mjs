@@ -1,5 +1,5 @@
 // Ejecuta en WebGPU lo que decide draw.mjs. Equivale a la parte de native/src/gpu.rs que habla con wgpu, con los mismos shaders (los de
-// shaders/, ver shaders.mjs) y los mismos formatos: el lienzo y las capas en 8 bits por canal, y lo filtrado en 16.
+// shaders/, ver shaders.mjs) y los mismos formatos: las capas en 8 bits por canal (el lienzo, en el que prefiera el navegador), y lo filtrado en 16.
 import { drawStruct, record } from "./draw.mjs";
 import * as shaders from "./shaders.mjs";
 
@@ -13,7 +13,8 @@ const MODULES = [
   { test: /^fs_paint/, files: ["compose", "paint"] },
   { test: /^tr_/, files: ["compose", "transitions"] },
   { test: /^fs_(warped|grab|backdrop|color|shadow|blend)$/, files: ["compose", "effects"] },
-  { test: /./, files: ["compose", "video_external", "video_frame"] },
+  { test: /^fs_video$/, files: ["compose", "video_frame", "video_external"] },
+  { test: /./, files: ["compose", "video_frame"] },
 ];
 
 /** Cómo se mezcla al escribir (Mix en gpu.rs). */
@@ -46,6 +47,7 @@ export class Renderer {
   constructor(device, { onError = () => {}, warn = () => {} } = {}) {
     Object.assign(this, { device, warn, layers: new Map(), copies: new Map(), modules: new Map(), pipes: new Map() });
     this.maxSide = device.limits.maxTextureDimension2D;
+    this.external = typeof device.importExternalTexture === "function"; // Firefox no la tiene en todos los sistemas
     // Cada dibujo tiene su hueco en su buffer, alineado como pide el equipo.
     const align = device.limits.minUniformBufferOffsetAlignment;
     const uniforms = (struct) => ({ struct, size: struct.floats * 4, slot: Math.ceil((struct.floats * 4) / align) * align, capacity: 0, buffer: null });
@@ -63,12 +65,12 @@ export class Renderer {
   }
 
   /** La tubería de una función de los shaders, hecha la primera vez que se usa. */
-  pipeline(fs, mix = "over", wide = false) {
-    const key = `${fs}/${mix}/${wide}`;
+  pipeline(fs, mix = "over", format = FORMAT) {
+    const key = `${fs}/${mix}/${format}`;
     if (!this.pipes.has(key)) {
       const module = this.module(fs);
       if (!module) this.warn(`the player cannot draw "${fs}" yet: it is skipped`);
-      const target = { format: wide ? WIDE : FORMAT, ...(MIXES[mix] && { blend: MIXES[mix] }) };
+      const target = { format, ...(MIXES[mix] && { blend: MIXES[mix] }) };
       const vertex = { module, entryPoint: COPIES.has(fs) ? "vs_copy" : "vs" };
       this.pipes.set(key, module && this.device.createRenderPipeline({ label: key, layout: "auto", vertex, fragment: { module, entryPoint: fs, targets: [target] } }));
     }
@@ -87,13 +89,34 @@ export class Renderer {
   upload(source, w = source.width, h = source.height, { reduced = false } = {}) {
     const levels = reduced ? levelsOf(w, h) : 1;
     const texture = this.texture(w, h, FORMAT, levels);
-    this.device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [w, h]);
+    this.put(source, texture, true, [w, h]);
     if (levels > 1) {
       const encoder = this.device.createCommandEncoder();
       this.reduce(encoder, texture);
       this.device.queue.submit([encoder.finish()]);
     }
     return { texture, view: texture.createView(), w, h, bytes: Math.ceil(w * h * 4 * (levels > 1 ? 4 / 3 : 1)) };
+  }
+
+  /** Escribe una imagen del navegador en una textura. Las que WebGPU no lee en este navegador pasan antes por un lienzo. */
+  put(source, texture, premultipliedAlpha, [w, h]) {
+    const copy = (from) => this.device.queue.copyExternalImageToTexture({ source: from }, { texture, premultipliedAlpha }, [w, h]);
+    const kind = source.constructor?.name;
+    if (!this.unread?.has(kind)) {
+      try {
+        return copy(source);
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+        (this.unread ??= new Set()).add(kind);
+      }
+    }
+    if (this.bridge?.canvas.width !== w || this.bridge.canvas.height !== h) this.bridge = new OffscreenCanvas(w, h).getContext("2d");
+    if (kind === "ImageData") this.bridge.putImageData(source, 0, 0);
+    else {
+      this.bridge.clearRect(0, 0, w, h);
+      this.bridge.drawImage(source, 0, 0, w, h);
+    }
+    copy(this.bridge.canvas);
   }
 
   /** Rellena los niveles de una textura a partir del primero. */
@@ -124,7 +147,7 @@ export class Renderer {
       const got = textures.video(source);
       if (!got) return null;
       const { frame, turn: quarter = 0, mirror = false, alpha = false } = got;
-      const key = needsCopy(d, turn, got) ? "copy" : "direct";
+      const key = !this.external || needsCopy(d, turn, got) ? "copy" : "direct";
       const name = `${source}/${key}`;
       if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame, padding: paddingOf(frame) }) });
       return ready.get(name);
@@ -146,7 +169,7 @@ export class Renderer {
           clearValue: p.target === "canvas" ? hexColor(background) : [0, 0, 0, 0],
         }],
       });
-      for (const d of p.draws) this.draw(pass, d, canvas);
+      for (const d of p.draws) this.draw(pass, d, canvas, p.target === "canvas" ? target.format : d.wide ? WIDE : FORMAT);
       pass.end();
     }
     this.device.queue.submit([encoder.finish()]);
@@ -168,8 +191,8 @@ export class Renderer {
     this.device.queue.writeBuffer(into.buffer, 0, data);
   }
 
-  draw(pass, { fs, mix, wide, slot, paint, bind }, canvas) {
-    const pipeline = this.pipeline(fs, mix, wide);
+  draw(pass, { fs, mix, slot, paint, bind }, canvas, format) {
+    const pipeline = this.pipeline(fs, mix, format);
     if (!pipeline) return;
     const entries = [{ binding: 0, resource: { buffer: this.draws.buffer, offset: slot * this.draws.slot, size: this.draws.size } }];
     const textures = Object.entries(bind);
@@ -204,7 +227,7 @@ export class Renderer {
       this.copies.set(key, entry);
     }
     entry.used = true;
-    this.device.queue.copyExternalImageToTexture({ source: frame }, { texture: entry.texture, premultipliedAlpha: !!alpha }, [width, height]);
+    this.put(frame, entry.texture, !!alpha, [width, height]);
     this.reduce(encoder, entry.texture);
     return { view: entry.view };
   }

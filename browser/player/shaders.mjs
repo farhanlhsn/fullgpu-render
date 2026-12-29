@@ -315,7 +315,14 @@ return sum / total;\n\
 ";
 
 export const video_external = "@group(0) @binding(3) var vid: texture_external;\n\
-fn stored(uv: vec2f) -> vec2f {\n\
+@fragment\n\
+fn fs_video(v: VOut) -> @location(0) vec4f {\n\
+let uv = min(stored(video_uv(v.uv)), vec2f(1.0) - d.extra.zw);\n\
+return screen_out(textureSampleBaseClampToEdge(vid, samp, uv).rgb, v);\n\
+}\n\
+";
+
+export const video_frame = "fn stored(uv: vec2f) -> vec2f {\n\
 let p = select(uv, vec2f(1.0 - uv.x, uv.y), d.extra.y > 0.5);\n\
 switch (i32(d.extra.x)) {\n\
 case 1: { return vec2f(p.y, 1.0 - p.x); }\n\
@@ -325,13 +332,6 @@ default: { return p; }\n\
 }\n\
 }\n\
 @fragment\n\
-fn fs_video(v: VOut) -> @location(0) vec4f {\n\
-let uv = min(stored(video_uv(v.uv)), vec2f(1.0) - d.extra.zw);\n\
-return screen_out(textureSampleBaseClampToEdge(vid, samp, uv).rgb, v);\n\
-}\n\
-";
-
-export const video_frame = "@fragment\n\
 fn fs_frame(v: VOut) -> @location(0) vec4f {\n\
 let size = vec2f(textureDimensions(img));\n\
 let last = f32(textureNumLevels(img) - 1u);\n\

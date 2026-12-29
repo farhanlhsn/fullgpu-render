@@ -158,7 +158,7 @@ test("los shaders valen también en un navegador, que es más estricto que el mo
       const said = [];
       const renderer = new Renderer(device, { onError: (e) => said.push(e.message), warn: (w) => said.push(w) });
       const names = Object.values(shaders).flatMap((code) => [...code.matchAll(/@fragment\\s+fn (\\w+)/g)].map((m) => m[1]));
-      for (const fs of names) renderer.pipeline(fs);
+      for (const fs of names) if (fs !== "fs_video" || renderer.external) renderer.pipeline(fs);
       await device.queue.onSubmittedWorkDone();
       return [names.length, ...said];
     })()`);

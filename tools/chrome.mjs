@@ -8,8 +8,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
 import { parseRange } from "../sdk/range.mjs";
+import { launchFirefox } from "./firefox.mjs";
 
-export const CHROME = process.env.FULLGPU_CHROME;
+// Con FULLGPU_FIREFOX en vez de FULLGPU_CHROME, las mismas pruebas van en un Firefox (ver tools/firefox.mjs).
+export const CHROME = process.env.FULLGPU_CHROME ?? process.env.FULLGPU_FIREFOX;
+export const FIREFOX = !process.env.FULLGPU_CHROME && !!process.env.FULLGPU_FIREFOX;
 const SOFTWARE = "--enable-unsafe-webgpu --use-webgpu-adapter=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist";
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".mp4": "video/mp4", ".png": "image/png", ".svg": "image/svg+xml", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".webm": "video/webm", ".wasm": "application/wasm" };
 
@@ -38,6 +41,7 @@ export async function serveFolders(folders) {
 }
 
 export async function launchChrome({ onEvent, exe = CHROME, args = (process.env.FULLGPU_CHROME_ARGS ?? SOFTWARE).split(" ").filter(Boolean) } = {}) {
+  if (FIREFOX) return launchFirefox({ exe, prefs: args.includes("--disable-features=WebGPU") ? { "dom.webgpu.enabled": false } : {} });
   const profile = mkdtempSync(join(tmpdir(), "fullgpu-chrome-"));
   const child = spawn(exe, ["--headless=new", `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--font-render-hinting=none", "--autoplay-policy=no-user-gesture-required", ...args, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   let log = "";

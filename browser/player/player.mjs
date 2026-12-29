@@ -81,7 +81,7 @@ export class Player extends EventTarget {
       const context = device && this.canvas.getContext("webgpu");
       if (!context) throw new UnsupportedError("This browser cannot play the video: it needs WebGPU");
       // Se lee de él para mezclar con lo que ya hay pintado (mix-blend-mode, backdrop-filter).
-      context.configure({ device, format: "rgba8unorm", alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+      context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
       device.lost.then((info) => {
         // Un driver que se reinicia o un portátil que cambia de GPU: se vuelve a empezar con la que haya.
         if (this.destroyed || info.reason === "destroyed") return;

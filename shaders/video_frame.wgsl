@@ -1,5 +1,17 @@
 // Reproductor web: lo que el motor hace con los planos de un fotograma (video_nv12.wgsl) o al cargar una imagen (picture.rs), con
-// una textura RGB normal, `img`. Va detrás de compose.wgsl y de video_external.wgsl.
+// una textura RGB normal, `img`. Va detrás de compose.wgsl.
+
+// De un punto de lo que se ve a uno de lo guardado: d.extra.x son los cuartos de vuelta en sentido horario con que se enseña y
+// d.extra.y, 1 si después se refleja a lo ancho.
+fn stored(uv: vec2f) -> vec2f {
+  let p = select(uv, vec2f(1.0 - uv.x, uv.y), d.extra.y > 0.5);
+  switch (i32(d.extra.x)) {
+    case 1: { return vec2f(p.y, 1.0 - p.x); }
+    case 2: { return vec2f(1.0) - p; }
+    case 3: { return vec2f(1.0 - p.y, p.x); }
+    default: { return p; }
+  }
+}
 
 // Un fotograma de vídeo que se ve a menos de la mitad de su tamaño, deformado o con transparencia (d.params.w = 2: premultiplicado).
 @fragment

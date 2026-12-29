@@ -51,7 +51,7 @@ export class Bitmaps {
     if (!(Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0)) throw new RangeError(`a bitmap needs a whole number of pixels per side (got ${width}x${height})`);
     if (Math.max(width, height) > maxSide) throw new RangeError(`a bitmap of ${width}x${height} px is larger than the GPU allows (${maxSide} px)`);
     const texture = this.texture(width, height);
-    if (source) device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [width, height]);
+    if (source) this.renderer.put(source, texture, true, [width, height]);
     else {
       const bytes = bytesOf(data);
       const need = stride * (height - 1) + width * 4;
