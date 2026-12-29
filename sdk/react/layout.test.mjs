@@ -846,3 +846,33 @@ test("una capa que se ordena fuera de su caja conserva su sitio y lo que la reco
   await draw(h("div", { style: { position: "absolute", zIndex: "front" } }), { warnings });
   assert.match(warnings[0], /zIndex: front/);
 });
+
+test("listas: puntos, números y marcas de dentro", async () => {
+  const li = (props, ...kids) => h("li", props, ...kids);
+  const m0 = { margin: 0 };
+  const list = (tag, style, ...items) => draw(h("div", { style: { width: 400, fontSize: 20, color: "red" } }, h(tag, { style: { ...m0, ...style } }, ...items)));
+  const [dot, text] = await list("ul", {}, li(null, "a"));
+  assert.deepEqual([dot.type, dot.width, dot.radius, dot.color, text.text], ["rect", 6, 3, "red", "a"]);
+  assert.ok(dot.x + dot.width < 40 && dot.x > 0, "fuera del texto, que empieza en 40");
+  const [n1, , n2] = await list("ol", {}, li({ value: 3 }, "a"), li(null, "b"));
+  assert.deepEqual([n1.text, n2.text, n1.features], ["3. ", "4. ", { tnum: 1 }]);
+  near(n1.x + (3 * 10) / 2, 40, "acaba donde empieza el texto");
+  assert.deepEqual((await list("ul", { listStyle: "none" }, li(null, "a"))).map((n) => n.type), ["text"]);
+  const [inside] = await list("ol", { listStylePosition: "inside" }, li(null, "a"));
+  assert.deepEqual(inside.text.map((p) => p.text ?? p), ["1. ", "a"]);
+  const [, pushed] = await list("ul", { listStylePosition: "inside" }, li(null, "a"));
+  assert.equal(pushed.indent, 6 + 1 + 20);
+  const nested = await list("ul", {}, li(null, h("div", null, "a"), h("ul", null, li(null, "b"))));
+  assert.deepEqual(nested.filter((n) => n.type === "rect").map((n) => [n.border != null, n.x > 40]), [[false, false], [true, true]], "dentro de otra, el punto es un círculo");
+  const warnings = [];
+  await draw(h("ul", { style: { listStyleType: "katakana", listStyleImage: "url(a.png)" } }, li(null, "a")), { warnings });
+  assert.equal(warnings.length, 2, warnings.join("; "));
+});
+
+test("etiquetas con aspecto propio: <a href>, <h4>, <hr>, <blockquote>", async () => {
+  const [t] = await draw(h("div", null, "a ", h("a", { href: "#" }, "b"), h("a", null, "c")));
+  assert.deepEqual([t.text[1].color, t.text[1].decoration.length ?? 1, t.text[2]], ["rgba(0, 0, 238, 1)", 1, "c"]);
+  const [line] = await draw(h("div", { style: { width: 100 } }, h("hr", null)));
+  assert.deepEqual([line.width, line.height, line.border.width], [100, 2, 1]);
+  assert.deepEqual((await draw(h("hr", { style: { border: "none", height: 3, background: "blue", margin: 0 } }))).map((n) => [n.color, n.height, n.border]), [["blue", 3, undefined]]);
+});

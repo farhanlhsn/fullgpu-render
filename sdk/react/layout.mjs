@@ -5,26 +5,54 @@
 import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, MeasureMode, PositionType, Wrap } from "yoga-layout";
 import * as css from "./css.mjs";
 import * as look from "./paint.mjs";
+import * as lists from "./lists.mjs";
 import { SVG_STYLE, svgMarkup, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
 
 const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal",
   WebkitTextFillColor: null, WebkitTextStrokeWidth: 0, WebkitTextStrokeColor: null, paintOrder: null, wordSpacing: 0, textIndent: 0, visibility: "visible", overflowWrap: "normal", wordBreak: "normal", textWrap: "wrap",
-  fontVariant: null, fontVariantNumeric: null, fontVariantCaps: null, fontVariantLigatures: null, fontFeatureSettings: null, fontKerning: null };
+  fontVariant: null, fontVariantNumeric: null, fontVariantCaps: null, fontVariantLigatures: null, fontFeatureSettings: null, fontKerning: null,
+  listStyleType: "disc", listStylePosition: "outside", listStyleImage: "none" };
 const INHERITED = Object.keys(ROOT_TEXT);
 // Hoja de estilos del navegador para las etiquetas que más se usan en vídeos.
 const UA = {
   h1: { fontSize: "2em", fontWeight: 700, marginTop: "0.67em", marginBottom: "0.67em" },
   h2: { fontSize: "1.5em", fontWeight: 700, marginTop: "0.83em", marginBottom: "0.83em" },
   h3: { fontSize: "1.17em", fontWeight: 700, marginTop: "1em", marginBottom: "1em" },
+  h4: { fontWeight: 700, marginTop: "1.33em", marginBottom: "1.33em" },
+  h5: { fontSize: "0.83em", fontWeight: 700, marginTop: "1.67em", marginBottom: "1.67em" },
+  h6: { fontSize: "0.67em", fontWeight: 700, marginTop: "2.33em", marginBottom: "2.33em" },
   p: { marginTop: "1em", marginBottom: "1em" },
+  blockquote: { marginTop: "1em", marginRight: 40, marginBottom: "1em", marginLeft: 40 },
+  figure: { marginTop: "1em", marginRight: 40, marginBottom: "1em", marginLeft: 40 },
+  pre: { fontFamily: "monospace", whiteSpace: "pre", marginTop: "1em", marginBottom: "1em" },
+  hr: { color: "#808080", border: "1px solid", borderColor: "#9a9a9a #eeeeee #eeeeee #9a9a9a", marginTop: "0.5em", marginBottom: "0.5em" },
+  dl: { marginTop: "1em", marginBottom: "1em" },
+  dd: { marginLeft: 40 },
+  address: { fontStyle: "italic" },
+  center: { textAlign: "center" },
+  ul: { marginTop: "1em", marginBottom: "1em", paddingLeft: 40, listStyleType: "disc" },
+  // Una lista dentro de otra no lleva márgenes, y cambia de punto.
+  "ul ul": { paddingLeft: 40, listStyleType: "circle" },
+  "ul ul ul": { paddingLeft: 40, listStyleType: "square" },
+  ol: { marginTop: "1em", marginBottom: "1em", paddingLeft: 40, listStyleType: "decimal" },
+  "ul ol": { paddingLeft: 40, listStyleType: "decimal" },
+  "a[href]": { color: "#0000ee", textDecorationLine: "underline" },
   strong: { fontWeight: "bolder" },
   b: { fontWeight: "bolder" },
   em: { fontStyle: "italic" },
   i: { fontStyle: "italic" },
   small: { fontSize: `${1 / 1.2}em` },
+  big: { fontSize: "larger" },
   code: { fontFamily: "monospace" },
+  kbd: { fontFamily: "monospace" },
+  samp: { fontFamily: "monospace" },
+  tt: { fontFamily: "monospace" },
+  cite: { fontStyle: "italic" },
+  dfn: { fontStyle: "italic" },
+  var: { fontStyle: "italic" },
+  strike: { textDecorationLine: "line-through" },
   u: { textDecorationLine: "underline" },
   ins: { textDecorationLine: "underline" },
   s: { textDecorationLine: "line-through" },
@@ -33,7 +61,17 @@ const UA = {
   sup: { verticalAlign: "super", fontSize: "smaller" },
   sub: { verticalAlign: "sub", fontSize: "smaller" },
 };
-const INLINE = new Set(["span", "strong", "b", "em", "i", "a", "small", "code", "u", "ins", "s", "del", "mark", "sup", "sub", "label", "br"]);
+const INLINE = new Set(["span", "strong", "b", "em", "i", "a", "small", "code", "u", "ins", "s", "del", "mark", "sup", "sub", "label", "br", "big", "kbd", "samp", "tt", "cite", "dfn", "var", "strike", "abbr", "time", "data", "output", "bdi", "q", "font"]);
+const LISTS = new Set(["ul", "ol", "menu"]);
+
+/** Estilos del navegador de una etiqueta. `depth`: dentro de cuántas listas está. */
+function uaStyle({ type, props }, depth = 0) {
+  if (type === "a") return props?.href == null ? undefined : UA["a[href]"];
+  if (!LISTS.has(type)) return UA[type];
+  if (type === "ol") return depth ? UA["ul ol"] : UA.ol;
+  return UA[["ul", "ul ul", "ul ul ul"][Math.min(depth, 2)]];
+}
+
 // Propiedades relativas al sentido de escritura (siempre de izquierda a derecha) -> los lados que fijan.
 const LOGICAL = {
   inset: ["top", "right", "bottom", "left"], insetInline: ["left", "right"], insetBlock: ["top", "bottom"],
@@ -59,7 +97,7 @@ const PAINT_PROPS = new Set([
   ...BACKGROUND, "WebkitBackgroundClip", "WebkitBackgroundSize", "boxShadow", "outline", "outlineWidth", "outlineStyle", "outlineColor", "outlineOffset",
   ...sidesOf("", "Top", "Right", "Bottom", "Left", "Inline", "InlineStart", "InlineEnd", "Block", "BlockStart", "BlockEnd"),
   "borderRadius", ...["TopLeft", "TopRight", "BottomRight", "BottomLeft", "StartStart", "StartEnd", "EndEnd", "EndStart"].map((c) => `border${c}Radius`),
-  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "textOverflow", "WebkitLineClamp", "lineClamp", "WebkitBoxOrient", "WebkitTextStroke", "wordWrap", "isolation", ...DECORATION, ...INHERITED,
+  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "textOverflow", "WebkitLineClamp", "lineClamp", "WebkitBoxOrient", "WebkitTextStroke", "wordWrap", "isolation", "listStyle", ...DECORATION, ...INHERITED,
 ]);
 
 // Lo que se aplica a un trozo dentro de una línea de texto, y lo que ahí no cambia nada.
@@ -134,14 +172,15 @@ class TextCache {
 
 const KEYWORDS = /^(inherit|initial|unset|revert|revert-layer)$/;
 
-/** `parent`: el estilo de la caja que lo contiene, para lo que dice "inherit". */
-function normalize(style = {}, tag, parent = {}) {
-  const out = { ...UA[tag] };
+/** `ua`: los estilos del navegador para esa etiqueta; `parent`: el estilo de la caja que lo contiene, para lo que dice "inherit". */
+function normalize(style = {}, ua, parent = {}) {
+  const out = { ...ua };
   // Un atajo del autor (margin: 0) anula los longhands de la hoja del navegador (marginTop de h1).
   for (const k of ["margin", "padding"]) {
     if (style[k] != null) for (const side of ["Top", "Right", "Bottom", "Left"]) delete out[k + side];
   }
   if (style.textDecoration != null) delete out.textDecorationLine;
+  if (style.border != null) delete out.borderColor;
   for (const [k, v] of Object.entries(style)) {
     if (v == null || v === "") continue;
     if (typeof v === "string" && KEYWORDS.test(v)) {
@@ -159,6 +198,7 @@ function normalize(style = {}, tag, parent = {}) {
       out.WebkitTextStrokeWidth = parts.find(isWidth) ?? 0;
       out.WebkitTextStrokeColor = parts.find((t) => !isWidth(t)) ?? "currentColor";
     } else if (k === "wordWrap") out.overflowWrap = v;
+    else if (k === "listStyle") Object.assign(out, lists.listStyle(v));
     else if (LOGICAL[k]) {
       const names = LOGICAL[k];
       const parts = names.length > 1 ? css.four(v) : [v];
@@ -295,11 +335,12 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
     }
     let style = {};
     try {
-      style = normalize(n.props?.style, n.type, parent);
+      style = normalize(n.props?.style, uaStyle(n, ts.lists), parent);
     } catch (e) {
       warn(e.message);
     }
     if (style.display === "none") continue;
+    if (n.type === "q") warn("<q> is drawn without its quotation marks");
     if (isInlineBox(style) || isInlineSvg(n)) {
       const [b] = box(n, { ts, style: parent, exact: true }, warn);
       Object.assign(b, { rise: ts.rise, outer: ts });
@@ -455,7 +496,7 @@ function box(n, parent, warn) {
   }
   let style;
   try {
-    style = normalize(n.props.style, n.type, parent.style);
+    style = normalize(n.props.style, uaStyle(n, parent.ts.lists), parent.style);
   } catch (e) {
     warn(e.message);
     style = {};
@@ -472,6 +513,8 @@ function box(n, parent, warn) {
   const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   b.layer = layerOf(style, parent, warn);
+  if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
+  if (n.type === "li" ? style.display == null || style.display === "list-item" : style.display === "list-item") b.marker = markerOf(b, warn);
   if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
   if (!flex && n.children.length && n.children.every(isInlineText)) {
@@ -479,7 +522,47 @@ function box(n, parent, warn) {
     return [b];
   }
   b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
+  if (LISTS.has(n.type)) number(b, warn);
   return [b];
+}
+
+const MARKER_TEXT = { fontVariantNumeric: "tabular-nums", lines: [] };
+
+/** Marca de un elemento de lista, o null; su número lo pone la lista (ver number). */
+function markerOf(b, warn) {
+  let { listStyleType: type, listStylePosition: place, listStyleImage: image } = b.ts;
+  if (set(image)) warn("listStyleImage is not supported yet: the item gets the marker of listStyleType");
+  if (!lists.isMarker(type)) {
+    warn(`listStyleType: ${type} is not supported yet: the items are numbered 1, 2, 3`);
+    type = "decimal";
+  }
+  return type === "none" ? null : { type, inside: place === "inside", number: 1 };
+}
+
+/** Numera los elementos de una lista, y escribe la marca de los que la llevan dentro del texto. */
+function number(list, warn) {
+  const items = [];
+  const visit = (b) => {
+    if (b.tag === "li") items.push(b);
+    else if (!LISTS.has(b.tag)) b.children.forEach(visit);
+  };
+  list.children.forEach(visit);
+  const all = lists.numbers(list.host.props, items.map((b) => b.host.props));
+  items.forEach((b, i) => {
+    const { marker: m } = b;
+    if (!m) return;
+    m.number = all[i];
+    if (m.inside && b.text == null) {
+      if (b.children.length) warn("listStylePosition: inside is only supported on items with nothing but text: the marker is drawn outside");
+      m.inside = false;
+    }
+    if (!m.inside || lists.SYMBOLS.has(m.type)) return;
+    const text = lists.label(m.type, m.number);
+    const run = (t, ts) => ({ text: t, ts, opacity: 1, wraps: [] });
+    b.runs = [run(text, { ...b.ts, ...MARKER_TEXT }), ...(b.runs ?? [run(b.text, b.ts)])];
+    b.text = text + b.text;
+    b.marker = null;
+  });
 }
 
 const hasSvg = (n) => n.type === "svg" || n.children.some(hasSvg);
@@ -814,6 +897,51 @@ function baselineOf(b, texts) {
   return null;
 }
 
+/** Un punto de dentro empuja la primera línea, y un elemento vacío tiene el alto de una línea. */
+function roomForMarker(node, b, texts) {
+  const { height, baseline } = fontBox(b, texts);
+  if (b.marker.inside) {
+    const indent = (b.marker.indent ??= b.ts.textIndent) + lists.bullet(baseline).size + 1 + b.ts.fontSize;
+    if (indent !== b.ts.textIndent) Object.assign(b, { ts: { ...b.ts, textIndent: indent }, spec: undefined });
+  } else if (b.text == null && !b.children.length && !hasHeight(b)) node.setMinHeight(lineHeightPx(b.ts, height));
+}
+
+/** Alto de una línea `normal` con la letra de una caja, y dónde queda en ella su línea base. */
+function fontBox({ ts }, texts) {
+  const { height, baseline, normalLineHeight } = texts.get(measureSpec({ text: "x", size: ts.fontSize, weight: ts.fontWeight, font: ts.fontFamily, italic: ts.fontStyle === "italic", lineHeight: "normal" }));
+  return { height: height ?? normalLineHeight, baseline: Math.round(baseline ?? ts.fontSize * 0.9) };
+}
+
+/** Lo que pinta la marca de un elemento de lista cuyo contenido empieza en (x, y). */
+function markerNodes(b, [x, y, W], texts, opts) {
+  // Va en la primera línea de lo que haya dentro, que puede tener otra letra.
+  let [line, top] = [b, y];
+  while (line.text == null) {
+    const next = line.children.find((c) => c.kind !== "audio" && !isOut(c.style));
+    if (!next) {
+      line = b;
+      top = y;
+      break;
+    }
+    line = next;
+    top += next.node.getComputedTop() + (next.kind === "text" ? 0 : next.node.getComputedPadding(Edge.Top) + next.node.getComputedBorder(Edge.Top));
+  }
+  const [own, first] = [fontBox(b, texts), fontBox(line, texts)];
+  const base = top + (lineHeightPx(line.ts, first.height) - first.height) / 2 + first.baseline;
+  const { type, inside, number: n } = b.marker;
+  if (!lists.SYMBOLS.has(type)) {
+    const ts = { ...b.ts, ...MARKER_TEXT, whiteSpace: "pre", textIndent: 0, textAlign: "left", lineHeight: "normal" };
+    const text = { kind: "text", text: lists.label(type, n), ts, style: {}, children: [] };
+    return textNode(text, x - measureText(text, texts, null).width, base - own.baseline, W, 0, texts, opts);
+  }
+  const { size, left, down } = lists.bullet(own.baseline);
+  const snap = (v, i) => Math.round(b.here[i] + v) - b.here[i];
+  const [bx, by] = [snap(inside ? x : x - left, 0), snap(base - own.baseline + down, 1)];
+  // La circunferencia es un trazo de 1 px a caballo del borde del punto.
+  if (type === "circle") return [{ type: "rect", x: bx - 0.5, y: by - 0.5, width: size + 1, height: size + 1, radius: (size + 1) / 2, border: { width: 1, color: b.ts.color } }];
+  return [{ type: "rect", x: bx, y: by, width: size, height: size, radius: type === "disc" ? size / 2 : 0, color: b.ts.color }];
+}
+
 function yogaTree(b, texts, warn, late) {
   const node = Yoga.Node.create(config);
   b.node = node;
@@ -831,6 +959,7 @@ function yogaTree(b, texts, warn, late) {
     if ((b.usesCh ??= Object.values(b.style).some((v) => typeof v === "string" && /[\d.]ch\b/.test(v)))) b.ts.ch = texts.get(measureSpec(textProps({ ts: b.ts, text: "0" }))).width;
     applyStyle(node, b, warn, late);
     if (b.tag === "img" || b.tag === "video") naturalSize(node, b, texts.sizeOf);
+    if (b.marker) roomForMarker(node, b, texts);
   }
 
   if (b.kind === "text" || b.text != null) {
@@ -934,7 +1063,7 @@ function layerOf(s, parent, warn) {
 }
 
 const PAINTS = /^(background|border|boxShadow|outline)/;
-const paints = (b) => b.text != null || /^(img|video|svg)$/.test(b.tag) || Object.keys(b.style).some((k) => PAINTS.test(k));
+const paints = (b) => b.text != null || b.marker != null || /^(img|video|svg)$/.test(b.tag) || Object.keys(b.style).some((k) => PAINTS.test(k));
 
 /** Si lo que hay en un contexto de apilado no se pinta en el orden del árbol. Lo normal es que sí, y entonces no se mueve nada. */
 function shuffled(root) {
@@ -1039,6 +1168,7 @@ function emitBox(b, corners, texts, opts, stack) {
   // Una caja con esquinas llena de otra (una pantalla con su vídeo) no hace falta recortarla: basta con que herede el radio.
   const inherits = hides ? filled(b, pad) : look.isRound(corners);
   const inner = [];
+  if (b.marker && !hidden) inner.push(...markerNodes(b, content, texts, opts));
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
   for (const c of b.children) c.at = b.here;
   const own = stack === undefined || b.layer?.own;
