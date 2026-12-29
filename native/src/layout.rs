@@ -8,6 +8,9 @@ pub struct Layout {
     pub scene: Scene,
     pub streams: Vec<Stream>,
     pub audio: Option<Audio>,
+    /// Fuentes que trae el proyecto.
+    #[serde(default)]
+    pub fonts: Vec<crate::fonts::FontSpec>,
     #[serde(default)]
     pub images: Vec<ImageSpec>,
     #[serde(default)]

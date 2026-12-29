@@ -1,8 +1,8 @@
 //! El layout según llega: de un archivo entero o, por stdin, línea a línea mientras aún se está calculando. Un hilo lee y
 //! otro prevé qué texturas pide cada fotograma; el que pinta recibe los fotogramas en orden con todo listo.
 //!
-//! Por stdin (`--stream`), cada línea es un objeto JSON: primero { scene, root, out }; luego partes con textos, imágenes, SVG,
-//! planos y fotogramas (todo opcional; lo que usa un fotograma va en su parte o en una anterior), y la última, con
+//! Por stdin (`--stream`), cada línea es un objeto JSON: primero { scene, root, out }; luego partes con fuentes, textos, imágenes,
+//! SVG, planos y fotogramas (todo opcional; lo que usa un fotograma va en su parte o en una anterior), y la última, con
 //! { audio, end: true }. { abort: true } lo deja sin terminar.
 
 use std::collections::HashMap;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::ffmpeg;
+use crate::fonts::{self, FontSpec};
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
 use crate::rasters::{needs, Gpu, Job, Key, Rasters};
 
@@ -37,6 +38,7 @@ pub struct Header {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Part {
+    fonts: Vec<FontSpec>,
     texts: Vec<TextSpec>,
     images: Vec<ImageSpec>,
     svgs: Vec<SvgSpec>,
@@ -80,6 +82,8 @@ impl Outlets {
         if part.abort {
             return Err(Aborted.into());
         }
+        // Antes que nada: los textos de esta parte ya las usan.
+        fonts::register(&part.fonts, &self.root)?;
         for mut s in std::mem::take(&mut part.streams) {
             s.full_range = match self.full_range.get(&s.file) {
                 Some(known) => *known,
@@ -119,7 +123,7 @@ impl Feed {
     /// Un layout entero.
     pub fn whole(mut layout: Layout, root: &str, max_side: u32, budget: u64) -> Self {
         let texts = std::mem::take(&mut layout.scene.texts);
-        let part = Part { texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false };
+        let part = Part { fonts: layout.fonts, texts, images: layout.images, svgs: layout.svgs, streams: layout.streams, frames: layout.frames, audio: layout.audio, end: true, abort: false };
         Self::start(layout.scene, root, max_side, budget, move |to| to.deal(part))
     }
 

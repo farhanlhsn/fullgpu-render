@@ -8,6 +8,7 @@
 mod audio;
 mod feed;
 mod ffmpeg;
+mod fonts;
 mod gpu;
 mod layout;
 mod rasters;
