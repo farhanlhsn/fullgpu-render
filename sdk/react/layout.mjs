@@ -59,7 +59,7 @@ const PAINT_PROPS = new Set([
   ...BACKGROUND, "WebkitBackgroundClip", "WebkitBackgroundSize", "boxShadow", "outline", "outlineWidth", "outlineStyle", "outlineColor", "outlineOffset",
   ...sidesOf("", "Top", "Right", "Bottom", "Left", "Inline", "InlineStart", "InlineEnd", "Block", "BlockStart", "BlockEnd"),
   "borderRadius", ...["TopLeft", "TopRight", "BottomRight", "BottomLeft", "StartStart", "StartEnd", "EndEnd", "EndStart"].map((c) => `border${c}Radius`),
-  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "textOverflow", "WebkitLineClamp", "lineClamp", "WebkitBoxOrient", "WebkitTextStroke", "wordWrap", ...DECORATION, ...INHERITED,
+  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "textOverflow", "WebkitLineClamp", "lineClamp", "WebkitBoxOrient", "WebkitTextStroke", "wordWrap", "isolation", ...DECORATION, ...INHERITED,
 ]);
 
 // Lo que se aplica a un trozo dentro de una línea de texto, y lo que ahí no cambia nada.
@@ -99,7 +99,8 @@ export async function layoutFrame(host, { width, height, fps, measure, warn = ()
     const late = [];
     const node = yogaTree(root, texts, warn, late);
     calculate(node, late, width, height);
-    const out = root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf }));
+    const stack = shuffled(root) ? [] : null;
+    const out = stacked(stack, root.children.flatMap((b) => emit(b, 0, texts, { fps, warn, sizeOf, turn: 0 }, stack)));
     for (const n of [node, ...texts.inline.splice(0)]) n.freeRecursive();
     if (!(await texts.flush())) return out;
   }
@@ -237,7 +238,6 @@ function inherit(parentTs, style, warn) {
     } else ts[k] = style[k];
   }
   ts.lines = decorate(parentTs, ts, style, warn);
-  if (style.zIndex != null) warn("zIndex is ignored: elements paint in tree order");
   return ts;
 }
 
@@ -471,6 +471,7 @@ function box(n, parent, warn) {
   }
   const b = { kind: "element", tag: n.type, host: n, style, ts: inherit(parent.ts, style, warn), exact: parent.exact, children: [] };
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
+  b.layer = layerOf(style, parent, warn);
   if (n.type === "img" || n.type === "video" || isSvg || EMPTY.has(n.type)) return [b];
   const flex = style.display === "flex" || style.display === "inline-flex";
   if (!flex && n.children.length && n.children.every(isInlineText)) {
@@ -907,8 +908,76 @@ function masked(group, s, W, H, ts, warn) {
   return group.children;
 }
 
-/** Nodos del SDK de una caja; `corners`: el radio que hereda de un padre que la recorta y al que llena (ver filled). */
-function emit(b, corners, texts, opts) {
+// ---------- 3. Orden de pintura (CSS 2.1, apéndice E) ----------
+
+const set = (v) => v != null && v !== "none";
+const CONTEXT = ["transform", "rotate", "scale", "translate", "filter", "backdropFilter", "perspective", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage"];
+
+/**
+ * Capa de una caja que no se pinta con lo que la rodea: { z, own }, o null. `own`: es un contexto de apilado, y lo que lleva dentro no
+ * se mezcla con lo de fuera; si no lo es (`position` sin `zIndex`), las capas que lleve dentro se ordenan con las de fuera.
+ */
+function layerOf(s, parent, warn) {
+  const placed = s.position != null && s.position !== "static";
+  let z = null;
+  // En una caja que no está colocada ni es hija de un flex, CSS no hace caso de zIndex.
+  if (s.zIndex != null && s.zIndex !== "auto" && (placed || /flex|grid/.test(parent.style.display))) {
+    z = Number(s.zIndex);
+    if (!Number.isInteger(z)) {
+      warn(`zIndex: ${s.zIndex} is not a whole number`);
+      z = null;
+    }
+  }
+  const own = z != null || s.position === "fixed" || s.position === "sticky" || Number(s.opacity ?? 1) < 1 || s.isolation === "isolate"
+    || (s.mixBlendMode != null && s.mixBlendMode !== "normal") || CONTEXT.some((k) => set(s[k])) || /transform|opacity|filter/.test(s.willChange);
+  return own || placed ? { z: z ?? 0, own } : null;
+}
+
+const PAINTS = /^(background|border|boxShadow|outline)/;
+const paints = (b) => b.text != null || /^(img|video|svg)$/.test(b.tag) || Object.keys(b.style).some((k) => PAINTS.test(k));
+
+/** Si lo que hay en un contexto de apilado no se pinta en el orden del árbol. Lo normal es que sí, y entonces no se mueve nada. */
+function shuffled(root) {
+  let last = [-Infinity, 0];
+  let turn = 0;
+  const visit = (b, owner) => {
+    for (const c of b.children) {
+      if (c.kind === "audio") continue;
+      const key = c.layer ? [c.layer.z, ++turn] : owner;
+      if (c.layer?.own || paints(c)) {
+        if (key[0] < last[0] || (key[0] === last[0] && key[1] < last[1])) return true;
+        last = key;
+      }
+      if (!c.layer?.own && visit(c, key)) return true;
+    }
+    return false;
+  };
+  return visit(root, [0, 0]);
+}
+
+/** Lo que se pinta en un contexto de apilado: capas por debajo de cero, lo que no es capa (`flow`) y las demás. */
+function stacked(stack, flow) {
+  if (!stack?.length) return flow;
+  stack.sort((a, b) => a.z - b.z || a.turn - b.turn);
+  const nodes = (keep) => stack.filter((l) => keep(l.z)).flatMap((l) => l.nodes);
+  return [...nodes((z) => z < 0), ...flow, ...nodes((z) => z >= 0)];
+}
+
+/**
+ * Nodos del SDK de una caja; `corners`: el radio que hereda de un padre que la recorta y al que llena (ver filled). `stack`: las capas
+ * del contexto de apilado en el que está, si hay que ordenarlas (null: van bien en el orden del árbol; sin él, la caja empieza uno).
+ */
+function emit(b, corners, texts, opts, stack) {
+  if (b.layer && stack) {
+    const layer = { z: b.layer.z, turn: opts.turn++ };
+    layer.nodes = emitBox(b, corners, texts, opts, stack);
+    stack.push(layer);
+    return [];
+  }
+  return emitBox(b, corners, texts, opts, stack);
+}
+
+function emitBox(b, corners, texts, opts, stack) {
   const { warn } = opts;
   const n = b.node;
   const [L, T, W, H] = [n.getComputedLeft(), n.getComputedTop(), n.getComputedWidth(), n.getComputedHeight()];
@@ -972,10 +1041,17 @@ function emit(b, corners, texts, opts) {
   const inner = [];
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts));
   for (const c of b.children) c.at = b.here;
-  for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts));
+  const own = stack === undefined || b.layer?.own;
+  const layers = own ? (shuffled(b) ? [] : null) : stack;
+  const from = layers?.length;
+  for (const c of b.children) inner.push(...emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers));
+  const clips = hides && !inherits;
+  if (own) inner.splice(0, inner.length, ...stacked(layers, inner));
+  // Las capas que salen de aquí para ordenarse fuera se llevan el sitio de la caja, y lo que recorta.
+  else for (const l of layers?.slice(from) ?? []) l.nodes = [{ type: "group", x: group.x, y: group.y, children: clips ? [{ type: "group", clip: pad, children: l.nodes }] : l.nodes }];
   // El fondo que solo se ve a través del texto va justo detrás de él.
   for (const fill of through) kids.push(...throughText(inner, fill));
-  if (hides && !inherits && inner.length) kids.push({ type: "group", clip: pad, children: inner });
+  if (clips && inner.length) kids.push({ type: "group", clip: pad, children: inner });
   else kids.push(...inner);
   kids.push(...front);
   return [group];

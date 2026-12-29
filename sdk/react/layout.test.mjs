@@ -436,9 +436,6 @@ test("lo que filter y transform no soportan se avisa y el elemento se pinta igua
   assert.equal(r.type, "rect");
   assert.match(warnings.join("\n"), /rotateY/);
   assert.match(warnings.join("\n"), /filter grayscale\(\) is not supported/);
-  const more = [];
-  await draw(h("div", { style: { zIndex: 2, width: 1, height: 1 } }), { warnings: more });
-  assert.match(more[0], /zIndex is ignored/);
 });
 
 test("border: un rect con trazo (con o sin fondo) y radio recortado a la mitad de la caja", async () => {
@@ -608,9 +605,9 @@ test("<svg> es una caja con su tamaño, su fondo y su dibujo, y solo enseña lo 
     h("svg", { width: 10, height: 10, style: { overflow: "visible", marginLeft: 7 } }));
   const warnings = [];
   const out = await draw(el, { warnings });
-  assert.deepEqual(out.map((n) => [n.type, n.x, n.y, n.width, n.height]), [["rect", 10, 5, 40, 20], ["svg", 14, 9, 32, 12], ["svg", 7, 0, 10, 10]]);
-  assert.match(out[1].svg, /^<svg width="32" height="12" viewBox="0 0 2 1" style="color:red"><path /);
-  assert.deepEqual([out[1].radius, out[1].overflow, out[2].overflow], [2, undefined, true]);
+  assert.deepEqual(out.map((n) => [n.type, n.x, n.y, n.width, n.height]), [["svg", 7, 0, 10, 10], ["rect", 10, 5, 40, 20], ["svg", 14, 9, 32, 12]], "lo colocado, encima");
+  assert.match(out[2].svg, /^<svg width="32" height="12" viewBox="0 0 2 1" style="color:red"><path /);
+  assert.deepEqual([out[2].radius, out[2].overflow, out[0].overflow], [2, undefined, true]);
   assert.deepEqual(warnings, []);
 });
 
@@ -817,4 +814,35 @@ test("visibility: hidden guarda el sitio sin pintar, y un hijo visible se ve", a
   // Un vídeo oculto se sigue oyendo.
   const [v] = await draw(h(Video, { src: "a.mp4", style: { visibility: "hidden", width: 100, height: 100 } }));
   assert.deepEqual([v.type, v.opacity], ["video", 0]);
+});
+
+test("zIndex y contextos de apilado: el orden de pintura de CSS", async () => {
+  const abs = (c, style, ...kids) => h("div", { style: { position: "absolute", left: 0, top: 0, width: 10, height: 10, background: c, ...style } }, ...kids);
+  const box = (c, style, ...kids) => h("div", { style: { width: 10, height: 10, background: c, ...style } }, ...kids);
+  const order = async (...kids) => (await draw(h("div", { style: { width: 100, height: 100 } }, ...kids))).map((n) => n.color).join(" ");
+  assert.equal(await order(abs("red", { zIndex: 2 }), abs("lime", { zIndex: 1 }), abs("blue", { zIndex: -1 }), box("gold")), "blue gold lime red");
+  assert.equal(await order(abs("red", {}), box("gold")), "gold red", "lo colocado, encima de lo que no lo está");
+  assert.equal(await order(box("red", { opacity: 0.5 }), box("gold"), box("lime", { transform: "scale(1)" })), "gold red lime");
+  assert.equal(await order(box("red", { zIndex: 5 }), box("gold")), "red gold", "sin position no cuenta");
+  assert.equal(await order(h("div", { style: { display: "flex" } }, box("red", { zIndex: 1 }), box("gold"))), "gold red", "en un hijo de un flex, sí");
+  // Dentro de un contexto no se sale; si solo está colocado, sus capas se ordenan con las de fuera.
+  assert.equal(await order(abs("red", { zIndex: 1 }, abs("pink", { zIndex: 99 })), abs("lime", { zIndex: 2 })), "red pink lime");
+  assert.equal(await order(abs("red", {}, abs("pink", { zIndex: 99 })), abs("lime", { zIndex: 2 })), "red lime pink");
+  assert.equal(await order(abs("red", {}, abs("pink", { zIndex: -1 }))), "pink red");
+});
+
+test("una capa que se ordena fuera de su caja conserva su sitio y lo que la recorta", async () => {
+  const inner = h("div", { style: { position: "absolute", left: 5, top: 6, width: 10, height: 10, background: "red", zIndex: 1 } });
+  const el = h("div", { style: { width: 200, height: 200 } },
+    h("div", { style: { position: "relative", marginLeft: 20, top: 30, width: 50, height: 50, overflow: "hidden", borderRadius: 4 } }, inner),
+    h("div", { style: { position: "absolute", left: 0, top: 0, width: 3, height: 3, background: "blue" } }));
+  const [blue, red] = await draw(el);
+  assert.deepEqual([blue.color, red.color, red.x, red.y], ["blue", "red", 25, 36]);
+  const clips = [];
+  const walk = (nodes) => nodes.forEach((n) => (n.clip && clips.push(n.clip), n.children && walk([].concat(n.children))));
+  walk(await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: fakeMeasure }));
+  assert.equal(clips.length, 1);
+  const warnings = [];
+  await draw(h("div", { style: { position: "absolute", zIndex: "front" } }), { warnings });
+  assert.match(warnings[0], /zIndex: front/);
 });
