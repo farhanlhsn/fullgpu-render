@@ -31,6 +31,8 @@ test("lo que pide otro no puede leer archivos de fuera de la carpeta de medios",
   const files = (file) => [{ images: [{ file }] }, { streams: [{ file }] }, { svgs: [{ file }] }, { audio: { file, clips: [] } }, { audio: { file: "a.mp3", clips: [{ file }] } }, svg(`"${file}"`), svg(`'${file}'`)];
   for (const part of [...files("a/b.png"), ...files("a/../b.png"), svg('"#id"'), svg('"data:image/png;base64,AA&amp;"'), { frames: [] }]) confine(part, "/m");
   for (const file of ["../b.png", "a/../../b.png", "/etc/x.png", "../m2/x.png"]) for (const part of files(file)) assert.throws(() => confine(part, "/m"), /outside the media folder/, JSON.stringify(part));
+  confine({ images: [{ file: "../cache/a.png" }] }, "/m", ["/cache"]);
+  assert.throws(() => confine({ images: [{ file: "../cache2/a.png" }] }, "/m", ["/cache"]), /outside/);
   assert.throws(() => confine(svg('"&#47;etc/x.png"'), "/m"), /outside/);
   assert.throws(() => confine({ svgs: [{ svg: '<!DOCTYPE svg [<!ENTITY a "x">]><svg/>' }] }, "/m"), /entities/);
   const comp = { width: 64, height: 36, fps: 30, durationInFrames: 2, background: "#000000", render: () => [{ type: "video", src: "../x.mp4", x: 0, y: 0, width: 64, height: 36 }] };

@@ -26,12 +26,13 @@ const mediaFiles = (part) => [...(part.images ?? []), ...(part.streams ?? []), .
 
 /**
  * Lanza un error si algo de un trozo de layout se leería de fuera de la carpeta de medios. Las rutas pueden venir de las props de quien
- * pide el render, y un `../` o un SVG con <image href="/..."> enseñaría archivos de la máquina.
+ * pide el render, y un `../` o un SVG con <image href="/..."> enseñaría archivos de la máquina. `also`: otras carpetas que valen.
  */
-export function confine(part, mediaRoot) {
+export function confine(part, mediaRoot, also = []) {
   const root = resolve(mediaRoot);
+  const allowed = [root, ...also.map((dir) => resolve(dir))];
   const check = (file) => {
-    if (!resolve(root, file).startsWith(root + sep)) throw new Error(`media outside the media folder: ${file}`);
+    if (!allowed.some((dir) => resolve(root, file).startsWith(dir + sep))) throw new Error(`media outside the media folder: ${file}`);
   };
   mediaFiles(part).forEach(check);
   for (const { svg } of part.svgs ?? []) {
