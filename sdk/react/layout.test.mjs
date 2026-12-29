@@ -876,3 +876,8 @@ test("etiquetas con aspecto propio: <a href>, <h4>, <hr>, <blockquote>", async (
   assert.deepEqual([line.width, line.height, line.border.width], [100, 2, 1]);
   assert.deepEqual((await draw(h("hr", { style: { border: "none", height: 3, background: "blue", margin: 0 } }))).map((n) => [n.color, n.height, n.border]), [["blue", 3, undefined]]);
 });
+
+test("un <svg> se recorta con un radio por esquina", async () => {
+  const [n] = await draw(h("svg", { width: 40, height: 40, style: { borderRadius: "10px 0 0 0" } }));
+  assert.ok(Array.isArray(n.radius), JSON.stringify(n.radius));
+});

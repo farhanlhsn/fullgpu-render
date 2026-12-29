@@ -1421,7 +1421,7 @@ function svgNode(b, [x, y, w, h], radius, warn) {
   const shown = [style.overflow ?? b.host.props.overflow, style.overflowX, style.overflowY].some((v) => /^visible\b/.test(v));
   const snapped = (v, i) => v + Math.round(b.here[i] + v) - (b.here[i] + v);
   const node = { type: "svg", svg: svgMarkup(b.host, { ts: b.ts, width, height, warn }), x: snapped(x, 0), y: snapped(y, 1), width, height };
-  return [{ ...node, ...(shown ? { overflow: true } : radius > 0 && { radius }) }];
+  return [{ ...node, ...(shown ? { overflow: true } : look.isRound(radius) && { radius }) }];
 }
 
 /** Sonido de un <Audio> o un <Video> en este fotograma: solo se oye en los fotogramas en los que está. */
