@@ -7,7 +7,16 @@ import { evaluate, isMath, setViewport, split } from "./values.mjs";
 export { isMath, setViewport };
 
 /** Divide por comas (o espacios) de primer nivel, sin partir lo que hay dentro de paréntesis o de comillas. */
-export const splitTop = (s, sep = ",") => split(String(s), sep).filter(Boolean);
+export function splitTop(s, sep = ",") {
+  const seen = sep === " " ? words : pieces;
+  let out = seen.get(s);
+  if (!out) {
+    if (seen.size > 5000) seen.clear(); // un valor animado es uno nuevo por fotograma
+    seen.set(s, (out = split(String(s), sep).filter(Boolean)));
+  }
+  return out.slice();
+}
+const [words, pieces] = [new Map(), new Map()];
 
 /** Longitud que mezcla px con el tamaño de otra caja ("calc(100% - 20px)"): solo se sabe al colocarla. */
 export class Mixed {
@@ -345,7 +354,18 @@ export function fontWeight(v, from = 400) {
 
 /** Atajo `font: [style] [weight] size[/line-height] family`. */
 export function font(v) {
-  const tokens = splitTop(String(v), " ");
+  const key = String(v);
+  let out = fonts.get(key);
+  if (!out) {
+    if (fonts.size > 5000) fonts.clear();
+    fonts.set(key, (out = readFont(key)));
+  }
+  return out;
+}
+const fonts = new Map();
+
+function readFont(v) {
+  const tokens = splitTop(v, " ");
   const out = {};
   let i = 0;
   for (; i < tokens.length; i++) {

@@ -111,7 +111,8 @@ export function borderNode(sides) {
 export function outlineOf(style, ts) {
   let out = null;
   const at = () => (out ??= { width: 3, style: "none", color: "currentColor", offset: 0 });
-  for (const [k, v] of Object.entries(style)) {
+  for (const k in style) {
+    const v = style[k];
     if (v == null || !k.startsWith("outline")) continue;
     if (k === "outline") Object.assign(at(), line(String(v).replace(/\bauto\b/, "solid"), ts));
     else if (k === "outlineWidth") at().width = thickness(v, ts);
@@ -130,10 +131,17 @@ const START = { StartStart: "TopLeft", StartEnd: "TopRight", EndEnd: "BottomRigh
 
 /** border-radius y sus longhands en una caja de w x h: un número si las cuatro esquinas son iguales y redondas, o [[x, y] x 4]. */
 export function radiusOf(style, w, h, ts) {
-  if (typeof style.borderRadius === "number" && !CORNERS.some((c) => style[`border${c}Radius`] != null)) return Math.max(0, style.borderRadius);
   let r = null;
-  for (const [k, v] of Object.entries(style)) {
-    if (v == null) continue;
+  let plain = true; // solo borderRadius, y en px
+  for (const k in style) {
+    const v = style[k];
+    if (v == null || !k.endsWith("Radius")) continue;
+    plain &&= k === "borderRadius" && typeof v === "number";
+    if (plain) {
+      r = v;
+      continue;
+    }
+    if (typeof r === "number") r = corners(r, w, h, ts);
     if (k === "borderRadius") {
       r = corners(v, w, h, ts);
       continue;
@@ -145,6 +153,7 @@ export function radiusOf(style, w, h, ts) {
     (r ??= CORNERS.map(() => [0, 0]))[i] = [along(x, w, ts), along(y, h, ts)].map((n) => Math.max(0, n));
   }
   if (!r) return 0;
+  if (plain) return Math.max(0, r);
   return r.every((c) => c[0] === r[0][0] && c[1] === r[0][0]) ? r[0][0] : r;
 }
 
@@ -367,7 +376,17 @@ const LAYER = { image: "none", position: "0% 0%", size: "auto", repeat: "repeat"
 const isImage = (t) => /gradient\(|^url\(|^image-set\(|^-webkit-/i.test(t);
 
 /** Una capa del atajo `background`. */
+const readLayers = new Map(); // casi todos los fondos se repiten de un fotograma a otro
 function layerOf(v) {
+  let out = readLayers.get(v);
+  if (!out) {
+    if (readLayers.size > 5000) readLayers.clear();
+    readLayers.set(v, (out = readLayer(v)));
+  }
+  return out;
+}
+
+function readLayer(v) {
   const out = { ...LAYER };
   const position = [];
   const size = [];
@@ -395,8 +414,9 @@ export function backgroundOf(style) {
   let bg = null;
   const lists = {};
   const at = () => (bg ??= { color: null, images: ["none"], layers: [LAYER] });
-  for (const [k, v] of Object.entries(style)) {
-    if (v == null) continue;
+  for (const k in style) {
+    const v = style[k];
+    if (v == null || !/^(background|WebkitBackground)/.test(k)) continue;
     if (k === "background") {
       const layers = splitTop(String(v)).map(layerOf);
       if (!layers.length) continue;
