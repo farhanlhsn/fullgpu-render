@@ -90,7 +90,7 @@ const LAYOUT_PROPS = new Set([
   "display", "position", "top", "left", "right", "bottom", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
   "margin", "marginTop", "marginRight", "marginBottom", "marginLeft",
   "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", ...Object.keys(LOGICAL),
-  "flex", "flexGrow", "flexShrink", "flexBasis", "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignSelf", "alignContent",
+  "flex", "flexGrow", "flexShrink", "flexBasis", "flexDirection", "flexWrap", "justifyContent", "alignItems", "alignSelf", "alignContent", "order",
   "gap", "rowGap", "columnGap", "aspectRatio", "overflow", "boxSizing", "verticalAlign", ...GRID_PROPS,
 ]);
 const DECORATION = ["textDecoration", "textDecorationLine", "textDecorationColor", "textDecorationStyle", "textDecorationThickness"];
@@ -541,7 +541,19 @@ function box(n, parent, warn) {
   }
   b.children = flex ? n.children.flatMap((c) => box(c, b, warn)) : flow(n.children, b, warn);
   if (LISTS.has(n.type)) number(b, warn);
+  if (flex) b.children = ordered(b.children, warn);
   return [b];
+}
+
+/** Los hijos de un flex o de una rejilla en el orden que dice su `order`: el de colocarse y el de pintarse. */
+function ordered(children, warn) {
+  if (!children.some((c) => c.style.order != null)) return children;
+  const at = ({ style: { order = 0 } }) => {
+    if (Number.isInteger(Number(order))) return Number(order);
+    warn(`order: ${order} is not a whole number`);
+    return 0;
+  };
+  return children.map((c) => [at(c), c]).sort((a, b) => a[0] - b[0]).map(([, c]) => c);
 }
 
 const MARKER_TEXT = { fontVariantNumeric: "tabular-nums", lines: [] };
@@ -613,10 +625,11 @@ config.setPointScaleFactor(0); // sin redondeo a píxel entero, como el layout f
 /**
  * Aplica con `put` una longitud a un nodo. Yoga solo entiende px y %: las que mezclan los dos ("calc(100% - 20px)") se apuntan en
  * `late` y se ponen en px cuando se sabe cuánto mide la caja que lo contiene (ver calculate). `axis`: 0 a lo ancho, 1 a lo alto.
+ * `space`: es un margen o un padding, que mientras no se sabe cuentan sin su %; un tamaño es entonces `auto`.
  */
-function putLength(b, v, axis, put, late) {
+function putLength(b, v, axis, put, late, space = false) {
   const l = css.length(v, b.ts);
-  if (l instanceof css.Mixed) late.push({ b, l, axis, put });
+  if (l instanceof css.Mixed) late.push({ b, l, axis, put, space });
   else put(typeof l === "object" ? `${l.percent}%` : l);
 }
 
@@ -644,7 +657,7 @@ function calculate(node, late, width, height) {
         const size = area.size[e.axis];
         if (e.size === size) continue;
         e.size = size;
-        e.put(size == null ? undefined : e.l.at(size));
+        e.put(size == null && !e.space ? undefined : e.l.at(size ?? 0));
         moved = true;
         continue;
       }
@@ -665,7 +678,7 @@ function calculate(node, late, width, height) {
 
 const FLEX_DIR = { row: FlexDirection.Row, column: FlexDirection.Column, "row-reverse": FlexDirection.RowReverse, "column-reverse": FlexDirection.ColumnReverse };
 const JUSTIFY = { "flex-start": Justify.FlexStart, start: Justify.FlexStart, center: Justify.Center, "flex-end": Justify.FlexEnd, end: Justify.FlexEnd, left: Justify.FlexStart, right: Justify.FlexEnd, "space-between": Justify.SpaceBetween, "space-around": Justify.SpaceAround, "space-evenly": Justify.SpaceEvenly };
-const ALIGN = { auto: Align.Auto, "flex-start": Align.FlexStart, start: Align.FlexStart, center: Align.Center, "flex-end": Align.FlexEnd, end: Align.FlexEnd, stretch: Align.Stretch, baseline: Align.Baseline, "space-between": Align.SpaceBetween, "space-around": Align.SpaceAround };
+const ALIGN = { auto: Align.Auto, "flex-start": Align.FlexStart, start: Align.FlexStart, center: Align.Center, "flex-end": Align.FlexEnd, end: Align.FlexEnd, stretch: Align.Stretch, baseline: Align.Baseline, "space-between": Align.SpaceBetween, "space-around": Align.SpaceAround, "space-evenly": Align.SpaceEvenly };
 const WRAP = { nowrap: Wrap.NoWrap, wrap: Wrap.Wrap, "wrap-reverse": Wrap.WrapReverse };
 const EDGES = { Top: Edge.Top, Right: Edge.Right, Bottom: Edge.Bottom, Left: Edge.Left };
 
@@ -710,8 +723,9 @@ function applyStyle(node, b, warn, late) {
   };
   node.setAlignItems(flex ? pick("alignItems", ALIGN, Align.Stretch) : Align.Stretch);
   if (flex && s.justifyContent) node.setJustifyContent(pick("justifyContent", JUSTIFY, Justify.FlexStart));
-  if (s.alignSelf) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
-  if (s.alignContent) node.setAlignContent(pick("alignContent", ALIGN, Align.Stretch));
+  // Una rejilla alinea lo suyo (y avisa de lo que no sabe: ver parse en grid.mjs).
+  if (s.alignSelf && !b.area) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
+  if (flex && s.alignContent) node.setAlignContent(pick("alignContent", ALIGN, Align.Stretch));
   if (s.flexWrap) node.setFlexWrap(pick("flexWrap", WRAP, Wrap.NoWrap));
   if (s.position === "absolute" || s.position === "fixed") node.setPositionType(PositionType.Absolute);
   for (const side of ["top", "right", "bottom", "left"]) {
@@ -730,9 +744,9 @@ function applyStyle(node, b, warn, late) {
     set(prop, () => putLength(b, v, /Height|height/.test(prop) ? 1 : 0, (l) => node[fn](typeof l === "number" ? Math.max(0, l) : l), late));
   }
   for (const [side, v] of Object.entries(boxSides(s, "margin"))) {
-    set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : putLength(b, v, 0, (l) => node.setMargin(EDGES[side], l), late)));
+    set("margin", () => (v === "auto" ? node.setMarginAuto(EDGES[side]) : putLength(b, v, 0, (l) => node.setMargin(EDGES[side], l), late, true)));
   }
-  for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => putLength(b, v, 0, (l) => node.setPadding(EDGES[side], l), late));
+  for (const [side, v] of Object.entries(boxSides(s, "padding"))) set("padding", () => putLength(b, v, 0, (l) => node.setPadding(EDGES[side], l), late, true));
   if (borderOf(b, warn)) for (const [side, w] of Object.entries(borderWidths(b, warn))) node.setBorder(EDGES[side], w);
   if (s.flex != null) {
     set("flex", () => {

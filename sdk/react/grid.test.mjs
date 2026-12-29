@@ -174,7 +174,42 @@ test("calc(), min() y vw en las pistas, los huecos y los elementos", async () =>
   assert.deepEqual(await rects(grid(two, cell({ width: "calc(100% - 20px)", height: "calc(50% + 5px)" }), cell({ marginLeft: "calc(10% + 1px)" }))), ["100 50 80 25", "211 50 89 40"], "los % son de la celda");
   const inner = h("div", { style: { padding: 5 } }, cell({ width: "calc(100% - 10px)", height: "calc(100% - 10px)" }));
   assert.deepEqual(await rects(grid({ ...two, justifyItems: "stretch" }, inner)), ["105 55 80 20"], "y también dentro de un elemento que llena la suya");
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "auto", width: undefined, gridAutoRows: "10px" }, cell({ marginLeft: "calc(10% + 8px)", width: 40 }))), ["112.8 50 40 10"], "para el ancho de su columna, un margen cuenta sin su %");
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "auto auto", gridAutoRows: "10px" }, h("div", {}, cell({ width: "calc(100% - 6px)", height: 10 })), h("div", { style: { width: 40 } }))), ["100 50 74 10"], "y un hijo de un elemento no cuenta con su %");
   assert.deepEqual(await rects(grid(two, cell({ width: "fit-content" }, "ab"), cell({ width: "max-content", justifySelf: "end" }, "ab cd"))), ["100 50 20 40", "250 50 50 40"]);
+});
+
+test("gridTemplate con áreas, tamaños y nombres de línea", async () => {
+  const areas = ["a", "b", "c"].map((gridArea) => cell({ gridArea }));
+  assert.deepEqual(await rects(grid({ gridTemplate: '"a a" 20px "b c" 30px / 50px 1fr' }, ...areas)), ["100 50 200 20", "100 70 50 30", "150 70 150 30"]);
+  assert.deepEqual(await rects(grid({ gridTemplate: `'a a' 'b c' 30px`, gridAutoColumns: "40px" }, cell({ gridArea: "a", height: 10 }), ...areas.slice(1))), ["100 50 80 10", "100 60 40 30", "140 60 40 30"], "sin tamaño es auto, y sin columnas son las de grid-auto-columns");
+  const lines = '[top] "a a" 20px [mid] [again] "b b" calc(10px + 5px) [end] / 1fr 1fr';
+  assert.deepEqual(await rects(grid({ gridTemplate: lines }, cell({ gridRow: "top / again" }), cell({ gridRow: "mid / end", gridColumn: 2 }))), ["100 50 100 20", "200 70 100 15"]);
+  assert.deepEqual(await rects(grid({ gridTemplate: lines, gridTemplateRows: "7px 8px" }, cell({ gridArea: "b" }))), ["100 57 200 8"], "la propiedad suelta manda");
+  const warnings = [];
+  await rects(grid({ gridTemplate: '"a a" 20px "b" 30px / 1fr 1fr' }, ...areas), warnings);
+  assert.match(warnings.join(), /gridTemplate: its rows must have the same number of cells/);
+});
+
+test("lo que alinea una rejilla no lo juzga el flex, y space-evenly vale en los dos", async () => {
+  const warnings = [];
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "50px", gridAutoRows: "20px", height: 100, alignContent: "space-evenly" }, cell({ alignSelf: "self-end", height: 10 }), cell({})), warnings), ["100 80 50 10", "100 110 50 20"]);
+  const rows = h("div", { style: { display: "flex", flexWrap: "wrap", width: 50, height: 100, alignContent: "space-evenly" } }, cell({ width: 50, height: 20 }), cell({ width: 50, height: 20 }));
+  assert.deepEqual(await rects(rows, warnings), ["0 20 50 20", "0 60 50 20"]);
+  assert.deepEqual(warnings, []);
+});
+
+test("order cambia el orden de los elementos de un flex y de una rejilla, y el de pintarse", async () => {
+  const at = (order, width) => cell({ order, width, height: 10 });
+  const kids = [at(2, 10), at(undefined, 20), at(-1, 30), at("0", 40)];
+  assert.deepEqual(await rects(h("div", { style: { display: "flex", width: 200 } }, ...kids)), ["0 0 30 10", "30 0 20 10", "50 0 40 10", "90 0 10 10"]);
+  assert.deepEqual(await rects(grid({ gridTemplateColumns: "repeat(4, 50px)" }, ...kids)), ["100 50 30 10", "150 50 20 10", "200 50 40 10", "250 50 10 10"]);
+  assert.deepEqual(await rects(h("div", {}, ...kids)), ["0 0 10 10", "0 10 20 10", "0 20 30 10", "0 30 40 10"], "en un bloque no hace nada");
+  const over = (order, left) => cell({ position: "absolute", order, left, width: 5, height: 5 });
+  assert.deepEqual(await rects(h("div", { style: { display: "flex", position: "relative" } }, over(1, 10), over(0, 20))), ["20 0 5 5", "10 0 5 5"], "lo absoluto se pinta en ese orden");
+  const warnings = [];
+  await rects(h("div", { style: { display: "flex" } }, at("first", 10)), warnings);
+  assert.match(warnings.join(), /order: first is not a whole number/);
 });
 
 test("display: grid centra un texto suelto", async () => {

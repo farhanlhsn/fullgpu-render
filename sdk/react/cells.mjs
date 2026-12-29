@@ -1,7 +1,7 @@
 // Une la rejilla de grid.mjs con Yoga. Para Yoga, un contenedor `display: grid` es una hoja que se mide sola; cada elemento
 // tiene su propio árbol, que se calcula con el tamaño de su celda, y su sitio (`cell`) se sabe al final, cuando el contenedor
 // ya tiene el suyo.
-import { Align, Edge, FlexDirection, MeasureMode, PositionType } from "yoga-layout";
+import { Align, Direction, Edge, FlexDirection, MeasureMode, PositionType } from "yoga-layout";
 import * as css from "./css.mjs";
 import { isGrid, parse, solve } from "./grid.mjs";
 
@@ -67,12 +67,20 @@ export class Cells {
     const ownerH = owner(h, "height", "minHeight", "maxHeight");
     c.area = { size: [w, h], tall };
     const calc = (ow) => this.tools.calculate(n, c.late, ow, ownerH);
+    // Para lo que pide su contenido, lo de dentro que mezcla % y px cuenta como `auto`, y no como en la vuelta anterior.
+    const loose = (ow) => {
+      for (const e of c.late) {
+        e.size = e.b === c ? c.area.size[e.axis] : undefined;
+        e.put(e.size == null && !e.space ? undefined : e.l.at(e.size ?? 0));
+      }
+      n.calculateLayout(ow, ownerH, Direction.LTR);
+    };
     const side = (v, a, b) => Math.max(0, v - margins(n, a, b));
     if (w == null) {
-      calc(undefined);
+      loose(undefined);
       return outer(n);
     }
-    calc(owner(w, "width", "minWidth", "maxWidth"));
+    loose(owner(w, "width", "minWidth", "maxWidth"));
     if (tall) n.setHeight(side(h, Edge.Top, Edge.Bottom));
     // Sin decirle un ancho, Yoga estira la raíz: el de uno que no llena su sitio es el de su contenido, partido si no cabe.
     const fill = fills("width", this.align(c, "justifySelf", "justifyItems"), "Left", "Right");

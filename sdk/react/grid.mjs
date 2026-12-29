@@ -35,12 +35,20 @@ export function expand(k, v) {
 
 const AUTO = { kind: "auto" };
 
-/** Trozos de una lista de pistas; los nombres de línea ([a b]) van enteros. */
+/** Trozos de una lista de pistas; los nombres de línea ([a b]) y las filas de áreas ("a b") van enteros. */
 function tokens(v) {
   const out = [];
   let depth = 0;
   let word = "";
+  let quote = "";
   for (const ch of String(v)) {
+    if (quote || /["']/.test(ch)) {
+      if (!quote && word && depth === 0) out.push(word), (word = "");
+      quote = quote === ch ? "" : quote || ch;
+      word += ch;
+      if (!quote && depth === 0) out.push(word), (word = "");
+      continue;
+    }
     if (/[([]/.test(ch)) depth++;
     if (/[)\]]/.test(ch)) depth--;
     if (/\s/.test(ch) && depth === 0) {
@@ -114,6 +122,33 @@ function areas(v) {
   return { rows: rows.length, columns: rows[0].length, names };
 }
 
+/** grid-template -> { rows, columns, areas }, el valor de cada propiedad suelta: de "filas / columnas" o de filas con áreas y su tamaño. */
+function template(v) {
+  const [rows, columns] = css.splitTop(String(v), "/");
+  if (!/["']/.test(rows)) return { rows, columns };
+  const [names, sizes] = [[], []];
+  let open = false; // la última fila aún no ha dicho su tamaño
+  const close = () => {
+    if (open) sizes.push("auto");
+    open = false;
+  };
+  for (const t of tokens(rows)) {
+    if (/^["']/.test(t)) {
+      close();
+      names.push(t);
+      open = true;
+    } else {
+      if (t[0] === "[") close();
+      else if (!open) throw new Error(`"${v}" is not valid`);
+      open = false;
+      sizes.push(t);
+    }
+  }
+  close();
+  areas(names.join(" ")); // si está mal, que se diga con el nombre de esta propiedad
+  return { rows: sizes.join(" "), columns, areas: names.join(" ") };
+}
+
 /** Un extremo de grid-column o grid-row: { line } | { span } | { name } | {} (auto). */
 function edge(v) {
   const t = String(v ?? "auto").trim();
@@ -163,12 +198,7 @@ export function parse(s, items, opts, warn) {
       return none;
     }
   };
-  let [rowsText, columnsText] = [s.gridTemplateRows, s.gridTemplateColumns];
-  if (s.gridTemplate != null) {
-    const parts = css.splitTop(String(s.gridTemplate), "/");
-    if (/["']/.test(s.gridTemplate)) warn("gridTemplate with area names is not supported yet: use gridTemplateAreas, gridTemplateRows and gridTemplateColumns");
-    else [rowsText, columnsText] = [rowsText ?? parts[0], columnsText ?? parts[1]];
-  }
+  const whole = s.gridTemplate == null ? {} : read("gridTemplate", template, {});
   const list = (k, v) => read(k, () => trackList(v, opts), []);
   const auto = (k) => {
     const all = list(k, s[k]).filter((t) => t.track).map((t) => t.track);
@@ -182,9 +212,9 @@ export function parse(s, items, opts, warn) {
   const length = (k, v) => read(k, () => (v === "normal" ? 0 : css.length(v, opts)), 0);
   const flow = String(s.gridAutoFlow ?? "row");
   return {
-    rows: list("gridTemplateRows", rowsText),
-    columns: list("gridTemplateColumns", columnsText),
-    areas: read("gridTemplateAreas", areas, areas(null)),
+    rows: list("gridTemplateRows", s.gridTemplateRows ?? whole.rows),
+    columns: list("gridTemplateColumns", s.gridTemplateColumns ?? whole.columns),
+    areas: read("gridTemplateAreas", (v) => areas(v ?? whole.areas), areas(null)),
     autoRows: auto("gridAutoRows"),
     autoColumns: auto("gridAutoColumns"),
     rowGap: length("rowGap", s.rowGap ?? gap[0]),
