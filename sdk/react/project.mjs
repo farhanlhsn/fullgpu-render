@@ -38,12 +38,15 @@ const shims = {
   },
 };
 
-/** Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra. */
-export async function loadProject(entry) {
+/**
+ * Empaqueta y ejecuta el punto de entrada; devuelve las composiciones que registra. `onBuild(metafile)` recibe los archivos de los que
+ * sale el bundle antes de ejecutarlo; `sourcemap` hace que los errores señalen el código original (los dos, para el Studio).
+ */
+export async function loadProject(entry, { onBuild, sourcemap = false } = {}) {
   const dir = join(tmpdir(), "fullgpu-render");
   mkdirSync(dir, { recursive: true });
   const outfile = join(dir, `bundle-${process.pid}-${Date.now()}.mjs`);
-  await build({
+  const built = await build({
     entryPoints: [entry],
     outfile,
     bundle: true,
@@ -53,7 +56,10 @@ export async function loadProject(entry) {
     plugins: [shims],
     loader: { ".css": "empty" },
     logLevel: "silent",
+    metafile: !!onBuild,
+    sourcemap: sourcemap && "inline",
   });
+  onBuild?.(built.metafile);
   setRoot(null);
   await import(pathToFileURL(outfile).href);
   return getCompositions();
@@ -61,9 +67,9 @@ export async function loadProject(entry) {
 
 /**
  * Composición del SDK a partir de una composición React: cada fotograma se evalúa y pasa por el layout. `sourceDuration(src)`
- * da los segundos de un archivo, o null; hace falta para `loop`.
+ * da los segundos de un archivo, o null; hace falta para `loop`. `track`: ver renderFrame.
  */
-export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null }) {
+export function reactComposition(info, { props = {}, measure, warn = () => {}, sourceDuration = () => null, track }) {
   const { width, height, fps, durationInFrames } = info;
   const all = { ...info.defaultProps, ...props };
   const known = new Map();
@@ -72,7 +78,7 @@ export function reactComposition(info, { props = {}, measure, warn = () => {}, s
     return known.get(src);
   };
   return composition({ width, height, fps, durationInFrames, background: "#000000" }, async ({ frame }) => {
-    const host = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration });
+    const host = renderFrame(createElement(info.component, all), { ...info, frame, props: all, sourceDuration: duration, track });
     return layoutFrame(host, { width, height, fps, measure, warn });
   });
 }

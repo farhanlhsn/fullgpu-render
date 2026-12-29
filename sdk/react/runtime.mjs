@@ -139,11 +139,14 @@ export const Timeline = createContext(null);
 const Collector = createContext(null);
 export const CompositionCollector = Collector;
 
-/** `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. */
-export function renderFrame(el, { frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration }) {
+/**
+ * `sourceDuration(src)` da los segundos que dura un vídeo o audio (null si no se sabe); solo se usa con `loop`. `track(tramo)` recibe
+ * las secuencias, vídeos y audios que van saliendo (la línea de tiempo del Studio; ver studio/timeline.mjs).
+ */
+export function renderFrame(el, { frame, id, width, height, fps, durationInFrames, defaultProps = {}, props, sourceDuration, track }) {
   const config = { id, width, height, fps, durationInFrames, defaultProps, props: props ?? defaultProps };
   idCounter = 0;
-  const timeline = { frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration };
+  const timeline = { frame, start: 0, first: 0, end: durationInFrames, duration: durationInFrames, config, sourceDuration, track };
   return evaluate(el, new Map([[Timeline, timeline]]));
 }
 
