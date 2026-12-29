@@ -70,10 +70,6 @@ export async function launchChrome({ onEvent, exe = CHROME, args = (process.env.
       socket.send(JSON.stringify({ id: last, method, params, sessionId }));
     });
 
-  // Algún Chromium trae un bloqueador de anuncios de serie que, mientras arranca, retiene las peticiones y luego recarga la página.
-  const { targetInfos } = await send("Target.getTargets", { filter: [{}] });
-  if (targetInfos.some((t) => t.url.startsWith("chrome-extension:"))) await new Promise((r) => setTimeout(r, 5000));
-
   /** Abre una página: { evaluate(código), screenshot(), send, logs }. */
   async function open(url, { width = 1280, height = 800, deviceScaleFactor = 1 } = {}) {
     // Cada página en su propio contexto, como una ventana de incógnito: sin nada de otras ni extensiones del navegador.
@@ -118,5 +114,21 @@ export async function launchChrome({ onEvent, exe = CHROME, args = (process.env.
     await gone;
     rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+  // Algún Chromium trae un bloqueador de anuncios de serie que, mientras arranca, retiene las peticiones y luego recarga la página:
+  // se espera a que las deje pasar.
+  const { targetInfos } = await send("Target.getTargets", { filter: [{}] });
+  if (targetInfos.some((t) => t.url.startsWith("chrome-extension:"))) {
+    const server = createServer((_, res) => res.end("ok"));
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const page = await open(`http://127.0.0.1:${server.address().port}/`);
+    for (let calm = 0, i = 0; calm < 3 && i < 60; i++) {
+      const ms = await page.evaluate(`(async () => { const t = performance.now(); await fetch("/probe.png?" + t); return performance.getEntriesByType("navigation")[0].type === "reload" ? 0 : performance.now() - t; })()`).catch(() => 1000);
+      calm = ms < 100 ? calm + 1 : 0;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    server.closeAllConnections();
+    server.close();
+  }
+
   return { open, close, log: () => log };
 }

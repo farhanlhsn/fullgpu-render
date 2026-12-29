@@ -189,11 +189,18 @@ export class TextEngine {
   }
 
   /** Altura de línea `normal` de un texto sin estilos. */
-  normalHeight({ text, fontSize }, run) {
-    const own = run.ratios.reduce((a, b) => a + b) * fontSize;
+  normalHeight({ text }, run) {
+    const [above, below, gap = 0] = this.lineMetrics(text.split(/[\n\r]/)[0], run);
+    return above + below + gap;
+  }
+
+  /** Cuánto sube y baja una línea sin estilos (y su interlineado, si va aparte): lo que mande la fuente más alta de las que usa, que puede no ser la pedida. */
+  lineMetrics(text, run) {
+    const own = run.ratios.map((v) => v * run.size);
     if (PLAIN.test(text)) return own;
-    const { height } = this.flow([[{ run: 0, text: text.split(/[\n\r]/)[0] || "x" }]], [{ ...run, lineHeight: null }], { width: null, align: "left" });
-    return Math.max(own, height);
+    const { height, lines } = this.flow([[{ run: 0, text }]], [{ ...run, lineHeight: null }], { width: null, align: "left" });
+    const [above, below] = [lines[0].base, height - lines[0].base];
+    return above + below > run.metrics[0] + run.metrics[1] + 1 ? [above, below] : own;
   }
 
   width(text, run) {
@@ -251,8 +258,10 @@ export class TextEngine {
   finish(p, spec) {
     if (p.styled) return p;
     const lh = lineHeightOf(spec);
-    const [ascent, descent] = p.runs[0].ratios.map((v) => v * spec.fontSize);
-    p.lines.forEach((line, i) => (line.base = i * lh + (lh - ascent - descent) / 2 + ascent));
+    p.lines.forEach((line, i) => {
+      const [ascent, descent] = this.lineMetrics(line.frags.map((f) => f.text).join(""), p.runs[0]);
+      line.base = i * lh + (lh - ascent - descent) / 2 + ascent;
+    });
     return { ...p, height: p.lines.length * lh };
   }
 

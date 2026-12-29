@@ -111,6 +111,8 @@ export class Player extends EventTarget {
     const { width, height, fps, durationInFrames } = comp;
     this.emit("loadedmetadata", { width, height, fps, durationInFrames });
     await this.show(this.frame);
+    // Con el vídeo parado se adelanta el primer segundo, para que arranque sin esperas.
+    for (const ahead of [1, Math.round(SCOUT * fps)]) this.scout(this.where(ahead, this.frame), () => this.comp === comp);
   }
 
   /** Otras props para la misma composición, sin mover el fotograma. */
@@ -164,12 +166,20 @@ export class Player extends EventTarget {
     const sized = scale === 1 ? comp : { ...comp, width, height, render: async (at) => group({ scale }, await comp.render({ ...at, width: comp.width, height: comp.height })) };
     for (;;) {
       try {
-        return await compile(sized, { range: [frame, frame + 1], probe: (src) => this.media.size(src), measure: this.measure });
+        return await compile(sized, { range: [frame, frame + 1], probe: (src) => this.probe(src), measure: this.measure });
       } catch (e) {
         if (typeof e?.then !== "function") throw e;
         await e;
       }
     }
+  }
+
+  /** Tamaño de un vídeo. El que no se puede leer se cuenta una vez y su sitio se queda vacío. */
+  probe(src) {
+    return this.media.size(src).catch((e) => {
+      this.problem(e);
+      return { w: 16, h: 9 };
+    });
   }
 
   /** Todo lo que hace falta para pintar un fotograma. Hay que pasarlo por present() o por discard(). */
@@ -361,7 +371,7 @@ export class Player extends EventTarget {
         run.cost = run.cost * 0.7 + (performance.now() - t) * 0.3;
         run.queue.push({ ...packet, step });
         run.next = Math.max(run.next, step + 1);
-        if (step % 8 === 0) this.scout(step, run);
+        if (step % 8 === 0) this.scout(this.where(step + Math.round(SCOUT * this.comp.fps * this.playbackRate), run.start), () => this.run === run);
       }
     } catch (e) {
       if (this.run === run) this.fail(e);
@@ -370,16 +380,16 @@ export class Player extends EventTarget {
     }
   }
 
-  /** Va abriendo los vídeos y los sonidos que salen dentro de un segundo. */
-  async scout(step, run) {
-    const { fps } = this.comp;
-    const at = this.where(step + Math.round(SCOUT * fps * this.playbackRate), run.start);
+  /** Va trayendo lo que hace falta para un fotograma que aún está lejos. `wanted()`: si sigue interesando. */
+  async scout(at, wanted) {
     if (!at) return;
     try {
-      const { layout } = { layout: await this.compile(at.frame, { ...this.comp, scale: 1 }) };
-      if (this.run !== run) return;
-      for (const s of layout.streams) await this.media.info(s.file);
-      if (this.mixer.context) this.mixer.prepare((layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })), this.playbackRate);
+      const { renderer, textures } = await this.openGpu();
+      const size = this.size(renderer.maxSide);
+      const layout = await this.compile(at.frame, size);
+      if (!wanted()) return;
+      const sounds = this.mixer.context ? (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c })) : [];
+      await Promise.all([textures.prepare(layout, size.scale), this.mixer.prepare(sounds, this.playbackRate), ...layout.streams.map((s) => this.media.info(s.file))]);
     } catch {
       // cuando le toque a ese fotograma se verá qué pasa
     }
