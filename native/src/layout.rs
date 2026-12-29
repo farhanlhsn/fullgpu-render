@@ -146,6 +146,7 @@ impl Stream {
 
 #[derive(Deserialize)]
 pub struct Audio {
+    /// Archivo de los tramos que no dicen el suyo.
     pub file: String,
     pub clips: Vec<Clip>,
 }
@@ -153,9 +154,41 @@ pub struct Audio {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
+    #[serde(default)]
+    pub file: Option<String>,
     pub from_sec: f64,
     pub src_start_sec: f64,
+    /// Lo que dura en el vídeo; a velocidad `rate` gasta `rate` veces más de fuente.
     pub duration_sec: f64,
+    #[serde(default = "normal_rate")]
+    pub rate: f64,
+    /// Con `rate`: true conserva el tono; false lo sube o lo baja, como una cinta.
+    #[serde(default = "yes")]
+    pub preserve_pitch: bool,
+    #[serde(default)]
+    pub volume: Volume,
+}
+
+fn normal_rate() -> f64 {
+    1.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Volumen de un tramo (1 = el del archivo): fijo, o puntos [segundos desde el inicio del tramo, volumen] unidos por rectas.
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum Volume {
+    Level(f64),
+    Curve(Vec<[f64; 2]>),
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Volume::Level(1.0)
+    }
 }
 
 #[derive(Deserialize)]
@@ -292,6 +325,20 @@ mod tests {
         assert!(matches!(&d[1], Draw::Video { source, .. } if source == "s5-0-phone"));
         assert!(matches!(&d[2], Draw::Text { anchor_bottom: true, bg: Some(b), .. } if b.pad_x == 30.0));
         assert!(matches!(&d[3], Draw::Text { anchor_bottom: false, bg: None, .. }));
+    }
+
+    #[test]
+    fn los_campos_nuevos_de_un_tramo_de_audio_son_opcionales() {
+        let a: Audio = serde_json::from_value(serde_json::json!({ "file": "a.mp3", "clips": [
+            { "fromSec": 0, "srcStartSec": 0, "durationSec": 1 },
+            { "fromSec": 0, "srcStartSec": 0, "durationSec": 1, "file": "b.mp4", "rate": 1.5, "preservePitch": false, "volume": 0.3 },
+            { "fromSec": 0, "srcStartSec": 0, "durationSec": 1, "volume": [[0, 0], [0.5, 1]] },
+        ] }))
+        .unwrap();
+        let [old, new, faded] = &a.clips[..] else { panic!() };
+        assert_eq!((old.file.as_deref(), old.rate, old.preserve_pitch, &old.volume), (None, 1.0, true, &Volume::Level(1.0)));
+        assert_eq!((new.file.as_deref(), new.rate, new.preserve_pitch, &new.volume), (Some("b.mp4"), 1.5, false, &Volume::Level(0.3)));
+        assert_eq!(faded.volume, Volume::Curve(vec![[0.0, 0.0], [0.5, 1.0]]));
     }
 
     #[test]

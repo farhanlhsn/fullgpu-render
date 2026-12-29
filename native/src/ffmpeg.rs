@@ -1,7 +1,6 @@
 //! ffmpeg como E/S de vídeo por hardware: NVDEC (+ scale_cuda) para leer y NVENC para escribir.
 //! Los fotogramas cruzan por tuberías en NV12 crudo; la composición la hace wgpu.
 
-use crate::layout::Clip;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -37,11 +36,11 @@ pub fn decode_args(path: &str, start: f64, src_dur: f64, rate: f64, frames: usiz
     .collect()
 }
 
-fn strings(v: &[&str]) -> Vec<String> {
+pub fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-/// Codifica NV12 crudo de stdin con NVENC (solo vídeo; la voz va en `audio_mix_args` y se une con `mux_args`).
+/// Codifica NV12 crudo de stdin con NVENC (solo vídeo; el audio lo mezcla audio.rs y se une con `mux_args`).
 pub fn encode_args(w: u32, h: u32, fps: u32, out: &str) -> Vec<String> {
     let size = format!("{w}x{h}");
     let gop = (2 * fps).to_string();
@@ -57,24 +56,7 @@ pub fn encode_args(w: u32, h: u32, fps: u32, out: &str) -> Vec<String> {
     ])
 }
 
-/// Mezcla los tramos de voz (atrim + adelay + amix) en un proceso aparte, en paralelo al render.
-/// Meterlo en el mismo ffmpeg que NVENC frenaba la tubería de vídeo (~28 s en un vídeo de 4 min).
-pub fn audio_mix_args(file: &str, clips: &[Clip], out: &str) -> Vec<String> {
-    let mut graph: Vec<String> = clips
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let delay = (c.from_sec * 1000.0).round() as i64;
-            format!("[0:a]atrim=start={}:duration={},asetpts=PTS-STARTPTS,adelay={delay}:all=1[a{i}]", c.src_start_sec, c.duration_sec)
-        })
-        .collect();
-    let inputs: String = (0..clips.len()).map(|i| format!("[a{i}]")).collect();
-    graph.push(format!("{inputs}amix=inputs={}:normalize=0[aout]", clips.len()));
-    let graph = graph.join(";");
-    strings(&["-v", "error", "-y", "-i", file, "-filter_complex", &graph, "-map", "[aout]", "-c:a", "aac", "-b:a", "192k", out])
-}
-
-/// Une vídeo y voz sin recodificar.
+/// Une vídeo y audio sin recodificar.
 pub fn mux_args(video: &str, audio: &str, out: &str) -> Vec<String> {
     strings(&["-v", "error", "-y", "-i", video, "-i", audio, "-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart", out])
 }
@@ -169,7 +151,7 @@ impl Encoder {
     pub fn finish(mut self) -> anyhow::Result<()> {
         drop(self.stdin.take());
         let status = self.child.wait()?;
-        anyhow::ensure!(status.success(), "ffmpeg (NVENC) terminó con {status}");
+        anyhow::ensure!(status.success(), "ffmpeg terminó de codificar con {status}");
         Ok(())
     }
 }
@@ -250,20 +232,6 @@ mod tests {
         let center = (h / 2 * w + w / 2) as usize;
         let uv = (w * h + h / 4 * w + w / 2) as usize;
         assert_eq!([out.stdout[center], out.stdout[uv], out.stdout[uv + 1]], yuv);
-    }
-
-    #[test]
-    fn mezcla_los_tramos_de_voz_en_un_proceso_aparte() {
-        let clips = [
-            Clip { from_sec: 0.5, src_start_sec: 0.0, duration_sec: 12.38 },
-            Clip { from_sec: 13.8, src_start_sec: 12.5, duration_sec: 14.0 },
-        ];
-        let a = audio_mix_args("voz.mp3", &clips, "voz.m4a").join(" ");
-        assert!(a.contains("-i voz.mp3"));
-        assert!(a.contains("[0:a]atrim=start=0:duration=12.38,asetpts=PTS-STARTPTS,adelay=500:all=1[a0]"));
-        assert!(a.contains("[0:a]atrim=start=12.5:duration=14,asetpts=PTS-STARTPTS,adelay=13800:all=1[a1]"));
-        assert!(a.contains("[a0][a1]amix=inputs=2:normalize=0[aout]"));
-        assert!(a.ends_with("-map [aout] -c:a aac -b:a 192k voz.m4a"));
     }
 
     #[test]

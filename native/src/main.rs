@@ -1,9 +1,10 @@
 //! Motor nativo: NVDEC (ffmpeg, un proceso por plano) -> wgpu (shader compartido con el navegador) -> NVENC (ffmpeg),
-//! con la voz mezclada y multiplexada en el mismo ffmpeg de salida.
+//! con el audio mezclado aparte (audio.rs) y unido al final sin recodificar.
 //! Uso: fullgpu-render <layout.json> <carpeta raíz de medios> <salida.mp4>
 //!      fullgpu-render --measure   (mide textos para el layout: una línea JSON por texto)
 //! Imprime en stdout un JSON con las métricas.
 
+mod audio;
 mod ffmpeg;
 mod gpu;
 mod layout;
@@ -55,22 +56,23 @@ fn main() -> anyhow::Result<()> {
     for img in &layout.images {
         comp.add_image(&img.id, &ffmpeg::load_image(&format!("{root}/{}", img.file))?);
     }
-    // La voz se mezcla en paralelo en su propio ffmpeg; el vídeo va a NVENC y al final se unen sin recodificar.
+    // El audio se mezcla en paralelo; el vídeo va a NVENC y al final se unen sin recodificar.
     let video_out = if layout.audio.is_some() { format!("{}.video.mp4", args[3]) } else { args[3].clone() };
     let voice_out = format!("{}.voice.m4a", args[3]);
-    let mixer = layout.audio.as_ref().map(|a| {
-        let margs = ffmpeg::audio_mix_args(&format!("{root}/{}", a.file), &a.clips, &voice_out);
-        thread::spawn(move || ffmpeg::run(&margs))
-    });
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
     let t0 = Instant::now();
     let zero_copy = std::env::var("FULLGPU_ZEROCOPY").map_or(true, |v| v != "0");
-    let stats = render_video(&mut comp, &layout, root, &video_out, zero_copy)?;
-    if let Some(mixer) = mixer {
-        mixer.join().expect("hilo de voz")?;
+    let (stats, audible) = thread::scope(|scope| -> anyhow::Result<_> {
+        let mixer = layout.audio.as_ref().map(|a| scope.spawn(|| audio::mix(root, a, &voice_out)));
+        let stats = render_video(&mut comp, &layout, root, &video_out, zero_copy)?;
+        Ok((stats, mixer.map_or(Ok(false), |m| m.join().expect("hilo de audio"))?))
+    })?;
+    if audible {
         ffmpeg::run(&ffmpeg::mux_args(&video_out, &voice_out, &args[3]))?;
         std::fs::remove_file(&video_out)?;
         std::fs::remove_file(&voice_out)?;
+    } else if layout.audio.is_some() {
+        std::fs::rename(&video_out, &args[3])?;
     }
     let render_s = t0.elapsed().as_secs_f64();
 
