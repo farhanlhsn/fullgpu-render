@@ -5,10 +5,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { compileWith, getCompositions, prepare } from "./api.mjs";
 import { blocks } from "../tools/font.mjs";
 import { bundle, bundleForWeb, examplePage, parseBundleArgs } from "./bundle.mjs";
 
+const exe = fileURLToPath(new URL(`../native/target/release/fullgpu-render${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 
 function folder(t) {
@@ -85,7 +87,7 @@ test("una composición que no existe se dice con las que hay", async (t) => {
   await assert.rejects(bundle({ entry: join(dir, "index.tsx"), ids: ["Nope"], out: join(dir, "web"), mediaRoot: dir }), /No composition "Nope" \(found: Promo, Other\)/);
 });
 
-test("un paquete con datos, medios importados, estilos, fuentes y un eval() dentro se renderiza en Node igual que su proyecto", async (t) => {
+test("un paquete con datos, medios importados, estilos, fuentes y un eval() dentro se renderiza en Node igual que su proyecto", { skip: existsSync(exe) ? false : "motor no compilado (npm run build)" }, async (t) => {
   const dir = folder(t);
   writeFileSync(join(dir, "public/data.json"), '{"title":"Hola"}');
   writeFileSync(join(dir, "photo.png"), PNG);

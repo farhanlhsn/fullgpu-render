@@ -1,6 +1,7 @@
 // Tests del SDK de composición: nodos (rect, text, image, video, group, sequence) -> formato del motor.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { composition, rect, text, image, svg, video, audio, group, sequence, transition, compile, drawCount, measureSpec, probeSize, shownSize } from "./compose.mjs";
 import * as mat from "./matrix.mjs";
 
@@ -845,6 +846,9 @@ test("probeSize: el tamaño con el que se ve, con el giro y la forma de los píx
   const cover = { disposition: { attached_pic: 1 } };
   assert.deepEqual(of({ ...cover, width: 600, height: 600 }, { width: 320, height: 180 }), { w: 320, h: 180 });
   assert.equal(of(cover), null, "una canción con carátula");
+});
+
+test("probeSize dice qué archivo no se puede leer", { skip: spawnSync("ffprobe", ["-version"]).error ? "sin ffmpeg" : false }, () => {
   assert.throws(() => probeSize("no-existe.mp4"), /could not read the video no-existe\.mp4: No such file/);
 });
 

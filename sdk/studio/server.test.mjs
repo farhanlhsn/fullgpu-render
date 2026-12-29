@@ -1,6 +1,7 @@
 // Tests del servidor del Studio con un motor y una CLI de mentira: quién puede entrar, fotogramas, recargas, errores, renders y cierre.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { request } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -237,7 +238,7 @@ test("renderiza el tramo, el formato y el tamaño elegidos, y solo con opciones 
   assert.match((await s.ask({ t: "render", comp: "A", out: join(dir, "out", "no.mp4"), scale: "1 --props x" })).error.message, /scale/);
 });
 
-test("lo que el motor dice de un archivo se sigue viendo al recargar, hasta que cambia el archivo", posix, async (t) => {
+test("lo que el motor dice de un archivo se sigue viendo al recargar, hasta que cambia el archivo", { skip: posix.skip || (spawnSync("ffprobe", ["-version"]).error && "sin ffmpeg") }, async (t) => {
   const gif = Buffer.from("47494638396104000200800000ff00000000ff21f904000a0000002c0000000004000200000203848f050021f904000a0000002c0000000004000200000203848f05003b", "hex");
   const file = join(dir, "public", "a.gif");
   writeFileSync(file, gif);

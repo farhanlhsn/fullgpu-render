@@ -1,6 +1,7 @@
 // Tests de la CLI `fullgpu`: argumentos, nombre del binario por plataforma, orden de búsqueda y diagnóstico.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { join, resolve as resolvePath } from "node:path";
 import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
 
@@ -128,11 +129,10 @@ test("checkLayout: medios que faltan y dibujos del fotograma que más lleva, sin
   assert.deepEqual(checkLayout({ streams: [], images: [], audio: null, frames: [{ draws: [] }] }, { exists: () => true, mediaRoot: "/m" }).errors, []);
 });
 
-test("check mira los medios sin renderizar: lo que no se puede leer es un error y lo demás, un aviso", async () => {
+test("check mira los medios sin renderizar: lo que no se puede leer es un error y lo demás, un aviso", { skip: spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false }, async () => {
   const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { spawnSync } = await import("node:child_process");
   const { fileURLToPath } = await import("node:url");
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-check-"));
   const wav = Buffer.alloc(44 + 8000);
@@ -159,7 +159,6 @@ export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 5
 test("la CLI arranca también a través de un enlace simbólico (npm link, instalación local, pnpm)", async () => {
   const { mkdtempSync, symlinkSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
-  const { spawnSync } = await import("node:child_process");
   const { fileURLToPath } = await import("node:url");
   const link = join(mkdtempSync(join(tmpdir(), "fullgpu-link-")), "sdk");
   symlinkSync(fileURLToPath(new URL(".", import.meta.url)), link, "junction");

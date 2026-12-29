@@ -127,7 +127,7 @@ export default composition({ width: 640, height: 360, fps: 30, durationInFrames:
   await assert.rejects(c.call("frame", { sel, frame: 1 }), /could not read a\.mp4 as a video/);
 });
 
-test("los problemas de los vídeos son avisos con su archivo y su componente, sin repetir lo que también dice el motor", async (t) => {
+test("los problemas de los vídeos son avisos con su archivo y su componente, sin repetir lo que también dice el motor", { skip: spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false }, async (t) => {
   const file = join(dir, "public", "corto.gif");
   writeFileSync(file, Buffer.from("47494638396104000200800000ff00000000ff21f904000a0000002c0000000004000200000203848f050021f904000a0000002c0000000004000200000203848f05003b", "hex"));
   writeFileSync(join(dir, "public", "roto.mp4"), "x");
