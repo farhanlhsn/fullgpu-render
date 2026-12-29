@@ -931,6 +931,12 @@ test("una línea normal con letras de dos fuentes la mide y la reparte el motor"
   assert.equal((await at({ lineHeight: 2 }, "a日"))[1].y, 40, "con un alto propio no hace falta");
 });
 
+test("lang llega al texto y a los trozos de dentro, y el de más adentro manda", async () => {
+  const [t] = await draw(h("div", { lang: "ja" }, h("div", null, "直", h("span", { lang: "zh-Hans" }, "骨"), h("b", null, "直"))));
+  assert.deepEqual([t.lang, t.text], ["ja", ["直", { text: "骨", lang: "zh-Hans" }, { text: "直", weight: 700 }]]);
+  assert.equal((await draw(h("div", null, "直")))[0].lang, undefined);
+});
+
 test("la línea base de un texto cae en un píxel entero de la página, esté donde esté su caja", async () => {
   const measure = async (specs) => specs.map((s) => ({ width: 80, lines: s.text.split("\n").length, normalLineHeight: 20, height: s.text.split("\n").length * (s.lineHeight ?? 20) }));
   const at = async (style, text = "a", outer = {}) => {

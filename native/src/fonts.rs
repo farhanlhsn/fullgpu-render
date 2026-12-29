@@ -213,6 +213,12 @@ pub struct Pick {
 }
 
 impl Pick {
+    /// Si sus letras llevan color propio.
+    pub fn color(&self) -> bool {
+        let font = FontRef::from_index(&self.face.data, self.face.info.index as usize);
+        font.is_some_and(|f| [*b"COLR", *b"CBDT", *b"sbix", *b"SVG "].iter().any(|t| f.table(u32::from_be_bytes(*t)).is_some()))
+    }
+
     pub fn covers(&self, c: char) -> bool {
         let inside = self.face.ranges.is_empty() || self.face.ranges.iter().any(|r| r.contains(&(c as u32)));
         inside && FontRef::from_index(&self.face.data, self.face.info.index as usize).is_some_and(|f| f.charmap().map(c) != 0)
