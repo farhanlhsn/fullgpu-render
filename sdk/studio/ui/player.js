@@ -7,7 +7,7 @@ const LONGEST = 24; // fotogramas por delante, como mucho
 
 /**
  * on.frame(n): ha cambiado el fotograma actual. on.state(): se ha parado o puesto en marcha. on.fault(error | null, n): el fotograma no se
- * puede pintar, o ya sí. on.fps(n | null).
+ * puede pintar, o ya sí. on.fps(n | null). on.picture({ data, width, height }): los píxeles que se acaban de enseñar.
  */
 export function createPlayer({ canvas, link, sound, on, scale }) {
   const g = canvas.getContext("2d");
@@ -24,7 +24,9 @@ export function createPlayer({ canvas, link, sound, on, scale }) {
 
   function paint({ buffer, offset, width, height }) {
     if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
-    g.putImageData(new ImageData(new Uint8ClampedArray(buffer, offset, width * height * 4), width, height), 0, 0);
+    const data = new Uint8ClampedArray(buffer, offset, width * height * 4);
+    g.putImageData(new ImageData(data, width, height), 0, 0);
+    on.picture?.({ data, width, height });
   }
 
   // ---------- Parado ----------

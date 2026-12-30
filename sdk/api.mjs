@@ -491,6 +491,7 @@ export async function still(options) {
 
 export { render as renderVideo, still as renderStill };
 export { matchColor } from "./match.mjs";
+export { scopes } from "./scopes.mjs";
 export { detectScenes } from "./scenes.mjs";
 export { stabilize } from "./stabilize.mjs";
 export { reframe } from "./reframe.mjs";

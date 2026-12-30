@@ -52,8 +52,8 @@ export function moments(duration, at, name = "the clip") {
   return Array.from({ length: LOOKS }, (_, i) => from + ((i + 0.5) / LOOKS) * length);
 }
 
-/** Un plano: su ruta, si es un vídeo, su forma y los segundos que se miran. */
-function open(path, at) {
+/** Un plano: su ruta, si es un vídeo, su tamaño, lo que dura y los segundos que se miran. */
+export function open(path, at) {
   if (!existsSync(path)) throw new Error(`${path} not found`);
   const file = resolve(path);
   let isVideo = false;
@@ -62,11 +62,12 @@ function open(path, at) {
     probeFile(file); // si no se puede leer, falla y dice por qué
     throw new Error(`${path} has no picture`);
   }
-  return { path, file, isVideo, ratio: size.w / size.h, times: moments(isVideo ? (probeDuration(file) ?? Infinity) : null, at, path) };
+  const duration = isVideo ? (probeDuration(file) ?? Infinity) : null;
+  return { path, file, isVideo, width: size.w, height: size.h, duration, ratio: size.w / size.h, times: moments(duration, at, path) };
 }
 
 /** El plano en uno de sus momentos, en una caja. */
-const shown = ({ file, isVideo }, at, box) => (isVideo ? video({ src: file, at, muted: true, ...box }) : image({ src: file, ...box }));
+export const shown = ({ file, isVideo }, at, box) => (isVideo ? video({ src: file, at, muted: true, ...box }) : image({ src: file, ...box }));
 const mediaRoot = "/"; // las rutas ya son absolutas
 
 /** Los fotogramas pequeños de un plano, y los avisos del motor. */

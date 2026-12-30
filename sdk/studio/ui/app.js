@@ -4,6 +4,7 @@ import { connect } from "./link.js";
 import { createPlayer } from "./player.js";
 import { createProps } from "./props.js";
 import { createRenderDialog } from "./render.js";
+import { createScopes } from "./scopes.js";
 import { createSound } from "./sound.js";
 import { createTimeline } from "./timeline.js";
 
@@ -25,6 +26,7 @@ const link = connect({
 });
 const sound = createSound(link);
 const scale = () => ($("sheet").clientWidth * devicePixelRatio) / (player.info?.width ?? 1) || 1;
+const scopes = createScopes($("pane-scopes"));
 const player = createPlayer({
   canvas: $("canvas"), link, sound, scale,
   on: {
@@ -35,6 +37,7 @@ const player = createPlayer({
       remember();
     },
     state: drawState,
+    picture: scopes.show,
     fault(e, n) {
       frameFault = e && { ...(e.detail ?? { message: e.message }), frame: n };
       drawFault();
@@ -426,7 +429,7 @@ $("view").addEventListener("wheel", (e) => {
 
 // ---------- Pestañas, paneles y tema ----------
 
-const TABS = ["props", "problems", "renders"];
+const TABS = ["props", "problems", "scopes", "renders"];
 function openTab(name, focus = false) {
   for (const t of TABS) {
     const on = t === name;
@@ -435,6 +438,7 @@ function openTab(name, focus = false) {
     $(`pane-${t}`).hidden = !on;
     if (on && focus) $(`tab-${t}`).focus();
   }
+  if (name === "scopes") scopes.open();
 }
 for (const [i, t] of TABS.entries()) {
   $(`tab-${t}`).onclick = () => openTab(t);
