@@ -22,6 +22,7 @@ test("captionPages: parte por número de palabras, y cada página llega hasta la
 test("captionPages: una frase que acaba o un silencio empiezan página", () => {
   assert.deepEqual(captionPages(say("Halo dunia. Apa kabar?")).map((p) => p.text), ["Halo dunia.", "Apa kabar?"]);
   assert.deepEqual(captionPages(say("satu dua tiga", { 2: 900 })).map((p) => p.text), ["satu dua", "tiga"]);
+  assert.deepEqual(captionPages(say("Kata Dr. Siti B. Rahma. Lalu")).map((p) => p.text), ["Kata Dr. Siti B. Rahma.", "Lalu"], "ni el punto de un título ni el de una inicial");
   // Las cifras y las abreviaturas con punto dentro no acaban frase; las comillas detrás del punto, sí.
   assert.deepEqual(captionPages(say('versi 1.5 baru. "Bagus." Ya')).map((p) => p.text), ["versi 1.5 baru.", '"Bagus."', "Ya"]);
 });

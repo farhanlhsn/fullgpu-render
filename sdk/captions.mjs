@@ -4,6 +4,9 @@
 const DEFAULTS = { maxWords: 6, maxChars: 42, maxGapMs: 600 };
 // Un punto acaba frase aunque detrás se cierren comillas o paréntesis; en chino y japonés, los suyos.
 const ENDS_SENTENCE = /[.!?…。！？]["'”’»)\]]*$/;
+const TITLE = /(?:^|[\s"'“‘«([])(?:Drs?|Dra|Prof|Ir|Mrs?|Ms|Sra?|St|\p{Lu})\.$/u;
+/** Si un texto acaba con el final de una frase: el punto de un título (Dr.) o de una inicial no lo es. */
+export const endsSentence = (text) => ENDS_SENTENCE.test(text) && !TITLE.test(text);
 
 const ENDS_CLAUSE = /[,;:、，；：]["'”’»)\]]*$/;
 
@@ -45,7 +48,7 @@ export function captionPages(captions, options = {}) {
     page.words.push({ text: own, startMs, endMs });
     page.text += own;
     page.endMs = endMs;
-    if (pageBreakAfter || ENDS_SENTENCE.test(text)) page = null;
+    if (pageBreakAfter || endsSentence(text)) page = null;
   }
   for (const [i, p] of pages.entries()) {
     const next = pages[i + 1];
