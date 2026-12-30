@@ -322,9 +322,14 @@ pub struct Frames {
     fps: f64,
     gpu: bool,
     dec: Decoder,
+    /// Veces que se ha esperado a que la GPU tenga memoria.
+    waited: usize,
     got: usize,
     done: bool,
 }
+
+/// Lo que se espera (ms) antes de cada nuevo intento con la GPU llena. Suele ser cosa de un momento: otro render que está acabando.
+const WAITS: [u64; 4] = [250, 500, 1000, 2000];
 
 impl Frames {
     pub fn open(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
@@ -334,14 +339,14 @@ impl Frames {
             on_cpu(path, stream);
         }
         let dec = Decoder::spawn(&decode_args(path, stream, fps, gpu), frame_bytes(stream, gpu))?;
-        Ok(Self { path: path.into(), stream: stream.clone(), fps, gpu, dec, got: 0, done: false })
+        Ok(Self { path: path.into(), stream: stream.clone(), fps, gpu, dec, waited: 0, got: 0, done: false })
     }
 
     /// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
     pub fn quick(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
         let stream = Stream { frames: 1, ..stream.clone() };
         let dec = Decoder::spawn(&decode_args(path, &stream, fps, false), frame_bytes(&stream, false))?;
-        Ok(Self { path: path.into(), stream, fps, gpu: false, dec, got: 0, done: false })
+        Ok(Self { path: path.into(), stream, fps, gpu: false, dec, waited: 0, got: 0, done: false })
     }
 
     fn pull(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
@@ -351,7 +356,7 @@ impl Frames {
                 return Ok(Some(frame));
             }
             let (ok, said) = self.dec.finish()?;
-            let Self { path, stream: s, fps, gpu, .. } = self;
+            let Self { path, stream: s, fps, gpu, waited, .. } = self;
             if self.got > 0 {
                 cut_short(path, s, *fps, self.got);
                 damaged(path, s, &said);
@@ -362,10 +367,20 @@ impl Frames {
                 if let Some(last) = ending(path, s, *fps, *gpu) {
                     return Ok(Some(last));
                 }
+            } else if *gpu && full(&said) && *waited < WAITS.len() {
+                thread::sleep(Duration::from_millis(WAITS[*waited]));
+                *waited += 1;
+                self.dec = Decoder::spawn(&decode_args(path, s, *fps, true), frame_bytes(s, true))?;
+                continue;
             } else if *gpu {
                 *gpu = false;
-                CPU_ONLY.lock().unwrap().get_or_insert_default().insert(path.clone());
-                on_cpu(path, s);
+                if full(&said) {
+                    // Solo este plano: al archivo no le pasa nada, y el siguiente puede que ya quepa.
+                    warn(path, slow_because(path, &s.source, "the GPU is out of memory"));
+                } else {
+                    CPU_ONLY.lock().unwrap().get_or_insert_default().insert(path.clone());
+                    on_cpu(path, s);
+                }
                 self.dec = Decoder::spawn(&decode_args(path, s, *fps, false), frame_bytes(s, false))?;
                 continue;
             } else if let Some(decoder) = s.source.decoder {
@@ -403,8 +418,16 @@ fn on_cpu(path: &str, s: &Stream) {
 }
 
 pub fn slow(path: &str, source: &Source) -> String {
-    let why = source.cpu_only().unwrap_or("the GPU cannot decode it");
+    slow_because(path, source, source.cpu_only().unwrap_or("the GPU cannot decode it"))
+}
+
+fn slow_because(path: &str, source: &Source, why: &str) -> String {
     format!("{} ({}) is decoded on the CPU, which is slower: {why}", name(path), source.format)
+}
+
+/// Si ffmpeg ha fallado porque a la GPU no le queda memoria, y no por el archivo.
+fn full(said: &str) -> bool {
+    said.contains("CUDA_ERROR_OUT_OF_MEMORY")
 }
 
 /// El archivo ha cambiado: puede que NVDEC ya pueda con él.
@@ -661,6 +684,55 @@ mod tests {
         let frame = got[0].as_ref().unwrap();
         assert_eq!((frame.len(), frame[2 * 9000 + 1]), (160 * 120 * 6, 126));
         assert!(said("test-prores.mov").contains("(prores yuv422p10le) is decoded on the CPU"), "{}", said("test-prores.mov"));
+    }
+
+    #[test]
+    fn distingue_una_gpu_llena_de_un_formato_que_no_puede_leer() {
+        assert!(full("[h264 @ 0x55] decoder->cvdl->cuvidCreateDecoder(&decoder->decoder, params) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory\n[h264 @ 0x55] Failed setup for format cuda: hwaccel initialisation returned error."));
+        assert!(!full("Impossible to convert between the formats supported by the filter 'graph -1 input from stream 0:0' and the filter 'auto_scale_0'"));
+    }
+
+    /// Llena la memoria de la GPU con vídeos a medio decodificar: los grandes, y otros como el que se prueba en lo que dejan libre.
+    fn fill_the_gpu(paths: [&str; 2]) -> Vec<Decoder> {
+        let mut held = Vec::new();
+        for path in paths {
+            let source = Source::probe(path).unwrap();
+            let (w, h) = source.size;
+            let s = stream(0.0, 1.0, 300, w, h, source);
+            while let Some(dec) = Decoder::spawn(&decode_args(path, &s, 30.0, true), frame_bytes(&s, true)).ok().filter(|_| held.len() < 200) {
+                let mut dec = dec;
+                if dec.next_frame().unwrap().is_none() {
+                    break;
+                }
+                held.push(dec);
+            }
+        }
+        held
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg y una GPU NVIDIA"]
+    fn con_la_gpu_llena_espera_y_si_no_se_libera_lo_dice() {
+        let big = make("test-lleno.mp4", &["testsrc2=s=3840x2160:r=30:d=2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast"]);
+        let (waits, gives_up) = (make("test-espera.mp4", &["testsrc2=s=1920x1080:r=30:d=1", "-pix_fmt", "yuv420p"]), make("test-desiste.mp4", &["testsrc2=s=1920x1080:r=30:d=1", "-pix_fmt", "yuv420p"]));
+        let alone = frames(&waits, 0.0, 5, 1280, 720);
+
+        let held = fill_the_gpu([&big, &waits]);
+        let freed = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        let got = frames(&waits, 0.0, 5, 1280, 720);
+        freed.join().unwrap();
+        assert!(got.iter().zip(&alone).all(|(a, b)| a.as_ref().unwrap() == b.as_ref().unwrap()) && got.len() == 5, "los mismos píxeles que a solas");
+        assert_eq!(said("test-espera.mp4"), "");
+
+        let held = fill_the_gpu([&big, &waits]);
+        assert_eq!(frames(&gives_up, 0.0, 5, 1280, 720).len(), 5);
+        assert!(said("test-desiste.mp4").contains("is decoded on the CPU, which is slower: the GPU is out of memory"), "{}", said("test-desiste.mp4"));
+        drop(held);
+        let s = stream(0.0, 1.0, 5, 1280, 720, Source::probe(&gives_up).unwrap());
+        assert!(Frames::open(&gives_up, &s, 30.0).unwrap().gpu, "la próxima vez vuelve a probar con la GPU");
     }
 
     #[test]
