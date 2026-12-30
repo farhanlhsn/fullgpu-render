@@ -381,6 +381,8 @@ Style properties the layout reads: {{CSS_PROPS}}.
   inset or outset; `borderRadius` per corner, also elliptical; any number of `boxShadow`, with spread and `inset`; `outline`; `opacity`; `visibility`.
 - **Images and videos**: `objectFit` and `objectPosition`. An `<Img>` without a size takes the size of its file, and photos are turned as their EXIF data says.
   Inside a line of text they sit on its baseline.
+  Use `<Video>` and `<Audio>` from `@remotion/media`: a plain `<video>` stays on its first frame and a plain `<audio>` is not heard, with a warning, as nobody plays them.
+  Pictures and texts can be as large as the GPU's textures (32768 px per side on recent NVIDIA cards); beyond that they are drawn at a lower resolution.
 - **Transforms**: every function of `transform`, 2D and 3D, and `rotate`, `scale`, `translate`, `transformOrigin`, `perspective`, `perspectiveOrigin`, `transformStyle:
   "preserve-3d"`, `backfaceVisibility`.
 - **Effects**: `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.

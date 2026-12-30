@@ -119,6 +119,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- React components: `flexWrap` places its lines as in Chrome, in rows and in columns: `alignContent` (also with a single line), the height of stretched lines, margins and
+  `position: relative` inside them, and pictures, which keep their own size.
+- Texts and pictures more than 8192 px wide or tall, such as a long news ticker or a panorama, stopped the render. They are drawn whole, up to the size that the GPU can
+  hold (32768 px on recent NVIDIA cards), and at a lower resolution beyond it.
+- A text, a picture or a video that grows from nothing (`fontSize: 0`, `width: 0`) stopped the render, or left it waiting for ever.
+- React components: style values that do not exist, such as a `fontWeight` out of 1 to 1000 or a misspelled `padding` on a button, are skipped as in a browser, and an
+  animated `fontWeight` may have decimals. `verticalAlign` in `%` works on boxes inside a line of text.
+- React components: a plain `<video>` or `<audio>` stopped the render. As in Remotion, nobody plays them: the video shows its first frame, the sound is not heard, and a
+  warning says what to use instead.
+- `check` and `render` say which video is missing when it has no size, instead of failing with "Invalid array length".
 - React components: a page with more than 20 boxes inside lines of text could stop with "text layout did not settle". `margin: auto` centers positioned boxes, boxes inside a
   `<span>` with padding or margins are in their place, `vertical-align: middle` uses the font of the line, and `groove` and `ridge` borders have their two tones.
 - `inset` and `outset` borders without a color are gray whatever the color of the text, as in Chrome.
