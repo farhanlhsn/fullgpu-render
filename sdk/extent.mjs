@@ -26,6 +26,10 @@ export function extentOf(draws, find) {
     }
     let box = union(extentOf(d.draws, find), d.backdrop && sides(d.backdrop.rect));
     if (box && d.clip) box = [Math.max(box[0], d.clip.rect[0]), Math.max(box[1], d.clip.rect[1]), Math.min(box[2], d.clip.rect[0] + d.clip.rect[2]), Math.min(box[3], d.clip.rect[1] + d.clip.rect[3])];
+    if (box && d.matte && !d.matte.invert) {
+      const open = extentOf(d.matte.draws, find);
+      box = open && [Math.max(box[0], open[0]), Math.max(box[1], open[1]), Math.min(box[2], open[2]), Math.min(box[3], open[3])];
+    }
     if (!box) return all;
     const [x0, y0, x1, y1] = box;
     let m = d.matrix ? mat.homography(d.matrix) : mat.FLAT;
@@ -39,7 +43,7 @@ export function extentOf(draws, find) {
 export const turnAbout = (a, x, y) => [Math.cos(a), -Math.sin(a), x - Math.cos(a) * x + Math.sin(a) * y, Math.sin(a), Math.cos(a), y - Math.sin(a) * x - Math.cos(a) * y, 0, 0, 1];
 
 /** Si un group se compone aparte: lo de dentro ya es un solo dibujo. */
-const isLayer = (d) => (d.opacity ?? 1) < 1 || ["blur", "filters", "mask", "blend", "isolate", "backdrop"].some((k) => d[k]);
+const isLayer = (d) => (d.opacity ?? 1) < 1 || ["blur", "filters", "mask", "matte", "blend", "isolate", "backdrop"].some((k) => d[k]);
 
 /** Hasta dónde se salen de su caja un desenfoque y unos filtros. */
 const spill = ({ blur = 0, filters = [] }) =>

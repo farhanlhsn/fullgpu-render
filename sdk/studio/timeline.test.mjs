@@ -90,7 +90,7 @@ test("las composiciones del SDK dan sus pistas a partir de sus nodos", () => {
   const comp = composition({ width: 640, height: 360, fps: 30, durationInFrames: 90 }, ({ frame }) => [
     rect({ x: 0, y: 0, width: 640, height: 360 }),
     frame === 0 && audio({ src: "voz.mp3", from: 15, durationInSeconds: 1 }),
-    sequence({ from: 30, durationInFrames: 30, name: "Demo" }, (local) => [group({ x: 1 }, [video({ src: "v/clip.mp4", durationInFrames: 10 })]), local]),
+    sequence({ from: 30, durationInFrames: 30, name: "Demo" }, (local) => [group({ x: 1, matte: { by: video({ src: "forma.mp4", durationInFrames: 5 }) } }, [video({ src: "v/clip.mp4", durationInFrames: 10 })]), local]),
     sequence({ from: 80 }, () => null),
   ]);
   for (const frame of [0, 40]) sdkTracks(comp.render({ frame, fps: 30 }), { frame, fps: 30, track: list.root });
@@ -98,6 +98,7 @@ test("las composiciones del SDK dan sus pistas a partir de sus nodos", () => {
     [0, "audio", "voz.mp3", 15, 30, "voz.mp3"],
     [0, "sequence", "Demo", 30, 30, undefined],
     [1, "video", "clip.mp4", 30, 10, "v/clip.mp4"],
+    [1, "video", "forma.mp4", 30, 5, "forma.mp4"],
     [0, "sequence", "Sequence", 80, 10, undefined],
   ]);
 });

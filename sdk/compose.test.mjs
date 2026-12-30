@@ -549,6 +549,51 @@ test("group con mask: sus puntos van en el sitio del group, y la opacidad es de 
   await assert.rejects(one({ kind: "star" }), /mask kind/);
 });
 
+test("group con matte: otros nodos, en las coordenadas del group, dicen por dónde se ve", async () => {
+  const one = async (matte, more) => (await drawsOf(group({ x: 10, y: 20, scale: 2, opacity: 0.5, matte, ...more }, rect({ width: 5, height: 5 }))))[0];
+  const shape = rect({ x: 1, y: 2, width: 3, height: 4, opacity: 0.8 });
+  const g = await one(shape);
+  assert.deepEqual([g.kind, g.opacity, g.draws.length, g.draws[0].opacity], ["group", 0.5, 1, 1]);
+  assert.deepEqual([Object.keys(g.matte), g.matte.draws.length, g.matte.draws[0].rect, g.matte.draws[0].opacity], [["draws"], 1, [12, 24, 6, 8], 0.8]);
+  assert.deepEqual([(await one([shape, null, shape])).matte.draws.length, (await one({ by: [shape, [shape]] })).matte.draws.length], [2, 2]);
+  const { draws, ...how } = (await one({ by: shape, mode: "luma", invert: true })).matte;
+  assert.deepEqual(how, { luma: true, invert: true });
+  assert.deepEqual(Object.keys((await one({ by: shape, mode: "alpha", invert: false })).matte), ["draws"]);
+  assert.equal((await one({ by: shape }, { opacity: 1, scale: 1 })).kind, "group", "sin nada más también es una capa");
+  assert.equal((await one(false)).kind, "shape");
+  await assert.rejects(one({ by: shape, mode: "red" }), /matte mode "red" is not supported \(use alpha or luma\)/);
+  await assert.rejects(one({ mode: "luma" }), /matte needs a node, a list of nodes or \{ by: nodes \}/);
+});
+
+test("un matte que no pinta nada lo tapa todo, y al revés no tapa nada", async () => {
+  const at = (matte, opacity) => drawsOf(group({ matte, opacity }, rect({ width: 5, height: 5 })));
+  const later = sequence({ from: 5 }, () => rect({ width: 5, height: 5 }));
+  assert.deepEqual([await at(later), await at([])], [[], []]);
+  assert.deepEqual((await at({ by: later, invert: true })).map((d) => [d.kind, d.matte]), [["shape", undefined]]);
+  assert.deepEqual((await at({ by: later, invert: true }, 0.5)).map((d) => [d.kind, d.opacity]), [["shape", 0.5]]);
+});
+
+test("lo que lleva un matte cuenta como lo demás: sus vídeos, sus sonidos, sus textos y lo que cuesta", async () => {
+  const by = [video({ src: "m.mp4", width: 10, height: 10, volume: 1 }), text({ text: "hola" })];
+  const comp = (opacity) => composition({ width: 100, height: 100, fps: 30, durationInFrames: 30 }, () => group({ opacity, matte: by }, video({ src: "a.mp4", width: 100, height: 100 })));
+  const out = await compile(comp(1), { probe });
+  assert.deepEqual([out.streams.map((s) => s.file).sort(), out.scene.texts.map((t) => t.text), out.audio.clips.length], [["a.mp4", "m.mp4"], ["hola"], 1]);
+  const [{ matte }] = out.frames[0].draws;
+  assert.ok(out.streams.some((s) => s.id === matte.draws[0].source && s.file === "m.mp4"));
+  const hidden = await compile(comp(0), { probe });
+  assert.deepEqual([hidden.frames[0].draws, hidden.streams, hidden.audio.clips.length], [[], [], 1], "lo que no se ve se sigue oyendo");
+  const shape = { kind: "shape" };
+  assert.equal(drawCount([{ kind: "group", matte: { draws: [shape, shape] }, draws: [shape] }]), 5, "tres dibujos, lo que deja ver y mezclarlo");
+});
+
+test("un matte, un recorte con esquinas distintas y una máscara van juntos", async () => {
+  const shape = rect({ width: 3, height: 4 });
+  const mask = { kind: "linear", from: [0, 0], to: [100, 0], stops: [[0, 1], [1, 0]] };
+  const clip = { x: 0, y: 0, width: 100, height: 50, radius: [10, 0, 0, 0] };
+  const [g] = await drawsOf(group({ matte: shape, clip, mask, blur: 3 }, rect({ width: 5, height: 5 })));
+  assert.deepEqual([g.mask.kind, g.matte.draws.length, g.draws[0].mask.kind, g.draws[0].blur, g.draws[0].matte], ["linear", 1, "box", 3, undefined]);
+});
+
 test("drawCount: una máscara es una capa, y también un clip que no cabe en un solo recorte con el de fuera", () => {
   const shape = { kind: "shape" };
   const clip = (rect, radius, draws, rest) => ({ kind: "group", clip: { rect, radius }, draws, ...rest });

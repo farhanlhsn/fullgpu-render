@@ -55,3 +55,11 @@ test("overlaps: los grupos cuentan enteros por fuera y, si no son una capa, tamb
   assert.equal(pair({ kind: "group", filters: [{ kind: "shadow", offset: [20, 0], sigma: 1, color: [0, 0, 0, 1] }], draws: [fill(0, 0, 10, 10)] }, fill(25, 0, 10, 10)), true);
   assert.equal(pair({ kind: "group", filters: [{ kind: "color", matrix: [] }], draws: [fill(0, 0, 10, 10)] }, fill(15, 0, 10, 10)), false);
 });
+
+test("un group con matte es un solo dibujo, y no ocupa más que lo que deja ver", () => {
+  const group = (matte) => ({ kind: "group", matte, draws: [fill(0, 0, 100, 100), fill(0, 0, 100, 100)] });
+  assert.equal(overlaps([group({ draws: [fill(10, 20, 5, 5)] })], find), false);
+  assert.deepEqual(extentOf([group({ draws: [fill(10, 20, 5, 5)] })], find), [10, 20, 15, 25]);
+  assert.deepEqual(extentOf([group({ draws: [fill(10, 20, 5, 5)], invert: true })], find), [0, 0, 100, 100]);
+  assert.equal(extentOf([group({ draws: [] })], find), null);
+});

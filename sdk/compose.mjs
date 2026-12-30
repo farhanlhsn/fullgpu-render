@@ -100,10 +100,11 @@ export const audio = (props) => ({ type: "audio", ...props });
  * filter: "brightness(1.2) drop-shadow(0 4px 8px #000)"; backdrop: { filter, x, y, width, height, radius } filtra lo que hay
  * detrás; chromaKey: true o "#00b140" o { color, tolerance, softness, spill, shrink, view } quita una pantalla de ese color, y grade:
  * { exposure, contrast, saturation, curves, lut... } corrige el color, por ese orden y antes de blur y filter (ver grade.mjs);
- * blend: "multiply"...; clip: { x, y, width, height, radius }; mask (ver placeMask). isolate: true lo compone siempre como
+ * blend: "multiply"...; clip: { x, y, width, height, radius }; mask (ver placeMask); matte: otros nodos, que no se pintan y dicen
+ * por dónde se ven los hijos, o { by: nodos, mode: "alpha" | "luma", invert }. isolate: true lo compone siempre como
  * una capa: con opacity, lo que se solapa dentro no se transparenta entre sí, y lo que se mezcla no ve lo de fuera.
  * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto), blur y todo lo demás
- * menos clip, mask e isolate.
+ * menos clip, mask, matte e isolate.
  */
 export const group = (props, children) => ({ type: "group", ...props, children });
 /** Tramo de tiempo: `render(frameLocal)` solo se llama entre `from` y `from + durationInFrames`. `name`: cómo sale en el Studio. */
@@ -272,6 +273,16 @@ function placeMask({ kind, ...m }, { tx, ty, s }) {
   throw new Error(`unknown mask kind: ${kind} (use linear, radial, ellipse or polygon)`);
 }
 
+/** matte de un group -> { by, luma, invert }, o null si no lleva. */
+function matteOf({ matte }) {
+  if (!matte) return null;
+  if (Array.isArray(matte) || matte.type) return { by: matte };
+  const { by, mode = "alpha", invert } = matte;
+  if (by === undefined) throw new Error("matte needs a node, a list of nodes or { by: nodes }");
+  if (mode !== "alpha" && mode !== "luma") throw new Error(`matte mode "${mode}" is not supported (use alpha or luma)`);
+  return { by, ...(mode === "luma" && { luma: true }), ...(invert && { invert: true }) };
+}
+
 /** Texto con sombras -> los nodos que lo pintan, de atrás adelante: su fondo, cada sombra (la primera, encima) y el texto. */
 function shadowed(node) {
   const shadowOf = (p) => JSON.stringify(listOf(p?.shadow === undefined ? node.shadow : p.shadow));
@@ -363,7 +374,7 @@ const isPlain = (n) => !WARPS.some((k) => n[k] != null) && !Array.isArray(n.scal
 const NEARLY_OPAQUE = 0.998;
 
 /** Lo que hace de un group una sola capa, que en CSS aplana lo que lleve dentro en 3D. */
-const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || Boolean(n.grade || n.chromaKey) || n.isolate === true;
+const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || Boolean(n.matte || n.grade || n.chromaKey) || n.isolate === true;
 
 // ---------- Filtros y mezclas de un group ----------
 
@@ -387,7 +398,7 @@ function looksBehind(draws) {
     if (d.kind !== "group") continue;
     if (d.blend) out.blend = true;
     if (d.backdrop) out.backdrop = true;
-    if (d.isolate || d.blend || d.blur || d.filters || d.mask || (d.opacity ?? 1) < 1) continue;
+    if (d.isolate || d.blend || d.blur || d.filters || d.mask || d.matte || (d.opacity ?? 1) < 1) continue;
     const inner = looksBehind(d.draws);
     out.blend ||= inner.blend;
     out.backdrop ||= inner.backdrop;
@@ -542,7 +553,7 @@ export const probeSizeLater = async (file) => shownSize(await probeLater(file));
 function videosIn(node, frame) {
   if (Array.isArray(node)) return node.flatMap((n) => videosIn(n, frame));
   if (!node || node.opacity <= 0) return [];
-  if (node.type === "group") return videosIn(node.children, frame);
+  if (node.type === "group") return videosIn([node.children, node.matte?.by ?? node.matte], frame);
   if (node.type === "transition") return videosIn([node.before, node.after], frame);
   const local = frame - (node.from ?? 0);
   if (local < 0 || local >= (node.durationInFrames ?? Infinity)) return [];
@@ -633,9 +644,9 @@ export const drawCount = (draws, outer = null) =>
     if (d.kind === "transition") return n + 1 + drawCount(d.before) + drawCount(d.after);
     if (d.kind !== "group") return n + 1;
     const steps = [...(d.blur ? [{ kind: "blur", sigma: d.blur }] : []), ...(d.filters ?? [])];
-    const layer = steps.length || (d.opacity ?? 1) < 1 || d.mask || d.blend || d.isolate;
+    const layer = steps.length || (d.opacity ?? 1) < 1 || d.mask || d.matte || d.blend || d.isolate;
     const blend = layer ? passes(steps) + 1 + (d.blend && !["screen", "plus-lighter"].includes(d.blend) ? 1 : 0) : 0;
-    const behind = d.backdrop ? passes(d.backdrop.filters) + 2 : 0;
+    const behind = (d.backdrop ? passes(d.backdrop.filters) + 2 : 0) + (d.matte ? drawCount(d.matte.draws) + 1 : 0);
     const turned = d.rotate != null || d.matrix != null;
     const clip = d.clip ? { ...d.clip, turned } : outer && { ...outer, turned: outer.turned || turned };
     const apart = d.clip && outer && !oneClip({ ...outer, turned: outer.turned || turned }, d.clip) ? 1 : 0;
@@ -1287,6 +1298,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       if (node.isolate === true) fx.isolate = true;
       if (mask) fx.mask = true;
     }
+    const matte = matteOf(node);
+    if (matte) {
+      const { by, ...how } = matte;
+      const shape = [];
+      await walk(by, { ...own, o: opacity > 0 ? 1 : 0 }, shape);
+      if (opacity > 0 && (shape.length || !how.invert)) fx.matte = { draws: shape, ...how };
+    }
     let layer = Object.keys(fx).length > 0 || solid.has(node);
     // Como una capa, la opacidad se aplica a lo ya compuesto y no a cada hijo.
     let inner = [];
@@ -1304,7 +1322,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       } else if (node.isolate && blend) layer = fx.isolate = true;
     }
     if (!turn && !layer && !clip) return void draws.push(...inner);
-    if (!inner.length && !fx.backdrop) return;
+    if ((!inner.length && !fx.backdrop) || (fx.matte && !fx.matte.draws.length)) return;
     const g = { kind: "group", draws: inner, ...turn };
     if (layer) Object.assign(g, fx, { mask: undefined, opacity });
     // El recorte y la máscara van en las coordenadas de los hijos, y giran con ellos.

@@ -57,7 +57,7 @@ const round = (v) => Math.round(v * 100) / 100;
 export function sdkTracks(node, { frame, fps, track, start = 0, end = Infinity }) {
   if (Array.isArray(node)) {
     for (const n of node) sdkTracks(n, { frame, fps, track, start, end });
-  } else if (node?.type === "group") sdkTracks(node.children, { frame, fps, track, start, end });
+  } else if (node?.type === "group") sdkTracks([node.children, node.matte?.by ?? node.matte], { frame, fps, track, start, end });
   else if (node?.type === "sequence") {
     const from = start + node.from;
     const to = Math.min(end, from + node.durationInFrames);
