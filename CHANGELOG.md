@@ -22,6 +22,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Audio: any number of files at once, `volume` (a number or a function in React components, a value per frame in the SDK) for
   fades and ducking, `playbackRate` with or without `preservePitch`, `loop`, `loopVolumeCurveBehavior`, and the sound of
   `<Video>`. In the SDK, `video()` plays its sound when it has a `volume`.
+- Sound treatment, on `audio()` and `video()` in the SDK and on `<Audio>` and `<Video>`: `denoise` (background noise), `loudness` (a file at a number of LUFS),
+  `audioEffects` (high and low pass, shelves, peak, compressor, true-peak limiter and reverb) and `duck` (music that lowers itself while a voice plays). The Studio
+  and the web player play them too. Layout JSON: optional `denoise`, `loudness`, `effects` and `duck` on audio clips, and `endSec`.
+- `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.
 - Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
   `letterSpacing`, `normalLineHeight` and `spans` (a span with `box` reserves room for something drawn apart; `--measure`

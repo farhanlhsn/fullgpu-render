@@ -108,6 +108,8 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Audio: any number of `<Audio>` files play together, with `volume` (a number, or a function of the frame for fades),
   `playbackRate` and `loop`. A `<Video>` plays its own sound: pass `muted` if you do not want it, and do not add an `<Audio>`
   with the same file on top. In the SDK, `video()` is silent unless you pass `volume`.
+- Music under a voice: `duck` on the music lowers it while the voice plays; do not write that curve by hand. `loudness={-16}` evens out voices, `denoise` cleans a noisy
+  recording, and `audioEffects` has EQ, compressor, limiter and reverb. `--loudness -14` sets the level of the final mix. Details in "Treating the sound" of the reference.
 - 3D transforms, filters, `backdropFilter`, blend modes, CSS grid and `<table>` work as in a browser. A blur or a backdrop as large as the frame is the most
   expensive thing you can draw; dozens of them slow the render down.
 - Icons, lines and charts: use `<svg>` (icon packages such as lucide-react, `@remotion/shapes`, `@remotion/paths` and d3 scales

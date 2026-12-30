@@ -211,8 +211,8 @@ regions, voice-over) took **~10 min** in Remotion and **43 s** in the native eng
   - ffmpeg NVDEC with GPU scaling (`scale_cuda`) per clip;
   - wgpu composition, then RGB→NV12 on the GPU, so only 1.5 bytes per pixel are read back;
   - a 3-slot readback ring feeding ffmpeg NVENC;
-  - sound mixed in parallel with the picture: ffmpeg decodes each file once, the engine adds the clips up with their volume
-    curves, and the result is muxed without re-encoding the video.
+  - sound mixed in parallel with the picture: ffmpeg decodes each file once, the engine applies the effects of each clip and adds
+    them up with their volume curves, and the result is muxed without re-encoding the video.
 - **Node and Rust at the same time.** The CLI hands frames to the engine as it compiles them, so rendering starts before the last
   frame has been laid out.
 - **SVG** is drawn by [resvg](https://github.com/linebender/resvg) at the size it is shown. Like texts, SVGs are drawn on CPU threads a
@@ -319,6 +319,7 @@ Early preview: the API may change. It is not a browser: most of the CSS that vid
 - [x] Italic, letter spacing and per-word text styles
 - [x] Words that move on their own inside a paragraph
 - [x] Audio: several files, volume and fades, speed, loops, the sound of `<Video>`
+- [x] Sound treatment: noise reduction, loudness (LUFS), EQ, compressor, limiter, reverb and automatic ducking
 - [x] SVG: icons, lines and charts
 - [x] Text shadows, underlines, clipping and gradient masks
 - [x] Streaming draw lists from Node to Rust
