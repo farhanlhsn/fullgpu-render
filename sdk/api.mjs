@@ -490,3 +490,4 @@ export async function still(options) {
 }
 
 export { render as renderVideo, still as renderStill };
+export { transcribe } from "./transcribe.mjs";

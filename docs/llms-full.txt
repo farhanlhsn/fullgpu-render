@@ -39,6 +39,8 @@ Usage:
                                                            features, missing media
   fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
+  fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
+                                                           the words that are said and when, on the GPU (transcribe --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -85,6 +87,7 @@ Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
   FULLGPU_CHROME        path to the browser that draws the web pages of <iframe> (default: an installed Chrome,
                         Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)
+  FULLGPU_WHISPER       folder with your own build of whisper.cpp for `transcribe` (default: it is built the first time)
 ```
 
 ### JSON output (`--json`)
@@ -100,6 +103,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
   render (media that is missing or cannot be read, missing font files); `warnings` are effects that will be skipped and videos that are slow to decode, cut
   short or shown with wrong colors. It reads the files but does not decode them, so damage in the middle of one is only seen by `render` and the Studio. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
+- `transcribe`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
 Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments, 130 cancelled (Ctrl-C leaves no half-written file).
@@ -152,6 +156,57 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
 
 They cannot change while a sound plays (`volume` can): the first values stay, with a warning. The turns of a `loop` go through the effects as one sound. With `--frames`, effects
 start from silence on the first frame.
+
+## Captions from a voice
+
+```bash
+npx fullgpu transcribe voice.mp4 public/captions.json captions.srt --language id --prompt "Lumia, Remotion"
+```
+
+It writes the words that are said in an audio or video file, with the time of each one. It runs Whisper large-v3-turbo on the GPU of this computer; nothing is
+uploaded. The extension of each output chooses its format:
+
+- `.json`: `[{ "text": " word", "startMs": 3300, "endMs": 3920, "timestampMs": 3610, "confidence": 0.97 }]`, the `Caption[]` of `@remotion/captions`. `text` keeps the
+  space before the word. `timestampMs` is the middle, `confidence` goes from 0 to 1, and `pageBreakAfter: true` marks the end of a phrase.
+- `.srt` and `.vtt`: subtitles in lines of up to 42 characters. `.txt`: the text, one phrase per line.
+
+Options:
+
+- `--language <code>`: the language that is spoken. Without it, it is detected once for the whole file.
+- `--prompt <text>`: names and words that it would misspell.
+- `--model <file>`: another [whisper.cpp model](https://huggingface.co/ggerganov/whisper.cpp) (`ggml-*.bin`). Keep its file name: the times of the words depend on it.
+
+What to expect:
+
+- The first run downloads the model (574 MB) and builds whisper.cpp, which takes a couple of minutes and needs cmake, glslc and a C++ compiler; the error says how to
+  install them. `FULLGPU_WHISPER` is a folder with your own `whisper-cli` and `whisper-vad-speech-segments`. It is tested on Linux.
+- 8.5 minutes of speech take 18 s on an RTX 5060, with 1.3 GB of GPU memory.
+- At every pause the times come from the voice detector. Between words said without a pause they are an estimate: checked against 122 pauses, half were within 0.04 s
+  and nine out of ten within 0.12 s for long pauses and 0.17 s for short ones.
+- Numbers come out as digits ("80%"), and names may be misspelled: read the text, and correct the JSON if needed. It does not tell speakers apart, and it does not translate.
+- The times are those of the file: if the video starts at another point (`startFrom`) or plays at another speed, move them the same way.
+
+In React, load the JSON with `import` or `fetch(staticFile())` and use `createTikTokStyleCaptions()` of `@remotion/captions`. In the SDK:
+
+```js
+import { composition, text, captionPages } from "fullgpu-render";
+import captions from "./captions.json" with { type: "json" };
+
+const pages = captionPages(captions, { maxWords: 5 });
+export default composition({ width: 1080, height: 1920, fps: 30, durationInFrames: 300 }, ({ frame, fps }) => {
+  const now = (frame / fps) * 1000;
+  const page = pages.find((p) => now >= p.startMs && now < p.endMs);
+  return page && text({ x: 540, y: 960, size: 100, maxWidth: 900,
+    text: page.words.map((w) => ({ text: w.text, color: now >= w.startMs && now < w.endMs ? "#7CF3CF" : "#FFFFFF" })) });
+});
+```
+
+`captionPages(captions, { maxWords = 6, maxChars = 42, maxGapMs = 600 })` returns `[{ text, startMs, endMs, words: [{ text, startMs, endMs }] }]`. A new page starts after a
+sentence, a phrase, or a silence longer than `maxGapMs`, or when the words do not fit (after a comma if there is one). A page stays until the next one starts, unless
+there is such a silence. [`examples/captions.mjs`](https://github.com/WassimAarab08/fullgpu-render/blob/main/examples/captions.mjs) is a complete video.
+
+From a program: `const { captions, language, durationSeconds, warnings } = await transcribe({ input: "voice.mp4" })`, with the options `language`, `prompt`, `model`, `signal`,
+`onLog` and `onProgress({ stage, progress })` (`"download"`, `"build"`, `"listen"`, `"transcribe"`).
 
 ## Color and green screen
 

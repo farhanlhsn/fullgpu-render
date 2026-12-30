@@ -27,6 +27,8 @@ export const USAGE = `Usage:
                                                            features, missing media
   fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
+  fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
+                                                           the words that are said and when, on the GPU (transcribe --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -72,7 +74,8 @@ Options of render:
 Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
   FULLGPU_CHROME        path to the browser that draws the web pages of <iframe> (default: an installed Chrome,
-                        Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)`;
+                        Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)
+  FULLGPU_WHISPER       folder with your own build of whisper.cpp for \`transcribe\` (default: it is built the first time)`;
 
 const COMMANDS = {
   render: { positional: [2, 3], out: true },
@@ -323,6 +326,9 @@ async function doctor() {
     const why = glMissing();
     add(!why, why ? `WebGL does not work: @kmamal/gl ${why}` : `WebGL: ${glName()}`, "Only needed by projects that use it: update the GPU driver", true);
   }
+  const { findWhisper, missingTools } = await import("./whisper.mjs");
+  const whisper = findWhisper();
+  add(!!whisper, whisper ? `Transcription: ${whisper.cli}` : "Transcription is not set up", `Only needed by \`fullgpu transcribe\`: ${missingTools() ?? "the first time, it downloads the model and builds whisper.cpp"}`, true);
   const { findChrome, NO_CHROME } = await import("./chrome.mjs");
   let browser = null;
   let absent = NO_CHROME;
@@ -348,7 +354,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", serve: "./serve.mjs" };
+const OWN = { bundle: "./bundle.mjs", serve: "./serve.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {
