@@ -3,8 +3,14 @@
 /// Hasta esta ampliación el raster normal se ve igual de nítido que uno a medida (comparado con Chrome).
 pub const SOFT_FROM: f32 = 1.25;
 
-/// Bytes de un solo raster.
+/// Bytes de un solo raster ampliado.
 pub const MAX_RASTER: f32 = (64 << 20) as f32;
+
+/// Lado máximo de un raster ampliado: de ahí solo pasan los que ya son así de grandes.
+pub const MAX_SIDE: u32 = 8192;
+
+/// Bytes de uno sin ampliar.
+const MAX_NORMAL: f32 = (256 << 20) as f32;
 
 /// Ampliación con la que se rasteriza un texto que se dibuja a escala `scale` (sobre la de la salida): 1 si basta el normal; si no, x2, x4, x8...
 /// (la siguiente a la del dibujo). Son fijas para que un fotograma suelto (`still`) salga igual que en el vídeo.
@@ -17,17 +23,18 @@ pub fn step(scale: f32) -> u32 {
 }
 
 /// Lo que de verdad se amplía un raster normal de `size` px en una salida ampliada `base` veces: `base * step`, si cabe en una
-/// textura y no gasta demasiado.
+/// textura y no gasta demasiado. Uno que no cabe ni sin ampliar (un rótulo larguísimo, unas letras enormes) se encoge.
 pub fn enlarge(step: u32, base: f32, size: [u32; 2], max_side: u32) -> f32 {
     let wanted = base * step as f32;
-    if wanted <= 1.0 {
-        return wanted;
-    }
     let [w, h] = size.map(|v| v.max(1) as f32);
-    let side = (max_side - 1) as f32;
-    let k = wanted.min(side / w).min(side / h).min((MAX_RASTER / (w * h * 4.0)).sqrt());
+    let room = |side: u32, bytes: f32| ((side - 1) as f32 / w.max(h)).min((bytes / (w * h * 4.0)).sqrt());
+    let plain = |k: f32| k.min(room(max_side, MAX_NORMAL));
+    if wanted <= 1.0 {
+        return plain(wanted);
+    }
+    let k = wanted.min(room(max_side.min(MAX_SIDE), MAX_RASTER));
     if k < wanted && k <= SOFT_FROM {
-        1.0
+        plain(1.0)
     } else {
         k
     }
@@ -50,6 +57,17 @@ mod tests {
         let k = enlarge(4, 1.0, [1600, 1200], 8192);
         assert!((1600.0 * k * 1200.0 * k * 4.0 - MAX_RASTER).abs() < 100.0, "{k}");
         assert_eq!(enlarge(2, 1.0, [7000, 50], 8192), 1.0, "ampliarlo tan poco no merece la pena");
+    }
+
+    #[test]
+    fn lo_que_no_cabe_ni_a_su_tamano_se_encoge_hasta_que_quepa() {
+        // Un rótulo que pasa, de más de 8192 px, se queda como es si la GPU puede.
+        assert_eq!(enlarge(1, 1.0, [22508, 90], 32768), 1.0);
+        assert_eq!(enlarge(2, 1.0, [22508, 90], 32768), 1.0, "y ampliado no gasta más");
+        assert_eq!([1, 2].map(|step| enlarge(step, 1.0, [22508, 90], 16384)), [16383.0 / 22508.0; 2]);
+        // Unas letras enormes, por lo que gastan.
+        let k = enlarge(1, 1.0, [30000, 8000], 32768);
+        assert!((30000.0 * k * 8000.0 * k * 4.0 - 268435456.0).abs() < 1000.0, "{k}");
     }
 
     #[test]

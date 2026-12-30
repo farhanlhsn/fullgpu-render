@@ -299,7 +299,7 @@ fn decode_image(path: &str) -> anyhow::Result<crate::text::TextImage> {
     let (w, h) = dims.trim().split_once('x').ok_or_else(|| anyhow::anyhow!("could not read the size of {path}"))?;
     let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
     let out = Command::new("ffmpeg").args(["-v", "error", "-noautorotate", "-i", path, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output()?;
-    anyhow::ensure!(out.status.success() && out.stdout.len() == (w * h * 4) as usize, "ffmpeg could not decode {path}");
+    anyhow::ensure!(out.status.success() && out.stdout.len() == w as usize * h as usize * 4, "ffmpeg could not decode {path}");
     let mut rgba = out.stdout;
     premultiply(&mut rgba);
     Ok(crate::text::TextImage { w, h, rgba, bleed: [0, 0] })

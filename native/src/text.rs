@@ -1084,7 +1084,7 @@ impl TextRasterizer {
     #[cfg(test)]
     pub fn raster_with(&mut self, text: &str, size: f32, color: [f32; 4], weight: u16, max_width: Option<f32>, family: Option<&str>) -> TextImage {
         let spec = TextSpec { text: text.into(), font_size: size, weight: Some(weight), max_width, font: family.map(Into::into), ..Default::default() };
-        self.paint(&spec, color, 1.0)
+        self.paint(&spec, color, &|_| 1.0).0
     }
 
     /// Rasteriza un texto del layout con su color.
@@ -1095,14 +1095,20 @@ impl TextRasterizer {
 
     /// El mismo raster `k` veces más grande: cada glifo se dibuja a ese tamaño donde ya estaba (no se vuelve a repartir el
     /// texto en líneas), así que ocupa lo mismo que el normal ampliado y se ve nítido. `bleed` sigue en px sin ampliar.
+    #[cfg(test)]
     pub fn raster_at(&mut self, spec: &TextSpec, k: f32) -> TextImage {
-        self.paint(spec, hex_color(&spec.color), k)
+        self.raster_by(spec, &|_| k).0
+    }
+
+    /// El mismo, ampliado lo que diga `scale` del tamaño normal: también devuelve ese tamaño y la ampliación.
+    pub fn raster_by(&mut self, spec: &TextSpec, scale: &dyn Fn([u32; 2]) -> f32) -> (TextImage, [u32; 2], f32) {
+        self.paint(spec, hex_color(&spec.color), scale)
     }
 
     /// Lienzo vacío para una caja de `w` x `h` px con sus márgenes, ampliado `k` veces.
-    fn blank(w: u32, h: u32, bleed: [u32; 2], k: f32) -> TextImage {
-        let (w, h) = ((w as f32 * k).ceil() as u32, (h as f32 * k).ceil() as u32);
-        TextImage { w, h, rgba: vec![0u8; (w * h * 4) as usize], bleed }
+    fn blank(size: [u32; 2], bleed: [u32; 2], k: f32) -> TextImage {
+        let [w, h] = size.map(|v| (v as f32 * k).ceil() as u32);
+        TextImage { w, h, rgba: vec![0u8; w as usize * h as usize * 4], bleed }
     }
 
     /// Un glifo de una línea con línea base `base`: con qué clave se pinta y a qué píxel de la imagen va su origen.
@@ -1245,7 +1251,7 @@ impl TextRasterizer {
         }
     }
 
-    fn paint_styled(&mut self, spec: &TextSpec, color: [f32; 4], k: f32) -> TextImage {
+    fn paint_styled(&mut self, spec: &TextSpec, color: [f32; 4], scale: &dyn Fn([u32; 2]) -> f32) -> (TextImage, [u32; 2], f32) {
         let s = self.layout_styled(spec, color);
         let most = |f: &dyn Fn(&Run) -> f32| s.runs.iter().map(f).fold(0.0f32, f32::max).ceil() as u32;
         // Tinta fuera de la caja: la inclinación, lo que recorta un espaciado negativo, las letras más altas que su línea y
@@ -1256,7 +1262,9 @@ impl TextRasterizer {
         let bleed = [most(&|r| if r.italic { r.size * 0.35 } else { 0.0 }) + most(&|r| -r.letter_spacing) + stroke + over, vpad(most(&|r| r.size) as f32).max(below) + stroke];
         let grid = Grid::of(spec);
         let bleed = [grid.margin(PAD as u32 + bleed[0]) - PAD as u32, grid.margin(bleed[1])];
-        let mut img = Self::blank(s.box_w.ceil() as u32 + 2 * (PAD as u32 + bleed[0]), s.height.ceil() as u32 + 2 * bleed[1], bleed, k);
+        let size = [s.box_w.ceil() as u32 + 2 * (PAD as u32 + bleed[0]), s.height.ceil() as u32 + 2 * bleed[1]];
+        let k = scale(size);
+        let mut img = Self::blank(size, bleed, k);
         let pen = Pen { pad: [PAD + bleed[0] as i32, bleed[1] as i32], k, grid, flat: spec.flat };
         for row in &s.lines {
             let (over, under): (Vec<_>, Vec<_>) = row.strokes(&s.runs).into_iter().partition(|(r, _)| r.line == Line::LineThrough);
@@ -1268,12 +1276,12 @@ impl TextRasterizer {
                 self.draw_rule(&mut img, row, &s.runs, pen, stroke);
             }
         }
-        img
+        (img, size, k)
     }
 
-    fn paint(&mut self, spec: &TextSpec, color: [f32; 4], k: f32) -> TextImage {
+    fn paint(&mut self, spec: &TextSpec, color: [f32; 4], scale: &dyn Fn([u32; 2]) -> f32) -> (TextImage, [u32; 2], f32) {
         if Self::is_styled(spec) {
-            return self.paint_styled(spec, color, k);
+            return self.paint_styled(spec, color, scale);
         }
         let line_h = Self::line_height(spec);
         let top = if spec.line_height.is_some() { vpad(spec.font_size) } else { 0 };
@@ -1282,7 +1290,9 @@ impl TextRasterizer {
         let align = alignment(spec);
         let out = |r: &cosmic_text::LayoutRun| spill(r.glyphs, r.line_w, box_w, align).unwrap_or_default();
         let over = buf.layout_runs().map(|r| out(&r).1).fold(0.0f32, f32::max).ceil() as u32;
-        let mut img = Self::blank(box_w.ceil() as u32 + 2 * (PAD as u32 + over), (lines as f32 * line_h).ceil() as u32 + 2 * top, [over, 0], k);
+        let size = [box_w.ceil() as u32 + 2 * (PAD as u32 + over), (lines as f32 * line_h).ceil() as u32 + 2 * top];
+        let k = scale(size);
+        let mut img = Self::blank(size, [over, 0], k);
         let pen = Pen { pad: [PAD + over as i32, top as i32], k, grid: Grid(1.0), flat: spec.flat };
         for run in buf.layout_runs() {
             let (shift, _) = out(&run);
@@ -1294,7 +1304,7 @@ impl TextRasterizer {
                 }
             }
         }
-        img
+        (img, size, k)
     }
 }
 

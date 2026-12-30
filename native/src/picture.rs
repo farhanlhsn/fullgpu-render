@@ -92,6 +92,20 @@ pub fn with_levels(mut img: TextImage) -> TextImage {
     img
 }
 
+/// Una imagen con sus versiones reducidas, sin las que no quepan en una textura de `max_side` px de lado.
+pub fn fitting(mut img: TextImage, max_side: u32) -> TextImage {
+    let mut skipped = 0;
+    for [w, h] in levels(img.w, img.h) {
+        (img.w, img.h) = (w, h);
+        if w.max(h) <= max_side {
+            break;
+        }
+        skipped += w as usize * h as usize * 4;
+    }
+    img.rgba.drain(..skipped);
+    img
+}
+
 /// Media de cada bloque de 2 x 2; por el lado impar, de tres con el del medio contado dos veces.
 fn halve(src: &[u8], [w, h]: [u32; 2], [nw, nh]: [u32; 2]) -> Vec<u8> {
     let taps = |odd: bool| -> &'static [(usize, u32)] { if odd { &[(0, 1), (1, 2), (2, 1)] } else { &[(0, 1), (1, 1)] } };
@@ -142,6 +156,16 @@ mod tests {
         assert_eq!(shown(6), ([2, 3], vec![4, 1, 5, 2, 6, 3]));
         assert_eq!(shown(7), ([2, 3], vec![6, 3, 5, 2, 4, 1]));
         assert_eq!(shown(8), ([2, 3], vec![3, 6, 2, 5, 1, 4]));
+    }
+
+    #[test]
+    fn una_imagen_mayor_que_una_textura_se_queda_en_la_primera_mitad_que_quepa() {
+        let of = |side| {
+            let img = fitting(with_levels(gray(8, 2, &[9; 16])), side);
+            ([img.w, img.h], img.rgba.len() / 4)
+        };
+        assert_eq!(of(8), ([8, 2], 16 + 4));
+        assert_eq!(of(7), ([4, 1], 4));
     }
 
     #[test]

@@ -574,6 +574,8 @@ impl Compositor {
         let wanted = if cfg!(feature = "zerocopy") { wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD } else { wgpu::Features::empty() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: adapter.features() & wanted,
+            // El normal (8192 px) no da para un rótulo muy largo ni para una foto muy grande.
+            required_limits: wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d, ..Default::default() },
             ..Default::default()
         }))?;
         // Sin la GPU no hay nada que hacer, y lo que se le ha pedido no va a llegar.
@@ -765,6 +767,11 @@ impl Compositor {
     /// Lado máximo de una textura.
     pub fn max_side(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
+    }
+
+    /// Lado máximo de una capa: con más, una que se sale mucho del lienzo gastaría demasiado.
+    fn layer_side(&self) -> u32 {
+        self.max_side().min(8192.max(self.w).max(self.h))
     }
 
     fn write(&self, tex: &wgpu::Texture, data: &[u8], bytes_per_row: u32, w: u32, h: u32) {
@@ -1074,7 +1081,7 @@ impl Compositor {
         if *effect == Effect::LightLeak {
             return self.push(rec, &pipe, u, turn, to, &[]);
         }
-        let limit = self.device.limits().max_texture_dimension_2d as f32;
+        let limit = self.layer_side() as f32;
         let (x0, y0) = (x.floor(), y.floor());
         let (x1, y1) = ((x + w).ceil().min(x0 + limit), (y + h).ceil().min(y0 + limit));
         let dims = [(x1 - x0) as u32, (y1 - y0) as u32];
@@ -1115,7 +1122,7 @@ impl Compositor {
         let whole = turn.bounds(b.rect);
         let seen = overlap(whole, onto.seen());
         let f = (1u32 << most_halvings(&b.filters)) as f32;
-        let limit = self.device.limits().max_texture_dimension_2d as f32;
+        let limit = self.layer_side() as f32;
         let span = |k: usize| {
             let m = reach(&b.filters).min((limit - (seen[k + 2] - seen[k])) / 2.0 - f).max(0.0);
             (((seen[k] - m) / f).floor() * f, ((seen[k + 2] + m) / f).ceil() * f)
@@ -1309,7 +1316,7 @@ impl Compositor {
         let f = (1u32 << levels) as f32;
         // Hace falta lo que se ve más 3 sigmas alrededor: lo que queda fuera del lienzo también tiñe el borde. La esquina
         // va a múltiplos de `f` para que la reducción no tiemble cuando el contenido se mueve.
-        let limit = self.device.limits().max_texture_dimension_2d as f32;
+        let limit = self.layer_side() as f32;
         let seen = to.seen();
         let a = match flat {
             None => seen,
@@ -1378,7 +1385,7 @@ impl Compositor {
         let old = rec.layers.get(&key).map_or((0, 0), |t| (t.w, t.h));
         if old.0 < w || old.1 < h {
             use wgpu::TextureFormat as F;
-            let limit = self.device.limits().max_texture_dimension_2d;
+            let limit = self.layer_side();
             let (w, h) = (w.next_multiple_of(256).min(limit).max(old.0), h.next_multiple_of(256).min(limit).max(old.1));
             let format = if key.1 == 0 && [0, BEFORE, AFTER].contains(&key.2) { self.canvas } else { F::Rgba16Float };
             let new = || {
@@ -1513,6 +1520,22 @@ mod tests {
     fn usa_la_nvidia_y_los_shaders_validan() {
         let c = Compositor::new(64, 32, "#F4F1EC").unwrap();
         assert_eq!(c.adapter.vendor, 0x10DE, "adaptador: {:?}", c.adapter);
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_texto_y_una_imagen_de_mas_de_8192_px_se_ven_enteros() {
+        use crate::{rasters::{Key, Raster}, text::TextImage};
+        let mut c = Compositor::open().unwrap();
+        c.output(Pixels::Rgba, Color::Bt709);
+        c.resize(20, 8, "#000000");
+        let wide = |w: u32| TextImage { w, h: 8, rgba: (0..8 * w).flat_map(|i| if i % w >= w - 10 { [255, 0, 0, 255] } else { [0, 255, 0, 255] }).collect(), ..Default::default() };
+        c.add(&Key::Image("i".into()), &Raster::from(wide(12000)));
+        // El final: 10 px verdes y 10 rojos.
+        let draws = r#"[{"kind":"image","id":"i","quad":[-11980,0,12000,8],"radius":0,"opacity":1}]"#;
+        c.render(&serde_json::from_str::<Vec<Draw>>(draws).unwrap(), 0);
+        let row = c.read(0).unwrap();
+        assert!(row[4 * 5 + 1] > 200 && row[4 * 15] > 200, "{:?}", &row[..80]);
     }
 
     /// Un fotograma de `w` x `h` con `draws` en el formato pedido.

@@ -9,6 +9,7 @@ use crate::crash::caught;
 use crate::ffmpeg;
 use crate::layout::{Draw, RawSpec, SvgSpec, TextSpec};
 use crate::p3;
+use crate::picture;
 use crate::sharp;
 use crate::svg;
 use crate::text::{TextImage, TextRasterizer};
@@ -124,12 +125,11 @@ impl Job {
         match self {
             Self::Text(spec, step, base) => {
                 let fonts = fonts.get_or_insert_with(TextRasterizer::new);
-                let normal = fonts.raster_at(&spec, 1.0);
-                let (size, k) = ([normal.w, normal.h], sharp::enlarge(step, base, [normal.w, normal.h], max_side));
-                Ok(Raster { image: if k == 1.0 { normal } else { fonts.raster_at(&spec, k) }, size, k, at: [0.0; 2] })
+                let (image, size, k) = fonts.raster_by(&spec, &|size| sharp::enlarge(step, base, size, max_side));
+                Ok(Raster { image, size, k, at: [0.0; 2] })
             }
-            Self::Svg(spec, step, root) => svg::raster(&spec, step, &root, fonts.get_or_insert_with(TextRasterizer::new), max_side),
-            Self::Image(path) => Ok(ffmpeg::load_image(&path)?.into()),
+            Self::Svg(spec, step, root) => svg::raster(&spec, step, &root, fonts.get_or_insert_with(TextRasterizer::new), max_side.min(sharp::MAX_SIDE)),
+            Self::Image(path) => Ok(picture::fitting(ffmpeg::load_image(&path)?, max_side).into()),
             Self::Raw(path, raw, temp) => {
                 anyhow::ensure!(raw.width.max(raw.height) <= max_side, "a bitmap of {}x{} px is larger than the GPU allows ({max_side} px)", raw.width, raw.height);
                 Ok(read_raw(&path, raw, temp)?.into())
