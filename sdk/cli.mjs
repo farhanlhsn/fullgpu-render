@@ -35,6 +35,8 @@ export const USAGE = `Usage:
   fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
   fullgpu match <clip> <reference> [grade.json]            the color correction that makes a clip look like another one, shot
                                                            with other camera or light (match --help)
+  fullgpu timeline <entry> [CompositionId] <folder>        a project for Premiere Pro or DaVinci Resolve, with the videos as clips
+                                                           that can still be edited (timeline --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -363,7 +365,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", match: "./match.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", transcribe: "./transcribe.mjs" };
+const OWN = { bundle: "./bundle.mjs", match: "./match.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", timeline: "./timeline.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {

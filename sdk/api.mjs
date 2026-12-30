@@ -150,7 +150,7 @@ export async function loadEntry(entry, { mediaRoot, props, onCode = () => {} } =
  * función que deja pasar al siguiente.
  */
 let turn = Promise.resolve();
-async function takeTurn() {
+export async function takeTurn() {
   const before = turn;
   let release;
   turn = new Promise((resolve) => (release = resolve));
@@ -493,4 +493,5 @@ export { render as renderVideo, still as renderStill };
 export { matchColor } from "./match.mjs";
 export { detectScenes } from "./scenes.mjs";
 export { speak } from "./speak.mjs";
+export { exportTimeline } from "./timeline.mjs";
 export { transcribe } from "./transcribe.mjs";
