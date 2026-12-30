@@ -9,6 +9,7 @@
 
 mod audio;
 mod crash;
+mod cube;
 mod develop;
 mod dsp;
 mod emoji;

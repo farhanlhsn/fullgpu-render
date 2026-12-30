@@ -360,6 +360,7 @@ impl Planner {
                         Some(raw) => Job::Raw(self.path(&i.file), raw, i.temp),
                         None => Job::Image(ffmpeg::media_path(&self.root, &i.file)),
                     }),
+                    Key::Lut(id) => self.images.get(id).map(|i| Job::Lut(self.path(&i.file))),
                     Key::Svg(id, step) => self.svgs.get(id).map(|s| Job::Svg(s.clone(), *step, self.root.clone())),
                 };
                 found.ok_or_else(|| anyhow::anyhow!("frame {} uses {key:?}, which the layout does not have", self.next))

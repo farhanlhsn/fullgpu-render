@@ -3,7 +3,7 @@
 
 use crate::develop::{Developer, Print};
 use crate::ffmpeg::{padded_row, strip_rows};
-use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Mask};
+use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Grading, Mask};
 use crate::matrix::Matrix;
 use crate::paint::{self, Paint, PaintUniform};
 use crate::pixels::{Color, Part, Pixels, Plane};
@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 pub const COMPOSE: &str = include_str!("../../shaders/compose.wgsl");
 const EFFECTS: &str = include_str!("../../shaders/effects.wgsl");
+const GRADE: &str = include_str!("../../shaders/grade.wgsl");
 const TRANSITIONS: &str = include_str!("../../shaders/transitions.wgsl");
 const VIDEO_NV12: &str = include_str!("../../shaders/video_nv12.wgsl");
 const RGB_TO_NV12: &str = include_str!("../../shaders/rgb_to_nv12.wgsl");
@@ -434,10 +435,12 @@ pub struct Compositor {
     /// Por id, con cada ampliación (sharp::step) que esté en uso.
     texts: HashMap<String, Vec<(u32, Text)>>,
     images: HashMap<String, (u32, u32, wgpu::TextureView)>,
+    luts: HashMap<String, wgpu::TextureView>,
     svgs: HashMap<(String, i32), Svg>,
     layers: SpareLayers,
     /// Lo de effects.wgsl, que solo se compila si una escena lo usa.
     effects: OnceCell<wgpu::ShaderModule>,
+    grade: OnceCell<wgpu::ShaderModule>,
     transitions: OnceCell<wgpu::ShaderModule>,
     composites: RefCell<HashMap<(&'static str, wgpu::TextureFormat, Mix), wgpu::RenderPipeline>>,
 }
@@ -479,6 +482,7 @@ impl Gpu for Compositor {
         match key {
             Key::Text(id, step) => self.add_text(id, *step, r),
             Key::Image(id) => self.add_image(id, &r.image),
+            Key::Lut(id) => self.add_lut(id, &r.image),
             Key::Svg(id, step) => self.add_svg(id, *step, r),
         }
     }
@@ -495,6 +499,9 @@ impl Gpu for Compositor {
             }
             Key::Image(id) => {
                 self.images.remove(id);
+            }
+            Key::Lut(id) => {
+                self.luts.remove(id);
             }
             Key::Svg(id, step) => {
                 self.svgs.remove(&(id.clone(), *step));
@@ -623,9 +630,11 @@ impl Compositor {
             scale: 1.0,
             texts: HashMap::new(),
             images: HashMap::new(),
+            luts: HashMap::new(),
             svgs: HashMap::new(),
             layers: HashMap::new(),
             effects: OnceCell::new(),
+            grade: OnceCell::new(),
             transitions: OnceCell::new(),
             composites: RefCell::default(),
             compose,
@@ -748,6 +757,13 @@ impl Compositor {
     pub fn add_image(&mut self, id: &str, img: &TextImage) {
         let t = self.rgba_texture(img);
         self.images.insert(id.into(), t);
+    }
+
+    /// Tabla de un .cube, ya como la lee grade.wgsl.
+    pub fn add_lut(&mut self, id: &str, t: &TextImage) {
+        let tex = texture(&self.device, t.w, t.h, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        self.write(&tex, &t.rgba, t.w * 8, t.w, t.h);
+        self.luts.insert(id.into(), tex.create_view(&Default::default()));
     }
 
     /// SVG rasterizado para los dibujos del escalón `step`.
@@ -1206,7 +1222,11 @@ impl Compositor {
     /// Una tubería de effects.wgsl o de transitions.wgsl (o de compose.wgsl, para otro formato o mezcla).
     fn composite(&self, fs: &'static str, format: wgpu::TextureFormat, mix: Mix) -> wgpu::RenderPipeline {
         let make = || {
-            let (cell, source) = if fs.starts_with("tr_") { (&self.transitions, TRANSITIONS) } else { (&self.effects, EFFECTS) };
+            let (cell, source) = match &fs[..3] {
+                "tr_" => (&self.transitions, TRANSITIONS),
+                "gr_" => (&self.grade, GRADE),
+                _ => (&self.effects, EFFECTS),
+            };
             let module = cell.get_or_init(|| {
                 self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("effects"),
@@ -1256,6 +1276,17 @@ impl Compositor {
                         (u.color, u.params) = (*color, [0.0, 0.0, gain, 0.0]);
                     });
                     (src, gain) = (dst, 1.0);
+                }
+                Filter::Grade { effect, values, image } => {
+                    let dst = next(rec, dims);
+                    let table = image.as_ref().map(|id| (3, wgpu::BindingResource::TextureView(self.luts.get(id).expect("LUT sin cargar"))));
+                    self.effect(rec, effect.shader(), (&src, dims), (&dst, dims), table.as_slice(), |u| {
+                        // Hasta la última, lo que se pasa de 1 se guarda para la siguiente.
+                        u.params[0] = if matches!(steps.get(i + 1), Some(Filter::Grade { .. })) { 0.0 } else { 1.0 };
+                        let n = values.len().min(Grading::MAX_VALUES);
+                        bytemuck::cast_slice_mut(&mut u.points)[..n].copy_from_slice(&values[..n]);
+                    });
+                    src = dst;
                 }
             }
             i += used;
@@ -1513,6 +1544,8 @@ impl Compositor {
 mod effects_test;
 #[cfg(test)]
 mod filters_test;
+#[cfg(test)]
+mod grade_test;
 #[cfg(test)]
 mod transitions_test;
 

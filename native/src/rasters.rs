@@ -6,8 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::crash::caught;
+use crate::cube;
 use crate::ffmpeg;
-use crate::layout::{Draw, RawSpec, SvgSpec, TextSpec};
+use crate::layout::{Draw, Filter, RawSpec, SvgSpec, TextSpec};
 use crate::p3;
 use crate::picture;
 use crate::sharp;
@@ -22,6 +23,8 @@ pub const BUDGET: u64 = 512 << 20;
 pub enum Key {
     Text(String, u32),
     Image(String),
+    /// La tabla de un .cube, que también va en `images`.
+    Lut(String),
     /// Con su escalón (`svg::step`).
     Svg(String, i32),
 }
@@ -37,8 +40,13 @@ pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
                 Draw::Text { id, scale, .. } => Key::Text(id.clone(), sharp::step(*scale / base)),
                 Draw::Image { id, .. } => Key::Image(id.clone()),
                 Draw::Svg { id, scale, .. } => Key::Svg(id.clone(), svg::step(*scale)),
-                Draw::Group { draws, .. } => {
+                Draw::Group { draws, filters, backdrop, .. } => {
                     walk(draws, base, out);
+                    for f in filters.iter().chain(backdrop.iter().flat_map(|b| &b.filters)) {
+                        if let Filter::Grade { image: Some(id), .. } = f {
+                            add(Key::Lut(id.clone()), out);
+                        }
+                    }
                     continue;
                 }
                 Draw::Transition { before, after, .. } => {
@@ -53,9 +61,12 @@ pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
                 },
                 Draw::Shape { .. } | Draw::Video { .. } => continue,
             };
-            if !out.contains(&key) {
-                out.push(key);
-            }
+            add(key, out);
+        }
+    }
+    fn add(key: Key, out: &mut Vec<Key>) {
+        if !out.contains(&key) {
+            out.push(key);
         }
     }
     let mut out = vec![];
@@ -85,6 +96,7 @@ pub enum Job {
     /// Con su ampliación y la de toda la salida.
     Text(Arc<TextSpec>, u32, f32),
     Image(String),
+    Lut(String),
     /// Píxeles de un archivo sin cabecera; con `true`, se borra al leerlo (ver ImageSpec::temp).
     Raw(String, RawSpec, bool),
     /// Con su escalón y la carpeta de los medios.
@@ -130,6 +142,7 @@ impl Job {
             }
             Self::Svg(spec, step, root) => svg::raster(&spec, step, &root, fonts.get_or_insert_with(TextRasterizer::new), max_side.min(sharp::MAX_SIDE)),
             Self::Image(path) => Ok(picture::fitting(ffmpeg::load_image(&path)?, max_side).into()),
+            Self::Lut(path) => Ok(cube::load(&path)?.into()),
             Self::Raw(path, raw, temp) => {
                 anyhow::ensure!(raw.width.max(raw.height) <= max_side, "a bitmap of {}x{} px is larger than the GPU allows ({max_side} px)", raw.width, raw.height);
                 Ok(read_raw(&path, raw, temp)?.into())
@@ -330,7 +343,7 @@ mod tests {
         match key {
             Key::Text(id, step) => Ok(Job::Text(Arc::new(TextSpec { text: id.clone(), font_size: 40.0, ..Default::default() }), *step, 1.0)),
             Key::Image(path) => Ok(Job::Image(path.clone())),
-            Key::Svg(..) => unreachable!(),
+            Key::Svg(..) | Key::Lut(_) => unreachable!(),
         }
     }
 

@@ -629,6 +629,39 @@ pub enum Filter {
     Opacity { amount: f32 },
     /// Una sombra con la forma de lo pintado, debajo.
     Shadow { offset: [f32; 2], sigma: f32, color: [f32; 4] },
+    /// Una pasada de grade.wgsl. `values` son los números que pide cada una (hasta `Grading::MAX_VALUES`), e `image`, la tabla de `Lut`: el id,
+    /// en `images`, de un archivo .cube.
+    Grade {
+        effect: Grading,
+        #[serde(default)]
+        values: Vec<[f32; 4]>,
+        #[serde(default)]
+        image: Option<String>,
+    },
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Grading {
+    Balance,
+    Curves,
+    /// Quita una pantalla de color.
+    Key,
+    Lut,
+}
+
+impl Grading {
+    pub const MAX_VALUES: usize = Mask::MAX_POINTS / 2;
+
+    /// Su función en grade.wgsl.
+    pub fn shader(self) -> &'static str {
+        match self {
+            Self::Balance => "gr_balance",
+            Self::Curves => "gr_curves",
+            Self::Key => "gr_key",
+            Self::Lut => "gr_lut",
+        }
+    }
 }
 
 /// Solo se ve dentro del rectángulo; el desenfoque refleja lo de dentro en sus bordes, como Chrome.

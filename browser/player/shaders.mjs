@@ -516,6 +516,226 @@ return vec4f(s.rgb * (1.0 - b.a) + s.a * b.a * blended(mode, cb, cs), s.a);\n\
 }\n\
 ";
 
+export const grade = "@group(0) @binding(3) var table: texture_2d<f32>;\n\
+const LUMA = vec3f(0.2126, 0.7152, 0.0722);\n\
+fn straight(uv: vec2f) -> vec4f {\n\
+let s = textureSampleLevel(img, samp, video_uv(uv), 0.0);\n\
+return vec4f(s.rgb / max(s.a, 1e-5), s.a);\n\
+}\n\
+fn graded(c: vec3f, a: f32) -> vec4f {\n\
+return vec4f(select(c, clamp(c, vec3f(0.0), vec3f(1.0)), d.params.x > 0.5) * a, a);\n\
+}\n\
+fn to_linear(c: vec3f) -> vec3f {\n\
+return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));\n\
+}\n\
+fn to_srgb(c: vec3f) -> vec3f {\n\
+return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));\n\
+}\n\
+fn hue_of(c: vec3f, top: f32, chroma: f32) -> f32 {\n\
+if (chroma <= 1e-6) {\n\
+return 0.0;\n\
+}\n\
+var h = 4.0 + (c.r - c.g) / chroma;\n\
+if (top == c.r) {\n\
+h = (c.g - c.b) / chroma;\n\
+} else if (top == c.g) {\n\
+h = 2.0 + (c.b - c.r) / chroma;\n\
+}\n\
+return fract(h / 6.0);\n\
+}\n\
+fn bands(h: f32) -> vec3f {\n\
+var at = array<f32, 9>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 270.0, 300.0, 360.0);\n\
+let deg = h * 360.0;\n\
+var i = 0;\n\
+while (i < 7 && deg >= at[i + 1]) {\n\
+i++;\n\
+}\n\
+return mix(d.points[6 + i].xyz, d.points[6 + (i + 1) % 8].xyz, smoothstep(at[i], at[i + 1], deg));\n\
+}\n\
+@fragment\n\
+fn gr_balance(v: VOut) -> @location(0) vec4f {\n\
+let s = straight(v.uv);\n\
+var c = s.rgb;\n\
+if (d.points[4].w > 0.5) {\n\
+let l = to_linear(max(c, vec3f(0.0)));\n\
+c = to_srgb(max(vec3f(dot(d.points[0].xyz, l), dot(d.points[1].xyz, l), dot(d.points[2].xyz, l)), vec3f(0.0)));\n\
+}\n\
+c = d.points[5].xyz * (c + d.points[3].xyz * (1.0 - c));\n\
+let gamma = d.points[4].xyz;\n\
+c = select(pow(max(c, vec3f(0.0)), 1.0 / gamma), c, gamma == vec3f(1.0));\n\
+c = (c - 0.5) * d.points[0].w + 0.5;\n\
+if (d.points[3].w > 0.5) {\n\
+let top = max(c.r, max(c.g, c.b));\n\
+let low = min(c.r, min(c.g, c.b));\n\
+let h = hue_of(c, top, top - low);\n\
+let b = bands(h);\n\
+let k = abs(fract(h + b.x + vec3f(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;\n\
+let turned = select(low + (top - low) * clamp(k, vec3f(0.0), vec3f(1.0)), c, b.x == 0.0);\n\
+let y = dot(turned, LUMA);\n\
+c = (y + (turned - y) * b.y) * (1.0 + b.z * clamp((top - low) / max(top, 1e-5), 0.0, 1.0));\n\
+}\n\
+let y = dot(c, LUMA);\n\
+let strong = clamp(max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)), 0.0, 1.0);\n\
+return graded(y + (c - y) * d.points[1].w * (1.0 + d.points[2].w * (1.0 - strong)), s.a);\n\
+}\n\
+fn knot(i: i32) -> vec2f {\n\
+let two = d.points[1 + i / 2];\n\
+return select(two.zw, two.xy, i % 2 == 0);\n\
+}\n\
+fn slope(i: i32, first: i32, last: i32) -> f32 {\n\
+let p = knot(i);\n\
+let a = p - knot(max(i - 1, first));\n\
+let b = knot(min(i + 1, last)) - p;\n\
+if (i == first) {\n\
+return b.y / b.x;\n\
+}\n\
+if (i == last) {\n\
+return a.y / a.x;\n\
+}\n\
+let sa = a.y / a.x;\n\
+let sb = b.y / b.x;\n\
+if (sa * sb <= 0.0) {\n\
+return 0.0;\n\
+}\n\
+return 3.0 * (a.x + b.x) / ((2.0 * b.x + a.x) / sa + (b.x + 2.0 * a.x) / sb);\n\
+}\n\
+fn curve(x: f32, first: i32, n: i32) -> f32 {\n\
+if (n == 0) {\n\
+return x;\n\
+}\n\
+let last = first + n - 1;\n\
+if (x <= knot(first).x) {\n\
+return knot(first).y;\n\
+}\n\
+if (x >= knot(last).x) {\n\
+return knot(last).y;\n\
+}\n\
+var i = first;\n\
+while (i < last - 1 && x >= knot(i + 1).x) {\n\
+i++;\n\
+}\n\
+let p = knot(i);\n\
+let q = knot(i + 1);\n\
+let w = q.x - p.x;\n\
+let t = (x - p.x) / w;\n\
+let t2 = t * t;\n\
+let t3 = t2 * t;\n\
+return (2.0 * t3 - 3.0 * t2 + 1.0) * p.y + (t3 - 2.0 * t2 + t) * w * slope(i, first, last) + (3.0 * t2 - 2.0 * t3) * q.y + (t3 - t2) * w * slope(i + 1, first, last);\n\
+}\n\
+@fragment\n\
+fn gr_curves(v: VOut) -> @location(0) vec4f {\n\
+let s = straight(v.uv);\n\
+let n = vec4i(d.points[0]);\n\
+let c = vec3f(curve(s.r, 0, n.x), curve(s.g, n.x, n.y), curve(s.b, n.x + n.y, n.z));\n\
+let at = n.x + n.y + n.z;\n\
+return graded(vec3f(curve(c.r, at, n.w), curve(c.g, at, n.w), curve(c.b, at, n.w)), s.a);\n\
+}\n\
+fn cell(i: i32) -> vec3f {\n\
+return textureLoad(table, vec2i(i % 1024, i / 1024), 0).rgb;\n\
+}\n\
+fn row(x: f32, n: i32, channel: i32) -> f32 {\n\
+let p = clamp(x, 0.0, 1.0) * f32(n - 1);\n\
+let i = min(i32(p), n - 2);\n\
+return mix(cell(8 + i)[channel], cell(9 + i)[channel], p - f32(i));\n\
+}\n\
+fn cube(c: vec3f, first: i32, n: i32) -> vec3f {\n\
+let p = clamp(c, vec3f(0.0), vec3f(1.0)) * f32(n - 1);\n\
+let i = min(vec3i(p), vec3i(n - 2));\n\
+let f = p - vec3f(i);\n\
+let step = vec3i(1, n, n * n);\n\
+let base = first + i.x + i.y * n + i.z * n * n;\n\
+var a = step.z;\n\
+var b = step.x;\n\
+var w = f.zyx;\n\
+if (f.r >= f.g) {\n\
+if (f.g >= f.b) {\n\
+a = step.x; b = step.z; w = f.rgb;\n\
+} else if (f.r >= f.b) {\n\
+a = step.x; b = step.y; w = f.rbg;\n\
+} else {\n\
+a = step.z; b = step.y; w = f.brg;\n\
+}\n\
+} else if (f.r >= f.b) {\n\
+a = step.y; b = step.z; w = f.grb;\n\
+} else if (f.g >= f.b) {\n\
+a = step.y; b = step.x; w = f.gbr;\n\
+}\n\
+let far = step.x + step.y + step.z;\n\
+return cell(base) * (1.0 - w.x) + cell(base + a) * (w.x - w.y) + cell(base + far - b) * (w.y - w.z) + cell(base + far) * w.z;\n\
+}\n\
+@fragment\n\
+fn gr_lut(v: VOut) -> @location(0) vec4f {\n\
+let s = straight(v.uv);\n\
+let n3 = i32(cell(0).x);\n\
+let n1 = i32(cell(0).y * 256.0 + cell(0).z);\n\
+var c = clamp(s.rgb, vec3f(0.0), vec3f(1.0));\n\
+if (n1 > 0) {\n\
+let p = (c - cell(1)) / (cell(2) - cell(1));\n\
+c = vec3f(row(p.r, n1, 0), row(p.g, n1, 1), row(p.b, n1, 2));\n\
+}\n\
+if (n3 > 0) {\n\
+c = cube((c - cell(3)) / (cell(4) - cell(3)), 8 + n1, n3);\n\
+}\n\
+return graded(mix(s.rgb, c, d.points[0].x), s.a);\n\
+}\n\
+fn screen(c: vec3f, aside: f32) -> f32 {\n\
+let y = dot(c, LUMA);\n\
+let q = vec2f((c.b - y) / 1.8556, (c.r - y) / 1.5748);\n\
+let k = d.points[0].xy;\n\
+return (dot(q, k) - aside * abs(q.x * k.y - q.y * k.x)) / d.points[0].z;\n\
+}\n\
+fn kept(likeness: f32) -> f32 {\n\
+return clamp((d.points[1].x - likeness) / (d.points[1].x - d.points[1].y), 0.0, 1.0);\n\
+}\n\
+fn beside(uv: vec2f, i: i32, r: f32) -> vec4f {\n\
+let t = (f32(i) + select(0.5, 0.0, i < 8)) * 0.78539816;\n\
+return straight(uv + select(0.5, 1.0, i < 8) * r * vec2f(cos(t), sin(t)) / d.quad.zw);\n\
+}\n\
+@fragment\n\
+fn gr_key(v: VOut) -> @location(0) vec4f {\n\
+let s = straight(v.uv);\n\
+if (s.a <= 0.0) {\n\
+return vec4f(0.0);\n\
+}\n\
+var most = vec4f(s.rgb, -9.0);\n\
+var least = vec4f(s.rgb, 9.0);\n\
+for (var i = 0; i < 16; i++) {\n\
+let near = beside(v.uv, i, d.points[2].w);\n\
+if (near.a > 0.0) {\n\
+let like = screen(near.rgb, 0.8);\n\
+most = select(most, vec4f(near.rgb, like), like > most.w);\n\
+least = select(least, vec4f(near.rgb, like), like < least.w);\n\
+}\n\
+}\n\
+let across = least.rgb - most.rgb;\n\
+let hue = screen(least.rgb, 0.0);\n\
+let tinted = (screen(s.rgb, 0.0) - hue) / max(screen(most.rgb, 0.0) - hue, 1e-3);\n\
+let mixed = (1.0 - kept(most.w)) * clamp(1.0 - least.w / 0.3, 0.0, 1.0) * clamp(tinted * 10.0, 0.0, 1.0);\n\
+var a = mix(kept(screen(s.rgb, 0.8)), clamp(dot(s.rgb - most.rgb, across) / max(dot(across, across), 1e-4), 0.0, 1.0), mixed);\n\
+let back = mix(d.points[2].rgb, most.rgb, mixed);\n\
+if (d.points[1].z > 0.0) {\n\
+for (var i = 0; i < 16; i++) {\n\
+let near = beside(v.uv, i, d.points[1].z);\n\
+a = min(a, select(1.0, kept(screen(near.rgb, 0.8)), near.a > 0.0));\n\
+}\n\
+}\n\
+if (d.points[1].w > 0.5) {\n\
+return vec4f(vec3f(a) * s.a, s.a);\n\
+}\n\
+if (a <= 0.0) {\n\
+return vec4f(0.0);\n\
+}\n\
+var c = max(s.rgb - (1.0 - a) * back, vec3f(0.0)) / a;\n\
+let extra = max(screen(c, 0.45), 0.0) * d.points[0].z * d.points[0].w;\n\
+let y = dot(c, LUMA);\n\
+let q = vec2f((c.b - y) / 1.8556, (c.r - y) / 1.5748) - d.points[0].xy * extra;\n\
+let red = y + 1.5748 * q.y;\n\
+let blue = y + 1.8556 * q.x;\n\
+c = max(vec3f(red, (y - LUMA.r * red - LUMA.b * blue) / LUMA.g, blue), vec3f(0.0));\n\
+return graded(c, s.a * a);\n\
+}\n\
+";
+
 export const paint = "struct Paint {\n\
 radii_x: vec4f,\n\
 radii_y: vec4f,\n\
