@@ -3,6 +3,16 @@
 // Segunda textura: lo que hay detrás (fs_blend), la sombra ya difuminada (fs_shadow) o lo que deja ver la capa (fs_matte).
 @group(0) @binding(3) var under: texture_2d<f32>;
 
+// En una salida HDR hay colores que pasan de 1 (más claros que el blanco) o bajan de 0 (los que no caben en BT.709): no se recortan.
+override hdr: bool = false;
+
+fn kept_in(c: vec3f) -> vec3f {
+  if (hdr) {
+    return c;
+  }
+  return clamp(c, vec3f(0.0), vec3f(1.0));
+}
+
 // Color de la capa, también si un grupo la deforma (ver taps).
 fn layer_color(v: VOut) -> vec4f {
   if (d.mat[0].w != 1.0) {
@@ -49,9 +59,9 @@ fn fs_backdrop(v: VOut) -> @location(0) vec4f {
 @fragment
 fn fs_color(v: VOut) -> @location(0) vec4f {
   let s = textureSampleLevel(img, samp, video_uv(v.uv), 0.0);
-  var c = vec4f(clamp(s.rgb / max(s.a, 1e-5), vec3f(0.0), vec3f(1.0)), 1.0);
+  var c = vec4f(kept_in(s.rgb / max(s.a, 1e-5)), 1.0);
   for (var i = 0; i < i32(d.params.x); i++) {
-    c = vec4f(clamp(vec3f(dot(d.points[i * 3], c), dot(d.points[i * 3 + 1], c), dot(d.points[i * 3 + 2], c)), vec3f(0.0), vec3f(1.0)), 1.0);
+    c = vec4f(kept_in(vec3f(dot(d.points[i * 3], c), dot(d.points[i * 3 + 1], c), dot(d.points[i * 3 + 2], c))), 1.0);
   }
   return vec4f(c.rgb * s.a, s.a);
 }
@@ -134,6 +144,11 @@ fn blended_hard(b: vec3f, s: vec3f) -> vec3f {
   return select(b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0), b * 2.0 * s, s <= vec3f(0.5));
 }
 
+// Hasta dónde llega una suma: el blanco o, en HDR, lo que ya fuera más claro que él.
+fn brightest(s: vec4f, b: vec4f) -> vec3f {
+  return select(vec3f(1.0), max(vec3f(1.0), max(s.rgb, b.rgb)), hdr);
+}
+
 // Capa mezclada con lo que hay detrás (`under`, cuya esquina cae en el píxel d.params.xy del destino) en el modo d.params.w.
 // Lo que sale se pinta encima con el alfa de siempre, que pone el (1 - as) * ab * cb de la fórmula.
 @fragment
@@ -142,10 +157,16 @@ fn fs_blend(v: VOut) -> @location(0) vec4f {
   let b = textureLoad(under, vec2i(floor(v.pos.xy - d.params.xy)), 0);
   let mode = i32(d.params.w);
   if (mode == 17) { // plus-lighter en un lienzo que no se recorta solo: sustituye a lo que había
-    return min(s + b, vec4f(1.0));
+    return min(s + b, vec4f(brightest(s, b), 1.0));
   }
   if (mode == 16) {
-    return vec4f(min(s.rgb + s.a * b.rgb, vec3f(1.0)), s.a);
+    return vec4f(min(s.rgb + s.a * b.rgb, brightest(s, b)), s.a);
+  }
+  if (mode == 2 && hdr) { // screen: nunca oscurece, así que donde uno de los dos pasa del blanco se queda el más claro
+    let over = max(s.rgb / max(s.a, 1e-5), vec3f(0.0));
+    let below = max(b.rgb / max(b.a, 1e-5), vec3f(0.0));
+    let both = select(over + below - over * below, max(over, below), max(over, below) > vec3f(1.0));
+    return vec4f(s.rgb * (1.0 - b.a) + s.a * b.a * both, s.a);
   }
   let cs = clamp(s.rgb / max(s.a, 1e-5), vec3f(0.0), vec3f(1.0));
   let cb = clamp(b.rgb / max(b.a, 1e-5), vec3f(0.0), vec3f(1.0));

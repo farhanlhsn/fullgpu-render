@@ -31,12 +31,14 @@ pub enum Kind {
     Audio,
 }
 
-#[derive(Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Export {
     pub kind: Kind,
     pub pixels: Pixels,
     pub color: Color,
+    /// En PQ, los nits de lo más claro de la pantalla para la que se ha hecho: lo miran los televisores que no llegan.
+    pub peak: u32,
     pub video: Video,
     pub audio: Sound,
     /// Vueltas de un GIF como las cuenta ffmpeg: 0 sin fin, -1 una sola vez.
@@ -44,6 +46,12 @@ pub struct Export {
     /// Rutas de los fotogramas de `Frames`, en orden.
     pub files: Vec<String>,
     pub metadata: Options,
+}
+
+impl Default for Export {
+    fn default() -> Self {
+        Self { kind: Kind::default(), pixels: Pixels::default(), color: Color::default(), peak: 1000, video: Video::default(), audio: Sound::default(), loops: 0, files: vec![], metadata: vec![] }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -109,11 +117,22 @@ impl Color {
         match self {
             Color::Bt709 => ["bt709"; 3],
             Color::Bt2020 => ["bt2020nc", "bt2020", "bt2020-10"],
+            Color::Pq => ["bt2020nc", "bt2020", "smpte2084"],
+            Color::Hlg => ["bt2020nc", "bt2020", "arib-std-b67"],
         }
     }
 }
 
+/// Los colores de una pantalla P3-D65 en unidades de 0,00002, como los pide SMPTE ST 2086: verde, azul, rojo y blanco. Es la habitual de
+/// quien gradúa en HDR.
+pub const P3_D65: [[u32; 2]; 4] = [[13250, 34500], [7500, 3000], [34000, 16000], [15635, 16450]];
+
 impl Export {
+    /// Los nits de la pantalla para la que se ha hecho (HDR10), si hay que decirlo: HLG no lo lleva.
+    pub fn mastered(&self) -> Option<u32> {
+        (self.color == Color::Pq).then_some(self.peak)
+    }
+
     pub fn video_options(&self, fps: f64) -> Options {
         if !self.video.options.is_empty() {
             return self.video.options.clone();
@@ -131,6 +150,14 @@ impl Export {
         // El shader ya entrega limitado y en su matriz: sin decirlo en la entrada, ffmpeg lo reconvierte por CPU (auto_scale).
         if yuv {
             args.extend(color.clone());
+        }
+        if let Some(peak) = self.mastered() {
+            if ffmpeg::knows("mastering_display") {
+                let [g, b, r, w] = P3_D65.map(|[x, y]| format!("({x},{y})"));
+                args.extend(["-mastering_display".into(), format!("G{g}B{b}R{r}WP{w}L({}0000,1)", peak)]);
+            } else {
+                crate::warn::warn("hdr", "this ffmpeg is too old to store the mastering display of an HDR10 video, so it is left out (update ffmpeg to have it)".into());
+            }
         }
         let rate = if d == 1 { n.to_string() } else { format!("{n}/{d}") };
         args.extend(strings(&["-pix_fmt", self.pixels.name(), "-s", &format!("{w}x{h}"), "-r", &rate, "-i", "-"]));
@@ -337,6 +364,19 @@ mod tests {
         let png = args(&export(r#"{ "kind": "frames", "pixels": "rgba", "video": { "encoder": "png", "options": [["pred","mixed"]], "container": "png" } }"#), "o");
         assert!(png.contains("-f rawvideo -pix_fmt rgba") && png.ends_with("-c:v png -pred mixed -f image2 -start_number 0 f%%1/%09d.png"), "{png}");
         assert!(args(&export(r#"{ "kind": "gif", "pixels": "rgba" }"#), "o").contains("palettegen"));
+    }
+
+    #[test]
+    fn el_hdr_dice_su_curva_y_pq_tambien_para_que_pantalla_se_hizo() {
+        let hdr = |color: &str| args(&export(&format!(r#"{{ "pixels": "p010le", "color": "{color}", "peak": 4000, "video": {{ "encoder": "hevc_nvenc", "container": "mp4" }} }}"#)), "o");
+        let pq = hdr("bt2020-pq");
+        assert_eq!(pq.matches("-colorspace bt2020nc -color_primaries bt2020 -color_trc smpte2084 -color_range tv").count(), 2, "{pq}");
+        // P3-D65, en unidades de 0,00002, y las luces en décimas de milésima de nit: es una opción de la entrada.
+        let (input, _) = pq.split_once(" -i - ").unwrap();
+        assert!(input.contains("-mastering_display G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(40000000,1)"), "{pq}");
+        let hlg = hdr("bt2020-hlg");
+        assert!(hlg.contains("-color_trc arib-std-b67") && !hlg.contains("mastering"), "{hlg}");
+        assert_eq!(Export::default().peak, 1000);
     }
 
     #[test]

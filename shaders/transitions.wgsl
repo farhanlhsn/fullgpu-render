@@ -40,9 +40,12 @@ fn up(v: VOut) -> vec2f {
   return vec2f(v.uv.x, 1.0 - v.uv.y);
 }
 
+// En una salida HDR hay colores que pasan de 1 (más claros que el blanco) o bajan de 0 (los que no caben en BT.709): no se recortan.
+override hdr: bool = false;
+
 fn shown(c: vec4f, v: VOut) -> vec4f {
   let a = clamp(c.a, 0.0, 1.0);
-  return vec4f(clamp(c.rgb, vec3f(0.0), vec3f(a)), a) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
+  return vec4f(select(clamp(c.rgb, vec3f(0.0), vec3f(a)), c.rgb, hdr), a) * d.params.z * coverage(v.px) * clip_coverage(v.pos);
 }
 
 fn rand2(co: vec2f) -> f32 {

@@ -154,8 +154,9 @@ pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     let timed = if s.step == 0 { format!("{}{}", timing(s), if s.sharp { ",trim=start=0" } else { "" }) } else { format!("{},{}", timing(s), sampling(fps, s.step)) };
     let (rich, format) = (matches!(src.packing(), Packing::Planes { .. }), yuv(s, gpu));
     if gpu {
-        // Primero, un color para cada píxel: el que guarda para él, sin mezclar, como Chrome con los 4:2:2.
-        let full = if rich { format!("scale_cuda=interp_algo=nearest:format={format},") } else { String::new() };
+        // Primero, un color para cada píxel: el que guarda para él, sin mezclar, como Chrome con los 4:2:2. De un 4:2:0, mezclado con los
+        // de al lado, que es como se ve cuando lo lee la composición.
+        let full = if rich { format!("scale_cuda=interp_algo={}:format={format},", if src.spread { "bilinear" } else { "nearest" }) } else { String::new() };
         return format!("{timed},{full}{}", scaling(w, h, s.halve, format));
     }
     let how = if s.halve > 0 { "area" } else { "bicubic" };
@@ -168,7 +169,8 @@ pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
             if src.size.0 >= 2 * w || paired(s, gpu) {
                 return format!("{timed},scale=w={w}:h={h}:flags={how}:{read},format={format}");
             }
-            format!("{timed},scale=flags=neighbor:{read},format={format},scale=w={w}:h={h}:flags={how}")
+            let repeat = if src.spread { "bilinear" } else { "neighbor" };
+            format!("{timed},scale=flags={repeat}:{read},format={format},scale=w={w}:h={h}:flags={how}")
         }
         (false, _) => format!("{timed},scale=w={w}:h={h}:flags={how}:{read}:out_color_matrix={matrix}:out_range={range},format=nv12"),
         // Premultiplicado antes de escalar: si no, asoma en los bordes el color de lo que no se ve.
@@ -226,6 +228,13 @@ pub fn run(args: &[String], cancel: &Cancel) -> anyhow::Result<()> {
     let status = wait(&mut Command::new("ffmpeg").args(args).stdin(Stdio::null()).spawn()?, cancel)?;
     anyhow::ensure!(status.success(), "ffmpeg terminó con {status}");
     Ok(())
+}
+
+/// Si este ffmpeg tiene la opción `name`.
+pub fn knows(name: &str) -> bool {
+    static HELP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let help = HELP.get_or_init(|| Command::new("ffmpeg").args(["-hide_banner", "-h", "long"]).output().map_or_else(|_| String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned()));
+    help.contains(&format!("\n-{name}"))
 }
 
 /// PNG de 8 bits por canal, sin abrir ffmpeg: da los mismos píxeles y es lo que hay por cada fotograma de una imagen animada.
@@ -590,6 +599,24 @@ mod tests {
         assert!(film((1, 90000), 10.0, 1.5).contains("setpts=(PTS-600+0.5/TB)/1,fps"));
         let overlay = args(Source { alpha: true, decoder: Some("libvpx-vp9"), ..Default::default() });
         assert!(overlay.contains("-c:v libvpx-vp9") && overlay.contains("premultiply=inplace=1,scale=w=360:h=640") && overlay.contains("format=rgba"), "{overlay}");
+    }
+
+    #[test]
+    fn un_hdr_de_4_2_0_se_lee_con_sus_10_bits_para_una_salida_hdr() {
+        use crate::source::Light;
+        let hdr = Source { light: Light::Hlg, wide: true, deep: true, size: (1920, 1080), ..Default::default() };
+        let args = |source: Source, gpu: bool| {
+            let s = stream(0.0, 1.0, 9, 1280, 720, source);
+            (decode_args("in", &s, 30.0, gpu).join(" "), frame_bytes(&s, gpu) / (1280 * 720))
+        };
+        let (gpu, bytes) = args(hdr.clone().vivid(), true);
+        assert!(gpu.contains("scale_cuda=interp_algo=bilinear:format=yuv444p16le,scale_cuda=w=1280:h=720:interp_algo=bicubic") && bytes == 6, "{gpu}");
+        let (cpu, _) = args(hdr.clone().vivid(), false);
+        assert!(cpu.contains("scale=flags=bilinear:") && cpu.contains("format=yuv444p16le"), "{cpu}");
+        assert!(args(hdr.clone(), true).0.contains("format=nv12"), "sin pedirlo, como siempre");
+        // Lo que no es HDR no cambia, ni lo que se ha pedido dejar como está.
+        assert_eq!(Source { light: Light::Sdr, wide: false, ..hdr.clone() }.vivid().packing(), Packing::Nv12);
+        assert_eq!(hdr.raw().vivid().packing(), Packing::Nv12);
     }
 
     #[test]

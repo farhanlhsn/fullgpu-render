@@ -8,13 +8,16 @@
 
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);
 
+// En una salida HDR hay colores que pasan de 1 (más claros que el blanco) o bajan de 0 (los que no caben en BT.709): no se recortan.
+override hdr: bool = false;
+
 fn straight(uv: vec2f) -> vec4f {
   let s = textureSampleLevel(img, samp, video_uv(uv), 0.0);
   return vec4f(s.rgb / max(s.a, 1e-5), s.a);
 }
 
 fn graded(c: vec3f, a: f32) -> vec4f {
-  return vec4f(select(c, clamp(c, vec3f(0.0), vec3f(1.0)), d.params.x > 0.5) * a, a);
+  return vec4f(select(c, clamp(c, vec3f(0.0), vec3f(1.0)), d.params.x > 0.5 && !hdr) * a, a);
 }
 
 fn to_linear(c: vec3f) -> vec3f {
@@ -23,6 +26,15 @@ fn to_linear(c: vec3f) -> vec3f {
 
 fn to_srgb(c: vec3f) -> vec3f {
   return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+}
+
+// Lo que no puede ser negativo, salvo los colores vivos del HDR.
+fn floored(c: vec3f) -> vec3f {
+  return select(max(c, vec3f(0.0)), c, hdr);
+}
+
+fn sided(c: vec3f) -> vec3f {
+  return select(vec3f(1.0), sign(c), hdr);
 }
 
 // Matiz de `c`, de 0 a 1; `chroma` es max - min.
@@ -57,12 +69,15 @@ fn gr_balance(v: VOut) -> @location(0) vec4f {
   let s = straight(v.uv);
   var c = s.rgb;
   if (d.points[4].w > 0.5) {
-    let l = to_linear(max(c, vec3f(0.0)));
-    c = to_srgb(max(vec3f(dot(d.points[0].xyz, l), dot(d.points[1].xyz, l), dot(d.points[2].xyz, l)), vec3f(0.0)));
+    c = floored(c);
+    let l = sided(c) * to_linear(abs(c));
+    c = floored(vec3f(dot(d.points[0].xyz, l), dot(d.points[1].xyz, l), dot(d.points[2].xyz, l)));
+    c = sided(c) * to_srgb(abs(c));
   }
   c = d.points[5].xyz * (c + d.points[3].xyz * (1.0 - c));
   let gamma = d.points[4].xyz;
-  c = select(pow(max(c, vec3f(0.0)), 1.0 / gamma), c, gamma == vec3f(1.0));
+  let up = floored(c);
+  c = select(sided(up) * pow(abs(up), 1.0 / gamma), c, gamma == vec3f(1.0));
   c = (c - 0.5) * d.points[0].w + 0.5;
   if (d.points[3].w > 0.5) {
     let top = max(c.r, max(c.g, c.b));
@@ -103,11 +118,20 @@ fn slope(i: i32, first: i32, last: i32) -> f32 {
   return 3.0 * (a.x + b.x) / ((2.0 * b.x + a.x) / sa + (b.x + 2.0 * a.x) / sb);
 }
 
-// La curva suave que pasa por los `n` puntos que empiezan en `first`; fuera de ellos, plana.
-fn curve(x: f32, first: i32, n: i32) -> f32 {
+// La curva suave que pasa por los `n` puntos que empiezan en `first`; fuera de ellos, plana. En HDR, lo que pasa del blanco o baja del negro
+// se le suma tal cual: una curva no dice nada de eso.
+fn curve(at: f32, first: i32, n: i32) -> f32 {
   if (n == 0) {
-    return x;
+    return at;
   }
+  if (hdr) {
+    let x = clamp(at, 0.0, 1.0);
+    return within(x, first, n) + at - x;
+  }
+  return within(at, first, n);
+}
+
+fn within(x: f32, first: i32, n: i32) -> f32 {
   let last = first + n - 1;
   if (x <= knot(first).x) {
     return knot(first).y;
@@ -183,6 +207,7 @@ fn gr_lut(v: VOut) -> @location(0) vec4f {
   let n3 = i32(cell(0).x);
   let n1 = i32(cell(0).y * 256.0 + cell(0).z);
   var c = clamp(s.rgb, vec3f(0.0), vec3f(1.0));
+  let over = select(vec3f(0.0), s.rgb - c, hdr); // como en las curvas
   if (n1 > 0) {
     let p = (c - cell(1)) / (cell(2) - cell(1));
     c = vec3f(row(p.r, n1, 0), row(p.g, n1, 1), row(p.b, n1, 2));
@@ -190,7 +215,7 @@ fn gr_lut(v: VOut) -> @location(0) vec4f {
   if (n3 > 0) {
     c = cube((c - cell(3)) / (cell(4) - cell(3)), 8 + n1, n3);
   }
-  return graded(mix(s.rgb, c, d.points[0].x), s.a);
+  return graded(mix(s.rgb, c + over, d.points[0].x), s.a);
 }
 
 // Cuánto tiene `c` del tono de la pantalla: 1 si es ella y 0 o menos si no se le parece. En el plano de Cb y Cr, lo que avanza hacia su tono
@@ -254,13 +279,13 @@ fn gr_key(v: VOut) -> @location(0) vec4f {
     return vec4f(0.0);
   }
   // En lo translúcido se ve la pantalla a través: se quita su parte.
-  var c = max(s.rgb - (1.0 - a) * back, vec3f(0.0)) / a;
+  var c = floored(s.rgb - (1.0 - a) * back) / a;
   // Para el reflejo cuentan también los tonos de los lados: la piel con algo de verde es amarilla.
   let extra = max(screen(c, 0.45), 0.0) * d.points[0].z * d.points[0].w;
   let y = dot(c, LUMA);
   let q = vec2f((c.b - y) / 1.8556, (c.r - y) / 1.5748) - d.points[0].xy * extra;
   let red = y + 1.5748 * q.y;
   let blue = y + 1.8556 * q.x;
-  c = max(vec3f(red, (y - LUMA.r * red - LUMA.b * blue) / LUMA.g, blue), vec3f(0.0));
+  c = floored(vec3f(red, (y - LUMA.r * red - LUMA.b * blue) / LUMA.g, blue));
   return graded(c, s.a * a);
 }

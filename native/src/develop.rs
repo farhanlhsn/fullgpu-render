@@ -44,7 +44,7 @@ impl Uniform {
             rgb: to_rgb(s),
             narrow: if s.wide { NARROW } else { SAME },
             turn: s.turn.map(f32::from),
-            kind: [light, flag(s.rgba()), flag(s.wide || light > 0.0), low],
+            kind: [light, flag(s.rgba()), if s.vivid { 2.0 } else { flag(s.wide || light > 0.0) }, low],
         }
     }
 }

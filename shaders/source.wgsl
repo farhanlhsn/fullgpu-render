@@ -5,7 +5,7 @@ struct Source {
   narrow: array<vec4f, 3>, // filas de la matriz de los colores de la fuente a los de BT.709, en luz lineal
   turn: vec4f,             // de lo que se ve a lo guardado, desde el centro
   kind: vec4f,             // x: 0 SDR, 1 PQ, 2 HLG; y: 1 si llega en RGBA o, en planos, con U y V a la mitad de ancho; z: 1 si hay que
-                           // pasar por luz lineal; w: lo que vale el byte bajo en `planes`
+                           // pasar por luz lineal, y 2 si, además, se conserva lo que no cabe en SDR; w: lo que vale el byte bajo en `planes`
 };
 @group(0) @binding(0) var<uniform> s: Source;
 @group(0) @binding(1) var samp: sampler;
@@ -79,6 +79,11 @@ fn camera(l: vec3f) -> vec3f {
   return select(1.099 * pow(max(l, vec3f(0.018)), vec3f(0.45)) - 0.099, l * 4.5, l < vec3f(0.018));
 }
 
+// Las mismas curvas también para lo que no cabe en SDR: más luz que el blanco (más de 1) y colores más vivos (menos de 0).
+fn srgb_wide(l: vec3f) -> vec3f {
+  return sign(l) * srgb(abs(l));
+}
+
 /// Dónde está guardado lo que se ve en `uv`.
 fn stored(uv: vec2f) -> vec2f {
   let p = uv - vec2f(0.5);
@@ -88,7 +93,16 @@ fn stored(uv: vec2f) -> vec2f {
 /// De YUV al color de la pantalla.
 fn shown(yuv: vec3f) -> vec4f {
   var rgb = clamp(rows(s.rgb, yuv), vec3f(0.0), vec3f(1.0));
-  if (s.kind.z > 0.5) {
+  if (s.kind.z > 1.5) {
+    if (s.kind.x > 1.5) {
+      rgb = srgb_wide(rows(s.narrow, hlg(rgb)));
+    } else if (s.kind.x > 0.5) {
+      rgb = srgb_wide(rows(s.narrow, pq(rgb)));
+    } else {
+      let l = rows(s.narrow, linear(rgb));
+      rgb = sign(l) * camera(abs(l));
+    }
+  } else if (s.kind.z > 0.5) {
     if (s.kind.x > 1.5) {
       rgb = srgb(clamp(rows(s.narrow, dim(hlg(rgb))), vec3f(0.0), vec3f(1.0)));
     } else if (s.kind.x > 0.5) {

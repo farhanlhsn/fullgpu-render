@@ -8,7 +8,7 @@ override dx: u32 = 1;        // píxeles del lienzo por muestra, a lo ancho y a 
 override dy: u32 = 1;
 override bits: u32 = 8;
 override lift: u32 = 0;      // bits a la izquierda (P010 y los de 16 bits de NVENC los quieren arriba)
-override matrix: u32 = 0;    // 0 BT.709 limitado, 1 BT.2020 limitado, 2 BT.601 completo (JPEG)
+override matrix: u32 = 0;    // 0 BT.709 limitado, 1 BT.2020 limitado, 2 BT.601 completo (JPEG), 3 BT.2100 PQ, 4 BT.2100 HLG
 override straight: bool = false; // con alfa: quita el premultiplicado
 
 @vertex
@@ -31,13 +31,34 @@ fn curve(c: vec3f) -> vec3f {
   return select(1.099 * pow(max(c, vec3f(1e-6)), vec3f(0.45)) - 0.099, c * 4.5, c < vec3f(0.018));
 }
 
+/// Un color del lienzo en HDR. El lienzo va en sRGB, con más de 1 lo que es más claro que el blanco y menos de 0 los colores que no caben en
+/// BT.709; el blanco es de 203 nits (BT.2408).
+fn bright(c: vec3f) -> vec3f {
+  let v = abs(c);
+  let light = sign(c) * select(pow((v + 0.055) / 1.055, vec3f(2.4)), v / 12.92, v <= vec3f(0.04045));
+  let nits = max(TO_2020 * light, vec3f(0.0)) * 203.0;
+  if (matrix == 3u) {
+    let l = pow(min(nits / 10000.0, vec3f(1.0)), vec3f(2610.0 / 16384.0));
+    return pow((0.8359375 + 18.8515625 * l) / (1.0 + 18.6875 * l), vec3f(2523.0 / 32.0));
+  }
+  // De la luz de una pantalla de 1000 nits a la de la escena: al revés que en source.wgsl.
+  let shown = nits / 1000.0;
+  let scene = min(shown * pow(max(dot(shown, vec3f(0.2627, 0.678, 0.0593)), 1e-6), -0.2 / 1.2), vec3f(1.0));
+  return select(0.17883277 * log(max(12.0 * scene - 0.28466892, vec3f(1e-6))) + 0.55991073, sqrt(3.0 * scene), scene <= vec3f(1.0 / 12.0));
+}
+
 /// Media de los píxeles de una muestra (en un borde impar se repite el último), sin premultiplicar si hace falta.
 fn sample_at(at: vec2u) -> vec4f {
   let last = textureDimensions(src) - 1u;
   var sum = vec4f(0.0);
   for (var y = 0u; y < dy; y++) {
     for (var x = 0u; x < dx; x++) {
-      sum += textureLoad(src, min(at * vec2u(dx, dy) + vec2u(x, y), last), 0);
+      var c = textureLoad(src, min(at * vec2u(dx, dy) + vec2u(x, y), last), 0);
+      if (matrix >= 3u) {
+        // La media, de lo que se guarda: la de una luz muy fuerte con algo oscuro tiraría toda a la fuerte.
+        c = vec4f(bright(c.rgb / max(c.a, 1e-6)) * c.a, c.a);
+      }
+      sum += c;
     }
   }
   sum /= f32(dx * dy);
@@ -69,6 +90,8 @@ fn fs_plane(@builtin(position) pos: vec4f) -> @location(0) vec4u {
     rgb = curve(TO_2020 * linear(rgb));
   } else if (matrix == 2u) {
     k = vec3f(0.299, 0.587, 0.114);
+  } else if (matrix >= 3u) {
+    k = vec3f(0.2627, 0.678, 0.0593); // sample_at ya lo ha puesto en su curva
   }
   let y = dot(rgb, k);
   let uv = vec2f((rgb.b - y) / (2.0 * (1.0 - k.b)), (rgb.r - y) / (2.0 * (1.0 - k.r)));

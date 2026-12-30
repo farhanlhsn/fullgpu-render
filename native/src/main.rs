@@ -83,6 +83,7 @@ fn main() -> anyhow::Result<()> {
             let export = std::mem::take(&mut layout.output);
             let mut comp = open_gpu()?;
             comp.output(export.pixels, export.color);
+            layout.scene.hdr = export.color.hdr();
             comp.scale = layout.scene.scale;
             comp.resize(layout.scene.width, layout.scene.height, &layout.scene.background);
             let feed = Feed::whole(layout, &args[2], comp.max_side(), rasters::BUDGET);
@@ -134,6 +135,7 @@ fn stream() -> anyhow::Result<()> {
     let mut header = read_header(&mut input)?;
     let export = std::mem::take(&mut header.output);
     comp.output(export.pixels, export.color);
+    header.scene.hdr = export.color.hdr();
     comp.scale = header.scene.scale;
     comp.resize(header.scene.width, header.scene.height, &header.scene.background);
     let out = header.out.clone();

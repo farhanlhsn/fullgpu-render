@@ -7,7 +7,7 @@
 use crate::ffmpeg;
 use crate::gpu::Compositor;
 use crate::feed::{Aborted, Feed};
-use crate::export::{Export, Kind};
+use crate::export::{Export, Kind, P3_D65};
 use crate::layout::{rational, Scene, Stream};
 use crate::moments::{deal, plan, room, Moment, Shown, Turn};
 use crate::pixels::{Color, Pixels};
@@ -56,7 +56,12 @@ struct EncSpec {
     h: c_int,
     fps_num: c_int,
     fps_den: c_int,
-    bt2020: c_int,
+    /// Matriz, primarias y curva, con los números de la norma (H.273), que son los de ffmpeg.
+    space: c_int,
+    primaries: c_int,
+    curve: c_int,
+    peak: c_int,
+    screen: [[u32; 2]; 4],
 }
 
 const ERR: usize = 512;
@@ -200,6 +205,12 @@ impl Encoder {
         let (path, encoder, pixels, options) = (path?, encoder?, pixels?, options?);
         let tag = export.video.tag.as_deref().map(CString::new).transpose()?;
         let (fps_num, fps_den) = rational(sc.fps);
+        let [space, primaries, curve] = match export.color {
+            Color::Bt709 => [1, 1, 1],
+            Color::Bt2020 => [9, 9, 14],
+            Color::Pq => [9, 9, 16],
+            Color::Hlg => [9, 9, 18],
+        };
         let spec = EncSpec {
             path: path.as_ptr(),
             encoder: encoder.as_ptr(),
@@ -210,7 +221,11 @@ impl Encoder {
             h: sc.height as c_int,
             fps_num,
             fps_den,
-            bt2020: (export.color == Color::Bt2020) as c_int,
+            space,
+            primaries,
+            curve,
+            peak: export.mastered().unwrap_or(0) as c_int,
+            screen: P3_D65,
         };
         let (raw, err) = call(|e, n| unsafe { fg_enc_open(cuda.0, &spec, e, n) });
         ensure!(!raw.is_null(), "{err}");

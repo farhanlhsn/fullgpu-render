@@ -97,6 +97,9 @@ pub struct Scene {
     pub scale: f32,
     #[serde(default)]
     pub texts: Vec<TextSpec>,
+    /// Si la salida es HDR (`Export::color`).
+    #[serde(skip)]
+    pub hdr: bool,
 }
 
 #[derive(Deserialize)]
@@ -363,7 +366,7 @@ pub struct Stream {
 
 impl Stream {
     pub fn look(&self) -> Look {
-        Look { opaque: self.opaque, raw: self.raw, smooth: self.smooth }
+        Look { opaque: self.opaque, raw: self.raw, smooth: self.smooth, hdr: false }
     }
 
     /// ¿Va hacia atrás? Entonces se decodifica entero antes de mostrar el primer fotograma.

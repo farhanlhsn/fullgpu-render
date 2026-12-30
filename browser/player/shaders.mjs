@@ -399,6 +399,13 @@ return vec4f(rgb * c.a, c.a);\n\
 ";
 
 export const effects = "@group(0) @binding(3) var under: texture_2d<f32>;\n\
+override hdr: bool = false;\n\
+fn kept_in(c: vec3f) -> vec3f {\n\
+if (hdr) {\n\
+return c;\n\
+}\n\
+return clamp(c, vec3f(0.0), vec3f(1.0));\n\
+}\n\
 fn layer_color(v: VOut) -> vec4f {\n\
 if (d.mat[0].w != 1.0) {\n\
 return textureSampleLevel(img, samp, video_uv(v.uv), 0.0);\n\
@@ -435,9 +442,9 @@ return textureSampleLevel(img, samp, uv, 0.0) * d.params.z * shape * clip_covera
 @fragment\n\
 fn fs_color(v: VOut) -> @location(0) vec4f {\n\
 let s = textureSampleLevel(img, samp, video_uv(v.uv), 0.0);\n\
-var c = vec4f(clamp(s.rgb / max(s.a, 1e-5), vec3f(0.0), vec3f(1.0)), 1.0);\n\
+var c = vec4f(kept_in(s.rgb / max(s.a, 1e-5)), 1.0);\n\
 for (var i = 0; i < i32(d.params.x); i++) {\n\
-c = vec4f(clamp(vec3f(dot(d.points[i * 3], c), dot(d.points[i * 3 + 1], c), dot(d.points[i * 3 + 2], c)), vec3f(0.0), vec3f(1.0)), 1.0);\n\
+c = vec4f(kept_in(vec3f(dot(d.points[i * 3], c), dot(d.points[i * 3 + 1], c), dot(d.points[i * 3 + 2], c))), 1.0);\n\
 }\n\
 return vec4f(c.rgb * s.a, s.a);\n\
 }\n\
@@ -505,16 +512,25 @@ default: { return s; }\n\
 fn blended_hard(b: vec3f, s: vec3f) -> vec3f {\n\
 return select(b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0), b * 2.0 * s, s <= vec3f(0.5));\n\
 }\n\
+fn brightest(s: vec4f, b: vec4f) -> vec3f {\n\
+return select(vec3f(1.0), max(vec3f(1.0), max(s.rgb, b.rgb)), hdr);\n\
+}\n\
 @fragment\n\
 fn fs_blend(v: VOut) -> @location(0) vec4f {\n\
 let s = layer_color(v) * d.params.z * mask_opacity(v.pos, v.px) * clip_coverage(v.pos);\n\
 let b = textureLoad(under, vec2i(floor(v.pos.xy - d.params.xy)), 0);\n\
 let mode = i32(d.params.w);\n\
 if (mode == 17) {\n\
-return min(s + b, vec4f(1.0));\n\
+return min(s + b, vec4f(brightest(s, b), 1.0));\n\
 }\n\
 if (mode == 16) {\n\
-return vec4f(min(s.rgb + s.a * b.rgb, vec3f(1.0)), s.a);\n\
+return vec4f(min(s.rgb + s.a * b.rgb, brightest(s, b)), s.a);\n\
+}\n\
+if (mode == 2 && hdr) {\n\
+let over = max(s.rgb / max(s.a, 1e-5), vec3f(0.0));\n\
+let below = max(b.rgb / max(b.a, 1e-5), vec3f(0.0));\n\
+let both = select(over + below - over * below, max(over, below), max(over, below) > vec3f(1.0));\n\
+return vec4f(s.rgb * (1.0 - b.a) + s.a * b.a * both, s.a);\n\
 }\n\
 let cs = clamp(s.rgb / max(s.a, 1e-5), vec3f(0.0), vec3f(1.0));\n\
 let cb = clamp(b.rgb / max(b.a, 1e-5), vec3f(0.0), vec3f(1.0));\n\
@@ -524,18 +540,25 @@ return vec4f(s.rgb * (1.0 - b.a) + s.a * b.a * blended(mode, cb, cs), s.a);\n\
 
 export const grade = "@group(0) @binding(3) var table: texture_2d<f32>;\n\
 const LUMA = vec3f(0.2126, 0.7152, 0.0722);\n\
+override hdr: bool = false;\n\
 fn straight(uv: vec2f) -> vec4f {\n\
 let s = textureSampleLevel(img, samp, video_uv(uv), 0.0);\n\
 return vec4f(s.rgb / max(s.a, 1e-5), s.a);\n\
 }\n\
 fn graded(c: vec3f, a: f32) -> vec4f {\n\
-return vec4f(select(c, clamp(c, vec3f(0.0), vec3f(1.0)), d.params.x > 0.5) * a, a);\n\
+return vec4f(select(c, clamp(c, vec3f(0.0), vec3f(1.0)), d.params.x > 0.5 && !hdr) * a, a);\n\
 }\n\
 fn to_linear(c: vec3f) -> vec3f {\n\
 return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));\n\
 }\n\
 fn to_srgb(c: vec3f) -> vec3f {\n\
 return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));\n\
+}\n\
+fn floored(c: vec3f) -> vec3f {\n\
+return select(max(c, vec3f(0.0)), c, hdr);\n\
+}\n\
+fn sided(c: vec3f) -> vec3f {\n\
+return select(vec3f(1.0), sign(c), hdr);\n\
 }\n\
 fn hue_of(c: vec3f, top: f32, chroma: f32) -> f32 {\n\
 if (chroma <= 1e-6) {\n\
@@ -563,12 +586,15 @@ fn gr_balance(v: VOut) -> @location(0) vec4f {\n\
 let s = straight(v.uv);\n\
 var c = s.rgb;\n\
 if (d.points[4].w > 0.5) {\n\
-let l = to_linear(max(c, vec3f(0.0)));\n\
-c = to_srgb(max(vec3f(dot(d.points[0].xyz, l), dot(d.points[1].xyz, l), dot(d.points[2].xyz, l)), vec3f(0.0)));\n\
+c = floored(c);\n\
+let l = sided(c) * to_linear(abs(c));\n\
+c = floored(vec3f(dot(d.points[0].xyz, l), dot(d.points[1].xyz, l), dot(d.points[2].xyz, l)));\n\
+c = sided(c) * to_srgb(abs(c));\n\
 }\n\
 c = d.points[5].xyz * (c + d.points[3].xyz * (1.0 - c));\n\
 let gamma = d.points[4].xyz;\n\
-c = select(pow(max(c, vec3f(0.0)), 1.0 / gamma), c, gamma == vec3f(1.0));\n\
+let up = floored(c);\n\
+c = select(sided(up) * pow(abs(up), 1.0 / gamma), c, gamma == vec3f(1.0));\n\
 c = (c - 0.5) * d.points[0].w + 0.5;\n\
 if (d.points[3].w > 0.5) {\n\
 let top = max(c.r, max(c.g, c.b));\n\
@@ -605,10 +631,17 @@ return 0.0;\n\
 }\n\
 return 3.0 * (a.x + b.x) / ((2.0 * b.x + a.x) / sa + (b.x + 2.0 * a.x) / sb);\n\
 }\n\
-fn curve(x: f32, first: i32, n: i32) -> f32 {\n\
+fn curve(at: f32, first: i32, n: i32) -> f32 {\n\
 if (n == 0) {\n\
-return x;\n\
+return at;\n\
 }\n\
+if (hdr) {\n\
+let x = clamp(at, 0.0, 1.0);\n\
+return within(x, first, n) + at - x;\n\
+}\n\
+return within(at, first, n);\n\
+}\n\
+fn within(x: f32, first: i32, n: i32) -> f32 {\n\
 let last = first + n - 1;\n\
 if (x <= knot(first).x) {\n\
 return knot(first).y;\n\
@@ -675,6 +708,7 @@ let s = straight(v.uv);\n\
 let n3 = i32(cell(0).x);\n\
 let n1 = i32(cell(0).y * 256.0 + cell(0).z);\n\
 var c = clamp(s.rgb, vec3f(0.0), vec3f(1.0));\n\
+let over = select(vec3f(0.0), s.rgb - c, hdr);\n\
 if (n1 > 0) {\n\
 let p = (c - cell(1)) / (cell(2) - cell(1));\n\
 c = vec3f(row(p.r, n1, 0), row(p.g, n1, 1), row(p.b, n1, 2));\n\
@@ -682,7 +716,7 @@ c = vec3f(row(p.r, n1, 0), row(p.g, n1, 1), row(p.b, n1, 2));\n\
 if (n3 > 0) {\n\
 c = cube((c - cell(3)) / (cell(4) - cell(3)), 8 + n1, n3);\n\
 }\n\
-return graded(mix(s.rgb, c, d.points[0].x), s.a);\n\
+return graded(mix(s.rgb, c + over, d.points[0].x), s.a);\n\
 }\n\
 fn screen(c: vec3f, aside: f32) -> f32 {\n\
 let y = dot(c, LUMA);\n\
@@ -731,13 +765,13 @@ return vec4f(vec3f(a) * s.a, s.a);\n\
 if (a <= 0.0) {\n\
 return vec4f(0.0);\n\
 }\n\
-var c = max(s.rgb - (1.0 - a) * back, vec3f(0.0)) / a;\n\
+var c = floored(s.rgb - (1.0 - a) * back) / a;\n\
 let extra = max(screen(c, 0.45), 0.0) * d.points[0].z * d.points[0].w;\n\
 let y = dot(c, LUMA);\n\
 let q = vec2f((c.b - y) / 1.8556, (c.r - y) / 1.5748) - d.points[0].xy * extra;\n\
 let red = y + 1.5748 * q.y;\n\
 let blue = y + 1.8556 * q.x;\n\
-c = max(vec3f(red, (y - LUMA.r * red - LUMA.b * blue) / LUMA.g, blue), vec3f(0.0));\n\
+c = floored(vec3f(red, (y - LUMA.r * red - LUMA.b * blue) / LUMA.g, blue));\n\
 return graded(c, s.a * a);\n\
 }\n\
 ";
@@ -1078,9 +1112,10 @@ return textureSampleLevel(after, samp, texel(uv) / vec2f(textureDimensions(after
 fn up(v: VOut) -> vec2f {\n\
 return vec2f(v.uv.x, 1.0 - v.uv.y);\n\
 }\n\
+override hdr: bool = false;\n\
 fn shown(c: vec4f, v: VOut) -> vec4f {\n\
 let a = clamp(c.a, 0.0, 1.0);\n\
-return vec4f(clamp(c.rgb, vec3f(0.0), vec3f(a)), a) * d.params.z * coverage(v.px) * clip_coverage(v.pos);\n\
+return vec4f(select(clamp(c.rgb, vec3f(0.0), vec3f(a)), c.rgb, hdr), a) * d.params.z * coverage(v.px) * clip_coverage(v.pos);\n\
 }\n\
 fn rand2(co: vec2f) -> f32 {\n\
 return fract(sin(dot(co, vec2f(12.9898, 78.233))) * 43758.5453);\n\

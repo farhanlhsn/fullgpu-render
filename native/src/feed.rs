@@ -157,6 +157,7 @@ struct Outlets {
     streams: Sender<Stream>,
     audio: Sender<Option<Audio>>,
     sources: HashMap<(String, Look), Arc<Source>>,
+    hdr: bool,
 }
 
 impl Outlets {
@@ -168,11 +169,12 @@ impl Outlets {
         let at = |file: &str| ffmpeg::media_path(&self.root, file);
         probe::ahead(part.streams.iter().map(|s| at(&s.file)).collect());
         for mut s in std::mem::take(&mut part.streams) {
-            let key = (s.file.clone(), s.look());
+            let look = Look { hdr: self.hdr, ..s.look() };
+            let key = (s.file.clone(), look);
             s.source = match self.sources.get(&key) {
                 Some(known) => known.clone(),
                 None => {
-                    let found = Arc::new(Source::open(&at(&s.file), s.look())?);
+                    let found = Arc::new(Source::open(&at(&s.file), look)?);
                     self.sources.insert(key, found.clone());
                     found
                 }
@@ -226,7 +228,7 @@ impl Feed {
         let (parts, part_rx) = channel();
         let (stream_tx, streams) = channel();
         let (audio_tx, audio) = channel();
-        let mut to = Outlets { root: root.into(), parts, streams: stream_tx, audio: audio_tx, sources: HashMap::new() };
+        let mut to = Outlets { root: root.into(), parts, streams: stream_tx, audio: audio_tx, sources: HashMap::new(), hdr: scene.hdr };
         thread::spawn(move || {
             if let Err(e) = read(&mut to) {
                 let _ = to.parts.send(Err(e));

@@ -693,7 +693,7 @@ impl Compositor {
         (self.w, self.h, self.background) = (w, h, hex_color(background));
         let (pixels, clear) = (self.pixels, self.pixels.alpha() && self.background[3] < 1.0);
         // Con 8 bits, quitar el premultiplicado de algo casi transparente deja muy pocos niveles de color.
-        let canvas = if clear || pixels.bits() > 8 { F::Rgba16Float } else { F::Rgba8Unorm };
+        let canvas = if clear || pixels.bits() > 8 || self.color.hdr() { F::Rgba16Float } else { F::Rgba8Unorm };
         if canvas != self.canvas {
             let onto = |fs| pipeline(&self.device, &self.compose, "vs", fs, canvas, Mix::Over);
             (self.shape, self.image, self.video, self.layer) = (onto("fs_shape"), onto("fs_image"), onto("fs_video"), onto("fs_layer"));
@@ -713,7 +713,13 @@ impl Compositor {
                 (_, false) => F::R8Uint,
                 (_, true) => F::R16Uint,
             };
-            let matrix = if pixels.jpeg() { 2 } else { (self.color == Color::Bt2020) as u32 };
+            let matrix = match self.color {
+                _ if pixels.jpeg() => 2,
+                Color::Bt709 => 0,
+                Color::Bt2020 => 1,
+                Color::Pq => 3,
+                Color::Hlg => 4,
+            };
             let set = [("part", p.part as u32), ("dx", p.div[0]), ("dy", p.div[1]), ("bits", pixels.bits()), ("lift", pixels.lift()), ("matrix", matrix), ("straight", clear as u32)];
             (format, pipeline_with(&self.device, &self.to_planes, "vs_full", "fs_plane", format, Mix::Replace, &set.map(|(k, v)| (k, v as f64))))
         };
@@ -1253,7 +1259,8 @@ impl Compositor {
         let capped = blend == Blend::PlusLighter && !to.sums && direct && to.format != wgpu::TextureFormat::Rgba8Unorm;
         let mix = match blend {
             Blend::Normal => Some(Mix::Over),
-            Blend::Screen if direct => Some(Mix::Screen),
+            // En HDR, 1 - s es negativo donde la capa pasa del blanco: lo hace el shader.
+            Blend::Screen if direct && !self.color.hdr() => Some(Mix::Screen),
             Blend::PlusLighter if direct && !capped => Some(Mix::Add),
             _ => None,
         };
@@ -1294,7 +1301,8 @@ impl Compositor {
                     source: wgpu::ShaderSource::Wgsl(format!("{COMPOSE}\n{source}").into()),
                 })
             });
-            pipeline(&self.device, module, "vs", fs, format, mix)
+            let hdr = [("hdr", self.color.hdr() as u8 as f64)];
+            pipeline_with(&self.device, module, "vs", fs, format, mix, &hdr)
         };
         self.composites.borrow_mut().entry((fs, format, mix)).or_insert_with(make).clone()
     }
@@ -1731,6 +1739,95 @@ mod tests {
         let red = of("[1,0,0,1]");
         assert!((red[0] - 4.0 * (16.0 + 219.0 * y)).abs() <= 2.0, "{} {y}", red[0]);
         assert!((red[129] - 4.0 * (128.0 + 224.0 * (r - y) / 1.4746)).abs() <= 2.0, "{}", red[129]);
+    }
+
+    /// Lo que PQ y HLG (BT.2100) guardan de una luz en nits; en HLG, la de una pantalla de 1000 y de un gris.
+    fn pq(nits: f32) -> f32 {
+        let l = (nits / 10000.0).powf(2610.0 / 16384.0);
+        ((0.8359375 + 18.8515625 * l) / (1.0 + 18.6875 * l)).powf(2523.0 / 32.0)
+    }
+
+    fn hlg(nits: f32) -> f32 {
+        let scene = (nits / 1000.0).powf(1.0 / 1.2);
+        if scene <= 1.0 / 12.0 { (3.0 * scene).sqrt() } else { 0.17883277 * (12.0 * scene - 0.28466892).ln() + 0.55991073 }
+    }
+
+    fn ten(v: f32) -> f32 {
+        64.0 + 876.0 * v
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn en_hdr_el_blanco_de_siempre_tiene_203_nits() {
+        let of = |color: Color, c: &str| words(&frame_in(Pixels::P010le, color, 16, 8, "#000000", &format!("[{}]", box_of(c, 0, 16)))).iter().map(|v| (v >> 6) as f32).collect::<Vec<_>>();
+        for (color, curve) in [(Color::Pq, pq as fn(f32) -> f32), (Color::Hlg, hlg)] {
+            for (c, light) in [("[1,1,1,1]", 1.0), ("[0.5,0.5,0.5,1]", 0.21404), ("[0,0,0,1]", 0.0)] {
+                let got = of(color, c);
+                assert!((got[0] - ten(curve(203.0 * light))).abs() <= 1.0 && (got[128] - 512.0).abs() <= 1.0, "{color:?} {c}: {} y {}, y no {}", got[0], got[128], ten(curve(203.0 * light)));
+            }
+        }
+        // El rojo de BT.709, dentro de la gama de BT.2020.
+        let [r, g, b] = [0.627404, 0.069097, 0.016391].map(|l: f32| pq(203.0 * l));
+        let y = 0.2627 * r + 0.678 * g + 0.0593 * b;
+        let red = of(Color::Pq, "[1,0,0,1]");
+        assert!((red[0] - ten(y)).abs() <= 1.5 && (red[129] - (512.0 + 896.0 * (r - y) / 1.4746)).abs() <= 1.5, "{} {}", red[0], red[129]);
+    }
+
+    /// Un vídeo de 16x8 de un solo color (Y, U y V de 10 bits), con `extra` en su dibujo, en una salida HDR: el color que sale.
+    fn hdr_video(light: crate::source::Light, color: Color, yuv: [u16; 3], wrap: impl Fn(&str) -> String) -> [f32; 3] {
+        let source = Source { light, wide: true, matrix: crate::source::Matrix::Bt2020, deep: true, ..Default::default() }.vivid();
+        assert_eq!(source.packing(), Packing::Planes { deep: true });
+        let mut c = Compositor::open().unwrap();
+        c.output(Pixels::Yuv444p10le, color);
+        c.resize(16, 8, "#000000");
+        c.add_source("v", 16, 8, &source);
+        c.upload("v", &yuv.iter().flat_map(|v| [(v << 6).to_le_bytes(); 128].concat()).collect::<Vec<_>>());
+        let video = r#"{"kind":"video","source":"v","quad":[0,0,16,8],"rect":[-99,-99,299,299],"radius":0,"softness":1,"opacity":1}"#;
+        c.render(&serde_json::from_str::<Vec<Draw>>(&wrap(video)).unwrap(), 0);
+        let out = words(&c.read(0).unwrap());
+        [0, 1, 2].map(|i| out[i * 128 + 60] as f32)
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn un_video_hdr_sale_igual_en_una_salida_hdr() {
+        use crate::source::Light;
+        let near = |got: [f32; 3], want: [f32; 3], what: &str| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 2.0), "{what}: {got:?} en vez de {want:?}");
+        let plain = |v: &str| format!("[{v}]");
+        // Gris oscuro, 1000 y 4000 nits, y un verde y un rojo que BT.709 no tiene.
+        for yuv in [[200, 512, 512], [723, 512, 512], [ten(pq(4000.0)) as u16, 512, 512], [516, 409, 411], [450, 420, 760]] {
+            near(hdr_video(Light::Pq, Color::Pq, yuv, plain), yuv.map(f32::from), "PQ");
+        }
+        for yuv in [[200, 512, 512], [721, 512, 512], [940, 512, 512], [600, 350, 380]] {
+            near(hdr_video(Light::Hlg, Color::Hlg, yuv, plain), yuv.map(f32::from), "HLG");
+        }
+        // De uno a otro: los mismos nits.
+        near(hdr_video(Light::Hlg, Color::Pq, [ten(hlg(600.0)) as u16, 512, 512], plain), [ten(pq(600.0)), 512.0, 512.0], "de HLG a PQ");
+        near(hdr_video(Light::Pq, Color::Hlg, [ten(pq(600.0)) as u16, 512, 512], plain), [ten(hlg(600.0)), 512.0, 512.0], "de PQ a HLG");
+        near(hdr_video(Light::Pq, Color::Hlg, [ten(pq(4000.0)) as u16, 512, 512], plain), [940.0, 512.0, 512.0], "HLG acaba en 1000 nits");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn los_filtros_no_recortan_el_brillo_de_un_video_hdr() {
+        use crate::source::Light;
+        let bright = [ten(pq(800.0)).round() as u16, 512, 512];
+        let through = |filters: &str| hdr_video(Light::Pq, Color::Pq, bright, |v| format!(r#"[{{"kind":"group","filters":[{filters}],"draws":[{v}]}}]"#))[0];
+        let near = |got: f32, nits: f32, what: &str| assert!((got - ten(pq(nits))).abs() <= 3.0, "{what}: {got} en vez de {}", ten(pq(nits)));
+        near(through(r#"{"kind":"blur","sigma":0.5}"#), 800.0, "difuminado");
+        // Una matriz que no cambia nada, y el doble de luz (exposure: 1).
+        near(through(r#"{"kind":"color","matrix":[[1,0,0,0],[0,1,0,0],[0,0,1,0]]}"#), 800.0, "matriz de color");
+        near(through(r#"{"kind":"grade","effect":"balance","values":[[2,0,0,1],[0,2,0,1],[0,0,2,0],[0,0,0,0],[1,1,1,1],[1,1,1,0]]}"#), 1600.0, "exposición");
+        // Lo que pasa del blanco se conserva por encima de lo que diga una curva, que acaba en él.
+        near(through(r#"{"kind":"grade","effect":"curves","values":[[0,0,0,2],[0,0,1,1]]}"#), 800.0, "curvas");
+        // Con `screen`, sobre otro igual de claro, sobre gris (como el vídeo solo) y con un gris encima, que tampoco lo oscurece.
+        let screen = |over: &dyn Fn(&str) -> (String, String)| hdr_video(Light::Pq, Color::Pq, bright, |v| { let (b, s) = over(v); format!(r#"[{b},{{"kind":"group","blend":"screen","draws":[{s}]}}]"#) })[0];
+        let gray = box_of("[0.5,0.5,0.5,1]", 0, 16);
+        near(screen(&|v| (v.into(), v.into())), 800.0, "screen de dos vídeos");
+        near(screen(&|v| (gray.clone(), v.into())), 800.0, "screen de un vídeo sobre gris");
+        near(screen(&|v| (v.into(), gray.clone())), 800.0, "screen de gris sobre un vídeo");
+        let cross = hdr_video(Light::Pq, Color::Pq, bright, |v| format!(r#"[{{"kind":"transition","effect":"linearBlur","rect":[0,0,16,8],"progress":0.5,"params":[0.1,0,0,0],"colors":[[0,0,0,1],[0,0,0,1]],"before":[{v}],"after":[{v}]}}]"#))[0];
+        near(cross, 800.0, "transición");
     }
 
     #[test]

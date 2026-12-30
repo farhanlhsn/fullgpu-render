@@ -65,6 +65,8 @@ pub struct Look {
     pub opaque: bool,
     pub raw: bool,
     pub smooth: bool,
+    /// Si la salida es HDR.
+    pub hdr: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +92,10 @@ pub struct Source {
     pub pairs: bool,
     /// Si tiene más de 8 bits por canal.
     pub deep: bool,
+    /// Si se conserva la luz y el color que no caben en SDR, para una salida HDR.
+    pub vivid: bool,
+    /// Si es un 4:2:0 que, por eso, se lee con sus 10 bits y un color para cada píxel.
+    pub spread: bool,
     /// Ancho y alto guardados.
     pub size: (u32, u32),
     /// Lo que miden con píxeles cuadrados: los de algunos vídeos (DV, DVD, cine anamórfico) son más anchos o más altos.
@@ -138,6 +144,8 @@ impl Default for Source {
             rich: false,
             pairs: false,
             deep: false,
+            vivid: false,
+            spread: false,
             size: (0, 0),
             shape: (0, 0),
             decoder: None,
@@ -169,6 +177,9 @@ impl Source {
         }
         if look.raw {
             found = found.raw();
+        }
+        if look.hdr {
+            found = found.vivid();
         }
         if look.smooth {
             found = found.timed(path);
@@ -228,6 +239,8 @@ impl Source {
             rich: ["422", "444", "440", "411", "nv16", "nv20", "nv24", "nv42", "p21", "p41", "y21", "v30", "xv", "vuy", "ayuv"].iter().any(|f| pixels.contains(f)),
             pairs: ["422", "nv16", "nv20", "p21", "y21"].iter().any(|f| pixels.contains(f)),
             deep: pixels.ends_with("le") || pixels.ends_with("be"),
+            vivid: false,
+            spread: false,
             size,
             shape: match text("sample_aspect_ratio").split_once(':').and_then(|(n, d)| ratio(&format!("{n}/{d}"))) {
                 Some(wide) if wide > 1.0 => ((size.0 as f64 * wide).round() as u32, size.1),
@@ -278,6 +291,15 @@ impl Source {
     /// Con sus colores HDR o BT.2020 sin convertir.
     pub fn raw(self) -> Self {
         Self { light: Light::Sdr, wide: false, ..self }
+    }
+
+    /// Con toda su luz y su color, si no caben en SDR: con 8 bits se verían escalones.
+    pub fn vivid(self) -> Self {
+        if self.rgba() || (self.light == Light::Sdr && !self.wide) {
+            return self;
+        }
+        let spread = self.deep && !self.rich;
+        Self { vivid: true, spread, rich: self.rich || spread, ..self }
     }
 
     /// Por qué no se intenta con NVDEC, si es así.

@@ -15,6 +15,7 @@ pub enum Pixels {
     /// 4:4:4 de 10 bits puestos arriba en 16, como los quiere NVENC.
     Yuv444p16le,
     Yuv420p10le,
+    Yuv422p,
     Yuv422p10le,
     Yuv444p10le,
     Yuva420p,
@@ -25,7 +26,7 @@ pub enum Pixels {
     Rgba,
 }
 
-/// Matriz y primarias del YUV.
+/// Matriz, primarias y curva del YUV.
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Color {
     #[default]
@@ -33,6 +34,17 @@ pub enum Color {
     Bt709,
     #[serde(rename = "bt2020-ncl")]
     Bt2020,
+    /// HDR (BT.2100): los colores de BT.2020 con la curva PQ, que dice los nits de cada uno, o con la HLG, de la televisión.
+    #[serde(rename = "bt2020-pq")]
+    Pq,
+    #[serde(rename = "bt2020-hlg")]
+    Hlg,
+}
+
+impl Color {
+    pub fn hdr(self) -> bool {
+        matches!(self, Color::Pq | Color::Hlg)
+    }
 }
 
 /// Qué lleva un plano; el número es el `part` del shader.
@@ -69,6 +81,7 @@ impl Pixels {
             Yuv444p => "yuv444p",
             Yuv444p16le => "yuv444p16le",
             Yuv420p10le => "yuv420p10le",
+            Yuv422p => "yuv422p",
             Yuv422p10le => "yuv422p10le",
             Yuv444p10le => "yuv444p10le",
             Yuva420p => "yuva420p",
@@ -105,7 +118,7 @@ impl Pixels {
         use Part::*;
         let chroma = match self {
             Pixels::Nv12 | Pixels::P010le | Pixels::Yuv420p10le | Pixels::Yuva420p | Pixels::Yuvj420p => [2, 2],
-            Pixels::Yuv422p10le => [2, 1],
+            Pixels::Yuv422p | Pixels::Yuv422p10le => [2, 1],
             _ => [1, 1],
         };
         let parts: &[Part] = match self {
@@ -151,7 +164,7 @@ mod tests {
     fn los_planos_de_cada_formato_suman_lo_que_espera_ffmpeg() {
         // Bytes por píxel de un fotograma compacto, como `-f rawvideo`.
         use Pixels::*;
-        for (p, bytes) in [(Nv12, 1.5), (P010le, 3.0), (Yuv444p, 3.0), (Yuv444p16le, 6.0), (Yuv420p10le, 3.0), (Yuv422p10le, 4.0), (Yuv444p10le, 6.0), (Yuva420p, 2.5), (Yuva444p10le, 8.0), (Yuvj420p, 1.5), (Yuvj444p, 3.0), (Rgba, 4.0)] {
+        for (p, bytes) in [(Nv12, 1.5), (P010le, 3.0), (Yuv444p, 3.0), (Yuv444p16le, 6.0), (Yuv420p10le, 3.0), (Yuv422p, 2.0), (Yuv422p10le, 4.0), (Yuv444p10le, 6.0), (Yuva420p, 2.5), (Yuva444p10le, 8.0), (Yuvj420p, 1.5), (Yuvj444p, 3.0), (Rgba, 4.0)] {
             let total: u32 = p.planes(640, 360).iter().map(|p| p.row * p.h).sum();
             assert_eq!(total as f32, 640.0 * 360.0 * bytes, "{}", p.name());
             assert_eq!(serde_json::from_str::<Pixels>(&format!("\"{}\"", p.name())).unwrap(), p);

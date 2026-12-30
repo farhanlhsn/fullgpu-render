@@ -31,6 +31,7 @@ typedef struct {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 
@@ -261,8 +262,33 @@ typedef struct {
     const char *pixels;  // formato de píxel, con el nombre de ffmpeg
     const char *options; // líneas "opción=valor", como en encode_args (export.rs): las dos rutas deben dar el mismo vídeo
     const char *tag;     // etiqueta del códec en el contenedor, o NULL
-    int w, h, fps_num, fps_den, bt2020;
+    int w, h, fps_num, fps_den;
+    int space, primaries, curve; // AVCOL_SPC, AVCOL_PRI y AVCOL_TRC
+    int peak;                    // HDR10: nits de la pantalla para la que se ha hecho; 0 si no hay que decirlo
+    uint32_t screen[4][2];       // y sus colores, como en P3_D65 de export.rs
 } EncSpec;
+
+/// Apunta en el códec la pantalla para la que se ha hecho un HDR10, como `-mastering_display`: va en el vídeo y en el contenedor.
+static int mastered(AVCodecContext *x, const EncSpec *s) {
+#if LIBAVCODEC_VERSION_MAJOR >= 62
+    AVFrameSideData *side = av_frame_side_data_new(&x->decoded_side_data, &x->nb_decoded_side_data, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, sizeof(AVMasteringDisplayMetadata), 0);
+    if (!side) return AVERROR(ENOMEM);
+    AVMasteringDisplayMetadata *m = (AVMasteringDisplayMetadata *)side->data;
+    memset(m, 0, sizeof *m);
+    for (int i = 0; i < 2; i++) {
+        m->display_primaries[1][i] = av_make_q(s->screen[0][i], 50000);
+        m->display_primaries[2][i] = av_make_q(s->screen[1][i], 50000);
+        m->display_primaries[0][i] = av_make_q(s->screen[2][i], 50000);
+        m->white_point[i] = av_make_q(s->screen[3][i], 50000);
+    }
+    m->max_luminance = av_make_q(s->peak * 10000, 10000);
+    m->min_luminance = av_make_q(1, 10000);
+    m->has_primaries = m->has_luminance = 1;
+    return 0;
+#else
+    return AVERROR(ENOSYS); // por las tuberías se avisa de que falta
+#endif
+}
 
 typedef struct {
     AVBufferRef *base, *hw, *frames;
@@ -323,10 +349,12 @@ Enc *fg_enc_open(AVBufferRef *base, const EncSpec *s, char *err, int errlen) {
     x->hw_frames_ctx = av_buffer_ref(c->frames);
     x->time_base = (AVRational){s->fps_den, s->fps_num};
     x->framerate = (AVRational){s->fps_num, s->fps_den};
-    x->colorspace = s->bt2020 ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
-    x->color_primaries = s->bt2020 ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
-    x->color_trc = s->bt2020 ? AVCOL_TRC_BT2020_10 : AVCOL_TRC_BT709;
+    x->colorspace = s->space;
+    x->color_primaries = s->primaries;
+    x->color_trc = s->curve;
     x->color_range = AVCOL_RANGE_MPEG;
+    what = "mastering display";
+    if (s->peak && (ret = mastered(x, s)) < 0) goto bad;
     if (c->mux->oformat->flags & AVFMT_GLOBALHEADER) x->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     what = s->options;
     if ((ret = av_dict_parse_string(&opts, s->options, "=", "\n", 0)) < 0) goto bad;
