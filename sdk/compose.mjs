@@ -13,6 +13,7 @@ import { gradeSteps, lutsOf } from "./grade.mjs";
 import * as mat from "./matrix.mjs";
 import { shownSize } from "./natural-size.mjs";
 import { soundOptions, tail as ringing } from "./sound.mjs";
+import { isTweened, steadied, steadyAt } from "./steady.mjs";
 import { FontBook } from "./fonts.mjs";
 import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
@@ -71,6 +72,7 @@ export const bitmap = (props) => ({ type: "bitmap", ...props });
  * SDR, salvo con toneMapped: false. smooth: true, para la cámara lenta: lo que cae entre dos fotogramas de la fuente se hace siguiendo
  * el movimiento, en vez de repetir el anterior.
  * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
+ * stabilize: lo que da stabilize() o el .json de `fullgpu stabilize`, para que no tiemble (ver steady.mjs).
  */
 export const video = (props) => ({ type: "video", ...props });
 /**
@@ -1223,6 +1225,15 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (absFrame < from || absFrame >= from + frames - 1e-6) return;
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
+        const seen = (slack) => node.at ?? startFrom + slack + ((absFrame - from) / fps) * rate;
+        if (node.stabilize) {
+          const { stabilize, ...plain } = node;
+          const ramp = node.at != null;
+          const smooth = Boolean(node.smooth) && isTweened(stabilize, rate, fps, ramp);
+          const fix = steadyAt(stabilize, seen(smooth ? 0 : (node.slack ?? 0)), { smooth, grid: ramp, step: ramp ? 0 : rate / fps });
+          const natural = await sizeOfVideo(node.src);
+          return walk(natural ? steadied(plain, natural, fix) : plain, ctx, draws);
+        }
         const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }), ...(node.smooth && { smooth: true }) };
         // Con el margen, ningún fotograma de la fuente caería justo encima de uno: en uno suave lo suma el motor si al final no lo es.
         const slack = node.slack ?? 0;
@@ -1255,7 +1266,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           visible = [Math.min(1, r[2] / scale / src.w), Math.min(1, r[3] / scale / src.h)];
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
-        const at = node.at ?? begin + ((absFrame - from) / fps) * rate;
+        const at = seen(node.smooth ? 0 : slack);
         if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: begin, ...(node.smooth && slack && { slack }), rate, from, frames, at, ramp: node.at != null, look, near: Infinity, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
         const v = shown.get(key);
         v.near = Math.min(v.near, src.w / (r[2] / visible[0]), src.h / (r[3] / visible[1]));

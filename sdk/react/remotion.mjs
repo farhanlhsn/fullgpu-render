@@ -11,6 +11,7 @@ import { canPaintHtml, Sheet } from "./html-canvas.mjs";
 import * as env from "./env.mjs";
 import { localMedia, once } from "./assets.mjs";
 import { warn } from "./env.mjs";
+import { steadyAt } from "../steady.mjs";
 
 export { interpolate, spring, measureSpring, Easing, interpolateColors, assertValidInterpolateEasingOption, assertValidInterpolatePosterizeOption } from "../animation.mjs";
 export { delayRender, continueRender, cancelRender } from "./env.mjs";
@@ -343,9 +344,9 @@ export function media(tag, props) {
 }
 
 /** Un vídeo dentro de un <Freeze> es una imagen fija, y no se oye. */
-function frozen(file, at, { style, transparent, toneMapped, smooth, ...rest }) {
+function frozen(file, at, { style, transparent, toneMapped, smooth, stabilize, ...rest }) {
   const still = once(`still ${env.toFile(file)} ${at.toFixed(4)} ${transparent} ${toneMapped}`, () => videoStill(env.toFile(file), at, { transparent, toneMapped, warn }));
-  return h("img", { ...rest, src: env.fromRoot(still), style: { objectFit: "contain", ...style } });
+  return h("img", { ...rest, ...(stabilize && { steady: steadyAt(stabilize, at) }), src: env.fromRoot(still), style: { objectFit: "contain", ...style } });
 }
 
 /** Un nodo de vídeo, dando sus fotogramas a su `onVideoFrame` si lo tiene. */

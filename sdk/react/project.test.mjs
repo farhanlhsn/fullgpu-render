@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -340,6 +340,32 @@ test("smooth llega al motor desde cualquier vídeo", async () => {
   const { streams, warnings } = await compiled(await project({ "index.jsx": index }));
   assert.deepEqual(warnings, []);
   assert.deepEqual(streams.map((s) => [s.smooth, s.slack, s.srcStartSec]), [[true, 0.001, 0], [true, undefined, 0.1], [true, undefined, 0], [undefined, undefined, 0.001]]);
+});
+
+test("stabilize corrige cualquier vídeo, también congelado, y con efectos dice que no", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "fullgpu-test-")), "v.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30:d=0.5", "-c:v", "ffv1", file]);
+  const steady = { fps: 30, start: 0, zoom: 1.2, frames: Array.from({ length: 40 }, (_, i) => [i / 100, 0, 0, 1.2]) };
+  const index = root(
+    `const v = { src: staticFile("v.mkv"), stabilize: steady, style: { position: "absolute", width: 100, height: 100 } };
+     return <><Media {...v} /><Video {...v} startFrom={3} /><OffthreadVideo {...v} playbackRate={(f) => 1 + f} /><Freeze frame={5}><Video {...v} /></Freeze></>;`,
+    `import { Freeze, OffthreadVideo, Video } from "remotion"; import { Video as Media } from "@remotion/media"; import steady from "./clip.json";`,
+  );
+  const files = { "clip.json": JSON.stringify(steady), "public/v.mkv": readFileSync(file) };
+  const { frames, warnings } = await compiled(await project({ "index.jsx": index, ...files }));
+  assert.deepEqual(warnings, []);
+  const shown = (draws) => draws.flatMap((d) => (d.draws ? shown(d.draws) : [d]));
+  // Un vídeo cuadrado de 100 px, ampliado a 120 y movido un píxel por cada fotograma.
+  const moved = shown(frames[0].draws).map((d) => d.quad ?? d.rect).map(([x, , w]) => [Math.round(x + 10), Math.round(w)]);
+  assert.deepEqual(moved, [[0, 120], [3, 120], [0, 120], [5, 120]]);
+
+  const treated = root(
+    `return <Video src={staticFile("v.mkv")} stabilize={steady} effects={[invert()]} style={{ position: "absolute", width: 100, height: 100 }} />;`,
+    `import { createEffect } from "remotion"; import { Video } from "@remotion/media"; import steady from "./clip.json";
+     const invert = createEffect({ type: "invert", label: "invert()", backend: "2d", setup: () => null, apply: () => {}, calculateKey: () => "", cleanup() {}, validateParams() {} });`,
+  );
+  const { warnings: said } = await compiled(await project({ "index.jsx": treated, ...files }));
+  assert.ok(said.includes("stabilize does nothing in a <Video> with effects: put the effects on a video that fullgpu stabilize has already written"), said.join());
 });
 
 test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {

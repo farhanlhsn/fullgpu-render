@@ -492,6 +492,7 @@ export async function still(options) {
 export { render as renderVideo, still as renderStill };
 export { matchColor } from "./match.mjs";
 export { detectScenes } from "./scenes.mjs";
+export { stabilize } from "./stabilize.mjs";
 export { speak } from "./speak.mjs";
 export { exportTimeline } from "./timeline.mjs";
 export { transcribe } from "./transcribe.mjs";

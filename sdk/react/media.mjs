@@ -4,12 +4,15 @@
 import { activeEffects, EffectImage, EffectVideo } from "./effect-chain.mjs";
 import { createElement as h, Fragment, passThrough } from "./runtime.mjs";
 import { media, tapped, timed, timeline } from "./remotion.mjs";
+import { warn } from "./env.mjs";
 import { soundProps } from "../sound.mjs";
 
 const OWN = ["trimBefore", "playbackRate", "loop", "loopBehavior"]; // los entiende media()
-const Media = ({ tag, effects, effectsOutputSize, ...props }) => {
-  const el = media(tag, { preservePitch: false, slack: 0.001, ...props });
-  if (!activeEffects(effects).length) return tapped(el);
+const Media = ({ tag, effects, effectsOutputSize, stabilize, ...props }) => {
+  const treated = activeEffects(effects).length > 0;
+  if (stabilize && treated) warn("stabilize does nothing in a <Video> with effects: put the effects on a video that fullgpu stabilize has already written");
+  const el = media(tag, { preservePitch: false, slack: 0.001, ...props, ...(stabilize && !treated && { stabilize }) });
+  if (!treated) return tapped(el);
   if (el?.type !== "video") return el && h(EffectImage, { ...el.props, fit: "contain", effects, effectsOutputSize }); // congelado: es una imagen
   // La imagen pasa por sus efectos y el sonido sigue igual.
   const { __media, src, ...rest } = el.props;

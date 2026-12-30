@@ -46,9 +46,9 @@ export function scenesOf({ fps: own, start, end, changes }, fps = own, { dissolv
 export const badFps = (fps) => !(Number.isFinite(fps) && fps > 0);
 export const FPS = "fps must be a number above 0";
 
-/** Lo que imprime el motor al mirar `file`. */
-async function look(file, { signal, onProgress }) {
-  const child = spawn(await findBinary(), ["--scenes", file], { stdio: ["ignore", "pipe", "pipe"] });
+/** Lo que dice el motor al mirar entero el vídeo `file`: `mode` es "--scenes" o "--motion". */
+export async function survey(mode, file, { signal, onProgress }) {
+  const child = spawn(await findBinary(), [mode, file], { stdio: ["ignore", "pipe", "pipe"] });
   const stop = () => child.kill();
   signal?.addEventListener("abort", stop);
   try {
@@ -83,7 +83,7 @@ export async function detectScenes({ input, fps, dissolves = true, signal, onPro
   if (!input) throw new Error("detectScenes() needs an input: the path of a video file");
   if (fps != null && badFps(fps)) throw new Error(`${FPS}, not ${fps}`);
   if (!existsSync(input)) throw new Error(`${input} not found`);
-  const found = await look(resolve(input), { signal, onProgress });
+  const found = await survey("--scenes", resolve(input), { signal, onProgress });
   onProgress?.({ progress: 1 });
   return {
     scenes: scenesOf(found, fps, { dissolves }),

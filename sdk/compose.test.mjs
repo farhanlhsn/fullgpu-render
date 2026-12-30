@@ -989,6 +989,87 @@ test("video: smooth llega al motor, con el margen de los tiempos aparte", async 
   assert.ok(f > 1 && ramp.smooth && ramp.times.length > 1);
 });
 
+// ---------- Vídeos estabilizados ----------
+
+/** Veinte fotogramas a 25 fps; el i se mueve i milésimas de su ancho y se amplía un 10 %. */
+const steady = { fps: 25, start: 0, zoom: 1.1, frames: Array.from({ length: 20 }, (_, i) => [i / 1000, 0, 0, 1.1]) };
+/** Los vídeos de cada fotograma, con el trozo que los recorta. */
+const steadied = async (props, opts, size = { w: 400, h: 200 }) => {
+  const out = await compile(comp((ctx) => video({ src: "v.mp4", x: 0, y: 0, width: 200, height: 100, stabilize: steady, ...(typeof props === "function" ? props(ctx) : props) }), opts), { probe: async () => size });
+  return { ...out, seen: out.frames.map((f) => lone(f.draws)) };
+};
+/** El único vídeo de unos dibujos: { clip, quad, angle } en píxeles de la composición. */
+function lone(draws, clip, angle = 0) {
+  assert.equal(draws.length, 1);
+  const [d] = draws;
+  if (d.kind === "video") return { clip, quad: d.quad, angle, uv: d.uv, draw: d };
+  assert.equal(d.kind, "group");
+  return lone(d.draws, d.clip ?? d.mask ?? clip, angle + (d.rotate?.[0] ?? 0));
+}
+const nearly = (a, b, off = 1e-6) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < off, `${a} != ${b}`));
+
+test("video: stabilize mueve, gira y amplía cada fotograma dentro de la misma caja", async () => {
+  const { seen, streams } = await steadied({ x: 10, y: 5, width: 100, height: 50, playbackRate: 30 / 25, stabilize: { ...steady, frames: steady.frames.map(([x], i) => [x, 0.01, i ? 90 : 0, 1.1]) } });
+  assert.equal(streams.length, 1);
+  assert.deepEqual([streams[0].srcStartSec, streams[0].frames], [0, 10]);
+  // Sin girar: ampliado un 10 % desde el centro, y movido un 1 % del ancho hacia abajo.
+  nearly(seen[0].quad, [10 - 5, 5 - 2.5 + 1, 110, 55]);
+  assert.deepEqual(seen[0].uv, [0, 0, 1, 1]);
+  assert.match(JSON.stringify(seen[0].clip), /10,5,100,50/);
+  nearly([seen[3].angle], [Math.PI / 2]);
+  // El 3 se mueve tres milésimas de 100 px.
+  nearly([seen[3].quad[0] - seen[0].quad[0]], [0.3]);
+});
+
+test("video: stabilize no cambia nada donde no hay nada que corregir", async () => {
+  const still = { ...steady, zoom: 1, frames: steady.frames.map(() => [0, 0, 0, 1]) };
+  const [a, b] = [await steadied({ stabilize: still, radius: 8 }), await steadied({ stabilize: undefined, radius: 8 })];
+  assert.deepEqual(a.frames, b.frames);
+  assert.deepEqual(a.streams, b.streams);
+});
+
+test("video: stabilize con cada fit", async () => {
+  const tall = { w: 100, h: 200 };
+  const zoomed = { ...steady, frames: steady.frames.map(() => [0.1, 0, 0, 1.1]) };
+  // cover: el vídeo mide 200 x 400 y se ve su centro.
+  const cover = await steadied({ stabilize: zoomed }, {}, tall);
+  nearly(cover.seen[0].quad, [-10 + 20, -150 - 20, 220, 440]);
+  assert.match(JSON.stringify(cover.seen[0].clip), /0,0,200,100/);
+  // contain: 50 x 100, y no se sale de ahí.
+  const contain = await steadied({ stabilize: zoomed, fit: "contain" }, {}, tall);
+  nearly(contain.seen[0].quad, [75 - 2.5 + 5, -5, 55, 110]);
+  assert.match(JSON.stringify(contain.seen[0].clip), /75,0,50,100/);
+  const placed = await steadied({ stabilize: zoomed, fit: "contain", position: [0, 0] }, {}, tall);
+  assert.match(JSON.stringify(placed.seen[0].clip), /0,0,50,100/);
+  const fill = await steadied({ stabilize: zoomed, fit: "fill", radius: 10 }, {}, tall);
+  nearly(fill.seen[0].quad, [-10 + 20, -5, 220, 110]);
+  assert.match(JSON.stringify(fill.seen[0].clip), /10/);
+});
+
+test("video: cada fotograma lleva la corrección del que se ve", async () => {
+  const shown = async (props, opts) => (await steadied(props, opts)).seen.map(({ quad }) => Math.round((quad[0] + 10) * 5) + 0);
+  // De 25 a 30 fps se repite uno de cada seis; el margen de React no cambia nada.
+  assert.deepEqual(await shown({}), [0, 0, 1, 2, 3, 4, 5, 5, 6, 7]);
+  // Al acabarse el archivo se queda el último que se ha enseñado, que no siempre es el último que tiene.
+  assert.deepEqual(await shown({ playbackRate: 1.2 }, { fps: 10 }), [0, 3, 6, 9, 12, 15, 18, 18, 18, 18]);
+  assert.deepEqual(await shown({ slack: 0.001 }), [0, 0, 1, 2, 3, 4, 5, 5, 6, 7]);
+  assert.deepEqual(await shown({ startFrom: 0.2, playbackRate: 2, durationInFrames: 5 }, { durationInFrames: 5 }), [5, 6, 8, 10, 11]);
+  assert.deepEqual(await shown(({ frame }) => ({ at: frame / 25 })), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  // A cámara lenta y suave, a medias; sin que falten fotogramas, como sin smooth.
+  const slow = (await steadied({ smooth: true, playbackRate: 0.3, slack: 0.001 })).seen.map(({ quad }) => (quad[0] + 10) * 5);
+  nearly(slow.slice(0, 5), [0, 0.25, 0.5, 0.75, 1], 1e-3);
+  assert.deepEqual(await shown({ smooth: true, slack: 0.001, playbackRate: 1.2 }), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  // Dentro de una secuencia cuenta desde que empieza.
+  const late = await compile(comp(() => sequence({ from: 4 }, () => video({ src: "v.mp4", width: 200, height: 100, stabilize: steady }))), { probe });
+  assert.deepEqual(late.frames.slice(4).map((f) => Math.round((lone(f.draws).quad[0] + 10) * 5) + 0), [0, 0, 1, 2, 3, 4]);
+});
+
+test("video: stabilize se oye una vez, y dice si no son sus datos", async () => {
+  const { audio } = await steadied({ volume: 0.5 });
+  assert.equal(audio.clips.length, 1);
+  await assert.rejects(steadied({ stabilize: true }), /stabilize takes the contents of the \.json that "fullgpu stabilize" writes/);
+});
+
 // ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------
 
 const paintOf = async (nodes, opts = {}) => (await compile(composition({ width: 400, height: 200, durationInFrames: 1 }, () => nodes), opts)).frames[0].draws;
