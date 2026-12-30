@@ -17,7 +17,7 @@ beyond the templates below.
 ## 1. Set up and check the machine
 
 ```bash
-npm install github:WassimAarab08/fullgpu-render#v0.6.0
+npm install --allow-git=root github:WassimAarab08/fullgpu-render#v0.6.0
 npx fullgpu doctor --json
 ```
 
@@ -181,6 +181,7 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 | `The entry registers several compositions` | Pass the composition id. |
 | `... is not supported yet by fullgpu-render` on bundle | That `@remotion/*` package is not available: remove it or replace it. |
 | `frame N is outside the composition` | Frames go from 0 to `durationInFrames - 1`. |
+| `npm error code EALLOWGIT` | npm 12 installs from GitHub only when asked: use `--allow-git=root`, or put `allow-git=root` in the `.npmrc` of the project. |
 | `Could not download the engine for vX (HTTP 404)` | No binaries for that version or no network: set `FULLGPU_BIN` to an engine binary. |
 | `The engine ... is older than this copy of fullgpu-render` | Do what it says: install the released version, or build the engine and set `FULLGPU_BIN`. |
 | `... is decoded on the CPU ...: the GPU has no room left for it` | Several renders at once fill the GPU: run fewer. |

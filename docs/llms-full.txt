@@ -19,10 +19,11 @@ the CLI is not used, and the error says how to get the right one.
 ## Install
 
 ```bash
-npm install github:WassimAarab08/fullgpu-render#v0.6.0
+npm install --allow-git=root github:WassimAarab08/fullgpu-render#v0.6.0
 npx fullgpu doctor
 ```
 
+npm 12 installs from GitHub only when asked (`EALLOWGIT`): for later installs, `npm ci` included, put `allow-git=root` in the project's `.npmrc`.
 npm may warn that esbuild's install script is not allowed (`allow-scripts`). It is harmless: esbuild works without
 it. A Remotion entry needs no `package.json`, `react`, `remotion` or `tsconfig` of its own; those imports are provided.
 

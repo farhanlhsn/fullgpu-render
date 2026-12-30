@@ -196,6 +196,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- npm 12 refused to install the package from GitHub (`EALLOWGIT`): the documentation gives it the permission it asks for, `--allow-git=root`.
 - An engine older than the CLI, such as the one downloaded for a version whose code has changed since its release, failed with only its usage. The CLI does not use it, and
   says what to do; `doctor` reports it too. The engine has `--version`.
 - `fullgpu speak`: words without sense that the voice sometimes says before or after a sentence went unnoticed, because Whisper does not write them down. Speech in which no

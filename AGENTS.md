@@ -108,4 +108,4 @@ as a release:
 2. Add the `CHANGELOG.md` entry, run `npm test` and the Rust tests with `--include-ignored`.
 3. Push `main`, then tag `vX.Y.Z` and push the tag: `.github/workflows/release.yml` builds and attaches the Windows
    and Linux binaries.
-4. Verify from an empty folder: `npm install github:WassimAarab08/fullgpu-render#vX.Y.Z` and render something.
+4. Verify from an empty folder: `npm install --allow-git=root github:WassimAarab08/fullgpu-render#vX.Y.Z` and render something.

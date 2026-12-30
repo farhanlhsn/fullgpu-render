@@ -51,7 +51,7 @@ export function engineMissingMessage(version, status) {
 export function olderEngine(exe, { downloaded, version }) {
   const what = `The engine ${exe} is older than this copy of fullgpu-render, which needs things that it does not have`;
   if (!downloaded) return `${what}. Build it again (npm run build)`;
-  return `${what}: it is the one released with v${version}, and this copy has changes that are not released yet. Build the engine from a checkout of the repository (npm run build) and set FULLGPU_BIN to it, or use the released version: npm install github:${REPO}#v${version}`;
+  return `${what}: it is the one released with v${version}, and this copy has changes that are not released yet. Build the engine from a checkout of the repository (npm run build) and set FULLGPU_BIN to it, or use the released version: npm install --allow-git=root github:${REPO}#v${version}`;
 }
 
 /** El motor, que se descarga si no está. Con uno más viejo que este código, falla. */

@@ -101,7 +101,7 @@ test("findBinary: un motor más viejo que este código no se usa, y se dice qué
 });
 
 test("olderEngine: el que se ha descargado es el de la versión publicada", () => {
-  assert.match(olderEngine("/cache/engine", { downloaded: true, version: "0.5.0" }), /released with v0\.5\.0.*not released yet.*FULLGPU_BIN.*#v0\.5\.0/s);
+  assert.match(olderEngine("/cache/engine", { downloaded: true, version: "0.5.0" }), /released with v0\.5\.0.*not released yet.*FULLGPU_BIN.*npm install --allow-git=root github:.*#v0\.5\.0/s);
 });
 
 test("el motor y este código dicen el mismo número", () => {

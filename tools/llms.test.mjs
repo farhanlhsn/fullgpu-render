@@ -32,9 +32,9 @@ test("lo que se enseña a instalar es una versión publicada, que es la que tien
   const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
   const { version, repository } = JSON.parse(read("package.json"));
   for (const file of ["README.md", "skills/fullgpu-render/SKILL.md", "docs/llms-full.txt"]) {
-    const taught = [...read(file).matchAll(/npm install (github:\S+)/g)].map((m) => m[1]);
+    const taught = [...read(file).matchAll(/npm install (.*github:\S+)/g)].map((m) => m[1]);
     assert.ok(taught.length, file);
-    assert.deepEqual(taught, taught.map(() => `${repository}#v${version}`), `${file}: sube la versión con la del paquete`);
+    assert.deepEqual(taught, taught.map(() => `--allow-git=root ${repository}#v${version}`), `${file}: la versión es la del paquete, y npm 12 no instala nada de git sin permiso`);
   }
 });
 
