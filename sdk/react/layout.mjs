@@ -18,6 +18,7 @@ import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } f
 import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
 import { frameStyle, natural as naturalFrame, pageNode } from "./iframe.mjs";
 import * as tables from "./table.mjs";
+import * as wrapping from "./wrap.mjs";
 
 /** Estilo de texto inicial, y con él las propiedades que se heredan. */
 export const ROOT_TEXT = { color: "#000000", fontFamily: '"Times New Roman", serif', fontSize: 16, fontStyle: "normal", fontWeight: 400, letterSpacing: 0, lineHeight: "normal", textAlign: "left", textShadow: [], textTransform: "none", textUnderlineOffset: null, whiteSpace: "normal",
@@ -838,14 +839,20 @@ function hang(c, b, texts, warn, i = b.node.getChildCount()) {
   to.node.insertChild(yogaTree(c, texts, warn, to.turns), i);
 }
 
+/** Coloca lo que lleva dentro una caja que Yoga no sabe colocar del todo: una rejilla, una tabla o un flex que parte en líneas. */
+export function settled(b) {
+  if (b.grid) b.grid.settle();
+  else if (b.style && wrapping.wraps(b.style)) wrapping.settle(b, isOut);
+}
+
 /** Desde la caja con la que se calculó otra (`from`) hasta la que la lleva dentro. */
 function apart(b) {
   const path = [];
   for (let p = b.parent; p !== b.from; p = outOf(p)) if (p.tag !== "#over") path.push(p);
-  b.from.grid?.settle();
+  settled(b.from);
   return path.reverse().reduce(([x, y], p) => {
     const [px, py] = spotOf(p);
-    p.grid?.settle();
+    settled(p);
     return [x + px, y + py];
   }, [0, 0]);
 }
@@ -1316,7 +1323,7 @@ function keepContent(b, texts, late) {
     const n = c.tag === "canvas" ? canvasSize(c.host) : texts.sizeOf(c.host.props.src);
     if (!n?.ratio) return 0;
     const cross = i ? "width" : "height";
-    const stretched = auto(c.style[cross]) && (i || hasHeight(b)) && /^(stretch|normal|auto)$/.test(c.style.alignSelf ?? b.style.alignItems ?? "stretch");
+    const stretched = single && auto(c.style[cross]) && (i || hasHeight(b)) && /^(stretch|normal|auto)$/.test(c.style.alignSelf ?? b.style.alignItems ?? "stretch");
     const other = stretched ? (i ? c.node.getComputedWidth() : c.node.getComputedHeight()) : sizeAt(c.style[cross], c.ts);
     return other != null ? other * (i ? 1 / n.ratio : n.ratio) : ((i ? n.h : n.w) ?? 0);
   };
@@ -1431,7 +1438,8 @@ function applyStyle(node, b, warn, late) {
   if (b.text == null && (!flex ? (s.height ?? "auto") !== "auto" || b.parentFlex : isColumn(s) && parseFloat(s.height) < 1)) node.setOverflow(Overflow.Scroll);
   // Una rejilla alinea lo suyo (y avisa de lo que no sabe: ver parse en grid.mjs).
   if (s.alignSelf && !b.area && (b.parentFlex || (!block && !isOut(s)))) node.setAlignSelf(pick("alignSelf", ALIGN, Align.Auto));
-  if (flex && s.alignContent) node.setAlignContent(pick("alignContent", ALIGN, Align.Stretch));
+  if (flex) pick("alignContent", ALIGN);
+  if (flex) node.setAlignContent(wrapping.packing(s.alignContent));
   if (s.flexWrap) node.setFlexWrap(pick("flexWrap", WRAP, Wrap.NoWrap));
   if (isOut(s)) {
     node.setPositionType(PositionType.Absolute);
@@ -1507,15 +1515,17 @@ function applyStyle(node, b, warn, late) {
     if (basis !== "auto" && !isContent(basis)) set("flexBasis", () => putLength(b, basis, along(b), (l) => node.setFlexBasis(l), late));
   }
   const gap = (v) => (v === "normal" ? 0 : css.along(v, 0, b.ts));
+  b.gaps = null; // [entre filas, entre columnas]
   if (s.gap != null) {
     set("gap", () => {
       const [row, column = row] = typeof s.gap === "number" ? [s.gap] : css.splitTop(String(s.gap), " ");
-      node.setGap(Gutter.Row, gap(row));
-      node.setGap(Gutter.Column, gap(column));
+      b.gaps = [gap(row), gap(column)];
+      node.setGap(Gutter.Row, b.gaps[0]);
+      node.setGap(Gutter.Column, b.gaps[1]);
     });
   }
-  if (s.rowGap != null) set("rowGap", () => node.setGap(Gutter.Row, gap(s.rowGap)));
-  if (s.columnGap != null) set("columnGap", () => node.setGap(Gutter.Column, gap(s.columnGap)));
+  if (s.rowGap != null) set("rowGap", () => node.setGap(Gutter.Row, ((b.gaps ??= [0, 0])[0] = gap(s.rowGap))));
+  if (s.columnGap != null) set("columnGap", () => node.setGap(Gutter.Column, ((b.gaps ??= [0, 0])[1] = gap(s.columnGap))));
   if (s.aspectRatio != null && s.aspectRatio !== "auto") {
     const [w, h = 1] = String(s.aspectRatio).replace(/\bauto\b/, "").split("/").map(Number);
     if (w > 0 && h > 0) node.setAspectRatio(w / h);
@@ -1542,10 +1552,13 @@ function naturalSize(node, b, natural) {
   // Lo que mide de alto si su % cuenta como `auto`: ver contentHeight.
   if (part) b.high = () => (auto("width") && size.w != null ? size.w : node.getComputedWidth() - insetOf(b, 0)) / ratio;
   if (!auto("width") && !auto("height")) return;
+  // Lo que lo estira su línea no cambia su otro lado, salvo en una caja de una sola línea que ya sabe lo que mide.
+  const line = b.parentFlex && !isOut(s) ? along(b) : null;
+  const pulled = (i) => line === 1 - i && auto(i ? "height" : "width") && (wrapping.wraps(b.parent.style) || (i === 1 && !hasHeight(b.parent))) && wrapping.alignOf(b, b.parent) === "stretch";
   node.setMeasureFunc((w, wMode, h, hMode) => {
     const [wide, high] = [wMode === MeasureMode.Exactly, hMode === MeasureMode.Exactly];
-    if (wide) return { width: w, height: high ? h : w / ratio };
-    if (high) return { width: h * ratio, height: h };
+    if (wide) return { width: w, height: high ? h : pulled(0) && size.w != null ? size.w / ratio : w / ratio };
+    if (high) return { width: pulled(1) && size.w != null ? size.w : h * ratio, height: h };
     // Solo un max-width (o max-height) lo encoge: sin él se sale de su caja, como en CSS. Un SVG sin medidas la llena.
     let width = size.w ?? (wMode === MeasureMode.Undefined ? 300 : w);
     if (s.maxWidth != null && wMode === MeasureMode.AtMost) width = Math.min(width, w);
@@ -1553,7 +1566,7 @@ function naturalSize(node, b, natural) {
     return { width, height: width / ratio };
   });
   // En flex no encoge por debajo de su tamaño; en un bloque no se estira.
-  if (s.flexShrink == null && s.flex == null && !clips(s) && s[along(b) ? "minHeight" : "minWidth"] == null) node.setFlexShrink(0);
+  if (s.flexShrink == null && s.flex == null && !clips(s) && auto(along(b) ? "height" : "width") && s[along(b) ? "minHeight" : "minWidth"] == null) node.setFlexShrink(0);
   if (!b.parentFlex && s.alignSelf == null) node.setAlignSelf(Align.FlexStart);
 }
 
@@ -1783,7 +1796,7 @@ function baselineOf(b, texts) {
     return inset(Edge.Top) + m.baseline;
   }
   const flow = b.children.filter((c) => c.kind !== "audio" && !isOut(c.style));
-  b.grid?.settle();
+  settled(b);
   if (b.table) return b.grid.baseline();
   // En un bloque cuenta la última línea, y una tabla no lo es.
   if (!/flex$|grid$/.test(b.style.display)) flow.reverse();
@@ -1929,6 +1942,7 @@ function yogaTree(b, texts, warn, late) {
   if (flex) {
     if (!isColumn(b.style) && b.children.some((c) => c.tall)) stretchRow(b, texts, late);
     keepContent(b, texts, late);
+    if (wrapping.wraps(b.style)) texts.nodes.push(...wrapping.prepare(b, config, late, isOut));
   }
   if (b.fit && !b.kept) hug(b, texts, late, true);
   if (b.sole) settle(b, texts, late);
@@ -1954,7 +1968,7 @@ function radiusOf({ style, ts }, w, h, warn) {
  */
 function filled(b, { x, y, width, height, radius }, rest) {
   if (b.text != null || b.extra) return false;
-  b.grid?.settle();
+  settled(b);
   return b.children.every((c) => {
     if (c.kind === "audio") return true;
     if (c.kind === "text") return false;
@@ -2113,7 +2127,7 @@ function emitBox(b, corners, texts, opts, stack) {
   // tiene que redondear sus propias coordenadas.
   const [L, T] = spotOf(b).map((v, i) => v + (b.corner?.[i] ?? 0));
   const [W, H] = [n.getComputedWidth(), n.getComputedHeight()];
-  b.grid?.settle();
+  settled(b);
   if (b.kind === "audio") return audioNode(b, opts);
   // Dónde está en la página, sin contar lo que mueven los transform: ahí se ajustan los textos (ver onPixel).
   b.page = b.pageAt ?? [0, 0];
