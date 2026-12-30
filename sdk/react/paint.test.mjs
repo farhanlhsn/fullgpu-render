@@ -1,7 +1,7 @@
 // Tests del pintado de cajas de CSS: fondos, bordes, esquinas, sombras y contornos -> nodos del SDK.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { backgroundNodes, backgroundOf, bordersOf, borderNode, boxShadows, gradientOf, insetRadius, outlineOf, positionOf, radiusOf, tileOf } from "./paint.mjs";
+import { backgroundNodes, backgroundOf, bordersOf, borderNode, boxShadows, gradientOf, insetRadius, maskMatte, masksOf, outlineOf, positionOf, radiusOf, tileOf } from "./paint.mjs";
 
 const TS = { fontSize: 20, color: "#102030" };
 const at = (v, w, h) => positionOf(v, TS).map((f, i) => f(i ? h : w));
@@ -150,4 +150,65 @@ test("outline: ancho, estilo, color y separación", () => {
   assert.equal(outlineOf({ outline: "2.5px solid red", outlineOffset: 2.5 }, TS).offset, 2, "Chrome lo trunca a píxeles enteros");
   assert.equal(outlineOf({ outline: "none" }, TS), null);
   assert.equal(outlineOf({ outlineWidth: 3 }, TS), null);
+});
+
+// ---------- Máscaras ----------
+
+test("masksOf: las capas de mask, con sus propios valores de partida, y las formas viejas de decir cómo se juntan", () => {
+  const plain = { image: "url(a.png)", position: "0% 0%", size: "auto", repeat: "repeat", origin: "border-box", clip: "border-box", mode: "match-source", composite: "add" };
+  assert.deepEqual(masksOf({ maskImage: "url(a.png)" }), [plain]);
+  assert.deepEqual(masksOf({ WebkitMask: "url(a.png) center / contain no-repeat" }), [{ ...plain, position: "center", size: "contain", repeat: "no-repeat" }]);
+  assert.deepEqual(masksOf({ mask: "url(a.png) content-box exclude luminance, linear-gradient(red, blue)" }), [
+    { ...plain, origin: "content-box", clip: "content-box", mode: "luminance", composite: "exclude" }, { ...plain, image: "linear-gradient(red, blue)" }]);
+  const how = (style) => masksOf({ maskImage: "url(a.png), url(b.png)", ...style }).map((l) => l.composite);
+  assert.deepEqual([how({ maskComposite: "intersect" }), how({ WebkitMaskComposite: "xor, source-over" }), how({ WebkitMaskComposite: "source-in" }), how({ WebkitMaskComposite: "source-out" })],
+    [["intersect", "intersect"], ["exclude", "add"], ["intersect", "intersect"], ["subtract", "subtract"]]);
+  assert.deepEqual(how({ WebkitMaskComposite: "xor", maskComposite: "subtract" }), ["subtract", "subtract"], "manda la última");
+  assert.deepEqual([masksOf({ mask: "none" }), masksOf({ maskSize: "5px" }), masksOf({ color: "red" })], [null, null, null]);
+});
+
+/** Alfa de unos nodos en un punto: los degradados de estas pruebas son de un solo color. */
+function alphaAt(nodes, x, y) {
+  return nodes.reduce((under, n) => {
+    if (n.type === "group") {
+      let own = alphaAt([n.children].flat(), x, y);
+      if (n.matte) {
+        const { by, mode, invert } = n.matte;
+        const seen = alphaAt([by].flat(), x, y) * (mode === "luma" ? 0.5 : 1); // en ellas, lo que se mide por lo claro es gris
+        own *= invert ? 1 - seen : seen;
+      }
+      return n.blend === "plus-lighter" ? own + under : own + under * (1 - own);
+    }
+    const own = x >= n.x && x < n.x + n.width && y >= n.y && y < n.y + n.height ? (n.color ? 1 : Number(/([\d.]+)\)$/.exec(n.gradient.from ?? n.gradient.stops[0][1])[1])) : 0;
+    return own + under * (1 - own);
+  }, 0);
+}
+
+test("maskMatte: las capas se juntan de abajo arriba como dice mask-composite, también donde son translúcidas", () => {
+  const warnings = [];
+  const opts = { w: 100, h: 50, radius: 0, border: [0, 0, 0, 0], padding: [10, 10, 10, 10], ts: TS, sizeOf: () => null, warn: (w) => warnings.push(w) };
+  const at = (mask, more) => {
+    const { by, mode = "alpha" } = maskMatte(masksOf({ mask, ...more }), opts);
+    return [[50, 25], [5, 25]].map(([x, y]) => Math.round(alphaAt(by, x, y) * (mode === "luma" ? 0.5 : 1) * 1000) / 1000); // dentro del contenido, y en el padding
+  };
+  const [inner, solid, part] = ["linear-gradient(#000 0 0) content-box", "linear-gradient(#000 0 0)", "linear-gradient(#0008 0 0)"];
+  const a = 0.533; // #0008
+  assert.deepEqual(at(`${inner}, ${solid}`, { maskComposite: "exclude" }), [0, 1], "el borde con degradado de siempre");
+  assert.deepEqual(at(`${solid}, ${inner}`, { maskComposite: "exclude" }), [0, 1]);
+  assert.deepEqual(at(`${inner}, ${part}`, { maskComposite: "exclude" }), [0.467, a]);
+  assert.deepEqual(at(`${part}, ${part}`, { maskComposite: "exclude" }), Array(2).fill(0.498));
+  assert.deepEqual(at(`${inner}, ${part}`, { maskComposite: "intersect" }), [a, 0]);
+  assert.deepEqual(at(`${solid}, ${part}`, { maskComposite: "intersect" }), [a, a]);
+  assert.deepEqual(at(`${part}, ${inner}`, { maskComposite: "subtract" }), [0, a]);
+  assert.deepEqual(at(`${inner}, ${solid}`, { maskComposite: "subtract" }), [0, 0]);
+  assert.deepEqual(at(`${part}, ${inner}`), [1, a]);
+  assert.deepEqual(at(`${solid}, ${inner}, ${part}`, { maskComposite: "intersect, exclude" }), [0.467, a], "cada capa, con todo lo de debajo");
+  assert.deepEqual(at(`${part}`, { maskMode: "luminance" }), Array(2).fill(0.267));
+  assert.deepEqual(at(`${inner}, ${part}`, { maskMode: "alpha, luminance" }), [1, 0.267]);
+  assert.deepEqual(at(solid, { maskSize: "0 0" }), [0, 0], "sin tamaño no deja ver nada");
+  assert.deepEqual(warnings, []);
+  // Lo que no se sabe pintar no cuenta, en vez de taparlo todo.
+  assert.deepEqual(at(`url(#m), ${inner}`), [1, 0]);
+  assert.equal(maskMatte(masksOf({ mask: "element(#a)" }), opts), null);
+  assert.deepEqual(warnings, ['mask: "url(#m)" is not supported (use gradients and the url() of an image)', 'mask: "element(#a)" is not supported (use gradients and the url() of an image)']);
 });

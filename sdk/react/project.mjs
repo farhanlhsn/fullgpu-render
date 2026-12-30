@@ -38,6 +38,7 @@ const SHIMS = {
   "@remotion/transitions": "transitions.mjs",
   "@remotion/light-leaks": "stubs.mjs",
   "@remotion/starburst": "stubs.mjs",
+  "fullgpu-render/matte": "matte.mjs", // de aquí: Remotion no lo tiene
 };
 // Valen los del proyecto: solo calculan, o pintan con <div> y <svg>.
 const BUNDLED = new Set(["animated-emoji", "animation-utils", "captions", "effects", "elevenlabs", "media-parser", "noise", "openai-whisper", "paths", "rounded-text-box", "sfx", "shapes", "zod-types"].map((n) => `@remotion/${n}`));
@@ -86,7 +87,7 @@ const reactShims = ({ web = false, note, onAsset }) => ({
   name: "fullgpu-react",
   setup(b) {
     const at = (file) => (web ? OWN + file : pathToFileURL(join(HERE, file)).href);
-    b.onResolve({ filter: /^(fullgpu:|react$|react\/|react-dom|remotion$|@remotion\/)/ }, async (a) => {
+    b.onResolve({ filter: /^(fullgpu:|fullgpu-render\/matte$|react$|react\/|react-dom|remotion$|@remotion\/)/ }, async (a) => {
       const own = SHIMS[a.path] ?? SHIMS[a.path.match(/^@remotion\/transitions(?=\/)/)?.[0]];
       if (own) return { path: at(own), external: true };
       if (HYBRIDS[a.path] && a.pluginData !== "real") return { path: a.path, namespace: "fullgpu", pluginData: { importer: a.importer, resolveDir: a.resolveDir } };

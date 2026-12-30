@@ -394,22 +394,24 @@ export function radialShape(parts, w, h, ts) {
 const REPEATS = { "repeat-x": ["repeat", "no-repeat"], "repeat-y": ["no-repeat", "repeat"] };
 const BOXES = new Set(["border-box", "padding-box", "content-box", "text"]);
 const LAYER = { image: "none", position: "0% 0%", size: "auto", repeat: "repeat", origin: "padding-box", clip: "border-box" };
+const MASK = { ...LAYER, origin: "border-box", mode: "match-source", composite: "add" };
 
 const isImage = (t) => /gradient\(|^url\(|^image-set\(|^-webkit-/i.test(t);
 
-/** Una capa del atajo `background`. */
-const readLayers = new Map(); // casi todos los fondos se repiten de un fotograma a otro
-function layerOf(v) {
-  let out = readLayers.get(v);
+/** Una capa del atajo `background` o, con `base` MASK, de `mask`. */
+const [readLayers, readMasks] = [new Map(), new Map()]; // casi todos los fondos se repiten de un fotograma a otro
+function layerOf(v, base) {
+  const known = base === MASK ? readMasks : readLayers;
+  let out = known.get(v);
   if (!out) {
-    if (readLayers.size > 5000) readLayers.clear();
-    readLayers.set(v, (out = readLayer(v)));
+    if (known.size > 5000) known.clear();
+    known.set(v, (out = readLayer(v, base)));
   }
   return out;
 }
 
-function readLayer(v) {
-  const out = { ...LAYER };
+function readLayer(v, base) {
+  const out = { ...base };
   const position = [];
   const size = [];
   const boxes = [];
@@ -421,8 +423,11 @@ function readLayer(v) {
     else if (/^(no-repeat|repeat|repeat-x|repeat-y|space|round)$/.test(t)) repeat.push(t);
     else if (BOXES.has(t)) boxes.push(t);
     else if (/^(scroll|fixed|local)$/.test(t)) out.attachment = t;
+    else if (base === MASK && /^(add|subtract|intersect|exclude)$/.test(t)) out.composite = t;
+    else if (base === MASK && /^(alpha|luminance|match-source)$/.test(t)) out.mode = t;
     else if (t in EDGE || isLength(t) || /^(cover|contain|auto)$/.test(t)) to.push(t);
-    else if (t !== "none") out.color = t;
+    else if (base === MASK && /^(no-clip|(fill|stroke|view)-box)$/.test(t)) continue; // son de un SVG o, en una caja, casi border-box
+    else if (t !== "none") out[base === MASK ? "image" : "color"] = t;
   }
   if (position.length) out.position = position.join(" ");
   if (size.length) out.size = size.join(" ");
@@ -432,29 +437,41 @@ function readLayer(v) {
 }
 
 /** Fondo de una caja, leyendo sus propiedades en orden -> { color, layers } con la primera capa encima. */
-export function backgroundOf(style) {
+export const backgroundOf = (style) => layersOf(style, /^(?:background|WebkitBackground)(?=[A-Z]|$)/, LAYER);
+
+/** Cómo se juntan dos máscaras, con los nombres de antes. */
+const COMPOSITES = { "source-over": "add", "source-in": "intersect", "source-out": "subtract", xor: "exclude" };
+
+/** Capas de `mask` y de sus propiedades, con la primera encima; null si no hay ninguna. */
+export function masksOf(style) {
+  const masks = layersOf(style, /^(?:mask|WebkitMask)(?=[A-Z]|$)/, MASK);
+  return masks?.layers.length ? masks.layers.map((l) => ({ ...l, composite: COMPOSITES[l.composite] ?? l.composite })) : null;
+}
+
+function layersOf(style, name, base) {
   let bg = null;
   const lists = {};
-  const at = () => (bg ??= { color: null, images: ["none"], layers: [LAYER] });
+  const at = () => (bg ??= { color: null, images: ["none"], layers: [base] });
   for (const k in style) {
     const v = style[k];
-    if (v == null || !/^(background|WebkitBackground)/.test(k)) continue;
-    if (k === "background") {
-      const layers = splitTop(String(v)).map(layerOf);
+    if (v == null || !name.test(k)) continue;
+    const what = k.replace(name, "");
+    if (!what) {
+      const layers = splitTop(String(v)).map((l) => layerOf(l, base));
       if (!layers.length) continue;
       bg = { color: layers.at(-1)?.color ?? null, layers };
       for (const name of Object.keys(lists)) delete lists[name];
-    } else if (k === "backgroundColor") at().color = v;
-    else if (/^(background|WebkitBackground)(Image|Position|Size|Repeat|Origin|Clip|PositionX|PositionY|Attachment)$/.test(k)) {
+    } else if (what === "Color") at().color = v;
+    else if (/^(Image|Position|Size|Repeat|Origin|Clip|PositionX|PositionY|Attachment|Mode|Composite)$/.test(what)) {
       at();
       const list = splitTop(String(v));
-      if (list.length) lists[k.replace(/^(background|WebkitBackground)/, "").toLowerCase()] = list;
+      if (list.length) lists[what.toLowerCase()] = list;
     }
   }
   if (!bg) return null;
   const images = lists.image ?? bg.layers.map((l) => l.image);
   const layers = images.map((image, i) => {
-    const out = { ...(bg.layers[i % bg.layers.length] ?? LAYER), image };
+    const out = { ...(bg.layers[i % bg.layers.length] ?? base), image };
     for (const [name, list] of Object.entries(lists)) if (name !== "image") out[name] = list[i % list.length];
     const [px, py] = [out.positionx, out.positiony];
     if (px != null || py != null) out.position = `${px ?? "0%"} ${py ?? "0%"}`;
@@ -516,15 +533,45 @@ export function snapped(tile) {
 /** src de un url(...) */
 export const urlOf = (s) => s.match(/^url\(\s*(["']?)(.*)\1\s*\)$/s)?.[2].replace(/\\(.)/g, "$1");
 
+/** Zona de una caja de w x h a la que llega una capa, con sus esquinas. */
+function areaOf(name, { w, h, radius, border, padding }) {
+  const cut = name === "border-box" || name === "text" ? [0, 0, 0, 0] : name === "content-box" ? border.map((v, i) => v + padding[i]) : border;
+  return { x: cut[3], y: cut[0], width: Math.max(0, w - cut[1] - cut[3]), height: Math.max(0, h - cut[0] - cut[2]), radius: cut.some((v) => v) ? insetRadius(radius, w, h, cut) : radius };
+}
+
+/** Nodo del SDK de una capa de backgroundOf o de masksOf, o null si no llega a verse; lanza si no se sabe pintar. */
+function layerNode(layer, opts) {
+  const { ts, sizeOf, warn } = opts;
+  const box = areaOf(layer.clip, opts);
+  const o = areaOf(layer.origin === "text" ? "border-box" : layer.origin, opts);
+  const from = [o.x, o.y, o.width, o.height];
+  const put = (node, tile) => {
+    // Una sola baldosa que llena justo la caja no hace falta decirla.
+    const [x, y] = [tile.x - box.x, tile.y - box.y];
+    const near = (a, b) => Math.abs(a - b) < 1e-6;
+    const whole = near(tile.width, box.width) && near(tile.height, box.height) && near(x, 0) && near(y, 0);
+    return box.width > 0 && box.height > 0 ? { ...node, ...box, ...(!whole && { tile: { ...tile, x, y } }) } : null;
+  };
+  const src = urlOf(layer.image);
+  if (src != null) {
+    const file = /^[a-z]+:/i.test(src) ? src : src.replace(/^\/+/, "");
+    const natural = sizeOf(file);
+    const tile = tileOf(layer, from, natural, ts);
+    return tile && put({ type: "image", src: file }, snapped(tile));
+  }
+  const tile = tileOf(layer, from, null, ts);
+  if (!tile) return null;
+  const gradient = gradientOf(layer.image, tile.width, tile.height, ts, warn);
+  if (!gradient) throw new Error(`"${layer.image.slice(0, 40)}" is not supported (use colors, gradients and url())`);
+  return put({ type: "rect", gradient }, tile);
+}
+
 /**
  * Nodos del SDK de los fondos de una caja de w x h, de atrás adelante. `border` y `padding`: sus anchos [arriba,
  * derecha, abajo, izquierda]. Cada uno: { node, clip } con el área en la que se ve ("text": solo a través de su texto).
  */
-export function backgroundNodes(bg, { w, h, radius, border, padding, ts, sizeOf, warn }) {
-  const area = (name) => {
-    const cut = name === "border-box" || name === "text" ? [0, 0, 0, 0] : name === "content-box" ? border.map((v, i) => v + padding[i]) : border;
-    return { x: cut[3], y: cut[0], width: Math.max(0, w - cut[1] - cut[3]), height: Math.max(0, h - cut[0] - cut[2]), radius: cut.some((v) => v) ? insetRadius(radius, w, h, cut) : radius };
-  };
+export function backgroundNodes(bg, opts) {
+  const { ts, warn } = opts;
   const out = [];
   const guard = (fn) => {
     try {
@@ -535,33 +582,51 @@ export function backgroundNodes(bg, { w, h, radius, border, padding, ts, sizeOf,
   };
   if (bg.color != null) guard(() => {
     const c = paintable(bg.color, ts);
-    if (color(c)[3] > 0) out.push({ clip: bg.clip, node: { type: "rect", ...area(bg.clip), color: c } });
+    if (color(c)[3] > 0) out.push({ clip: bg.clip, node: { type: "rect", ...areaOf(bg.clip, opts), color: c } });
   });
   for (const layer of bg.layers.toReversed()) guard(() => {
     if (layer.attachment === "fixed") warn("background-attachment fixed is drawn like scroll");
-    const box = area(layer.clip);
-    const o = area(layer.origin === "text" ? "border-box" : layer.origin);
-    const from = [o.x, o.y, o.width, o.height];
-    const push = (node, tile) => {
-      // Una sola baldosa que llena justo la caja no hace falta decirla.
-      const [x, y] = [tile.x - box.x, tile.y - box.y];
-      const near = (a, b) => Math.abs(a - b) < 1e-6;
-      const whole = near(tile.width, box.width) && near(tile.height, box.height) && near(x, 0) && near(y, 0);
-      if (box.width > 0 && box.height > 0) out.push({ clip: layer.clip, node: { ...node, ...box, ...(!whole && { tile: { ...tile, x, y } }) } });
-    };
-    const src = urlOf(layer.image);
-    if (src != null) {
-      const file = /^[a-z]+:/i.test(src) ? src : src.replace(/^\/+/, "");
-      const natural = sizeOf(file);
-      const tile = tileOf(layer, from, natural, ts);
-      if (tile) push({ type: "image", src: file }, snapped(tile));
-      return;
-    }
-    const tile = tileOf(layer, from, null, ts);
-    if (!tile) return;
-    const gradient = gradientOf(layer.image, tile.width, tile.height, ts, warn);
-    if (!gradient) throw new Error(`"${layer.image.slice(0, 40)}" is not supported (use colors, gradients and url())`);
-    push({ type: "rect", gradient }, tile);
+    const node = layerNode(layer, opts);
+    if (node) out.push({ clip: layer.clip, node });
   });
   return out;
+}
+
+/** Unos nodos por donde los dejan ver otros o, con `invert`, por donde no. */
+const seenBy = (by, children, invert) => ({ type: "group", matte: { by, ...(invert && { invert }) }, children });
+
+/** Si una capa deja ver la caja entera, y nada más. */
+const isOpen = (node, clip) => clip === "border-box" && !node.tile && node.type === "rect" && [node.gradient.stops?.map(([, c]) => c) ?? [node.gradient.from, node.gradient.to]].flat().every((c) => color(c)[3] === 1);
+
+/**
+ * Capas de masksOf -> `matte` de un group del SDK ({ by, mode }), o null si ninguna se sabe pintar. `opts`, como en backgroundNodes.
+ * De abajo arriba, cada una se junta con todo lo que tiene debajo como dice su `mask-composite`.
+ */
+export function maskMatte(layers, opts) {
+  const drawn = layers.flatMap((layer) => {
+    try {
+      if (/^url\(\s*["']?#/.test(layer.image)) throw new Error("");
+      const node = layerNode(layer, opts);
+      return { node, luma: layer.mode === "luminance", composite: layer.composite, open: node != null && isOpen(node, layer.clip) };
+    } catch {
+      return (opts.warn(`mask: "${layer.image.slice(0, 40)}" is not supported (use gradients and the url() of an image)`), []);
+    }
+  });
+  if (!drawn.length) return null;
+  if (drawn.length === 1) return { by: drawn[0].node ? [drawn[0].node] : [], ...(drawn[0].luma && { mode: "luma" }) };
+  const shapes = drawn.map(({ node, luma, composite, open }) => {
+    // Lo que cuenta por lo claro que es, como alfa.
+    const own = node && luma ? { type: "group", matte: { by: node, mode: "luma" }, children: { type: "rect", x: 0, y: 0, width: opts.w, height: opts.h, color: "#ffffff" } } : node;
+    return { nodes: own ? [own] : [], composite, open: open && !luma };
+  });
+  const joined = shapes.reduceRight((under, { nodes, composite, open }) => {
+    if (composite === "intersect") return open ? under : { nodes: under.open ? nodes : [seenBy(under.nodes, nodes)] };
+    if (composite === "subtract") return { nodes: under.open ? [] : [seenBy(under.nodes, nodes, true)] };
+    if (composite === "exclude") {
+      if (under.open || open) return { nodes: [under.open ? seenBy(nodes, under.nodes, true) : seenBy(under.nodes, nodes, true)] };
+      return { nodes: [seenBy(under.nodes, nodes, true), { ...seenBy(nodes, under.nodes, true), blend: "plus-lighter" }] };
+    }
+    return { nodes: [...under.nodes, ...nodes], open: open || under.open };
+  });
+  return { by: joined.nodes };
 }

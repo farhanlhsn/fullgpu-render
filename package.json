@@ -38,6 +38,7 @@
     "./player/element": "./browser/player/element.mjs",
     "./player/core": "./browser/player/core.mjs",
     "./remotion": "./sdk/react/remotion.mjs",
+    "./matte": "./sdk/react/matte.mjs",
     "./media": "./sdk/react/media.mjs",
     "./gif": "./sdk/react/gif.mjs",
     "./layout-utils": "./sdk/react/layout-utils.mjs",

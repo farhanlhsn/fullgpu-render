@@ -29,13 +29,13 @@ async function localBackground(value) {
 }
 
 /**
- * Deja en disco lo que pintan los <img> puestos a mano, que no pasan por el Img de remotion, y los fondos. `sizeOf`: con `load`, se le
+ * Deja en disco lo que pintan los <img> puestos a mano, que no pasan por el Img de remotion, y los fondos y las máscaras. `sizeOf`: con `load`, se le
  * piden antes los tamaños que preguntará el layout.
  */
 async function localize(nodes, sizeOf) {
   for (const n of nodes) {
     const style = n.props?.style;
-    for (const k of ["background", "backgroundImage"]) {
+    for (const k of ["background", "backgroundImage", "mask", "maskImage", "WebkitMask", "WebkitMaskImage"]) {
       const value = style?.[k];
       const local = value && (await localBackground(value));
       if (local !== value) n.props = { ...n.props, style: { ...n.props.style, [k]: local } };

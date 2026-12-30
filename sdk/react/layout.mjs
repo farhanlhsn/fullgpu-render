@@ -115,11 +115,12 @@ const LAYOUT_PROPS = new Set([
 const DECORATION = ["textDecoration", "textDecorationLine", "textDecorationColor", "textDecorationStyle", "textDecorationThickness"];
 const sidesOf = (...names) => names.flatMap((n) => ["", "Width", "Style", "Color"].map((w) => `border${n}${w}`));
 const BACKGROUND = ["", "Color", "Image", "Position", "PositionX", "PositionY", "Size", "Repeat", "Origin", "Clip", "Attachment"].map((k) => `background${k}`);
+const MASKS = ["mask", "WebkitMask"].flatMap((k) => ["", "Image", "Position", "PositionX", "PositionY", "Size", "Repeat", "Origin", "Clip", "Mode", "Composite"].map((what) => k + what));
 const PAINT_PROPS = new Set([
   ...BACKGROUND, "WebkitBackgroundClip", "WebkitBackgroundSize", "boxShadow", "outline", "outlineWidth", "outlineStyle", "outlineColor", "outlineOffset",
   ...sidesOf("", "Top", "Right", "Bottom", "Left", "Inline", "InlineStart", "InlineEnd", "Block", "BlockStart", "BlockEnd"),
   "borderRadius", ...["TopLeft", "TopRight", "BottomRight", "BottomLeft", "StartStart", "StartEnd", "EndEnd", "EndStart"].map((c) => `border${c}Radius`),
-  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", "mask", "maskImage", "WebkitMask", "WebkitMaskImage", "textOverflow", "WebkitLineClamp", "lineClamp", "WebkitBoxOrient", "WebkitTextStroke", "wordWrap", "listStyle", ...DECORATION, ...INHERITED, ...EFFECT_PROPS,
+  "opacity", "transform", "transformOrigin", "rotate", "filter", "objectFit", "objectPosition", "font", "zIndex", "pointerEvents", "userSelect", "willChange", "overflowX", "overflowY", "clipPath", ...MASKS, "textOverflow", "WebkitLineClamp", "lineClamp", "WebkitBoxOrient", "WebkitTextStroke", "wordWrap", "listStyle", ...DECORATION, ...INHERITED, ...EFFECT_PROPS,
 ]);
 
 // Lo que se aplica a un trozo dentro de una línea de texto, y lo que ahí no cambia nada.
@@ -2003,7 +2004,8 @@ function shifted(cut, [dx, dy]) {
 }
 
 /** Pone en el group de una caja su clip-path y su máscara. Devuelve la lista en la que van sus hijos. */
-function masked(group, s, W, H, rest, ts, warn) {
+function masked(group, b, { W, H, w, h, radius }, rest, { warn, sizeOf }) {
+  const { style: s, ts } = b;
   const read = (parse, v) => {
     try {
       return parse(v, W, H, ts);
@@ -2013,7 +2015,19 @@ function masked(group, s, W, H, rest, ts, warn) {
     }
   };
   const cut = shifted(read(css.clipPath, s.clipPath), rest);
-  const mask = read(css.maskImage, s.maskImage ?? s.WebkitMaskImage ?? s.mask ?? s.WebkitMask);
+  const layers = look.masksOf(s);
+  let mask = null;
+  if (layers) {
+    const [[bl, bt, br, bb], [pl, pt, pr, pb]] = [edgesOf(b), paddingOf(b)];
+    const matte = look.maskMatte(layers, { w, h, radius, border: [bt, br, bb, bl], padding: [pt, pr, pb, pl], ts, sizeOf, warn });
+    // Un degradado que llena la caja lo hace el motor de una vez, sin pintarlo aparte.
+    const [{ clip, image }] = layers;
+    const plain = layers.length === 1 && clip === "border-box" && matte?.mode == null && matte?.by[0] && !matte.by[0].tile && /^(-webkit-)?(linear|radial)-gradient\(/.test(image);
+    if (plain) mask = read(css.maskImage, image);
+    else if (matte) group.matte = matte;
+    // Fuera de la caja no hay máscara, así que no se ve nada.
+    if (mask) group.clip = { x: 0, y: 0, width: w, height: h, radius };
+  }
   if (mask && cut?.mask) {
     // CSS difumina, recorta y luego enmascara.
     if (group.backdrop) warn("backdropFilter with both a mask and a clipPath that is not a rectangle: the clipPath does not cut the backdrop");
@@ -2162,7 +2176,7 @@ function emitBox(b, corners, texts, opts, stack) {
   const group = { type: "group", ...place, ...(has & SEEN ? looks(s, w, h, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), ...b.grade, children: [] };
   b.page = page;
 
-  const kids = has & SEEN ? masked(group, s, W, H, rest, b.ts, warn) : group.children;
+  const kids = has & SEEN ? masked(group, b, { W, H, w, h, radius }, rest, opts) : group.children;
 
   const edges = edgesOf(b);
   const bw = paddingOf(b).map((v, i) => v + edges[i]);
@@ -2206,7 +2220,10 @@ function emitBox(b, corners, texts, opts, stack) {
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts, undefined, layers));
+  const { matte } = b.host?.props ?? {};
+  const by = matte?.mode && b.children.find((c) => c.host?.props.matte === "by");
   for (const c of b.children) {
+    if (c === by) continue;
     const nodes = emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers);
     inner.push(...(legend && c !== b.table.core && nodes.length ? [{ type: "group", clip: legend, children: nodes }] : nodes));
   }
@@ -2226,6 +2243,8 @@ function emitBox(b, corners, texts, opts, stack) {
     const { paint } = b.host.media;
     group.children = [{ type: "painted", ...around, x: 0, y: 0, width: w, height: h, paint: (pictures) => authored(b.host.owner, () => paint(pictures)), children: group.children }];
   }
+  // <Matte> (matte.mjs): uno de sus hijos dice por dónde se ve todo lo demás.
+  if (by) group.children = [{ type: "group", matte: { ...matte, by: emit(by, 0, texts, opts) }, children: group.children }];
   if (b.host?.props.transition) {
     // Una de las dos escenas de una transición: compile las junta por su `pair`.
     const { side, ...rest } = b.host.props.transition;
@@ -2321,7 +2340,7 @@ function throughText(nodes, fill, dx = 0, dy = 0) {
   return nodes.flatMap((n) => {
     if (n.type === "text") return [seenThrough(n, { ...fill, x: fill.x - dx, y: fill.y - dy })];
     // Lo que se mueve o se funde por su cuenta no cuenta, como en Chrome.
-    const still = n.type === "group" && !["rotate", "matrix", "blur", "filter", "backdrop", "blend", "mask", "grade", "chromaKey"].some((k) => n[k]) && (n.scale ?? 1) === 1 && (n.opacity ?? 1) === 1;
+    const still = n.type === "group" && !["rotate", "matrix", "blur", "filter", "backdrop", "blend", "mask", "matte", "grade", "chromaKey"].some((k) => n[k]) && (n.scale ?? 1) === 1 && (n.opacity ?? 1) === 1;
     if (!still) return [];
     const [x, y] = [n.x ?? 0, n.y ?? 0];
     const children = throughText([].concat(n.children), fill, dx + x, dy + y);

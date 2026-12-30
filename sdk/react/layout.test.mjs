@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createElement as h } from "./react.mjs";
 import { AbsoluteFill, Sequence, Video, Audio, Img, useCurrentFrame } from "./remotion.mjs";
+import { Matte } from "./matte.mjs";
 import { renderFrame } from "./runtime.mjs";
 import { elementSize, layoutFrame, SUPPORTED_STYLE } from "./layout.mjs";
 import { compile, composition } from "../compose.mjs";
@@ -636,8 +637,54 @@ test("clipPath y maskImage envuelven la caja entera", async () => {
   const both = await one({ clipPath: "circle(20px)", maskImage: "linear-gradient(black, transparent)" });
   assert.deepEqual([both.mask.kind, both.children[0].mask.kind], ["linear", "ellipse"], "primero el recorte y luego la máscara");
   assert.deepEqual(warnings, []);
-  await one({ clipPath: "path('M0 0')", maskImage: "url(a.png)", maskSize: "50%" });
-  assert.deepEqual(warnings, ["style.maskSize is not supported yet", `clipPath "path('M0 0')" is not supported (use inset, circle, ellipse or polygon)`, 'maskImage "url(a.png)" is not supported (use one linear-gradient or radial-gradient)']);
+  await one({ clipPath: "path('M0 0')", maskImage: "url(#a)", maskBorder: "1px" });
+  assert.deepEqual(warnings, ["style.maskBorder is not supported yet", `clipPath "path('M0 0')" is not supported (use inset, circle, ellipse or polygon)`, 'mask: "url(#a)" is not supported (use gradients and the url() of an image)']);
+});
+
+test("una máscara de una imagen, con su sitio, o de varias capas es un matte del group; la de un degradado que llena la caja, no", async () => {
+  const warnings = [];
+  const one = async (style) => (await layoutFrame(renderFrame(h("div", { style: { position: "absolute", left: 5, width: 100, height: 60, background: "red", ...style } }), { ...CONFIG, frame: 0 }), { ...CONFIG, measure: partsMeasure(), sizeOf: () => ({ w: 40, h: 20, ratio: 2 }), warn: (m) => warnings.push(m) }))[0];
+  const image = await one({ maskImage: "url(a.png)", maskSize: "50%", maskPosition: "center", maskRepeat: "no-repeat", opacity: 0.5 });
+  const { type, src, tile } = image.matte.by[0];
+  assert.deepEqual([image.opacity, image.children[0].type, image.matte.by.length, type, src], [0.5, "rect", 1, "image", "a.png"]);
+  assert.deepEqual([tile.x, tile.y, tile.width, tile.height, tile.stepX], [25, 18, 50, 25, 0]);
+  assert.equal((await one({ mask: "url(a.png) luminance" })).matte.mode, "luma");
+  const ring = await one({ padding: 4, border: "2px solid blue", boxSizing: "border-box", mask: "linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0)", WebkitMaskComposite: "xor", maskComposite: "exclude" });
+  const [hole] = ring.matte.by;
+  assert.deepEqual([hole.matte.invert, hole.matte.by.map((n) => [n.x, n.y, n.width, n.height])], [true, [[6, 6, 88, 48]]]);
+  const cut = await one({ clipPath: "circle(20px)", maskImage: "url(a.png)", filter: "blur(2px)" });
+  assert.deepEqual([cut.mask.kind, cut.matte.by.length], ["ellipse", 1]);
+  for (const more of [{ maskSize: "100% 100%", maskRepeat: "no-repeat", maskMode: "alpha" }, { maskComposite: "exclude" }]) {
+    const plain = await one({ maskImage: "linear-gradient(black, transparent)", ...more });
+    assert.deepEqual([plain.mask.kind, plain.matte], ["linear", undefined]);
+  }
+  for (const more of [{ maskSize: "50% 100%" }, { maskMode: "luminance" }, { maskClip: "content-box", padding: 5 }]) assert.ok((await one({ maskImage: "linear-gradient(black, transparent)", ...more })).matte, JSON.stringify(more));
+  assert.ok((await one({ maskImage: "conic-gradient(black, transparent)" })).matte);
+  assert.deepEqual(warnings, []);
+});
+
+test("una máscara también quita lo que se sale de su caja, como en Chrome", async () => {
+  const one = async (style) => (await tree(h("div", { style: { position: "absolute", width: 100, height: 60, borderRadius: 9, maskImage: "linear-gradient(black, transparent)", ...style } }, "a")))[0];
+  assert.deepEqual((await one({})).clip, { x: 0, y: 0, width: 100, height: 60, radius: 9 });
+  assert.deepEqual((await one({ clipPath: "inset(10px)" })).clip, { x: 10, y: 10, width: 80, height: 40, radius: 0 });
+  const round = await one({ clipPath: "circle(20px)" });
+  assert.deepEqual([round.clip.width, round.mask.kind, round.children[0].mask.kind], [100, "linear", "ellipse"]);
+});
+
+test("<Matte> enseña lo suyo, con su fondo, solo por donde deja ver `by`, que no ocupa sitio ni se ve", async () => {
+  const warnings = [];
+  const box = (background, more) => h("div", { style: { width: 30, height: 10, background, ...more } });
+  const made = await tree(h(AbsoluteFill, null, h(Matte, { by: h(AbsoluteFill, null, box("lime"), h(Sequence, { from: 5, layout: "none" }, box("aqua"))), mode: "luma", invert: true, style: { background: "blue", left: 7 } }, box("red"), box("gold", { position: "absolute", zIndex: -1 }))), warnings);
+  const find = (nodes) => [nodes].flat(9).flatMap((n) => (n?.matte ? [n] : n?.type === "group" ? find(n.children) : []));
+  const [own, ...others] = find(made);
+  assert.deepEqual([others, own.matte.mode, own.matte.invert], [[], "luma", true]);
+  const colors = (nodes) => resolve([nodes].flat()).map((n) => [n.color, n.y]);
+  assert.deepEqual([colors(own.matte.by), colors(own.children)], [[["lime", 0]], [["blue", 0], ["gold", 0], ["red", 0]]]);
+  assert.deepEqual(warnings, []);
+  const [plain] = find(await tree(h(Matte, { by: box("lime") }, "hola")));
+  assert.deepEqual(plain.matte.mode ?? "alpha", "alpha");
+  assert.deepEqual(find(await tree(h(Matte, { by: null }, box("red"))))[0].matte.by.flatMap((n) => n.children), []);
+  assert.throws(() => renderFrame(h(Matte, { mode: "red" }), { ...CONFIG, frame: 0 }), /mode of <Matte> must be "alpha" or "luma", got red/);
 });
 
 // ---------- SVG ----------

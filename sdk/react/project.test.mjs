@@ -210,6 +210,19 @@ test("lazyComponent se carga antes del primer fotograma", async () => {
   assert.deepEqual((await compiled(p)).scene.texts.map((t) => t.text), ["hola"]);
 });
 
+test("fullgpu-render/matte: el proyecto usa el <Matte> de aquí, con los fotogramas de sus hijos y de lo que deja ver", async () => {
+  const p = await project({
+    "index.jsx": root(
+      `const Now = ({ color }) => { const frame = useCurrentFrame(); return <div style={{ position: "absolute", left: frame, width: 10, height: 10, background: color }} />; };
+       return <Matte mode="luma" by={<Sequence from={1}><Now color="lime" /></Sequence>}><Now color="red" /></Matte>;`,
+      `import { Sequence } from "remotion"; import { Matte } from "fullgpu-render/matte";`,
+    ),
+  });
+  const { frames } = await compiled(p);
+  const [{ matte, draws }] = frames[2].draws;
+  assert.deepEqual([matte.luma, matte.draws[0].rect[0], draws[0].rect[0], frames[0].draws.length], [true, 1, 2, 0]);
+});
+
 const exe = resolve(fileURLToPath(import.meta.url), "../../../native/target/release/fullgpu-render" + (process.platform === "win32" ? ".exe" : ""));
 test("un fondo url() puede ser un import, una data: URL o algo por descargar, y guarda su proporción", async () => {
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4z8DAwPAfAAcAAf9+CLHQAAAAAElFTkSuQmCC", "base64"); // 2x1
@@ -222,7 +235,7 @@ test("un fondo url() puede ser un import, una data: URL o algo por descargar, y 
       "src/a b.png": png,
       "index.jsx": root(
         `const box = (style) => <div style={{ width: 40, height: 40, ...style }} />;
-         return <>{box({ background: \`red url("\${a}") no-repeat 0 0 / 20px auto\` })}{box({ backgroundImage: \`linear-gradient(red, blue), url(http://127.0.0.1:${server.address().port}/a.png?x=1)\`, backgroundSize: "cover" })}{box({ backgroundImage: "url(data:image/png;base64,${png.toString("base64")})" })}</>;`,
+         return <>{box({ background: \`red url("\${a}") no-repeat 0 0 / 20px auto\` })}{box({ backgroundImage: \`linear-gradient(red, blue), url(http://127.0.0.1:${server.address().port}/a.png?x=1)\`, backgroundSize: "cover" })}{box({ backgroundImage: "url(data:image/png;base64,${png.toString("base64")})" })}{box({ background: "red", mask: \`url("\${a}") 0 0 / 40px no-repeat, url(http://127.0.0.1:${server.address().port}/a.png?x=2)\` })}</>;`,
         `import a from "./src/a b.png";`,
       ),
     });
@@ -231,6 +244,8 @@ test("un fondo url() puede ser un import, una data: URL o algo por descargar, y 
     assert.equal(images[0].file, "../src/a b.png");
     const tiles = JSON.stringify(frames[0]);
     assert.ok(tiles.includes("20,10"), tiles);
+    const [{ matte }] = frames[0].draws.slice(-1);
+    assert.deepEqual([matte.draws.map((d) => d.kind), matte.draws[1].tile.slice(2)], [["paint", "paint"], [40, 20]], "una máscara, igual");
   } finally {
     server.close();
     if (cache == null) delete process.env.XDG_CACHE_HOME;
