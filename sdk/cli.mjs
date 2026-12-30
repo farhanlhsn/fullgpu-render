@@ -47,6 +47,8 @@ export const USAGE = `Usage:
                                                            waveform, parade, vectorscope and histogram (scopes --help)
   fullgpu timeline <entry> [CompositionId] <folder>        a project for Premiere Pro or DaVinci Resolve, with the videos as clips
                                                            that can still be edited (timeline --help)
+  fullgpu mcp [--dir <folder>]                             an MCP server, so that an AI assistant can use all of this by itself
+                                                           (mcp --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -388,7 +390,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", captions: "./subtitles.mjs", match: "./match.mjs", reframe: "./reframe.mjs", scenes: "./scenes.mjs", scopes: "./scopes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", stabilize: "./stabilize.mjs", timeline: "./timeline.mjs", track: "./track.mjs", transcribe: "./transcribe.mjs" };
+const OWN = { bundle: "./bundle.mjs", captions: "./subtitles.mjs", match: "./match.mjs", mcp: "./mcp.mjs", reframe: "./reframe.mjs", scenes: "./scenes.mjs", scopes: "./scopes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", stabilize: "./stabilize.mjs", timeline: "./timeline.mjs", track: "./track.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {
