@@ -1,6 +1,6 @@
 {
   "name": "fullgpu-render",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Make, check and render videos in code (SDK or Remotion components) on an NVIDIA GPU, with stills to review each step",
   "author": { "name": "WassimAarab08" },
   "homepage": "https://github.com/WassimAarab08/fullgpu-render",

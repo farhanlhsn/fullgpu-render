@@ -3,7 +3,7 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [0.6.0] - 2026-12-31
 
 ### Added
 - Opt-in `zerocopy` engine feature (Linux + NVIDIA): NVDEC → Vulkan → NVENC without copying frames through the CPU, with
@@ -162,6 +162,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `mask` on groups, and `decorations` on texts.
 
 ### Changed
+- The documentation installs a released version, `#v0.6.0`, which always has its engine, instead of the latest code of `main`. The engine is downloaded from the repository in
+  `package.json`, so a fork can release its own.
 - React projects take a little longer to lay out, about 0.15 ms per frame, because more of CSS is resolved. On an RTX 5060 the 1800 frames of the benchmark scene went from 3.8 s
   to 4.1 s; the engine is as fast as before.
 - Compositions with many videos start sooner: with 50 in the first frame, about 3 s instead of more than 10 s on an RTX 5060.

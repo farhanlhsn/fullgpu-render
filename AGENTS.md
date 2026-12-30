@@ -104,7 +104,7 @@ The CLI downloads the engine binary of the release that matches `package.json`'s
 as a release:
 
 1. Bump the version in `package.json`, `package-lock.json`, `native/Cargo.toml` (+ `Cargo.lock`) and
-   `.claude-plugin/plugin.json` (a test checks the plugin matches).
+   `.claude-plugin/plugin.json`, and in the install commands of `README.md` and `skills/fullgpu-render/SKILL.md`; then `npm run llms` (tests check that they match).
 2. Add the `CHANGELOG.md` entry, run `npm test` and the Rust tests with `--include-ignored`.
 3. Push `main`, then tag `vX.Y.Z` and push the tag: `.github/workflows/release.yml` builds and attaches the Windows
    and Linux binaries.

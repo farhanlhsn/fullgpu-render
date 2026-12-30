@@ -1,4 +1,4 @@
-# fullgpu-render 0.5.0: complete reference for LLMs and coding agents
+# fullgpu-render 0.6.0: complete reference for LLMs and coding agents
 
 > Generated from docs/llms/llms-full.template.md and the source code by `npm run llms`. Do not edit docs/llms-full.txt by hand.
 
@@ -19,7 +19,7 @@ the CLI is not used, and the error says how to get the right one.
 ## Install
 
 ```bash
-npm install github:WassimAarab08/fullgpu-render
+npm install github:WassimAarab08/fullgpu-render#v0.6.0
 npx fullgpu doctor
 ```
 

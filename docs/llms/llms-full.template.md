@@ -19,7 +19,7 @@ the CLI is not used, and the error says how to get the right one.
 ## Install
 
 ```bash
-npm install github:WassimAarab08/fullgpu-render
+npm install {{REPOSITORY}}#v{{VERSION}}
 npx fullgpu doctor
 ```
 

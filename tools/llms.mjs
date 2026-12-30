@@ -15,9 +15,10 @@ export async function buildLlmsFull() {
   const remotion = Object.keys(await import("../sdk/react/remotion.mjs")).filter((n) => !["Internals", "VERSION"].includes(n)).sort();
   const react = Object.keys(await import("../sdk/react/react.mjs")).filter((n) => n !== "default").sort();
   const { SUPPORTED_STYLE } = await import("../sdk/react/layout.mjs");
-  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const { version, repository } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const fill = {
     VERSION: version,
+    REPOSITORY: repository,
     CLI_USAGE: USAGE,
     REMOTION_EXPORTS: list(remotion),
     REACT_EXPORTS: list(react),

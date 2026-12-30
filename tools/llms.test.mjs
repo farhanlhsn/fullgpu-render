@@ -28,6 +28,16 @@ test("la referencia incluye la CLI, la API de Remotion y el CSS que se acepta", 
   assert.doesNotMatch(full, /{{[A-Z_]+}}/, "quedan marcadores sin rellenar");
 });
 
+test("lo que se enseña a instalar es una versión publicada, que es la que tiene motor", () => {
+  const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+  const { version, repository } = JSON.parse(read("package.json"));
+  for (const file of ["README.md", "skills/fullgpu-render/SKILL.md", "docs/llms-full.txt"]) {
+    const taught = [...read(file).matchAll(/npm install (github:\S+)/g)].map((m) => m[1]);
+    assert.ok(taught.length, file);
+    assert.deepEqual(taught, taught.map(() => `${repository}#v${version}`), `${file}: sube la versión con la del paquete`);
+  }
+});
+
 test("llms.txt solo enlaza archivos que existen en el repositorio", () => {
   const txt = readFileSync(new URL("../llms.txt", import.meta.url), "utf8");
   assert.match(txt, /^# fullgpu-render\n\n> /);
