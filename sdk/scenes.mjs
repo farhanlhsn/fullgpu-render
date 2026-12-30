@@ -1,10 +1,11 @@
 // Escenas: dónde cambia de plano un vídeo ya montado o una grabación larga, para usar sus trozos en una composición. Lo busca el motor
 // (native/src/scenes.rs), que decodifica y encoge los fotogramas en la GPU; aquí los cambios se convierten en una lista de escenas.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, extname, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { extname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { findBinary } from "./api.mjs";
+import { command, save } from "./command.mjs";
 
 export const USAGE = `Usage: fullgpu scenes <video> [out.json] [options]
 
@@ -128,46 +129,13 @@ const clock = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, "0
 const line = (s, i) => `${String(i + 1).padStart(4)}  ${clock(Math.floor(s.startSeconds * 100) / 100).padStart(8)}  ${(s.endSeconds - s.startSeconds).toFixed(2).padStart(7)} s${s.transition && s.transition !== "cut" ? `  ${s.transition}` : ""}`;
 
 /** Orden de la CLI: `argv` es lo que va detrás de `scenes`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, text) => (json ? console.log(JSON.stringify({ ok: false, command: "scenes", error: e.message })) : console.error(text));
-  let args;
-  try {
-    args = parseScenesArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  const live = process.stderr.isTTY && !json;
-  const clear = live ? "\r\x1b[K" : "";
-  try {
-    const { input, output, fps, dissolves } = args;
-    const { scenes, ...rest } = await detectScenes({
-      input, fps, dissolves, signal: cancel.signal,
-      ...(live && { onProgress: ({ progress }) => process.stderr.write(`${clear}looking for scenes: ${Math.round(progress * 100)}%`) }),
-    });
-    if (output) {
-      mkdirSync(dirname(resolve(output)), { recursive: true });
-      const part = `${resolve(output)}.${process.pid}.part`;
-      writeFileSync(part, writeScenes({ ...rest, scenes }));
-      renameSync(part, resolve(output));
-    }
-    if (json) {
-      const { warnings, ...numbers } = rest;
-      console.log(JSON.stringify({ ok: true, command: "scenes", ...(output && { files: [output] }), count: scenes.length, ...numbers, warnings, ...(!output && { scenes }) }));
-    } else {
-      process.stderr.write(clear);
-      for (const w of rest.warnings) console.error(`warning: ${w}`);
-      if (!output && scenes.length) console.log(scenes.map(line).join("\n"));
-      console.log(`${output ? `${output}: ` : ""}${scenes.length} ${scenes.length === 1 ? "scene" : "scenes"} in ${rest.durationSeconds.toFixed(1)} s of video, found in ${rest.seconds.toFixed(1)} s`);
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `${clear}Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+export const main = (argv) =>
+  command(argv, {
+    name: "scenes", usage: USAGE, doing: "looking for scenes", parse: parseScenesArgs,
+    async run({ input, output, fps, dissolves }, { signal, onProgress }) {
+      const { scenes, ...rest } = await detectScenes({ input, fps, dissolves, signal, onProgress });
+      if (output) save(output, writeScenes({ ...rest, scenes }));
+      const total = `${output ? `${output}: ` : ""}${scenes.length} ${scenes.length === 1 ? "scene" : "scenes"} in ${rest.durationSeconds.toFixed(1)} s of video, found in ${rest.seconds.toFixed(1)} s`;
+      return { files: output ? [output] : undefined, count: scenes.length, ...rest, ...(!output && { scenes }), lines: [...(output ? [] : scenes.map(line)), total] };
+    },
+  });

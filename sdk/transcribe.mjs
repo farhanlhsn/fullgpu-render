@@ -3,11 +3,12 @@
 // medio, Whisper se inventa frases). Los tiempos salen de los dos: dónde cambia de palabra lo dice Whisper, y dónde empieza y acaba la voz
 // en cada pausa, el detector.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 import { toSrt, toVtt } from "./captions.mjs";
 import { complaints, ON_AIR, toScc } from "./cea608.mjs";
+import { command, save } from "./command.mjs";
 import { toCues } from "./cues.mjs";
 import { probeLater } from "./probe.mjs";
 import { dtwPreset, getModel, getWhisper, MODEL, VOICES } from "./whisper.mjs";
@@ -329,47 +330,15 @@ function progressText({ stage, file, progress }) {
 }
 
 /** Orden de la CLI: `argv` es lo que va detrás de `transcribe`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, text) => (json ? console.log(JSON.stringify({ ok: false, command: "transcribe", error: e.message })) : console.error(text));
-  let args;
-  try {
-    args = parseTranscribeArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  const live = process.stderr.isTTY && !json;
-  const clear = live ? "\r\x1b[K" : "";
-  try {
-    const { outputs, input, language, prompt, model } = args;
-    const { captions, ...rest } = await transcribe({
-      input, language, prompt, model, signal: cancel.signal,
-      onLog: (line) => console.error(`${clear}${line}`),
-      ...(live && { onProgress: (p) => process.stderr.write(`${clear}${progressText(p)}`) }),
-    });
-    rest.warnings.push(...sccWarnings(captions, outputs));
-    for (const o of outputs) {
-      mkdirSync(dirname(resolve(o)), { recursive: true });
-      const part = `${resolve(o)}.${process.pid}.part`;
-      writeFileSync(part, WRITE[extname(o).toLowerCase()](captions));
-      renameSync(part, resolve(o));
-    }
-    if (json) {
-      const { language: spoken, durationSeconds, seconds, warnings } = rest;
-      console.log(JSON.stringify({ ok: true, command: "transcribe", files: outputs, language: spoken, words: captions.length, durationSeconds, seconds, warnings }));
-    } else {
-      process.stderr.write(clear);
-      for (const w of rest.warnings) console.error(`warning: ${w}`);
-      console.log(`${outputs.join(", ")}: ${captions.length} words${rest.language ? ` (${rest.language})` : ""}, ${rest.durationSeconds.toFixed(1)} s of sound in ${rest.seconds.toFixed(1)} s`);
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `${clear}Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+export const main = (argv) =>
+  command(argv, {
+    name: "transcribe", usage: USAGE, doing: progressText, parse: parseTranscribeArgs,
+    async run({ outputs, input, language, prompt, model }, tools) {
+      const { captions, language: spoken, durationSeconds, seconds, warnings } = await transcribe({ input, language, prompt, model, ...tools });
+      for (const o of outputs) save(o, WRITE[extname(o).toLowerCase()](captions));
+      return {
+        files: outputs, language: spoken, words: captions.length, durationSeconds, seconds, warnings: [...warnings, ...sccWarnings(captions, outputs)],
+        lines: [`${outputs.join(", ")}: ${captions.length} words${spoken ? ` (${spoken})` : ""}, ${durationSeconds.toFixed(1)} s of sound in ${seconds.toFixed(1)} s`],
+      };
+    },
+  });

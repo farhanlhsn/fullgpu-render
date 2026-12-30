@@ -1,9 +1,10 @@
 // Igualar el color de dos planos filmados con otra cámara o con otra luz: `fullgpu match`. El motor saca unos fotogramas de cada uno, con los
 // mismos colores con los que luego se renderizan (HDR, giro y etiquetas de color incluidos), y match-frames.mjs calcula el `grade`.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { still } from "./api.mjs";
+import { command, save } from "./command.mjs";
 import { composition, image, probeDuration, probeSize, rect, text, video } from "./compose.mjs";
 import { matchFrames, trimmed } from "./match-frames.mjs";
 import { sizeReader } from "./media-size.mjs";
@@ -188,43 +189,16 @@ function summary({ grade, by, shared, difference }) {
 }
 
 /** Orden de la CLI: `argv` es lo que va detrás de `match`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, said) => (json ? console.log(JSON.stringify({ ok: false, command: "match", error: e.message })) : console.error(said));
-  let args;
-  try {
-    args = parseMatchArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  try {
-    const { output, json: _, ...options } = args;
-    const found = await matchColor({ ...options, signal: cancel.signal });
-    if (output) {
-      mkdirSync(dirname(resolve(output)), { recursive: true });
-      const part = `${resolve(output)}.${process.pid}.part`;
-      writeFileSync(part, writeGrade(found.grade));
-      renameSync(part, resolve(output));
-    }
-    const files = [output, args.preview].filter(Boolean);
-    if (json) console.log(JSON.stringify({ ok: true, command: "match", ...(files.length && { files }), ...found }));
-    else {
-      for (const w of found.warnings) console.error(`warning: ${w}`);
+export const main = (argv) =>
+  command(argv, {
+    name: "match", usage: USAGE, doing: "matching", parse: parseMatchArgs,
+    async run({ output, json: _, ...options }, { signal }) {
+      const found = await matchColor({ ...options, signal });
+      if (output) save(output, writeGrade(found.grade));
+      const files = [output, options.preview].filter(Boolean);
+      const said = summary(found);
       // Sin archivo, en stdout va solo el grade, para poder guardarlo o pasarlo a otro programa.
-      if (output) console.log(`${files.join(", ")}: ${summary(found)}`);
-      else {
-        process.stdout.write(writeGrade(found.grade));
-        console.error(`${args.preview ? `${args.preview}: ` : ""}${summary(found)}`);
-      }
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+      const shown = output ? { lines: [`${files.join(", ")}: ${said}`] } : { lines: [writeGrade(found.grade).trimEnd()], notes: [`${options.preview ? `${options.preview}: ` : ""}${said}`] };
+      return { files: files.length ? files : undefined, ...found, ...shown };
+    },
+  });

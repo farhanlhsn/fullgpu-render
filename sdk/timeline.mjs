@@ -5,6 +5,7 @@ import { copyFile, rm } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { compileWith, findBinary, prepare, takeTurn } from "./api.mjs";
 import { bitmapStore } from "./bitmap.mjs";
+import { command } from "./command.mjs";
 import { startEngine } from "./engine.mjs";
 import { mediaCache, mediaPath } from "./media-cache.mjs";
 import { sizeOfBytes, turnOf } from "./media-size.mjs";
@@ -413,33 +414,11 @@ function summary({ clips }) {
 }
 
 /** Orden de la CLI: `argv` es lo que va detrás de `timeline`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, said) => (json ? console.log(JSON.stringify({ ok: false, command: "timeline", error: e.message })) : console.error(said));
-  let args;
-  try {
-    args = parseTimelineArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  const shows = !json && process.stderr.isTTY;
-  try {
-    const { json: _, ...options } = args;
-    const onProgress = shows ? ({ stage, progress }) => process.stderr.write(stage === "done" ? "\r\x1b[K" : `\r\x1b[K${stage} ${Math.round(progress * 100)}%`) : undefined;
-    const result = await exportTimeline({ ...options, signal: cancel.signal, onProgress });
-    if (json) console.log(JSON.stringify({ ok: true, command: "timeline", ...result }));
-    else {
-      for (const w of result.warnings) console.error(`warning: ${w}`);
-      console.log(`${result.out}: ${summary(result)} (${result.seconds.toFixed(1)} s)`);
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `${shows ? "\r\x1b[K" : ""}Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+export const main = (argv) =>
+  command(argv, {
+    name: "timeline", usage: USAGE, doing: ({ stage, progress }) => `${stage} ${Math.round(progress * 100)}%`, parse: parseTimelineArgs,
+    async run({ json: _, ...options }, { signal, onProgress }) {
+      const result = await exportTimeline({ ...options, signal, onProgress });
+      return { ...result, lines: [`${result.out}: ${summary(result)} (${result.seconds.toFixed(1)} s)`] };
+    },
+  });

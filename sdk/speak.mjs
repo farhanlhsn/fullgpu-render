@@ -4,10 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { endsSentence } from "./captions.mjs";
+import { command, save } from "./command.mjs";
 import { getVoice, startVoice } from "./llama.mjs";
 import { probeLater } from "./probe.mjs";
 import { badFps, FPS, writeScenes } from "./scenes.mjs";
-import { checkLanguage, hear, pcmOf, run, spread, sccWarnings, wav, WRITE } from "./transcribe.mjs";
+import { checkLanguage, hear, pcmOf, run, sccWarnings, spread, wav, WRITE } from "./transcribe.mjs";
 
 // ---------- El guion ----------
 
@@ -472,49 +473,19 @@ function progressText({ stage, file, progress }) {
 }
 
 /** Orden de la CLI: `argv` es lo que va detrás de `speak`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, text) => (json ? console.log(JSON.stringify({ ok: false, command: "speak", error: e.message })) : console.error(text));
-  let args;
-  try {
-    args = parseSpeakArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  const live = process.stderr.isTTY && !json;
-  const clear = live ? "\r\x1b[K" : "";
-  try {
-    const { input, out, outputs, scenes: list, json: _, ...options } = args;
-    if (!existsSync(input)) throw new Error(`${input} not found`);
-    const { captions, scenes, fps, durationSeconds, language, seconds, warnings } = await speak({
-      ...options, script: readFileSync(input, "utf8"), out, signal: cancel.signal,
-      onLog: (line) => console.error(`${clear}${line}`),
-      ...(live && { onProgress: (p) => process.stderr.write(`${clear}${progressText(p)}`) }),
-    });
-    warnings.push(...sccWarnings(captions, outputs));
-    const texts = outputs.map((o) => [o, WRITE[extname(o).toLowerCase()](captions)]);
-    if (list != null) texts.push([list, writeScenes({ fps, durationSeconds, scenes })]);
-    for (const [o, text] of texts) {
-      mkdirSync(dirname(resolve(o)), { recursive: true });
-      const part = `${resolve(o)}.${process.pid}.part`;
-      writeFileSync(part, text);
-      renameSync(part, resolve(o));
-    }
-    const files = [out, ...texts.map(([o]) => o)];
-    if (json) console.log(JSON.stringify({ ok: true, command: "speak", files, language, words: captions.length, durationSeconds, seconds, warnings }));
-    else {
-      process.stderr.write(clear);
-      for (const w of warnings) console.error(`warning: ${w}`);
-      console.log(`${files.join(", ")}: ${captions.length} words${language ? ` (${language})` : ""}, ${durationSeconds.toFixed(1)} s of voice in ${seconds.toFixed(1)} s`);
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `${clear}Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+export const main = (argv) =>
+  command(argv, {
+    name: "speak", usage: USAGE, doing: progressText, parse: parseSpeakArgs,
+    async run({ input, out, outputs, scenes: list, json: _, ...options }, tools) {
+      if (!existsSync(input)) throw new Error(`${input} not found`);
+      const { captions, scenes, fps, durationSeconds, language, seconds, warnings } = await speak({ ...options, script: readFileSync(input, "utf8"), out, ...tools });
+      const texts = outputs.map((o) => [o, WRITE[extname(o).toLowerCase()](captions)]);
+      if (list != null) texts.push([list, writeScenes({ fps, durationSeconds, scenes })]);
+      for (const [o, text] of texts) save(o, text);
+      const files = [out, ...texts.map(([o]) => o)];
+      return {
+        files, language, words: captions.length, durationSeconds, seconds, warnings: [...warnings, ...sccWarnings(captions, outputs)],
+        lines: [`${files.join(", ")}: ${captions.length} words${language ? ` (${language})` : ""}, ${durationSeconds.toFixed(1)} s of voice in ${seconds.toFixed(1)} s`],
+      };
+    },
+  });

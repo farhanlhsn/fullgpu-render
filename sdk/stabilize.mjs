@@ -1,8 +1,9 @@
 // Estabilizar: que un vídeo grabado con la mano parezca grabado con trípode o sobre raíles. El motor mide cómo se mueve la cámara
 // (native/src/motion.rs), steady.mjs calcula lo que hay que corregir, y aquí se guarda para `<Video stabilize>` o se renderiza ya corregido.
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, extname, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { extname, resolve } from "node:path";
 import { render } from "./api.mjs";
+import { command, save } from "./command.mjs";
 import { composition, probeSize, video } from "./compose.mjs";
 import { probeFile } from "./probe.mjs";
 import { survey } from "./scenes.mjs";
@@ -113,47 +114,15 @@ export function parseStabilizeArgs(argv) {
 }
 
 /** Orden de la CLI: `argv` es lo que va detrás de `stabilize`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, text) => (json ? console.log(JSON.stringify({ ok: false, command: "stabilize", error: e.message })) : console.error(text));
-  let args;
-  try {
-    args = parseStabilizeArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  const live = process.stderr.isTTY && !json;
-  const clear = live ? "\r\x1b[K" : "";
-  try {
-    const { input, output, maxZoom } = args;
-    const data = extname(output).toLowerCase() === ".json";
-    const { steady, warnings, ...numbers } = await stabilize({
-      input, maxZoom, signal: cancel.signal,
-      ...(!data && { out: output }),
-      ...(live && { onProgress: ({ progress }) => process.stderr.write(`${clear}stabilizing: ${Math.round(progress * 100)}%`) }),
-    });
-    if (data) {
-      mkdirSync(dirname(resolve(output)), { recursive: true });
-      const part = `${resolve(output)}.${process.pid}.part`;
-      writeFileSync(part, writeSteady(steady));
-      renameSync(part, resolve(output));
-    }
-    if (json) console.log(JSON.stringify({ ok: true, command: "stabilize", files: [output], ...numbers, warnings }));
-    else {
-      process.stderr.write(clear);
-      for (const w of warnings) console.error(`warning: ${w}`);
-      const { shake, zoom, durationSeconds, seconds } = numbers;
+export const main = (argv) =>
+  command(argv, {
+    name: "stabilize", usage: USAGE, doing: "stabilizing", parse: parseStabilizeArgs,
+    async run({ input, output, maxZoom }, { signal, onProgress }) {
+      const data = extname(output).toLowerCase() === ".json";
+      const { steady, ...rest } = await stabilize({ input, maxZoom, signal, onProgress, ...(!data && { out: output }) });
+      if (data) save(output, writeSteady(steady));
+      const { shake, zoom, durationSeconds, seconds } = rest;
       const how = zoom === 1 ? "it was already steady" : `shake of ${shake.before.toFixed(1)} px per frame down to ${shake.after.toFixed(1)}, zoom ${zoom.toFixed(2)}`;
-      console.log(`${output}: ${durationSeconds.toFixed(1)} s of video, ${how}, in ${seconds.toFixed(1)} s`);
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `${clear}Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+      return { files: [output], ...rest, lines: [`${output}: ${durationSeconds.toFixed(1)} s of video, ${how}, in ${seconds.toFixed(1)} s`] };
+    },
+  });

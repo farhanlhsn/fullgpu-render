@@ -1,9 +1,10 @@
 // Reencuadrar: de un vídeo ancho a uno alto o cuadrado (o al revés), siguiendo a quien sale en él. El motor busca caras, personas, animales,
 // vehículos y pelotas (native/src/subjects.rs), follow.mjs elige a quién se sigue y por dónde va el encuadre, y aquí se guarda para
 // `<Video reframe>` o se renderiza ya recortado.
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, extname, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { extname, resolve } from "node:path";
 import { render } from "./api.mjs";
+import { command, save } from "./command.mjs";
 import { composition, probeSize, video } from "./compose.mjs";
 import { followOf } from "./follow.mjs";
 import { probeFile } from "./probe.mjs";
@@ -147,47 +148,14 @@ export function parseReframeArgs(argv) {
 }
 
 /** Orden de la CLI: `argv` es lo que va detrás de `reframe`. Devuelve el código de salida. */
-export async function main(argv) {
-  const json = argv.includes("--json");
-  const failed = (e, text) => (json ? console.log(JSON.stringify({ ok: false, command: "reframe", error: e.message })) : console.error(text));
-  let args;
-  try {
-    args = parseReframeArgs(argv);
-  } catch (e) {
-    failed(e, `${e.message}\n\n${USAGE}`);
-    return 2;
-  }
-  if (args.help) return console.log(USAGE), 0;
-  const cancel = new AbortController();
-  const stop = () => (cancel.signal.aborted ? process.exit(130) : cancel.abort(new Error("cancelled")));
-  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, stop);
-  const live = process.stderr.isTTY && !json;
-  const clear = live ? "\r\x1b[K" : "";
-  try {
-    const { input, output, aspect, width, height } = args;
-    const data = extname(output).toLowerCase() === ".json";
-    const { crop, warnings, ...numbers } = await reframe({
-      input, aspect, width, height, signal: cancel.signal,
-      ...(!data && { out: output }),
-      onLog: (line) => console.error(`${clear}${line}`),
-      ...(live && { onProgress: ({ progress }) => process.stderr.write(`${clear}reframing: ${Math.round(progress * 100)}%`) }),
-    });
-    if (data) {
-      mkdirSync(dirname(resolve(output)), { recursive: true });
-      const part = `${resolve(output)}.${process.pid}.part`;
-      writeFileSync(part, writeCrop(crop));
-      renameSync(part, resolve(output));
-    }
-    if (json) console.log(JSON.stringify({ ok: true, command: "reframe", files: [output], ...numbers, warnings }));
-    else {
-      process.stderr.write(clear);
-      for (const w of warnings) console.error(`warning: ${w}`);
-      const how = [width ? null : `at ${aspect ?? "9:16"}`, data ? null : `${numbers.width}x${numbers.height}`].filter(Boolean).join(", ");
-      console.log(`${output}: ${numbers.durationSeconds.toFixed(1)} s of video ${width ? `at ${how}` : how}, in ${numbers.seconds.toFixed(1)} s`);
-    }
-    return 0;
-  } catch (e) {
-    failed(e, `${clear}Error: ${e.message}`);
-    return cancel.signal.aborted ? 130 : 1;
-  }
-}
+export const main = (argv) =>
+  command(argv, {
+    name: "reframe", usage: USAGE, doing: "reframing", parse: parseReframeArgs,
+    async run({ input, output, aspect, width, height }, { signal, onLog, onProgress }) {
+      const data = extname(output).toLowerCase() === ".json";
+      const { crop, ...rest } = await reframe({ input, aspect, width, height, signal, onLog, onProgress, ...(!data && { out: output }) });
+      if (data) save(output, writeCrop(crop));
+      const how = [width ? null : `at ${aspect ?? "9:16"}`, data ? null : `${rest.width}x${rest.height}`].filter(Boolean).join(", ");
+      return { files: [output], ...rest, lines: [`${output}: ${rest.durationSeconds.toFixed(1)} s of video ${width ? `at ${how}` : how}, in ${rest.seconds.toFixed(1)} s`] };
+    },
+  });
