@@ -358,6 +358,8 @@ function evaluateElement(node, contexts, fiber) {
     if (__media) host.media = __media;
     else if (type === "video" || type === "audio") Object.assign(host, paused(host, contexts));
     if (node.owner) host.owner = node.owner;
+    const { layer } = contexts.get(Timeline) ?? {};
+    if (layer) host.layer = layer;
     if (type === "iframe" && props.onLoad) call(fiber, contexts, node, () => useLoaded(props));
     if (props.ref && (type === "canvas" || type === "video")) fiber.root.elements.push({ fiber, host, contexts, setRef });
     return [host];

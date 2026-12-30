@@ -186,6 +186,7 @@ export function Sequence({ from, durationInFrames, trimBefore, playbackRate, loo
   if (!value) return null;
   // Todas las vueltas llevan lo mismo dentro: a la línea de tiempo va la primera. Con una velocidad que cambia, lo de dentro no tiene un sitio fijo.
   value.track = value.loop?.iteration || value.ramp ? undefined : track;
+  if (track) value.layer = track.layer; // al exportar a un editor (timeline.mjs): de qué tramos es lo que se pinta aquí
   if (freeze != null) Object.assign(value, { frame: freeze, frozen: true });
   if (width != null || height != null) value.config = { ...t.config, ...(width != null && { width }), ...(height != null && { height }) };
   const { ref, ...rest } = props;

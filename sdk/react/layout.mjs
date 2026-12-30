@@ -2173,7 +2173,7 @@ function emitBox(b, corners, texts, opts, stack) {
   const [dx, dy] = rest;
   // Lo que miden su fondo, su borde, su sombra y lo que recorta: de píxel a píxel.
   const [[, w], [, h]] = [css.pixelSpan(dx, W), css.pixelSpan(dy, H)];
-  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, w, h, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), ...b.grade, children: [] };
+  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, w, h, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), ...b.grade, ...(b.host?.layer && { layer: b.host.layer }), children: [] };
   b.page = page;
 
   const kids = has & SEEN ? masked(group, b, { W, H, w, h, radius }, rest, opts) : group.children;

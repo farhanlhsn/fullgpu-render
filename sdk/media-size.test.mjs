@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sizeOfBytes, sizeOfSvg, sizeReader } from "./media-size.mjs";
+import { sizeOfBytes, sizeOfSvg, sizeReader, turnOf } from "./media-size.mjs";
 
 const pad = (...parts) => Buffer.concat([...parts.map((p) => Buffer.from(p)), Buffer.alloc(40)]);
 const segment = (marker, body) => [0xff, marker, (body.length + 2) >> 8, (body.length + 2) & 255, ...body];
@@ -22,6 +22,7 @@ test("JPEG: el tamaño del marco, y de lado si lo dice su EXIF", () => {
   assert.deepEqual(sizeOfBytes(pad([0xff, 0xd8], segment(0xe0, Array(14).fill(0)), frame)), { w: 200, h: 100 });
   const tiff = [...Buffer.from("MM"), 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0];
   assert.deepEqual(sizeOfBytes(pad([0xff, 0xd8], segment(0xe1, [...Buffer.from("Exif\0\0"), ...tiff]), frame)), { w: 100, h: 200 });
+  assert.deepEqual([pad([0xff, 0xd8], segment(0xe1, [...Buffer.from("Exif\0\0"), ...tiff]), frame), pad([0xff, 0xd8], frame)].map((f) => turnOf(f) >= 5), [true, false]);
 });
 
 test("de un archivo se lee el principio, no un vídeo entero", () => {
@@ -41,6 +42,8 @@ test("PNG: de lado si lo dice su EXIF, vaya delante o detrás de los datos", () 
   assert.deepEqual(sizeOfBytes(pad(head, exif(6))), { w: 100, h: 200 });
   assert.deepEqual(sizeOfBytes(pad(head, chunk("IDAT", [1, 2]), exif(8))), { w: 100, h: 200 });
   assert.deepEqual(sizeOfBytes(pad(head, exif(3))), { w: 200, h: 100 });
+  // Del revés mide lo mismo, pero hay que girarla.
+  assert.deepEqual([pad(head, exif(6)), pad(head, chunk("IDAT", [1, 2]), exif(3)), pad(head)].map(turnOf), [6, 3, 1]);
   assert.deepEqual(sizeOfBytes(pad(head, chunk("IDAT", [1, 2]))), { w: 200, h: 100 });
 });
 

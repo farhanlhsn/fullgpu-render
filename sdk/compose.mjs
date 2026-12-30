@@ -633,6 +633,9 @@ const passes = (filters) => {
   }, 0);
 };
 
+/** Con la opción `layers` de compile(), las <Sequence> en las que está un dibujo, de fuera adentro: [{ key, name, from, to }]. */
+export const LAYER = Symbol("layer");
+
 /**
  * Dibujos que gasta el motor en una lista, como medida de lo que cuesta un fotograma. Una capa (un group con filtros, opacidad,
  * máscara o mezcla, o con un clip que no se puede juntar con el de fuera, `outer`) añade sus pasadas y la de mezclarla; lo de
@@ -688,9 +691,9 @@ async function pixelsOf(node, ...args) {
  * engine.mjs). Primero { scene }; luego partes con textos, imágenes, planos y fotogramas, y al final { audio, end: true }.
  * `bitmaps` (bitmapStore en bitmap.mjs) guarda los mapas de bits en archivos hasta que el motor los lee; quien lo pasa lo
  * cierra con dispose() cuando el motor acaba. Sin él, los archivos duran lo que el proceso; con null ni se calculan (solo se
- * quiere el sonido). `snapshot` da los píxeles de un layout de un fotograma, para lo que pasa por un shader del proyecto (ver develop()).
+ * quiere el sonido). `layers: true` apunta en cada dibujo de qué <Sequence> es (LAYER). `snapshot` da los píxeles de un layout de un fotograma, para lo que pasa por un shader del proyecto (ver develop()).
  */
-export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSizeLater(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore(), snapshot = platformSnapshot } = {}) {
+export async function compile(comp, { mediaRoot = ".", probe = async (src) => probeSizeLater(mediaPath(mediaRoot, src)), sizeOf = sizeReader(mediaRoot, (src) => probeSize(mediaPath(mediaRoot, src))), range, frames: spans, every = 1, scale = 1, size, alpha = false, measure, sink, signal, warn = () => {}, loadFonts = true, bitmaps = bitmapStore(), snapshot = platformSnapshot, layers = false } = {}) {
   const { width, height, fps, durationInFrames, background, render } = comp;
   // Una composición React trae ya las suyas, y mide con ellas. En una página su FontBook puede ser de otra copia del SDK.
   const book = comp.fonts?.wrap ? comp.fonts : new FontBook({ mediaRoot, warn, signal, off: !loadFonts });
@@ -1046,6 +1049,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (node.now) await map.pixels;
   }
 
+  /** walk, y en los dibujos que salgan que no lo digan ya, de qué <Sequence> son. */
+  async function layered(node, ctx, draws, path) {
+    const from = draws.length;
+    await walk(node, ctx, draws);
+    for (let i = from; i < draws.length; i++) draws[i][LAYER] ??= path;
+  }
+
   async function walk(node, ctx, draws) {
     if (!node) return; // como React: "", 0, false, null y undefined no pintan nada
     // Una URL se descarga (una vez) y una data: URL se escribe: el motor lee archivos.
@@ -1064,6 +1074,10 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
 
     switch (node.type) {
       case "group": {
+        if (node.layer && layers) {
+          const { layer, ...own } = node;
+          return layered(own, ctx, draws, layer);
+        }
         if (Array.isArray(node.clip?.radius)) return walk(boxed(node), ctx, draws);
         if (node.preserve3d && !flattens(node)) return space(node, ctx, draws);
         if (isPlain(node) && !node.backface) return plain(node, node, ctx, draws);
@@ -1120,8 +1134,11 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (local < 0 || local >= node.durationInFrames) return;
         const start = ctx.start + node.from;
         const end = Math.min(ctx.end, start + node.durationInFrames);
-        await walk(node.render(local), { ...ctx, frame: local, start, end }, draws);
-        return;
+        const inner = { ...ctx, frame: local, start, end };
+        if (!layers) return walk(node.render(local), inner, draws);
+        const name = node.name ?? "Sequence";
+        const path = [...(ctx.path ?? []), { key: `${ctx.path?.at(-1).key ?? ""}/${name}@${round5(start)}+${round5(end - start)}`, name, from: start, to: end }];
+        return layered(node.render(local), { ...inner, path }, draws, path);
       }
     }
     // Lo que no se ve se sigue oyendo, como en un navegador.

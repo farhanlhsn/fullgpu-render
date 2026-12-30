@@ -6,6 +6,13 @@ import { sizeOfSvg, svgOfData } from "./natural-size.mjs";
 
 export { sizeOfSvg };
 
+/** Cómo dice el EXIF de un JPEG o de un PNG que hay que girar la imagen: 1 es como está. */
+export function turnOf(b) {
+  const [mark, skip] = b[0] === 0xff ? ["Exif\0\0", 6] : ["eXIf", 4];
+  const at = b.indexOf(mark, 0, "latin1");
+  return at < 0 ? 1 : orientation(b.subarray(at + skip));
+}
+
 /** Tamaño de un JPEG: el de su marco (SOFn), girado si su EXIF dice que la foto está de lado. */
 function jpeg(b) {
   let turned = false;
