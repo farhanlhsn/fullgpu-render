@@ -80,8 +80,9 @@ for (const [name, args] of Object.entries(FORMATS)) {
     let file;
     try {
       file = make(name, ...args);
+      alpha(file);
     } catch {
-      return t.skip("este ffmpeg no escribe el formato");
+      return t.skip("este ffmpeg no escribe el formato, o no lo lee");
     }
     const a = await animation(file);
     assert.deepEqual([a.width, a.height, a.frames.length], [40, 20, 4]);

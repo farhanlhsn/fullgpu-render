@@ -57,7 +57,9 @@ test("embed: en ProRes, una pista c608; en MXF, datos ANC; en .ts, teletexto", {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const at = (f) => join(dir, f);
-  const streams = (f) => execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,nb_read_packets:stream_tags=language", "-count_packets", "-of", "csv=p=0", at(f)], { encoding: "utf8" }).trim().split("\n");
+  // En JSON: en CSV, ffmpeg 6 repite las pistas de cada programa de un .ts.
+  const streams = (f) => JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,nb_read_packets:stream_tags=language", "-count_packets", "-of", "json", at(f)], { encoding: "utf8" }))
+    .streams.map((s) => [s.codec_name, s.nb_read_packets, s.tags?.language].filter(Boolean).join());
   run("-f", "lavfi", "-i", "testsrc2=s=256x144:r=30000/1001:d=4", "-c:v", "prores_ks", at("a.mov"));
   await embed({ video: at("a.mov"), captions, out: at("b.mov") });
   assert.deepEqual(streams("b.mov").map((s) => s.split(",").slice(0, 2).join()), ["prores,120", "eia_608,120"]);

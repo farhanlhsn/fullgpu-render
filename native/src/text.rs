@@ -2114,7 +2114,7 @@ ii", 32.0) };
         if has_color(&t.raster_spec(&emoji)) {
             let flat = t.raster_spec(&TextSpec { flat: true, ..emoji });
             let most = |c: usize| flat.rgba.chunks(4).map(|p| p[c]).max().unwrap();
-            assert_eq!([0, 1, 2, 3].map(most), [0, 0, 0, 255]);
+            assert!([0, 1, 2].map(most) == [0; 3] && most(3) > 250, "{:?}", [0, 1, 2, 3].map(most)); // el de Windows se queda en 253
         }
     }
 
