@@ -117,6 +117,7 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
   `light-leaks`, `gsap`, `rough-notation`, `three`, `skia`, `rive`, `effects` and more, and icon and chart packages such as lucide-react or d3.
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox, grid and tables, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
+- Not in Remotion: `grade` (white balance, wheels, curves, one color at a time, `.cube` LUTs) and `chromaKey` (green screen) on any element.
 - `<svg>`, `<canvas>` (2D, WebGL and WebGPU), GLSL shaders, `<HtmlInCanvas>`, web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
 - `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never
@@ -320,6 +321,7 @@ Early preview: the API may change. It is not a browser: most of the CSS that vid
 - [x] Words that move on their own inside a paragraph
 - [x] Audio: several files, volume and fades, speed, loops, the sound of `<Video>`
 - [x] Sound treatment: noise reduction, loudness (LUFS), EQ, compressor, limiter, reverb and automatic ducking
+- [x] Color on the GPU: white balance, wheels, curves, one color at a time, `.cube` LUTs, and green screen
 - [x] SVG: icons, lines and charts
 - [x] Text shadows, underlines, clipping and gradient masks
 - [x] Streaming draw lists from Node to Rust

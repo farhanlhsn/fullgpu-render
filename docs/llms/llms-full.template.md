@@ -97,6 +97,40 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
 They cannot change while a sound plays (`volume` can): the first values stay, with a warning. The turns of a `loop` go through the effects as one sound. With `--frames`, effects
 start from silence on the first frame.
 
+## Color and green screen
+
+`rect`, `image`, `svg`, `video`, `text` and `group` in the SDK, and any element in React components (`<Video>`, `<Img>`, a `<div>` with everything inside), take `chromaKey` and
+`grade`. They run on the GPU, before `filter` and `blur`, on the element and its children as one layer. Values can change on every frame.
+
+`chromaKey: true` removes a green screen, `chromaKey: "#0047bb"` one of another color, and an object adjusts it (these are the defaults):
+`{ color: "#00b140", tolerance: 0.25, softness: 0.5, spill: 1, shrink: 0 }`.
+- `color`: take it from the footage, a clean spot of the screen near the subject. Grays are an error.
+- `tolerance` (0 to 1): how different from `color` something can be and still disappear. Raise it if some of the screen is left, lower it if parts of the subject go.
+- `softness` (0.01 to 1): how gradual the step from hidden to visible is; hair, smoke and glass need it.
+- `spill` (0 to 1): how much of the light that the screen throws on the subject is removed.
+- `shrink` (px, 0 to 20): eats the edge, for footage with a dirty outline.
+- `view: "matte"` shows the cutout, white for what stays, to adjust the rest. Remove it before rendering.
+
+`grade` is an object with any of these, or a list of objects that are applied in order:
+- `exposure` (stops), `temperature` (-100 to 100, warmer above 0) and `tint` (-100 to 100, magenta above 0), computed in linear light.
+- `lift`, `gamma` and `gain` (0, 1 and 1 change nothing): the wheels for shadows, midtones and highlights. A number, or `[red, green, blue]`.
+- `contrast` and `saturation` (0 to 4, `1` changes nothing), and `vibrance` (-1 to 1), a saturation that acts more on the dull colors.
+- `colors: { blue: { hue: 10, saturation: 1.2, lightness: -0.1 } }`: one range at a time, among `red`, `orange`, `yellow`, `green`, `aqua`, `blue`, `purple` and `magenta`.
+  `hue` in degrees; `lightness` from -1 to 1.
+- `curves: { rgb: [[0, 0], [0.3, 0.25], [0.7, 0.8], [1, 1]] }`: smooth curves through those points, from 0 to 1, also `red`, `green` and `blue`. 30 points at most in all.
+- `lut: "film.cube"`, or `{ src: "film.cube", amount: 0.6 }`: a 1D or 3D `.cube` file, from the same places as an image, with tetrahedral interpolation. LUTs are applied to
+  the colors as they are stored: one made for log footage needs log footage.
+
+One object is applied as white balance and exposure, wheels, contrast, colors, saturation, curves and LUT. What a step makes brighter than white is still there for the next one.
+
+```tsx
+<AbsoluteFill><Img src={staticFile("office.jpg")} /></AbsoluteFill>
+<Video src={staticFile("presenter.mp4")} chromaKey={{ color: "#12a84b", shrink: 1 }} grade={{ exposure: 0.2, temperature: 10, lut: staticFile("film.cube") }} />
+```
+
+Remotion does not have these props: it ignores them on its components, and TypeScript only accepts them spread, `{...{ grade: { exposure: 0.2 } }}`. An inline element, such as
+a `<span>` in a line of text, needs `display: "inline-block"`; otherwise there is a warning and nothing changes.
+
 ## Rendering from JavaScript
 
 ```js
@@ -223,6 +257,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
     (6 or 16 numbers, as in CSS). `preserve3d: true` puts the children of a group in the same 3D space and paints them from back to front (a cube,
     a card that flips); `backface: "hidden"` hides what looks away.
   - `filter`: a CSS filter list, such as `"brightness(1.2) saturate(0) drop-shadow(0 4px 8px #0008)"`; every function except `url()`.
+  - `chromaKey` and `grade`: green screen, white balance, wheels, curves, LUTs (see Color and green screen).
   - `backdrop: { filter, x, y, width, height, radius }` filters what is already painted behind the box (frosted glass). On a leaf it is just the
     filter string.
   - `blend`: `"multiply"`, `"screen"`, `"overlay"`... (the CSS blend modes and `"plus-lighter"`), and `isolate: true` so that the children only blend with each
@@ -414,7 +449,7 @@ Style properties the layout reads: {{CSS_PROPS}}.
   Pictures and texts can be as large as the GPU's textures (32768 px per side on recent NVIDIA cards); beyond that they are drawn at a lower resolution.
 - **Transforms**: every function of `transform`, 2D and 3D, and `rotate`, `scale`, `translate`, `transformOrigin`, `perspective`, `perspectiveOrigin`, `transformStyle:
   "preserve-3d"`, `backfaceVisibility`.
-- **Effects**: `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.
+- **Effects**: `chromaKey` and `grade`, props of any element that Remotion does not have (see Color and green screen); `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.
 - **Clipping and masking**: `overflow: "hidden"` (with the rounded corners); `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32
   points); `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`.
 - **`<svg>`**: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
@@ -463,7 +498,7 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
 - Stylesheets, Tailwind and fonts look the same as in the render. Font files of the project are copied to `assets/`; Google Fonts and other fonts from
   the web are downloaded by each visitor. Files that the code or a stylesheet imports go to `assets/imported/`, with a hash in the name.
 - `useEffect`, `delayRender()`, `fetch()` and `measureText()` work as in a render. `getStaticFiles()` is empty and warns.
-- The page looks like the video: 3D transforms, filters, blend modes, backdrops, gradients, borders, shadows, text strokes, grid, shader transitions, everything that
+- The page looks like the video: 3D transforms, filters, color grading and green screen, blend modes, backdrops, gradients, borders, shadows, text strokes, grid, shader transitions, everything that
   a render draws.
   The layout is the one of the video, whatever the size of the player.
 - **Canvases** use the 2D, WebGL and WebGPU of the browser: `<canvas>`, `@remotion/three`, `@remotion/skia`, `@remotion/rive`, `effects` and `bitmap()`. They do

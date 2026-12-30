@@ -25,6 +25,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Sound treatment, on `audio()` and `video()` in the SDK and on `<Audio>` and `<Video>`: `denoise` (background noise), `loudness` (a file at a number of LUFS),
   `audioEffects` (high and low pass, shelves, peak, compressor, true-peak limiter and reverb) and `duck` (music that lowers itself while a voice plays). The Studio
   and the web player play them too. Layout JSON: optional `denoise`, `loudness`, `effects` and `duck` on audio clips, and `endSec`.
+- Color grading and green screen on the GPU, on SDK nodes and on any element in React components: `grade` (`exposure`, `temperature`, `tint`, `contrast`, `saturation`,
+  `vibrance`, `lift`, `gamma`, `gain`, eight `colors`, `curves` and `.cube` LUTs) and `chromaKey` (`color`, `tolerance`, `softness`, `spill`, `shrink`, and `view: "matte"` to
+  see the cutout). Also in the Studio and the web player. No frame goes through the CPU. On an RTX 5060, a 1080p video renders at 283 fps with a key and at 278 with
+  everything on, for 284 without, and a 4K one at 73 to 76 for 76. Layout JSON: optional `grade` steps in `filters`, and `.cube` files in `images`.
 - `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.
 - Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
