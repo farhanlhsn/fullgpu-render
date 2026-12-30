@@ -7,8 +7,9 @@
 /** Margen horizontal del raster (los glifos pueden salirse un poco de su avance). */
 export const PAD = 8;
 const vpad = (size) => Math.ceil(size / 2);
-/** Tamaño al que se miran las proporciones de una fuente, para que el redondeo del navegador no cuente. */
+/** Tamaño al que se miran las proporciones de una fuente, para que el redondeo del navegador no cuente. Firefox no pasa de MOST. */
 const PROBE = 2048;
+const MOST = 2000;
 
 const GENERIC = /(^|,)\s*(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-[\w-]+|math|emoji)\s*(,|$)/i;
 const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]|[\u{10800}-\u{10FFF}]|[\u{1E800}-\u{1EFFF}]/u;
@@ -23,6 +24,8 @@ export const familyOf = (font) => (font ? (GENERIC.test(font) ? font : `${font},
 /** Color del motor ("#rrggbb" o "#rrggbbaa") como [r, g, b, a], con a en 0..1. */
 const rgba = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).concat(hex.length >= 9 ? parseInt(hex.slice(7, 9), 16) / 255 : 1);
 const cssColor = ([r, g, b, a]) => `rgba(${r}, ${g}, ${b}, ${a})`;
+
+const featuresOf = (features) => Object.entries(features ?? {}).map(([tag, value]) => `"${tag}" ${value}`).join(", ");
 
 const lineHeightOf = (spec, size = spec.fontSize) => spec.lineHeight ?? Math.ceil(size * (spec.maxWidth != null ? 1.3 : 1.6));
 
@@ -78,7 +81,7 @@ export function runsOf(spec, metrics) {
       font: `${face.style} ${face.weight} ${size}px ${face.family}`,
       letterSpacing: s?.letterSpacing ?? spec.letterSpacing ?? 0,
       wordSpacing: s?.wordSpacing ?? spec.wordSpacing ?? 0,
-      features: Object.entries(s?.features ?? spec.features ?? {}).map(([tag, value]) => `"${tag}" ${value}`).join(", "),
+      features: featuresOf(s?.features ?? spec.features),
       stroke: stroke?.width > 0 ? { width: stroke.width, color: rgba(stroke.color), under: !!stroke.under } : null,
       rise: s?.rise ?? 0,
       lang: s?.lang ?? spec.lang ?? "en", // y no el de la página
@@ -122,6 +125,11 @@ export class TextEngine {
     this.ctx = document.createElement("canvas").getContext("2d");
     this.scratch = document.createElement("canvas");
     this.rendering = this.precision();
+    const wide = (size) => ((this.ctx.font = `${size}px sans-serif`), this.ctx.measureText("m").width / size);
+    this.rounds = Math.abs(wide(620) / wide(640) - 1) > 0.003;
+    this.probe = wide(PROBE) / wide(PROBE / 2) < 0.99 ? MOST : PROBE;
+    /** Ver PageFonts.variant: las familias de un texto con unas funciones de la fuente puestas, y las que se están cargando. */
+    Object.assign(this, { variant: null, arriving: new Set() });
     this.clear();
   }
 
@@ -133,6 +141,43 @@ export class TextEngine {
     this.ctx.font = "100 17.3px sans-serif";
     this.ctx.textRendering = "auto";
     return ["i", "n", "w"].every((c) => Number.isInteger(this.ctx.measureText(c).width)) ? "geometricPrecision" : "auto";
+  }
+
+  /**
+   * Cuánto hay que ampliar un texto de `size` px para pintarlo con un tamaño que el canvas no cambie. El de Firefox se queda con siete
+   * bits de él: pide 620 px y pinta 624, o 17,25 en vez de 17,3.
+   */
+  zoom(size) {
+    if (!this.rounds || !(size > 0)) return 1;
+    const step = 2 ** (Math.floor(Math.log2(size)) - 6);
+    return size / Math.min(Math.round(size / step) * step, MOST);
+  }
+
+  /** Si el canvas coge las funciones de la fuente de su elemento; el de Firefox, no. Si con la letra de aquí no se nota, se supone que sí. */
+  takesFeatures() {
+    if (this.takes == null) {
+      const { canvas } = this.ctx;
+      if (!canvas.isConnected) this.root().append(canvas);
+      const [drawn, laid] = [[], []];
+      for (const features of ["normal", '"kern" 0']) {
+        const el = this.element("div", { font: "100px sans-serif", position: "absolute", "white-space": "pre", "font-feature-settings": features });
+        el.textContent = "AVATAVo";
+        this.root().append(el);
+        laid.push(el.getBoundingClientRect().width);
+        el.remove();
+        canvas.style.fontFeatureSettings = features;
+        this.ctx.font = "100px sans-serif";
+        drawn.push(this.ctx.measureText("AVATAVo").width);
+      }
+      canvas.style.fontFeatureSettings = "";
+      this.takes = laid[0] === laid[1] || drawn[0] !== drawn[1];
+    }
+    return this.takes;
+  }
+
+  /** Las familias con las que se pinta un tramo. */
+  family({ family, features }) {
+    return (features && !this.takesFeatures() && this.variant?.(family, features)) || family;
   }
 
   /** Olvida lo medido: han llegado fuentes nuevas. */
@@ -154,7 +199,7 @@ export class TextEngine {
     if (!fonts?.size) return loads;
     for (const spec of specs) {
       for (const s of [spec, ...(spec.spans ?? [])]) {
-        const font = `${(s.italic ?? spec.italic) ? "italic " : ""}${s.weight ?? spec.weight ?? 600} 16px ${familyOf(s.font ?? spec.font)}`;
+        const font = `${(s.italic ?? spec.italic) ? "italic " : ""}${s.weight ?? spec.weight ?? 600} 16px ${this.family({ family: familyOf(s.font ?? spec.font), features: featuresOf(s.features ?? spec.features) })}`;
         try {
           if (!fonts.check(font, s.text)) loads.push(fonts.load(font, s.text));
         } catch {
@@ -162,7 +207,7 @@ export class TextEngine {
         }
       }
     }
-    return loads;
+    return [...loads, ...this.arriving];
   }
 
   /** Espera a las fuentes de unos textos. Una que no llega no para el vídeo: se usa la siguiente de la lista. */
@@ -207,7 +252,7 @@ export class TextEngine {
 
   /** Proporciones de una fuente: [ascendente, descendente, interlineado]. */
   metrics({ style, weight, family }) {
-    const key = `${style} ${weight} ${PROBE}px ${family}`;
+    const key = `${style} ${weight} ${this.probe}px ${family}`;
     if (!this.known.has(key)) {
       this.ctx.font = key;
       const m = this.ctx.measureText("x");
@@ -217,7 +262,7 @@ export class TextEngine {
       this.root().append(probe);
       const height = probe.getBoundingClientRect().height / this.unit();
       probe.remove();
-      this.known.set(key, [ascent, descent, Math.max(0, height - ascent - descent)].map((v) => v / PROBE));
+      this.known.set(key, [ascent, descent, Math.max(0, height - ascent - descent)].map((v) => v / this.probe));
     }
     return this.known.get(key);
   }
@@ -239,22 +284,25 @@ export class TextEngine {
   }
 
   width(text, run) {
-    this.style(this.ctx, run);
-    return this.ctx.measureText(text).width;
+    const zoom = this.style(this.ctx, run);
+    return this.ctx.measureText(text).width * zoom;
   }
 
+  /** Prepara un canvas para un tramo. Lo que se pinte hay que ampliarlo lo que devuelve. */
   style(ctx, run) {
     const { canvas } = ctx;
-    if (run.features || canvas.style.fontFeatureSettings) {
+    const zoom = this.zoom(run.size);
+    if ((run.features || canvas.style.fontFeatureSettings) && this.takesFeatures()) {
       // Un canvas no tiene dónde pedir funciones de la fuente: coge las de su elemento, si está en la página.
       if (!canvas.isConnected) this.root().append(canvas);
       canvas.style.fontFeatureSettings = run.features;
     }
     if (ctx.lang !== run.lang) ctx.lang = run.lang;
-    ctx.font = run.font;
-    ctx.letterSpacing = `${run.letterSpacing}px`;
-    ctx.wordSpacing = `${run.wordSpacing}px`;
+    ctx.font = `${run.style} ${run.weight} ${run.size / zoom}px ${this.family(run)}`;
+    ctx.letterSpacing = `${run.letterSpacing / zoom}px`;
+    ctx.wordSpacing = `${run.wordSpacing / zoom}px`;
     ctx.textRendering = this.rendering;
+    return zoom;
   }
 
   /**
@@ -280,7 +328,7 @@ export class TextEngine {
     const pieces = spec.spans?.length ? spec.spans.map((s, i) => ({ run: i + 1, text: s.text })) : [{ run: 0, text: spec.text }];
     const paragraphs = split(pieces);
     const last = runs.at(-1);
-    const simple = paragraphs.length === 1 && pieces.length === 1 && !last.hole && !last.pad && !spec.indent && (last.lineHeight != null || PLAIN.test(pieces[0].text));
+    const simple = paragraphs.length === 1 && pieces.length === 1 && !last.hole && !last.pad && !spec.indent && (!last.features || this.takesFeatures()) && (last.lineHeight != null || PLAIN.test(pieces[0].text));
     const { maxWidth, indent = 0, snap } = spec;
 
     if (simple) {
@@ -516,16 +564,20 @@ export class TextEngine {
     for (const f of line.frags) {
       const r = runs[f.run];
       if (!f.text || r.hole) continue;
-      this.style(ctx, r);
+      ctx.save();
+      const zoom = this.style(ctx, r);
+      if (zoom !== 1) ctx.scale(zoom, zoom);
+      const at = [f.x / zoom, y(r.rise) / zoom];
       const stroke = color ? null : r.stroke;
       const outline = () => {
-        Object.assign(ctx, { lineWidth: stroke.width, lineJoin: "miter", miterLimit: 4, strokeStyle: cssColor(stroke.color) });
-        ctx.strokeText(f.text, f.x, y(r.rise));
+        Object.assign(ctx, { lineWidth: stroke.width / zoom, lineJoin: "miter", miterLimit: 4, strokeStyle: cssColor(stroke.color) });
+        ctx.strokeText(f.text, ...at);
       };
       if (stroke?.under) outline();
       ctx.fillStyle = color ?? cssColor(r.color);
-      ctx.fillText(f.text, f.x, y(r.rise));
+      ctx.fillText(f.text, ...at);
       if (stroke && !stroke.under) outline();
+      ctx.restore();
     }
   }
 

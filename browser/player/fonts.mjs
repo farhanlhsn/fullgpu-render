@@ -21,11 +21,12 @@ let ids = 0;
 export class PageFonts {
   /** `text`: un TextEngine; `warn(aviso)`. */
   constructor(document, { text, warn }) {
-    Object.assign(this, { document, text, warn, id: ++ids, turns: 0, faces: new Map(), names: new Map(), lists: new Map(), files: new Map(), installed: new Map() });
+    Object.assign(this, { document, text, warn, id: ++ids, turns: 0, faces: new Map(), names: new Map(), lists: new Map(), variants: new Map(), arriving: new Set(), files: new Map(), installed: new Map() });
+    Object.assign(text, { variant: this.variant, arriving: this.arriving });
   }
 
   close() {
-    for (const { face } of this.faces.values()) if (face) this.document.fonts.delete(face);
+    for (const own of this.faces.values()) this.forget(own);
     this.faces.clear();
   }
 
@@ -66,7 +67,7 @@ export class PageFonts {
     if (old) {
       // La misma cara con otro archivo. Con otro nombre se olvida lo medido y lo pintado con ella.
       this.faces.delete(old.key);
-      if (old.face) this.document.fonts.delete(old.face);
+      this.forget(old);
       this.names.delete(family);
       this.lists.clear();
     }
@@ -81,7 +82,12 @@ export class PageFonts {
       const name = `fullgpu-${this.id}-${++this.turns}-${family.replace(/[^\p{L}\p{N} _-]/gu, "")}`;
       this.names.set(family, name);
       this.lists.clear();
-      for (const o of this.faces.values()) if (o.family === family) (o.name = name), o.face && (o.face.family = name);
+      for (const o of this.faces.values()) {
+        if (o.family !== family) continue;
+        this.forget(o, { variants: true });
+        o.name = name;
+        if (o.face) o.face.family = name;
+      }
     }
     return this.names.get(family);
   }
@@ -92,7 +98,51 @@ export class PageFonts {
     face.family = own.name;
     own.face = face;
     this.document.fonts.add(face);
+    this.variants.clear();
   }
+
+  /** Quita de la página una cara y las que se han hecho de ella; con `variants`, solo estas. */
+  forget(own, { variants = false } = {}) {
+    if (own.face && !variants) this.document.fonts.delete(own.face);
+    for (const face of own.variants?.values() ?? []) this.document.fonts.delete(face);
+    own.variants = null;
+    this.variants.clear();
+  }
+
+  /**
+   * Una lista de familias para pintar con unas funciones de la fuente (`font-feature-settings`) en un canvas que no deja pedirlas: delante de cada
+   * familia del proyecto va otra con las mismas caras y esas funciones puestas. De una instalada no se puede hacer. Las que aún se están
+   * cargando están en `arriving`.
+   */
+  variant = (list, features) => {
+    const key = `${features} ${list}`;
+    if (this.variants.has(key)) return this.variants.get(key);
+    let made = false;
+    const out = list.split(",").flatMap((n) => {
+      const faces = [...this.faces.values()].filter((o) => o.face && o.name === unquote(n));
+      if (!faces.length) return [n];
+      made = true;
+      const name = `${unquote(n)} ${features.replace(/[^\w-]+/g, " ").trim()}`;
+      for (const own of faces) {
+        own.variants ??= new Map();
+        if (own.variants.has(features)) continue;
+        const font = JSON.parse(own.key);
+        const face = new FontFace(name, font.src, { ...descriptors(font), featureSettings: features });
+        own.variants.set(features, face);
+        // Como en load(), a la página llega ya cargada: si no, avisa de que tiene una fuente nueva, y el reproductor vuelve a empezar.
+        const job = face.load().then(() => {
+          if (own.variants?.get(features) !== face) return;
+          this.document.fonts.add(face);
+          this.text.clear(); // lo que se haya medido sin ella
+        }, () => {}).then(() => this.arriving.delete(job));
+        this.arriving.add(job);
+      }
+      return [`"${name}"`, n];
+    });
+    if (!made) this.warn(`this browser cannot draw the font features ${features} of ${unquote(list.split(",")[0])}: it can only do it with the fonts of the project`);
+    this.variants.set(key, made ? out.join(",") : list);
+    return this.variants.get(key);
+  };
 
   lost(own, { family, src }) {
     own.done = true;

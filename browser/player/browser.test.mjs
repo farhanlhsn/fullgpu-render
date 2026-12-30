@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundle } from "../../sdk/bundle.mjs";
 import { frameAt } from "../../sdk/react/source.mjs";
-import { CHROME, launchChrome, serveFolders } from "../../tools/chrome.mjs";
+import { CHROME, FIREFOX, launchChrome, serveFolders } from "../../tools/chrome.mjs";
+import { blocks } from "../../tools/font.mjs";
 
 const VIDEO = `
 const box = (x, color) => ({ type: "rect", x, y: 0, width: 20, height: 40, color });
@@ -258,6 +259,57 @@ test("los shaders valen también en un navegador, que es más estricto que el mo
     await server.close();
   }
 });
+
+/** En la página: `text(spec)` mide y pinta un texto con la fuente Own (bloques de 0,5 em; de 0,8 em con tnum): { width, ink: [ancho, alto] }. */
+const OWN = `(async () => {
+  await e.player.fonts.load([{ family: "Own", src: "url(own.ttf)", weight: 400 }]);
+  window.text = async (more) => {
+    const spec = { text: "aaaa", font: "Own", weight: 400, fontSize: 20, lineHeight: 24, ...more };
+    const [{ width }] = await e.player.fonts.measure([spec]);
+    const { canvas, w, h } = e.player.text.raster(e.player.fonts.own(spec));
+    const { data } = canvas.getContext("2d").getImageData(0, 0, w, h);
+    let [x0, x1, y0, y1] = [w, 0, h, 0];
+    for (let i = 0; i < w * h; i++) if (data[i * 4 + 3] > 127) [x0, x1, y0, y1] = [Math.min(x0, i % w), Math.max(x1, i % w), Math.min(y0, Math.floor(i / w)), Math.max(y1, Math.floor(i / w))];
+    return { width, ink: [x1 - x0 + 1, y1 - y0 + 1] };
+  };
+})()`;
+const own = (run) => inBrowser({ body: `<fullgpu-player src="player.js"></fullgpu-player>`, make: (dir) => (mkdirSync(join(dir, "web")), writeFileSync(join(dir, "web/own.ttf"), blocks(0.5, { tnum: 0.8 }))) }, async (page) => {
+  await page.evaluate(`until(() => window.e && seen.some(([t]) => t === "frameupdate"))`);
+  await page.evaluate(OWN);
+  await run(page);
+});
+
+test("un texto mide y pinta lo que pide su tamaño, sea el que sea", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
+  own(async (page) => {
+    for (const size of [17.3, 129, 333, 620]) {
+      for (const more of [{}, { letterSpacing: -size / 100 }]) {
+        const { width, ink } = await page.evaluate(`text(${JSON.stringify({ fontSize: size, lineHeight: size * 1.2, ...more })})`);
+        // Firefox redondea a 1/60 de px el avance de cada letra y su espacio.
+        const wanted = 2 * size + 4 * (more.letterSpacing ?? 0);
+        assert.ok(Math.abs(width - wanted) < 8 / 120 + size * 0.0005, `${size} px: mide ${width}, no ${wanted}`);
+        assert.ok(Math.abs(ink[0] - (2 * size + 3 * (more.letterSpacing ?? 0))) <= 1.5 && Math.abs(ink[1] - size) <= 1.5, `${size} px: pinta ${ink}`);
+      }
+    }
+    // El interlineado no: con una fuente que no lo dice, el de Firefox es de 0,2 em.
+    const [ascent, descent] = await page.evaluate(`e.player.text.metrics({ style: "normal", weight: 400, family: e.player.fonts.rename("Own") })`);
+    assert.deepEqual([ascent, descent], [1, 0]);
+  }));
+
+test("las funciones de una fuente (font-feature-settings) se miden y se pintan", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
+  own(async (page) => {
+    await page.evaluate(`((window.arrived = 0), document.fonts.addEventListener("loadingdone", () => arrived++), 0)`);
+    assert.deepEqual(await page.evaluate(`text({})`), { width: 40, ink: [40, 20] });
+    assert.deepEqual(await page.evaluate(`text({ features: { tnum: 1 } })`), { width: 64, ink: [64, 20] });
+    assert.equal(await page.evaluate(`new Promise((r) => setTimeout(() => r(arrived), 200))`), 0, "la página no ve llegar otra fuente: el reproductor soltaría los textos del fotograma que está pintando");
+    assert.deepEqual(await page.evaluate(`text({ text: "aa aa", maxWidth: 40, features: { tnum: 1 } }).then((r) => r.width)`), 32);
+    assert.deepEqual(await page.evaluate(`text({})`), { width: 40, ink: [40, 20] }, "y no se quedan puestas");
+    assert.deepEqual(await page.evaluate(`[...e.player.seen]`), []);
+    // De una instalada, Firefox no deja pedirlas al pintar: se dice.
+    await page.evaluate(`text({ font: "monospace", features: { zero: 1 } })`);
+    const warnings = await page.evaluate(`[...e.player.seen]`);
+    if (FIREFOX) assert.match(warnings.join(), /^this browser cannot draw the font features "zero" 1 of monospace/);
+    else assert.deepEqual(warnings, []);
+  }));
 
 test("sin WebGPU enseña lo que haya dentro del elemento", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
   inBrowser({ args: ["--disable-features=WebGPU"], body: `<fullgpu-player src="player.js" controls><b>Descárgalo</b></fullgpu-player><script>delete Navigator.prototype.gpu</script>` }, async (page) => {
