@@ -2,6 +2,7 @@
 // shaders/, ver shaders.mjs) y los mismos formatos: las capas en 8 bits por canal (el lienzo, en el que prefiera el navegador), y lo filtrado en 16.
 import { drawStruct, record } from "./draw.mjs";
 import * as shaders from "./shaders.mjs";
+import { Smoother } from "./smooth.mjs";
 
 const FORMAT = "rgba8unorm";
 const WIDE = "rgba16float";
@@ -46,7 +47,7 @@ const levelsOf = (w, h) => Math.floor(Math.log2(Math.min(w, h))) + 1;
 export class Renderer {
   /** `device`: un GPUDevice; los fallos de validación llegan a `onError`. */
   constructor(device, { onError = () => {}, warn = () => {} } = {}) {
-    Object.assign(this, { device, warn, layers: new Map(), copies: new Map(), modules: new Map(), pipes: new Map() });
+    Object.assign(this, { device, warn, layers: new Map(), copies: new Map(), tweens: new Map(), modules: new Map(), pipes: new Map() });
     this.maxSide = device.limits.maxTextureDimension2D;
     this.external = typeof device.importExternalTexture === "function"; // Firefox no la tiene en todos los sistemas
     // Cada dibujo tiene su hueco en su buffer, alineado como pide el equipo.
@@ -146,7 +147,8 @@ export class Renderer {
   /**
    * Pinta una lista de dibujo en `target` (una GPUTexture de width x height px que también se pueda leer). `textures` son las de
    * record(), y `video(source)` da { frame, width, height, turn, mirror, alpha }: un VideoFrame, un <video> o cualquier fuente
-   * de imagen, los cuartos de vuelta con que se enseña, si se refleja, si tiene transparencia y si hay que pintarlo sin ella.
+   * de imagen, los cuartos de vuelta con que se enseña, si se refleja, si tiene transparencia y si hay que pintarlo sin ella. Con
+   * `between` se ve lo que hay entre ese fotograma y otro: ver tween().
    */
   render(draws, { width, height, background = "#000000", target, textures }) {
     const encoder = this.device.createCommandEncoder();
@@ -154,10 +156,10 @@ export class Renderer {
     const video = (source, d, turn) => {
       const got = textures.video(source);
       if (!got) return null;
-      const { frame, turn: quarter = 0, mirror = false, alpha = false } = got;
-      const key = !this.external || needsCopy(d, turn, got) ? "copy" : "direct";
+      const { frame, turn: quarter = 0, mirror = false, alpha = false, between } = got;
+      const key = between ? "tween" : !this.external || needsCopy(d, turn, got) ? "copy" : "direct";
       const name = `${source}/${key}`;
-      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha, ...(key === "copy" ? this.copy(encoder, source, got) : { external: true, frame, padding: paddingOf(frame) }) });
+      if (!ready.has(name)) ready.set(name, { turn: quarter, mirror, rgba: alpha, ...(between ? this.tween(encoder, got) : key === "copy" ? this.copy(encoder, source, got) : { external: true, frame, padding: paddingOf(frame) }) });
       return ready.get(name);
     };
     const { passes, uniforms, count, paints, paintCount } = record(draws, {
@@ -240,11 +242,43 @@ export class Renderer {
     return { view: entry.view };
   }
 
+  /**
+   * Lo que se ve entre dos fotogramas de un vídeo suave. `between`: { next, toward, ids, reader }, el que va después, a qué parte del
+   * camino, y cómo se llaman los dos y su vídeo, para no volver a subir ni a calcular nada mientras sean los mismos.
+   */
+  tween(encoder, { frame, width, height, alpha, between: { next, toward, ids, reader } }) {
+    let entry = this.tweens.get(reader);
+    if (!entry || entry.texture.width !== width || entry.texture.height !== height) {
+      entry?.destroy();
+      const lanes = [0, 1].map(() => this.texture(width, height));
+      const texture = this.texture(width, height, FORMAT, Math.min(VIDEO_LEVELS, levelsOf(width, height)));
+      const own = this.smoother.tween([width, height], lanes.map((t) => t.createView()), texture.createView({ mipLevelCount: 1 }));
+      entry = { own, lanes, texture, view: texture.createView(), has: [null, null], destroy: () => [own, texture, ...lanes].forEach((t) => t.destroy()) };
+      this.tweens.set(reader, entry);
+    }
+    entry.used = true;
+    [frame, next].forEach((picture, i) => {
+      if (entry.has.includes(ids[i])) return;
+      const lane = entry.has[0] === ids[1 - i] ? 1 : 0; // en la que no tiene el otro que hace falta
+      entry.has[lane] = ids[i];
+      this.put(picture, entry.lanes[lane], !!alpha, [width, height]);
+    });
+    this.smoother.run(encoder, entry.own, { lane: entry.has.indexOf(ids[0]), pair: ids.join(), toward });
+    this.reduce(encoder, entry.texture);
+    return { view: entry.view };
+  }
+
+  /** Las pasadas de los vídeos suaves, preparadas la primera vez que se ve uno. */
+  get smoother() {
+    return (this.passes ??= new Smoother(this.device, FORMAT));
+  }
+
   /** Suelta las copias de vídeos y las capas que no se han usado desde la última vez. */
   trim() {
-    for (const all of [this.copies, this.layers]) {
+    for (const all of [this.copies, this.layers, this.tweens]) {
       for (const [key, entry] of all) {
         if (!entry.used) {
+          entry.destroy?.();
           entry.texture?.destroy();
           all.delete(key);
         }
@@ -254,8 +288,11 @@ export class Renderer {
   }
 
   destroy() {
-    for (const all of [this.copies, this.layers]) {
-      for (const entry of all.values()) entry.texture?.destroy();
+    for (const all of [this.copies, this.layers, this.tweens]) {
+      for (const entry of all.values()) {
+        entry.destroy?.();
+        entry.texture?.destroy();
+      }
       all.clear();
     }
     for (const { buffer } of [this.draws, this.paints]) buffer?.destroy();

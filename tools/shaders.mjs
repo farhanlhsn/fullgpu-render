@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const SOURCES = ["compose", "video_external", "video_frame", "effects", "grade", "paint", "transitions"];
+const SOURCES = ["compose", "video_external", "video_frame", "effects", "grade", "paint", "transitions", "smooth"];
 const OUT = new URL("../browser/player/shaders.mjs", import.meta.url);
 
 /** Sin comentarios ni sangrado, que en la página solo pesan. El comentario con la licencia de quien los escribió va siempre. */

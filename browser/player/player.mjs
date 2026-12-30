@@ -8,7 +8,7 @@ import { Bitmaps } from "./bitmaps.mjs";
 import { asEntry } from "./compositions.mjs";
 import { PageFonts } from "./fonts.mjs";
 import { openDevice, Renderer } from "./gpu.mjs";
-import { Media } from "./media.mjs";
+import { closeShot, Media } from "./media.mjs";
 import { Mixer } from "./mixer.mjs";
 import { TextEngine } from "./text.mjs";
 import { Textures } from "./textures.mjs";
@@ -234,7 +234,10 @@ export class Player extends EventTarget {
     const { fps } = this.comp;
     const videos = new Map();
     // De los que cambian de velocidad (`times`) no se sabe de dónde vienen: ver assign().
-    const readers = this.media.assign(layout.streams.map(({ file, rate, srcStartSec: t, times, opaque }) => ({ key: times ? null : [file, rate, Math.round((t - (frame / fps) * rate) * 1000), opaque, turn].join("|"), src: file, t, opaque })));
+    const readers = this.media.assign(layout.streams.map(({ file, rate, srcStartSec, times, opaque, smooth, slack = 0 }) => {
+      const start = Math.round((srcStartSec - (frame / fps) * rate) * 1000);
+      return { key: times ? null : [file, rate, start, opaque, smooth, turn].join("|"), src: file, t: srcStartSec, opaque, ...(smooth && { step: times ? 0 : rate / fps, slack }) };
+    }));
     const loads = layout.streams.map(async (s, i) => {
       try {
         const shot = await readers[i].at(s.srcStartSec);
@@ -268,7 +271,7 @@ export class Player extends EventTarget {
         source.getContext("2d").drawImage(context.canvas, 0, 0);
         return { source, width, height };
       } finally {
-        for (const { frame: shot } of videos.values()) shot.close();
+        for (const shot of videos.values()) closeShot(shot);
         bitmaps.dispose();
       }
     },
@@ -298,7 +301,7 @@ export class Player extends EventTarget {
   painted = 0;
 
   discard(packet) {
-    for (const { frame } of packet.videos?.values() ?? []) frame.close();
+    for (const shot of packet.videos?.values() ?? []) closeShot(shot);
     packet.videos?.clear();
     packet.painted.release();
   }

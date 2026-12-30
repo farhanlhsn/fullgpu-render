@@ -8,6 +8,8 @@ const JUMP = 2;
 const NEAR = 1;
 /** Hacia atrás se decodifica de golpe este trozo (s) y se guardan sus últimos fotogramas: volver a abrir en cada uno sería mucho más. */
 const BACK = { seconds: 0.5, frames: 16 };
+/** Cuándo se hacen los fotogramas que le faltan a un vídeo suave: los mismos límites que en native/src/moments.rs. */
+const [CLOSE, PAUSE, ENOUGH] = [1 / 64, 0.25, 0.97];
 
 export class Media {
   /** `resolve(src)`: URL de un medio. `warn(mensaje)`: oye lo que no se va a ver como en el vídeo. */
@@ -39,21 +41,22 @@ export class Media {
   }
 
   /**
-   * Los lectores de los vídeos de un fotograma, `shots`: { key, src, t, opaque }, con el segundo de la fuente que se ve y sin su
-   * transparencia si es `opaque`. `key` es la misma en todos los fotogramas de un plano, o null si no se sabe. El que no tiene lector con
+   * Los lectores de los vídeos de un fotograma, `shots`: { key, src, t, opaque, step, slack }, con el segundo de la fuente que se ve y sin su
+   * transparencia si es `opaque`. `step`, si es suave: los segundos de la fuente que pasan por fotograma, o 0 si no se sabe; y `slack` es el
+   * margen que se le sumaría a `t` si al final no lo es. `key` es la misma en todos los fotogramas de un plano, o null si no se sabe. El que no tiene lector con
    * su `key` sigue con el que iba cerca: es un vídeo que cambia de velocidad.
    */
   assign(shots) {
     const taken = new Set();
     const out = shots.map(({ key }) => (key != null && this.readers.get(key)) || null);
     out.forEach((r) => taken.add(r));
-    return shots.map(({ key, src, t, opaque = false }, i) => {
+    return shots.map(({ key, src, t, opaque = false, step = null, slack = 0 }, i) => {
       let reader = out[i];
       if (!reader) {
-        const close = [...this.readers.values()].filter((r) => !taken.has(r) && r.src === src && r.opaque === opaque && Math.abs(r.last - t) <= NEAR);
+        const close = [...this.readers.values()].filter((r) => !taken.has(r) && r.src === src && r.opaque === opaque && r.step === step && Math.abs(r.last - t) <= NEAR);
         [reader] = close.sort((a, b) => Math.abs(a.last - t) - Math.abs(b.last - t));
         if (reader) this.readers.delete(reader.key);
-        reader ??= new FrameReader(src, this.info(src), { opaque, warn: this.warn });
+        reader ??= new FrameReader(src, this.info(src), { opaque, step, margin: slack, warn: this.warn });
         reader.key = key ?? this.made++;
         this.readers.set(reader.key, reader);
         taken.add(reader);
@@ -85,6 +88,12 @@ export class Media {
   }
 }
 
+/** Suelta lo que da un lector. */
+export function closeShot({ frame, between }) {
+  frame.close();
+  between?.next.close();
+}
+
 /** Cómo se llama un archivo en los avisos. */
 const nameOf = (src) => (/^[a-z][\w+.-]*:/i.test(src) ? src.replace(/[?#].*$/s, "").split("/").at(-1) : src);
 
@@ -96,10 +105,11 @@ class FrameReader {
 
   /**
    * El último fotograma que ya ha empezado en `t` (el primero, si no lo hay), como en el motor (source.mjs): { frame, turn, mirror, alpha }, un VideoFrame que cierra
-   * quien lo pide, los cuartos de vuelta en sentido horario con que se enseña, si luego se refleja y si tiene transparencia.
+   * quien lo pide, los cuartos de vuelta en sentido horario con que se enseña, si luego se refleja y si tiene transparencia. En uno suave
+   * puede llevar además `between` (tween() en gpu.mjs), con otro VideoFrame que cerrar.
    */
   at(t) {
-    const job = this.tail.then(() => this.seek(t));
+    const job = this.tail.then(() => this.seek(t)).then((found) => (found ? this.between(t, ...found) : null));
     this.tail = job.catch(() => {});
     return job;
   }
@@ -120,10 +130,39 @@ class FrameReader {
     return canvas.transferToImageBitmap();
   }
 
+  /** Lo que se ve en `t`, si `now` es el fotograma que ya ha empezado y `after` el siguiente: es `between()` de moments.rs. */
+  async between(t, now, after) {
+    if (this.step == null || !after) return this.shot(now);
+    if (!(await this.lacking())) return this.shot(after.timestamp <= t + this.margin + this.slack ? after : now);
+    const gap = after.timestamp - now.timestamp;
+    const toward = (t - now.timestamp) / gap;
+    const close = Math.max(CLOSE, this.slack / gap);
+    if (toward > 1 - close) return this.shot(after);
+    if (toward < close || gap > PAUSE) return this.shot(now);
+    const [shot, next] = [await this.shot(now), await this.shot(after)];
+    if (shot && next) return { ...shot, between: { next: next.frame, toward, ids: [now.timestamp, after.timestamp], reader: this } };
+    (shot ?? next)?.frame.close();
+    return null;
+  }
+
+  /** Si la fuente no da un fotograma nuevo para cada uno que se ve. */
+  async lacking() {
+    if (!this.step) return true;
+    this.pace ??= (await (await this.info).video.computePacketStats(200)).averagePacketRate;
+    return this.pace * this.step < ENOUGH;
+  }
+
+  /** Lo que da seek(): de los guardados, el que ya ha empezado en `t` y el siguiente. */
+  held(t) {
+    const i = Math.max(0, this.kept.findLastIndex((s) => s.timestamp <= t + 1e-6));
+    return [this.kept[i], this.kept[i + 1]];
+  }
+
+  /** El fotograma que ya ha empezado en `t` y el siguiente, si lo hay; null si no hay ninguno. */
   async seek(t) {
     if (this.closed) return null;
     t += this.slack ??= await this.rounding();
-    if (this.kept.length && t >= this.kept[0].timestamp && t <= this.top) return this.shot(this.kept.findLast((s) => s.timestamp <= t));
+    if (this.kept.length && t >= this.kept[0].timestamp && t <= this.top) return this.held(t);
     const back = t < this.from - 1e-6;
     // Un paso atrás puede ser alguien que busca un sitio; dos seguidos, un vídeo que va hacia atrás.
     if (back && this.back && this.from - t < NEAR) return this.rewind(t);
@@ -135,7 +174,7 @@ class FrameReader {
       this.next = (await this.samples.next()).value ?? null;
     }
     this.from = this.current?.timestamp ?? t;
-    return this.current ? this.shot(this.current) : null;
+    return this.current ? [this.current, this.next] : null;
   }
 
   /** Lo que da at() de un fotograma decodificado. */
@@ -162,14 +201,15 @@ class FrameReader {
 
   /** Decodifica lo que hay justo antes de `t`, que es lo siguiente que se pedirá, y lo guarda. */
   async rewind(t) {
-    const samples = await this.open(t - BACK.seconds, t + 1e-6, true);
+    // De uno suave hace falta además el siguiente, que como mucho es el último que se vio.
+    const samples = await this.open(t - BACK.seconds, (this.step == null ? t : this.from) + 1e-6, true);
     for await (const sample of samples) {
       this.kept.push(sample);
       if (this.kept.length > BACK.frames) this.kept.shift().close();
     }
     this.samples = null;
     [this.top, this.from] = [t, this.kept[0]?.timestamp ?? t];
-    return this.kept.length ? this.shot(this.kept.at(-1)) : null;
+    return this.kept.length ? this.held(t) : null;
   }
 
   /** Empieza a leer en el segundo `t`. `held`: se van a guardar muchos fotogramas, y los del decodificador de la GPU son pocos. */

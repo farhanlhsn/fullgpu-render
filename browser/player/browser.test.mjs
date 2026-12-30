@@ -157,6 +157,35 @@ test("de cada vídeo se ve el fotograma que ya ha empezado, vaya a la velocidad 
     assert.ok((await page.evaluate("e.player.media.readers.size")) <= 6, "no abre uno por fotograma");
   }));
 
+// Sobre un fondo con dibujo, un cuadro blanco de 20 px que avanza 6 por fotograma: a 10 fps, y se ve a un cuarto de su velocidad, a
+// saltos o suave, y suave hacia atrás.
+const SLOW = `
+const row = (y, more) => ({ type: "video", src: "slide.mp4", x: 0, y, width: 160, height: 40, fit: "fill", ...more });
+export default { width: 160, height: 120, fps: 40, durationInFrames: 60, background: "#000000", render: ({ frame }) => [
+  row(0, { startFrom: 1, playbackRate: 0.25 }), row(40, { startFrom: 1, playbackRate: 0.25, smooth: true }), row(80, { at: 1.375 - frame / 160, smooth: true }),
+] };`;
+test("la cámara lenta suave hace los fotogramas que faltan, hacia delante, hacia atrás y a saltos", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
+  inBrowser({
+    video: SLOW, width: 160, points: [6, 20, 33].flatMap((y) => Array.from({ length: 160 }, (_, x) => [x, y])), body: `<fullgpu-player src="player.js" style="width: 160px"></fullgpu-player>`,
+    make: (dir) => {
+      const { stderr } = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=s=160x40:r=10:d=4,format=gray,geq=lum='if(between(X-6*(N-10),20,39.5),235,40+30*sin(X*0.7)*cos(Y*0.6))'", "-pix_fmt", "yuv420p", "-crf", "4", "-g", "10", join(dir, "slide.mp4")], { encoding: "utf8" });
+      assert.equal(stderr, "");
+    },
+  }, async (page) => {
+    await page.evaluate(`until(() => window.e && seen.length)`);
+    for (const f of [0, 1, 2, 3, 8, 9, 10, 40, 41, 7, 6, 5, 4, 24]) {
+      const got = await page.evaluate(`pixels(${f})`);
+      assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
+      // Dónde empieza y acaba lo blanco en cada fila.
+      const edges = [0, 1, 2].map((row) => {
+        const white = got.slice(row * 160, row * 160 + 160).flatMap(([v], x) => (v > 128 ? [x] : []));
+        return [white[0], white.at(-1) + 1];
+      });
+      const at = [Math.floor(f / 16), f / 16, 3.75 - f / 16].map((n) => 20 + 6 * n);
+      edges.forEach(([from, to], row) => assert.ok(Math.abs(from - at[row]) <= 1 && Math.abs(to - at[row] - 20) <= 1, `fila ${row} del ${f}: de ${from} a ${to}, y es ${at[row]}`));
+    }
+  }));
+
 // VP9 llega con relleno a la derecha (codedWidth 192 de 128): su color no se puede colar en el borde.
 test("el borde de un vídeo no se mezcla con el relleno de su fotograma", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
   inBrowser({
@@ -178,12 +207,13 @@ test("los shaders valen también en un navegador, que es más estricto que el mo
   try {
     const page = await chrome.open(`${server.url}/shaders.mjs`, { width: 100, height: 100 });
     const said = await page.evaluate(`(async () => {
-      const [{ Renderer }, shaders] = [await import("/gpu.mjs"), await import("/shaders.mjs")];
+      const [{ Renderer }, { smooth, ...shaders }, { Smoother }] = [await import("/gpu.mjs"), await import("/shaders.mjs"), await import("/smooth.mjs")];
       const device = await (await navigator.gpu.requestAdapter()).requestDevice();
       const said = [];
       const renderer = new Renderer(device, { onError: (e) => said.push(e.message), warn: (w) => said.push(w) });
       const names = Object.values(shaders).flatMap((code) => [...code.matchAll(/@fragment\\s+fn (\\w+)/g)].map((m) => m[1]));
       for (const fs of names) if (fs !== "fs_video" || renderer.external) renderer.pipeline(fs);
+      new Smoother(device);
       await device.queue.onSubmittedWorkDone();
       return [names.length, ...said];
     })()`);
