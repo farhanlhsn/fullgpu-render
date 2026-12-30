@@ -1,9 +1,10 @@
 # Rendering on other machines
 
-**Status.** Tested on one Linux machine with an RTX 5060: `fullgpu serve` and `renderOnServer` (two servers on localhost sharing one video), what the
-last stage of the `Dockerfile` copies and starts, in a sandbox without Docker, and `runpod/handler.py` with version 2.5.0 of the `runpod` package in its local
-test mode (a video, a still, a GIF and a wrong composition). The two Dockerfiles have **not been built** with Docker, the bucket upload has not been tried, and
-nothing here has run on Runpod or any other cloud. Check the first render of a deployment by eye.
+**Status.** Tested on one Linux machine with an RTX 5060: `fullgpu serve` and `renderOnServer` (two servers on localhost sharing one video). The two Dockerfiles have
+been built with Docker 29 on another machine without a GPU, where the server starts, passes its health check, asks for the token and stops cleanly. What the images
+contain has rendered on the RTX 5060 in a sandbox with the driver's libraries of the host: a video, a still and a GIF through the server, and the same video through
+`runpod/handler.py`, with version 2.5.0 of the `runpod` package in its local test mode, also uploaded to a test S3 server. `docker run --gpus all` itself, with the
+NVIDIA Container Toolkit, has **not been tried**, and nothing here has run on Runpod or any other cloud. Check the first render of a deployment by eye.
 
 ## Your own machines
 
