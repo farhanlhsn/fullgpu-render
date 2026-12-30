@@ -314,7 +314,7 @@ export function media(tag, props) {
     const at = (before + v.frame) / fps;
     if (t.frozen) return tag === "video" ? frozen(file, at, rest) : null;
     const since = v.loop && loopVolumeCurveBehavior === "repeat" ? t.frame - v.loop.iteration * lasting(own, sourceLength) : t.frame;
-    const __media = { start: t.now, end: t.now + 1, startFromSec: at, at: at + slack, rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
+    const __media = { start: t.now, end: t.now + 1, startFromSec: at, at: at + (rest.smooth ? 0 : slack), rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
     if (loop && sourceLength === Infinity) __media.unknownLoop = true;
     return h(tag, { ...rest, src: file, __media });
   }
@@ -342,7 +342,7 @@ export function media(tag, props) {
 }
 
 /** Un vídeo dentro de un <Freeze> es una imagen fija, y no se oye. */
-function frozen(file, at, { style, transparent, toneMapped, ...rest }) {
+function frozen(file, at, { style, transparent, toneMapped, smooth, ...rest }) {
   const still = once(`still ${env.toFile(file)} ${at.toFixed(4)} ${transparent} ${toneMapped}`, () => videoStill(env.toFile(file), at, { transparent, toneMapped, warn }));
   return h("img", { ...rest, src: env.fromRoot(still), style: { objectFit: "contain", ...style } });
 }

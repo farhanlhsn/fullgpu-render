@@ -70,9 +70,9 @@ test("los píxeles de un lienzo se conocen por su archivo, que no es de los que 
   assert.notEqual(pixels(a).id, pixels(b).id);
 });
 
-test("streamId distingue el mismo vídeo sin su transparencia o con sus colores tal cual", () => {
+test("streamId distingue el mismo vídeo sin su transparencia, con sus colores tal cual o suave", () => {
   const id = (more) => streamId({ file: "v.webm", rate: 1, srcStartSec: 0, ...more }, { frame: 0, fps: 30, stamp: () => "1" });
-  assert.equal(new Set([id({}), id({ opaque: true }), id({ raw: true }), id({ opaque: true, raw: true })]).size, 4);
+  assert.equal(new Set([id({}), id({ opaque: true }), id({ raw: true }), id({ opaque: true, raw: true }), id({ smooth: true })]).size, 5);
 });
 
 test("streamId reconoce un plano del layout entero en sus fotogramas sueltos", async () => {

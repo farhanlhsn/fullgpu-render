@@ -10,8 +10,8 @@ const round = (v) => Math.round(v * 1e4) / 1e4;
  * Id de un vídeo que en el fotograma `frame` va por `srcStartSec`: el mismo en todos sus fotogramas. De uno que cambia de velocidad
  * (`times`) no se sabe de dónde viene: es el `nth` de su archivo en ese fotograma.
  */
-export const streamId = ({ file, rate, srcStartSec, times, opaque = false, raw = false }, { frame, fps, stamp, nth = 0 }) =>
-  hash("v", file, stamp(file), ...(times ? ["ramp", nth] : [rate, round(srcStartSec - (frame * rate) / fps)]), opaque, raw);
+export const streamId = ({ file, rate, srcStartSec, times, opaque = false, raw = false, smooth = false }, { frame, fps, stamp, nth = 0 }) =>
+  hash("v", file, stamp(file), ...(times ? ["ramp", nth] : [rate, round(srcStartSec - (frame * rate) / fps)]), opaque, raw, smooth);
 
 /**
  * Layout de un fotograma, `compile(comp, { range: [frame, frame + 1] })`, listo para el motor: { json, streams, files }. `json` son los

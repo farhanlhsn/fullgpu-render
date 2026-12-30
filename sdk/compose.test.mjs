@@ -930,6 +930,20 @@ test("video: transparent y toneMapped solo llegan al motor cuando quitan algo", 
   assert.equal(both.streams.length, 2);
 });
 
+test("video: smooth llega al motor, con el margen de los tiempos aparte", async () => {
+  const box = { src: "v.mp4", x: 0, y: 0, width: 10, height: 10 };
+  const streams = async (...nodes) => (await compile(comp(() => nodes.map((n) => video({ ...box, ...n }))), { probe })).streams;
+  const [plain] = await streams({ smooth: false, slack: 0.001, startFrom: 1 });
+  assert.deepEqual(["smooth" in plain, "slack" in plain, plain.srcStartSec], [false, false, 1.001]);
+  // Con el margen dentro, ningún fotograma de la fuente caería justo encima de uno: lo suma el motor si al final no hay que hacer ninguno.
+  const [slow] = await streams({ smooth: true, slack: 0.001, startFrom: 1, playbackRate: 0.25 });
+  assert.deepEqual([slow.smooth, slow.slack, slow.srcStartSec, slow.rate], [true, 0.001, 1, 0.25]);
+  assert.equal((await streams({}, { smooth: true })).length, 2);
+  let f = 0;
+  const [ramp] = (await compile(comp(({ frame }) => video({ ...box, smooth: true, at: (f = frame) ** 2 / 900 })), { probe })).streams;
+  assert.ok(f > 1 && ramp.smooth && ramp.times.length > 1);
+});
+
 // ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------
 
 const paintOf = async (nodes, opts = {}) => (await compile(composition({ width: 400, height: 200, durationInFrames: 1 }, () => nodes), opts)).frames[0].draws;

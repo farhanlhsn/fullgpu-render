@@ -255,6 +255,10 @@ test("onVideoFrame recibe cada fotograma de un vídeo para pintarlo en un <canva
     near(all[0].at(1, 1), [255, 0, 0, 255]);
   });
 
+  // Lo que pasa por un lienzo sale de los fotogramas del archivo.
+  const slow = await project(entry(`return <Media src={staticFile("v.mkv")} smooth playbackRate={0.5} effects={[invert()]} style={{ position: "absolute", width: 16, height: 8 }} />;`, imports), { "public/v.mkv": readFileSync(file) });
+  assert.deepEqual([slow.warnings.length, slow.warnings[0]], [1, "smooth does nothing in a <Video> with effects: it shows the frames of its file"]);
+
   // También desde un efecto, con el <video> de una ref.
   const drawn = await project(entry(`
     const [video, canvas] = [useRef(null), useRef(null)];

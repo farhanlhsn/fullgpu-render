@@ -143,6 +143,7 @@ test("una velocidad que cambia dice qué momento de la fuente toca en cada fotog
   near(of(own, 5).startFromSec, 35 / 30);
   near(of(own, 20).startFromSec, (30 + 10 + 30) / 30);
   near(of(own, 20).at, 70 / 30 + 0.001);
+  near(of(h(Video, { src: "a.mp4", trimBefore: 30, smooth: true, playbackRate: (f) => (f < 10 ? 1 : 3) }), 20).at, 70 / 30); // siempre es suave: sin margen
   assert.deepEqual([of(own, 20).start, of(own, 20).end, of(own, 20).rate], [20, 21, 3]);
   // Dentro de una <Sequence> con velocidad propia, y recortado.
   const inside = h(Sequence, { from: 10, playbackRate: (f) => (f < 10 ? 1 : 2) }, h(Video, { src: "a.mp4", trimBefore: 6 }));

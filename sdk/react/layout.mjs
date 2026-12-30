@@ -2496,7 +2496,7 @@ function inPlace(x, y, w, h) {
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }) };
+  const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }), ...(props.smooth && { smooth: true }) };
   return { type: "video", src: props.src, ...inPlace(x, y, w, h), radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...(media.at != null && { at: media.at }), ...(media.slack && { slack: media.slack }), ...sound(b, warn) };
 }
 

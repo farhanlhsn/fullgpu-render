@@ -68,7 +68,8 @@ export const bitmap = (props) => ({ type: "bitmap", ...props });
  * Vídeo: { src, x, y, width, height, radius, from, durationInFrames, startFrom (s), playbackRate, fit: "cover" | "contain" | "fill",
  * opacity }. Con volume (1 = el del archivo) se oye también su sonido, si lo tiene; admite preservePitch, como audio. Si el
  * archivo tiene transparencia (WebM con alfa, ProRes 4444, GIF) se ve lo de detrás; transparent: false la quita. El HDR se pasa a
- * SDR, salvo con toneMapped: false.
+ * SDR, salvo con toneMapped: false. smooth: true, para la cámara lenta: lo que cae entre dos fotogramas de la fuente se hace siguiendo
+ * el movimiento, en vez de repetir el anterior.
  * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
  */
 export const video = (props) => ({ type: "video", ...props });
@@ -840,7 +841,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   let painted = []; // lo que se pinta aparte (nodos "painted")
 
   // El motor cuenta en fotogramas enteros desde el primero de la salida; lo que ya ha pasado de un vídeo se salta en la fuente.
-  const placed = ({ id, file, w, h, look, near, times, began, srcW, srcH, ...s }) => {
+  const placed = ({ id, file, w, h, look, slack, near, times, began, srcW, srcH, ...s }) => {
     const own = { id, file, w, h, ...look };
     // Si nunca llega a la mitad de su tamaño, un navegador leería su mipmap más pequeño que aún tenga un píxel por cada uno del lienzo
     // (ver level en compose.wgsl). Se decodifica al doble de ese, partiéndolo por la mitad, y lo que falta lo junta el shader: el
@@ -857,7 +858,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     const start = first + skipped * every;
     const end = Math.min(Math.ceil(s.from + s.frames - 1e-6), parts.length > 1 ? last : Infinity);
     const srcStartSec = start > s.from ? s.srcStartSec + ((start - s.from) / fps) * s.rate : s.srcStartSec;
-    return { ...own, srcStartSec, rate: s.rate, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
+    return { ...own, ...(slack && { slack }), srcStartSec, rate: s.rate, from: at + skipped, frames: Math.ceil((end - start) / every), ...(every > 1 && { step: every }) };
   };
 
   const frames = [];
@@ -998,8 +999,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       if (lone) lone.times ??= [lone.at]; // da un salto: de lo de antes solo se ve ese fotograma
       // Uno que se empieza a ver con el vídeo en marcha se decodifica desde ahí.
       const from = f > Math.ceil(v.from - 1e-6) ? f : v.from;
-      const { file, look, rate, at, srcW, srcH } = v;
-      streams.push({ id: `v${streams.length}`, file, look, near: Infinity, srcStartSec: v.startFrom + ((from - v.from) / fps) * rate, rate, from, frames: v.from + v.frames - from, w: 2, h: 2, srcW, srcH, at, span, began: frameCount - 1, uses: 0, times: v.ramp ? [at] : null });
+      const { file, look, slack, rate, at, srcW, srcH } = v;
+      streams.push({ id: `v${streams.length}`, file, look, slack, near: Infinity, srcStartSec: v.startFrom + ((from - v.from) / fps) * rate, rate, from, frames: v.from + v.frames - from, w: 2, h: 2, srcW, srcH, at, span, began: frameCount - 1, uses: 0, times: v.ramp ? [at] : null });
       join(streams.at(-1), v);
     }
     return used;
@@ -1194,7 +1195,10 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (absFrame < from || absFrame >= from + frames - 1e-6) return;
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
-        const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }) };
+        const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }), ...(node.smooth && { smooth: true }) };
+        // Con el margen, ningún fotograma de la fuente caería justo encima de uno: en uno suave lo suma el motor si al final no lo es.
+        const slack = node.slack ?? 0;
+        const begin = startFrom + (node.smooth ? 0 : slack);
         const key = `${span.at}|${node.id ?? `${node.src}|${from}|${startFrom}|${node.at ?? ""}|${rate}|${Object.keys(look)}`}`;
         if (node.volume != null) hear(`video|${key}|${node.at ?? ""}`, node, ctx, { from, seconds: (Math.min(from + frames, span.last, durationInFrames) - from) / fps });
         if (opacity <= 0) return;
@@ -1223,8 +1227,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           visible = [Math.min(1, r[2] / scale / src.w), Math.min(1, r[3] / scale / src.h)];
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];
         }
-        const at = node.at ?? startFrom + (node.slack ?? 0) + ((absFrame - from) / fps) * rate;
-        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: startFrom + (node.slack ?? 0), rate, from, frames, at, ramp: node.at != null, look, near: Infinity, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
+        const at = node.at ?? begin + ((absFrame - from) / fps) * rate;
+        if (!shown.has(key)) shown.set(key, { key, file: node.src, startFrom: begin, ...(node.smooth && slack && { slack }), rate, from, frames, at, ramp: node.at != null, look, near: Infinity, w: 2, h: 2, srcW: src.w, srcH: src.h, draws: [] });
         const v = shown.get(key);
         v.near = Math.min(v.near, src.w / (r[2] / visible[0]), src.h / (r[3] / visible[1]));
         // Decodifica a la resolución con la que se ve (lo visible ocupa r[2] px), sin pasar del tamaño de la fuente.

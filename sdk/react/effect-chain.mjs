@@ -66,7 +66,8 @@ export function EffectSolid({ width, height, color, pixelDensity = 1, style, ...
 export const sourceTime = ({ at, startFromSec, slack = 0, start, rate }, now, fps) => at ?? startFromSec + slack + ((now - start) / fps) * rate;
 
 /** @param now el fotograma de la composición */
-export function EffectVideo({ src, media, now, fps, transparent, toneMapped, style, ...rest }) {
+export function EffectVideo({ src, media, now, fps, transparent, toneMapped, smooth, style, ...rest }) {
+  if (smooth) warn("smooth does nothing in a <Video> with effects: it shows the frames of its file");
   const time = sourceTime(media, now, fps);
   const load = () => videoFrame(src, time, { rate: media.rate, fps, transparent, toneMapped });
   return h(EffectCanvas, { ...rest, id: `${src}|${time}|${transparent}|${toneMapped}`, load, style: { objectFit: "contain", ...style } });

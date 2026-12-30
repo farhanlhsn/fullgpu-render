@@ -316,6 +316,17 @@ test("@remotion/animated-emoji es el del proyecto, y sus vídeos conservan la tr
   assert.deepEqual([streams.map((s) => [s.file, s.opaque]), warnings], [[["smile-1x.webm", undefined]], []]);
 });
 
+test("smooth llega al motor desde cualquier vídeo", async () => {
+  const index = root(
+    `const v = { src: "smile-1x.webm", playbackRate: 0.25, smooth: true, style: { position: "absolute", width: 10, height: 10 } };
+     return <><Media {...v} /><Video {...v} startFrom={3} /><OffthreadVideo {...v} /><Media {...v} smooth={false} /></>;`,
+    `import { OffthreadVideo, Video } from "remotion"; import { Video as Media } from "@remotion/media";`,
+  );
+  const { streams, warnings } = await compiled(await project({ "index.jsx": index }));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(streams.map((s) => [s.smooth, s.slack, s.srcStartSec]), [[true, 0.001, 0], [true, undefined, 0.1], [true, undefined, 0], [undefined, undefined, 0.001]]);
+});
+
 test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {
   const index = root(`return <p>{typeof other} {seen.join(" | ")}</p>;`, `import { parseMedia, downloadAndParseMedia, other } from "@remotion/media-parser";
     const seen = [];
