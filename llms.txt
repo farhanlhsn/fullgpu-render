@@ -11,6 +11,7 @@ Remotion API and CSS, and the limits, in one file.
 
 - [Complete reference for LLMs and agents](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/docs/llms-full.txt): CLI, JSON output, SDK, Remotion subset, CSS, limits
 - [README](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/README.md): what it is, benchmarks, how it works
+- [MCP server](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/docs/llms-full.txt): `npx fullgpu mcp` gives every command to an assistant as a tool; see "Without a terminal" in the reference
 - [Agent skill](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/skills/fullgpu-render/SKILL.md): step-by-step workflow for making a video with fullgpu-render
 
 ## Examples

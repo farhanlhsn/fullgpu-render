@@ -25,6 +25,9 @@ npx fullgpu doctor --json
 the PATH, and Node 22+. If a check fails, tell the user its `fix` text; do not try to render without a GPU. The engine
 binary downloads on the first render.
 
+If you have the tools of its MCP server (`still`, `render`, `guide`...), use them instead of the commands below, which have the same names: `still` and `look` show you the pictures
+directly. To give them to an assistant without a terminal: `claude mcp add fullgpu -- npx fullgpu mcp`, or `npx fullgpu mcp --help` for the others.
+
 ## 2. Choose the format
 
 - The user already has a Remotion project, or wants React components: keep the `.tsx`, render it as is.

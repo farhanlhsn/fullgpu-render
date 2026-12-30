@@ -384,6 +384,13 @@ rendering the whole video.
   claude plugin install fullgpu-render@fullgpu-render
   ```
   For other agents, copy [`skills/fullgpu-render/`](skills/fullgpu-render/SKILL.md) into their skills folder.
+- **MCP server**, for assistants without a terminal, or that should see the frames as pictures instead of looking for files. Every command is a tool, and nothing is written outside
+  the project. In its folder, with fullgpu-render installed:
+  ```bash
+  claude mcp add fullgpu -- npx fullgpu mcp    # Claude Code
+  codex mcp add fullgpu -- npx fullgpu mcp     # Codex
+  ```
+  For Cursor, Claude Desktop and others, `npx fullgpu mcp --help` has what to put in their configuration.
 - **[`llms.txt`](llms.txt)** and **[`docs/llms-full.txt`](docs/llms-full.txt)**: the whole reference (CLI, JSON
   output, SDK, supported Remotion API and CSS, limits) in one file, generated from the source so it stays current.
 - **[`AGENTS.md`](AGENTS.md)**: build, test and conventions for agents working on fullgpu-render itself.
@@ -456,6 +463,7 @@ Early preview: the API may change. It is not a browser: most of the CSS that vid
 - [x] H.265, AV1, ProRes, DNxHR, MXF, GIF, WebM, transparency
 - [x] HDR output (HDR10 and HLG)
 - [x] Closed captions for television: SCC, CEA-608 and DVB Teletext
+- [x] An MCP server, so that AI assistants can use it by themselves
 - [x] Render servers, and one video split over several GPUs
 - [x] Zero-copy decode/encode on Linux (CUDA↔Vulkan), opt-in
 - [ ] Zero-copy on Windows (D3D12↔Vulkan)

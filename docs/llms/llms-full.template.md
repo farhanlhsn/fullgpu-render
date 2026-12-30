@@ -31,6 +31,11 @@ it. A Remotion entry needs no `package.json`, `react`, `remotion` or `tsconfig` 
 {{CLI_USAGE}}
 ```
 
+### Progress (`--progress`)
+
+The commands that take more than a few seconds (`render`, `still`, `transcribe`, `speak`, `scenes`, `stabilize`, `reframe`, `track` and `timeline`) say how far they are on stderr. With `--json` each line is an object, `{ "progress": { stage, progress, ... } }`, where `progress` goes from 0 to 1 (`render` adds `renderedFrames`,
+`totalFrames`, `fps` and `etaSeconds`).
+
 ### JSON output (`--json`)
 
 Every command prints exactly one JSON object on stdout. Engine logs go to stderr.
@@ -140,7 +145,8 @@ What to expect:
 - 8.5 minutes of speech take 18 s on an RTX 5060, with 1.3 GB of GPU memory.
 - At every pause the times come from the voice detector. Between words said without a pause they are an estimate: checked against 122 pauses, half were within 0.04 s
   and nine out of ten within 0.12 s for long pauses and 0.17 s for short ones.
-- Numbers come out as digits ("80%"), and names may be misspelled: read the text, and correct the JSON if needed. It does not tell speakers apart, and it does not translate.
+- Numbers come out as digits ("80%"), and names may be misspelled: read the text, and correct the JSON if needed. A warning names the words with a `confidence` under 0.3: many of
+  those are wrong, and their times too. It does not tell speakers apart, and it does not translate.
 - The times are those of the file: if the video starts at another point (`startFrom`) or plays at another speed, move them the same way.
 
 In React, load the JSON with `import` or `fetch(staticFile())` and use `createTikTokStyleCaptions()` of `@remotion/captions`. In the SDK:
@@ -160,7 +166,8 @@ export default composition({ width: 1080, height: 1920, fps: 30, durationInFrame
 
 `captionPages(captions, { maxWords = 6, maxChars = 42, maxGapMs = 600 })` returns `[{ text, startMs, endMs, words: [{ text, startMs, endMs }] }]`. A new page starts after a
 sentence, a phrase, or a silence longer than `maxGapMs`, or when the words do not fit (after a comma if there is one). A page stays until the next one starts, unless
-there is such a silence. [`examples/captions.mjs`](https://github.com/WassimAarab08/fullgpu-render/blob/main/examples/captions.mjs) is a complete video.
+there is such a silence. To leave it a little longer, `pages.findLast((p) => now >= p.startMs && now < p.endMs + 400)`. For words that appear one by one, give each piece
+`opacity: now >= w.startMs ? 1 : 0`: the others do not move. [`examples/captions.mjs`](https://github.com/WassimAarab08/fullgpu-render/blob/main/examples/captions.mjs) is a complete video.
 
 From a program: `const { captions, language, durationSeconds, warnings } = await transcribe({ input: "voice.mp4" })`, with the options `language`, `prompt`, `model`, `signal`,
 `onLog` and `onProgress({ stage, progress })` (`"download"`, `"build"`, `"listen"`, `"transcribe"`).
@@ -433,8 +440,10 @@ its sound, for other programs. HDR comes out as SDR there.
   moves to that one, or jumps when they are far apart.
 - `empty` is the part of the video, from 0 to 1, where it found nobody, and `apart` the part where somebody else who matters does not fit. There are warnings for both.
 - It looks at the pictures and not at the sound: **it does not know who is speaking**. In a conversation with two people far apart in the same shot, cut the clip into sequences, and
-  give each one its own `objectPosition` instead of `reframe`, or show both, one above the other, with two `<Video>`.
+  give each one its own `objectPosition` (`position` in the SDK) instead of `reframe`, or show both, one above the other, with two `<Video>`.
 - Text in the picture (titles, subtitles, slides) gets cut. For those scenes use `objectFit: "contain"`, for example over the same video with `objectFit: "cover"` and a blur.
+- To frame a moment by hand, change it in the `.json`: `frames` has the center of what is seen in each frame of the file, `[x, y]` from 0 to 1, and `fps` says how many there are
+  in a second.
 - It often misses creatures and drawings, and it can take a dark shape for a person: look at stills of the scenes that matter.
 - A `<Video>` with `effects` ignores it, with a warning: put the effects on a video that `fullgpu reframe` has already written.
 - Measured on 82 frames of three films, live action, animation and the 1930s, in which what had to be seen was marked by hand: it is whole in the picture in 63, against 44 for the
@@ -656,6 +665,25 @@ Tailwind config, fonts, images and videos. A font installed in the system while 
 Media paths (`src`, `staticFile("x.png")`) are relative to `--public-dir` (default `./public` for Remotion entries,
 else the current directory). A missing file is a `check` error that names the folder it looked in.
 
+### Without a terminal: the MCP server
+
+`fullgpu mcp` is an MCP server (Model Context Protocol, over stdio) with the commands above as tools, so that an assistant can do this without a terminal, or without having to
+find the files that it renders: `still` and `look` answer with the pictures themselves.
+
+```bash
+claude mcp add fullgpu -- npx fullgpu mcp                 # Claude Code, in the folder of the project
+codex mcp add fullgpu -- npx fullgpu mcp                  # Codex
+```
+
+Other clients (Cursor, Claude Desktop, VS Code...) take a command and its arguments: `node` with `["<project>/node_modules/fullgpu-render/sdk/cli.mjs", "mcp", "--dir", "<project>"]`.
+
+- `guide({ topic })` gives the parts of this reference. `compositions`, `check`, `still`, `render`, `transcribe`, `speak`, `captions`, `scenes`, `match`, `scopes`, `stabilize`,
+  `reframe`, `track`, `timeline` and `doctor` are the commands, with the options that make sense there. `look` shows frames of any video or image.
+- Paths start in `--dir` (default: the folder it is started in), and nothing is written outside it, in hidden files or folders, or over a file that the server did not make, unless
+  the call says `overwrite: true`. It does run the code of the project, and it reads the media that it is told to read, wherever it is.
+- A call that takes more than 50 seconds (`--wait`) answers with a `job`, and `job({ job })` waits for it or stops it. Tools that use the GPU run one after another.
+- It speaks revision 2026-07-28 of the protocol and the older ones from 2024-11-05. It sends progress to the clients that ask for it, and a cancelled call stops its render.
+
 ## SDK compositions
 
 ```js
@@ -706,9 +734,9 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `.svg` file. It is drawn at the size it is shown, so it stays sharp at any `scale`. Give it a `viewBox`. What leaves the box is cut
   unless `overflow: true`. Animate the shape by building the markup from the frame; move, scale and fade it with the
   node's or a `group`'s properties, which reuses the drawing instead of making a new one per frame.
-- `video({ src, x, y, width, height, radius, from, durationInFrames, startFrom, playbackRate, fit, opacity })`:
+- `video({ src, x, y, width, height, radius, from, durationInFrames, startFrom, playbackRate, fit, position, opacity })`:
   `from` is the start frame (relative to the enclosing `sequence`), `startFrom` is the offset into the file in
-  **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`. Decoded with NVDEC at the size it is shown. It
+  **seconds**, `fit` is `"cover"` (default), `"contain"` or `"fill"`, and `position` (`["30%", "50%"]`) is what stays seen when it is cut. Decoded with NVDEC at the size it is shown. It
   is silent unless you pass `volume` (`1` plays the file's own sound as it is); a file without sound is fine.
   The picture is the last one of the file that has already started, as in a browser, at any frame rate and speed.
   For a **speed that changes** pass `at`, the second of the file to show in this frame, instead of `startFrom` and `playbackRate`:
@@ -768,7 +796,7 @@ Fonts installed on the machine work by name. To bring your own, which also makes
 - React: `@remotion/google-fonts/*`, `@remotion/fonts`, `@font-face` in a stylesheet, `@import url("https://fonts.googleapis.com/...")`, or `new FontFace()`
   with `document.fonts.add()`.
 - Only the weights and character ranges that the texts use are downloaded. They are kept in the user's cache folder, so the next renders need no network.
-- A family that is neither declared nor installed gives a warning that names the font used instead.
+- A family that is neither declared nor installed gives a warning that names the font used instead. In a list (`"Montserrat, Inter"`) the first one that is there is used without a warning, as in CSS.
 - Letters that the font does not have are drawn with another installed font; on Linux it is the one Chrome picks. `lang` (`ja`, `ko`, `zh-Hans`, `zh-Hant`...) on
   a React element, or on an SDK `text` or one of its pieces with `lineHeight: "normal"`, chooses the regional shapes. Emoji are in color.
 

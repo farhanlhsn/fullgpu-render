@@ -88,6 +88,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
   between `.json`, `.srt`, `.vtt`, `.scc` and `.txt`. CEA-608 inside H.264 and H.265 (ATSC A/53), as a `c608` track in ProRes and DNxHR `.mov`, and as SMPTE 436M data in `.mxf`; DVB
   Teletext in `.ts` with `--teletext <page>`. `captions` also reads CEA-608 from a video, and `transcribe` and `speak` write `.scc`. Read back with ffmpeg, mpv and libzvbi; not tried yet
   on a television or in the checks of a broadcaster.
+- `transcribe` warns about the words that it may have misheard (`confidence` under 0.3), and `doctor` says which models are not downloaded yet.
+- `fullgpu mcp`: an MCP server (Model Context Protocol, over stdio), so that an AI assistant can use every command by itself. `still` and `look` show it the frames, `guide` gives it the
+  reference, long renders go on as jobs that it can wait for or stop, and nothing is written outside the project. Revision 2026-07-28 of the protocol, and the ones before it.
+- `--progress` also in `transcribe`, `speak`, `scenes`, `stabilize`, `reframe`, `track` and `timeline`.
 - `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
   sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
   each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.
