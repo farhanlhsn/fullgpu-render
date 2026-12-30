@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { doubtful, chunks, parseSpeech, parseTranscribeArgs, timeWords, wordsOf } from "./transcribe.mjs";
+import { doubtful, chunks, parseSpeech, parseTranscribeArgs, timeWords, wordless, wordsOf } from "./transcribe.mjs";
 
 const CLI = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 const token = (text, dtw, p = 0.9) => ({ text, id: 1, p, t_dtw: dtw, offsets: { from: 0, to: dtw * 10 } });
@@ -70,6 +70,12 @@ test("timeWords: el límite que cae un poco fuera de la pausa se lleva a ella", 
   const speech = [{ start: 0, end: 1 }, { start: 1.6, end: 3 }];
   assert.deepEqual(times(timeWords([word("a", 0.85), word("b", 2.2), word("c", 2.9)], speech)), [["a", 0, 1000], ["b", 1600, 2200], ["c", 2200, 3000]]);
   assert.deepEqual(times(timeWords([word("a", 1.75), word("b", 2.2), word("c", 2.9)], speech))[1], ["b", 1600, 2200]);
+});
+
+test("wordless: los tramos con voz en los que no se oye ninguna palabra, sin contar los que duran un suspiro", () => {
+  const speech = [{ start: 0, end: 0.7 }, { start: 1.2, end: 2.6 }, { start: 3, end: 3.2 }, { start: 3.6, end: 4.2 }];
+  assert.deepEqual(wordless([word("Tahun", 1.6), word("2024", 2.7), word("ya", 4.4)], speech), [{ start: 0, end: 0.7 }]);
+  assert.deepEqual(wordless([word("Halo", 0.8), word("semua", 2.5)], speech), [{ start: 3.6, end: 4.2 }], "una palabra puede acabar un poco después de la voz");
 });
 
 test("timeWords: una palabra que abarca una pausa larga se queda en el lado donde más suena", () => {

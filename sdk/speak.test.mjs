@@ -136,9 +136,10 @@ test("whereWrong: el sitio de la línea que más se aparta, con una palabra a ca
 
 /**
  * Un llama-server que dice cada texto con un segundo de un nivel fijo, distinto en cada toma, y un Whisper que por el nivel sabe qué toma oye.
- * `mishears`: { trozo del texto: cuántas veces se dice mal }; con -1, no se entiende nada.
+ * `mishears`: { trozo del texto: cuántas veces se dice mal }; con -1, no se entiende nada. `babbles`: { trozo: cuántas veces la voz dice antes
+ * medio segundo sin sentido }, que Whisper se calla.
  */
-function fake({ mishears = {}, server = "" } = {}) {
+function fake({ mishears = {}, babbles = {}, server = "" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "speak-"));
   const script = (name, body) => {
     writeFileSync(join(dir, name), `#!${process.execPath}\nconst fs = require("fs"), a = process.argv.slice(2), all = (n) => a.flatMap((x, i) => (x === n ? [a[i + 1]] : []));
@@ -157,11 +158,15 @@ function fake({ mishears = {}, server = "" } = {}) {
       let s = ""; for await (const c of q) s += c;
       const { input, seed, speaker_ref_b64 } = JSON.parse(s);
       fs.appendFileSync(calls, JSON.stringify({ input, seed, sample: speaker_ref_b64 ? Buffer.from(speaker_ref_b64, "base64").length : 0 }) + "\\n");
-      const b = Buffer.alloc(44 + 2 * 48000 * 1.4);
+      const said = fs.readFileSync(calls, "utf8").trim().split("\\n"), n = said.length;
+      const [, times = 0] = Object.entries(${JSON.stringify(babbles)}).find(([t]) => input.includes(t)) ?? [];
+      const babble = said.filter((l) => JSON.parse(l).input === input).length <= times ? 1 : 0;
+      const b = Buffer.alloc(44 + 2 * 48000 * (1.4 + babble));
       b.write("RIFF", 0); b.writeUInt32LE(b.length - 8, 4); b.write("WAVEfmt ", 8); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22);
       b.writeUInt32LE(48000, 24); b.writeUInt32LE(96000, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write("data", 36); b.writeUInt32LE(b.length - 44, 40);
-      const n = fs.readFileSync(calls, "utf8").trim().split("\\n").length;
-      for (let i = 48000 * 0.2; i < 48000 * 1.2; i++) b.writeInt16LE(n * 1000, 44 + 2 * i);
+      const loud = (from, to) => { for (let i = 48000 * from; i < 48000 * to; i++) b.writeInt16LE(n * 1000, 44 + 2 * i); };
+      if (babble) loud(0.2, 0.7);
+      loud(0.2 + babble, 1.2 + babble);
       r.end(b);
     }).listen(all("--port")[0], "127.0.0.1");`);
   script("whisper-vad-speech-segments", `
@@ -178,11 +183,11 @@ function fake({ mishears = {}, server = "" } = {}) {
     if (a.includes("-dl")) { console.error("auto-detected language: id (p = 0.99)"); process.exit(0); }
     const said = fs.readFileSync(calls, "utf8").trim().split("\\n").map((l) => JSON.parse(l).input.replace(/^\\([^)]*\\)/, "")), mishears = ${JSON.stringify(mishears)};
     all("-f").forEach((f, k) => {
-      const b = fs.readFileSync(f), take = Math.round(b.readInt16LE(44 + 2 * Math.round((b.length - 44) / 4)) / 1000) - 1;
+      const b = fs.readFileSync(f), size = (b.length - 44) / 2, take = Math.round(b.readInt16LE(44 + 2 * Math.round(size - 16000 * 0.7)) / 1000) - 1;
       const text = said[take], [, times = 0] = Object.entries(mishears).find(([t]) => text.includes(t)) ?? [];
       const words = (times < 0 ? "..." : said.slice(0, take).filter((t) => t === text).length < times ? "bukan itu sama sekali" : text).toLowerCase().split(" ");
-      const seconds = (b.length - 44) / 32000;
-      const tokens = words.map((w, i) => ({ text: " " + w, id: 1, p: 0.9, t_dtw: Math.round(((i + 1) / words.length) * seconds * 100 - 14), offsets: { from: 0, to: 0 } }));
+      const seconds = size / 16000, from = seconds > 2 ? 1 : 0;
+      const tokens = words.map((w, i) => ({ text: " " + w, id: 1, p: 0.9, t_dtw: Math.round((from + ((i + 1) / words.length) * (seconds - from)) * 100 - 14), offsets: { from: 0, to: 0 } }));
       fs.writeFileSync(all("-of")[k] + ".json", JSON.stringify({ result: { language: all("-l")[0] === "auto" ? "ms" : all("-l")[0] }, transcription: [{ text: "", tokens }] }));
     });`);
   const env = { ...process.env, FULLGPU_WHISPER: dir, FULLGPU_LLAMA: dir, XDG_CACHE_HOME: dir };
@@ -241,6 +246,19 @@ test("fullgpu speak: lo que se oye mal se lee otra vez con otra semilla, y si no
   assert.doesNotMatch(r.stderr, /SLT|sulit/);
   assert.match(t.json("words.json").map((w) => w.text).join(""), /oleh siapa saja .* Yang ini SLT\. Yang ini mustahil\. Selesai\.$/);
   assert.equal(t.json("words.json").length, 11 + 3 + 3 + 1, "las palabras son las del guion también si no se han reconocido");
+});
+
+test("fullgpu speak: lo que la voz dice sin que Whisper oiga ninguna palabra también cuenta", linux, () => {
+  const script = "Kalimat pertama yang mudah dibaca oleh siapa saja di dunia ini.\n\nSepanjang tahun ini panen berjalan baik.\n\nSelesai.";
+  const run = (babbles) => {
+    const t = fake({ babbles });
+    const r = t.run(script, "voice.wav", "words.json", "--language", "id", "--json");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(t.json("words.json").map((w) => w.text).join(""), script.replaceAll("\n\n", " "));
+    return { seeds: t.calls().filter((c) => c.input.includes("tahun")).map((c) => c.seed), calls: t.calls().length, warnings: JSON.parse(r.stdout).warnings };
+  };
+  assert.deepEqual(run({ tahun: 1 }), { seeds: [1, 1001], calls: 4, warnings: [] }, "se lee otra vez");
+  assert.deepEqual(run({ tahun: 9 }), { seeds: [1, 1001, 2001], calls: 5, warnings: ['listen to "Sepanjang tahun ini panen berjalan baik." at 0:02: something is said there that is not in the script'] });
 });
 
 test("fullgpu speak --like: otro guion con la misma voz, solo la de un archivo de speak", linux, () => {

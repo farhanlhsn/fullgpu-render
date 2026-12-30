@@ -229,7 +229,7 @@ function readWav(file) {
   throw new Error("the voice did not give a 16 bit WAV of one channel");
 }
 
-/** Lo que se oye en unas tomas ({ pcm, rate }): { heard, language }. De cada una, { captions, from, to } en segundos de la toma, o null. */
+/** Lo que se oye en unas tomas ({ pcm, rate }): { heard, language }. De cada una, { captions, noise, from, to } en segundos de la toma, o null. `noise`: cuándo dice algo sin palabras. */
 async function listen(takes, dir, options) {
   const { rate } = takes[0];
   const silence = Buffer.alloc(Math.round(APART * rate) * 2);
@@ -248,11 +248,12 @@ async function listen(takes, dir, options) {
     });
   const { parts, language } = await hear(await pcmOf(file, options), { ...options, split });
   const heard = takes.map(() => null);
-  for (const { take, captions, speech } of parts) {
+  for (const { take, captions, speech, wordless } of parts) {
     if (!captions.some((c) => SAID.test(c.text))) continue;
     const { start, end } = spans[take];
     heard[take] = {
       captions: captions.map((c) => ({ ...c, startMs: c.startMs - start * 1000, endMs: c.endMs - start * 1000 })),
+      noise: wordless.map((s) => s.start - start),
       from: Math.max(0, speech[0].start - BEFORE - start),
       to: Math.min(end, speech.at(-1).end + AFTER) - start,
     };
@@ -356,7 +357,8 @@ export async function speak({ script, out, voice, like, seed = 1, language, paus
       tongue ??= found ?? undefined;
       for (const [i, [l, take]] of takes.entries()) {
         if (!heard[i]) continue;
-        const far = strayed(spoken(l.text), heard[i].captions);
+        // A veces la voz dice algo sin sentido antes o después de la línea, y Whisper no lo escribe.
+        const far = strayed(spoken(l.text), heard[i].captions) + heard[i].noise.length;
         // Se queda la toma que más se parece a lo escrito.
         if (!l.best || far < l.best.strayed) l.best = { ...take, ...heard[i], strayed: far };
       }
@@ -375,7 +377,8 @@ export async function speak({ script, out, voice, like, seed = 1, language, paus
       sound.push(Buffer.alloc(silence * 2), own);
       at += silence;
       const start = (at / rate) * 1000;
-      if (best.strayed > CLEAR) {
+      for (const s of best.noise) warnings.push(`listen to "${short(written(text))}" at ${clock(start + (s - best.from) * 1000)}: something is said there that is not in the script`);
+      if (best.strayed - best.noise.length > CLEAR) {
         const { text: mine, heard, ms } = whereWrong(text, best.captions);
         warnings.push(`listen to "${short(mine)}" at ${clock(start + ms - best.from * 1000)}: it sounds like "${short(heard)}"`);
       }
@@ -388,7 +391,7 @@ export async function speak({ script, out, voice, like, seed = 1, language, paus
       spans[paragraph].startMs ??= Math.round(start);
       spans[paragraph].endMs = Math.round((at / rate) * 1000);
     }
-    if (lines.some((l) => l.best.strayed > CLEAR)) warnings.push("to have something read another way, write it in the script as {written|said}: {Rp 1.250.000|satu juta dua ratus lima puluh ribu rupiah}");
+    if (lines.some((l) => l.best.strayed - l.best.noise.length > CLEAR)) warnings.push("to have something read another way, write it in the script as {written|said}: {Rp 1.250.000|satu juta dua ratus lima puluh ribu rupiah}");
     const durationSeconds = thousandths(at / rate);
     const file = resolve(out);
     mkdirSync(dirname(file), { recursive: true });

@@ -39,6 +39,7 @@ const MAX_CHUNK = 28; // Whisper oye de 30 en 30 segundos
 const LONG_GAP = 2;
 const MARGIN = 0.2;
 const NEAR = 0.25; // hasta dónde se lleva un cambio de palabra a una pausa
+const BREATH = 0.3; // con menos, un tramo con voz puede ser solo aire
 const SHORTEST = 0.04;
 const NO_SPACES = new Set(["zh", "yue", "ja", "th", "lo", "my", "km"]);
 
@@ -126,6 +127,10 @@ export function timeWords(words, speech) {
   });
 }
 
+/** Los tramos con voz en los que no acaba ninguna palabra: Whisper se calla lo que no entiende. */
+export const wordless = (words, speech) =>
+  speech.filter((s) => s.end - s.start >= BREATH && !words.some((w) => w.end > s.start && w.end <= s.end + NEAR));
+
 /** Las palabras sin tiempo propio (o que se pisan) se reparten el de sus vecinas, según sus letras. */
 export function spread(w, from, to) {
   const ok = (i, j) => w[j].end - w[i].start >= SHORTEST * (j - i + 1);
@@ -210,7 +215,7 @@ export async function pcmOf(file, { signal } = {}) {
 }
 
 /**
- * Lo que se dice en el sonido `pcm` (ver pcmOf): { parts, language }. Cada trozo: { start, end, speech, captions }. `split`: de los tramos
+ * Lo que se dice en el sonido `pcm` (ver pcmOf): { parts, language }. Cada trozo: { start, end, speech, captions, wordless }. `split`: de los tramos
  * con voz a los trozos que oye Whisper. `warnings`: donde se apunta lo que haya que avisar.
  */
 export async function hear(pcm, { split = chunks, language, prompt, model, warnings, signal, onProgress, onLog }) {
@@ -253,7 +258,9 @@ export async function hear(pcm, { split = chunks, language, prompt, model, warni
       if (!existsSync(json)) throw new Error(`whisper-cli did not transcribe the part from ${c.start.toFixed(1)} to ${c.end.toFixed(1)} s: ${reason(err)}`);
       const said = JSON.parse(readFileSync(json, "utf8"));
       found ??= said.result?.language ?? null;
-      c.captions = timeWords(wordsOf(said, c.start), c.speech);
+      const words = wordsOf(said, c.start);
+      c.captions = timeWords(words, c.speech);
+      c.wordless = wordless(words, c.speech);
     }
     return { parts, language: found };
   } finally {
