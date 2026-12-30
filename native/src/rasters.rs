@@ -40,8 +40,9 @@ pub fn needs(draws: &[Draw], base: f32) -> Vec<Key> {
                 Draw::Text { id, scale, .. } => Key::Text(id.clone(), sharp::step(*scale / base)),
                 Draw::Image { id, .. } => Key::Image(id.clone()),
                 Draw::Svg { id, scale, .. } => Key::Svg(id.clone(), svg::step(*scale)),
-                Draw::Group { draws, filters, backdrop, .. } => {
+                Draw::Group { draws, matte, filters, backdrop, .. } => {
                     walk(draws, base, out);
+                    walk(matte.as_ref().map_or(&[], |m| &m.draws), base, out);
                     for f in filters.iter().chain(backdrop.iter().flat_map(|b| &b.filters)) {
                         if let Filter::Grade { image: Some(id), .. } = f {
                             add(Key::Lut(id.clone()), out);
@@ -390,6 +391,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(needs(&draws, 1.0), [text("a"), Key::Image("i".into()), Key::Svg("s".into(), 4), Key::Text("a".into(), 4)]);
+    }
+
+    #[test]
+    fn busca_tambien_en_lo_que_hace_de_matte() {
+        let draws: Vec<Draw> = serde_json::from_str(
+            r#"[ { "kind": "group", "draws": [ { "kind": "image", "id": "a", "quad": [0,0,1,1], "radius": 0, "opacity": 1 } ],
+                   "matte": { "draws": [ { "kind": "text", "id": "t", "cx": 0, "cy": 0, "opacity": 1 } ] } } ]"#,
+        )
+        .unwrap();
+        assert_eq!(needs(&draws, 1.0), vec![Key::Image("a".into()), Key::Text("t".into(), 1)]);
     }
 
     #[test]

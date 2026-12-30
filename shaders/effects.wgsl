@@ -1,6 +1,6 @@
 // Filtros y mezclas de capas de la variante Rust: va detrás de compose.wgsl, del que usa los uniformes, `vs` y la cobertura.
 
-// Segunda textura: lo que hay detrás (fs_blend) o la sombra ya difuminada (fs_shadow).
+// Segunda textura: lo que hay detrás (fs_blend), la sombra ya difuminada (fs_shadow) o lo que deja ver la capa (fs_matte).
 @group(0) @binding(3) var under: texture_2d<f32>;
 
 // Color de la capa, también si un grupo la deforma (ver taps).
@@ -63,6 +63,15 @@ fn fs_shadow(v: VOut) -> @location(0) vec4f {
   let s = textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * d.params.z;
   let a = textureSampleLevel(under, samp, (v.uv - d.rect.xy) * d.rect.zw, 0.0).a * d.params.z * d.color.a;
   return s + vec4f(d.color.rgb * a, a) * (1.0 - s.a);
+}
+
+// La capa donde la deja ver otra, que ocupa d.rect.zw de su textura: por su alfa o, si d.params.x es 1, por lo clara que es
+// (`mask-mode: luminance`). Si d.params.y es 1, al revés.
+@fragment
+fn fs_matte(v: VOut) -> @location(0) vec4f {
+  let m = textureSampleLevel(under, samp, v.uv * d.rect.zw, 0.0);
+  let open = clamp(select(m.a, dot(m.rgb, vec3f(0.2126, 0.7152, 0.0722)), d.params.x > 0.5), 0.0, 1.0);
+  return textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * select(open, 1.0 - open, d.params.y > 0.5);
 }
 
 fn lum(c: vec3f) -> f32 {

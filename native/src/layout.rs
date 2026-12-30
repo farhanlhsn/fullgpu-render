@@ -562,6 +562,9 @@ pub enum Draw {
         /// Lo que se ve de cada punto (`mask-image`, `clip-path`), en las mismas coordenadas.
         #[serde(default)]
         mask: Option<Mask>,
+        /// Otros dibujos, que no se ven, según los que se ve cada punto. En las mismas coordenadas.
+        #[serde(default)]
+        matte: Option<Matte>,
         /// Pasos de `filter`, en orden, después de `blur` y antes de recortar.
         #[serde(default)]
         filters: Vec<Filter>,
@@ -737,6 +740,16 @@ pub enum Mask {
 
 impl Mask {
     pub const MAX_POINTS: usize = 32;
+}
+
+/// Un grupo se ve donde `draws` tienen alfa; con `luma`, según lo claros que son; con `invert`, al revés.
+#[derive(Deserialize)]
+pub struct Matte {
+    pub draws: Vec<Draw>,
+    #[serde(default)]
+    pub luma: bool,
+    #[serde(default)]
+    pub invert: bool,
 }
 
 impl Layout {

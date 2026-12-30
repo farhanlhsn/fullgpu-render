@@ -3,7 +3,7 @@
 
 use crate::develop::{Developer, Print};
 use crate::ffmpeg::{padded_row, strip_rows};
-use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Grading, Mask, Stream};
+use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Grading, Mask, Matte, Stream};
 use crate::matrix::Matrix;
 use crate::moments::{is_smooth, Moment};
 use crate::paint::{self, Paint, PaintUniform};
@@ -273,6 +273,8 @@ const COPY: u8 = 20;
 const SUM: u8 = 21;
 const BEFORE: u8 = 22;
 const AFTER: u8 = 23;
+const MATTE: u8 = 24;
+const MATTED: u8 = 25;
 
 /// Lo que lleva una capa: dibujos, o un grupo que se pinta en ella tal cual y se mezcla después.
 #[derive(Clone, Copy)]
@@ -286,6 +288,7 @@ struct Layer<'a> {
     sigma: f32,
     opacity: f32,
     mask: Option<&'a Mask>,
+    matte: Option<&'a Matte>,
     filters: &'a [Filter],
     backdrop: Option<&'a Backdrop>,
     blend: Blend,
@@ -293,7 +296,7 @@ struct Layer<'a> {
 
 impl Default for Layer<'_> {
     fn default() -> Self {
-        Self { sigma: 0.0, opacity: 1.0, mask: None, filters: &[], backdrop: None, blend: Blend::Normal }
+        Self { sigma: 0.0, opacity: 1.0, mask: None, matte: None, filters: &[], backdrop: None, blend: Blend::Normal }
     }
 }
 
@@ -955,7 +958,7 @@ impl Compositor {
                     let (quad, pill) = self.text_quads(d);
                     Some(pill.map_or(turned(quad), |p| union(turned(quad), turned(p))))
                 }
-                Draw::Group { draws, rotate, matrix, blur, clip, filters, backdrop, .. } => {
+                Draw::Group { draws, rotate, matrix, blur, clip, matte, filters, backdrop, .. } => {
                     let place = place(turn, matrix, rotate);
                     let spread = |b: [f32; 4], m: f32| [b[0] - m, b[1] - m, b[2] + m, b[3] + m];
                     let inner = match place.m {
@@ -967,7 +970,10 @@ impl Compositor {
                         _ => self.bounds(draws, place).map(|b| spread(b, 3.0 * blur + reach(filters))),
                     };
                     let turn = place;
-                    let all = inner.into_iter().chain(backdrop.iter().map(|b| turned_by(turn, b.rect))).reduce(union)?;
+                    let mut all = inner.into_iter().chain(backdrop.iter().map(|b| turned_by(turn, b.rect))).reduce(union)?;
+                    if let Some(m) = matte.as_ref().filter(|m| !m.invert) {
+                        all = overlap(all, self.bounds(&m.draws, turn)?);
+                    }
                     let [x0, y0, x1, y1] = clip.map_or(all, |c| overlap(all, turn.bounds(c.rect)));
                     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
                 }
@@ -1117,7 +1123,7 @@ impl Compositor {
 
     /// Un grupo; `alone`: sin mezclarlo, que ya lo hará quien pinta la capa en que va.
     fn record_group(&self, rec: &mut Recording, d: &Draw, turn: Turn, to: &Target, depth: usize, alone: bool) {
-        let Draw::Group { draws, rotate, matrix, blur, opacity, clip, mask, filters, backdrop, blend, isolate } = d else { unreachable!("no es un grupo") };
+        let Draw::Group { draws, rotate, matrix, blur, opacity, clip, mask, matte, filters, backdrop, blend, isolate } = d else { unreachable!("no es un grupo") };
         let blend = if alone { Blend::Normal } else { *blend };
         let inner = place(turn, matrix, rotate);
         let own = clip.as_ref().map(|c| Clip::new(c, inner));
@@ -1132,8 +1138,8 @@ impl Compositor {
             (a, b) => a.or(b),
         };
         let to = to.clipped(clip);
-        let layer = Layer { sigma: *blur, opacity: *opacity, mask: mask.as_ref(), filters, backdrop: backdrop.as_ref(), blend };
-        if *blur > MIN_SIGMA || *opacity < 1.0 || mask.is_some() || !filters.is_empty() || blend != Blend::Normal || *isolate {
+        let layer = Layer { sigma: *blur, opacity: *opacity, mask: mask.as_ref(), matte: matte.as_ref(), filters, backdrop: backdrop.as_ref(), blend };
+        if *blur > MIN_SIGMA || *opacity < 1.0 || mask.is_some() || matte.is_some() || !filters.is_empty() || blend != Blend::Normal || *isolate {
             return self.record_layer(rec, Content::Draws(draws), inner, &layer, &to, depth);
         }
         if let Some(b) = backdrop {
@@ -1387,7 +1393,7 @@ impl Compositor {
     /// lienzo, con el giro ya aplicado (una gaussiana es igual en todas las direcciones), salvo que haya que difuminar algo
     /// deformado: entonces la capa se pinta sin deformar y se deforma al mezclarla.
     fn record_layer(&self, rec: &mut Recording, content: Content, turn: Turn, layer: &Layer, to: &Target, depth: usize) {
-        let Layer { sigma, opacity, mask, filters, backdrop, blend } = *layer;
+        let Layer { sigma, opacity, mask, matte, filters, backdrop, blend } = *layer;
         let draws = match content {
             Content::Draws(d) => d,
             Content::Alone(d) => std::slice::from_ref(d),
@@ -1416,6 +1422,18 @@ impl Compositor {
                 Some(back) => back.bounds([seen[0], seen[1], seen[2] - seen[0], seen[3] - seen[1]]).unwrap_or(b),
                 None => overlap(b, [b[0], b[1], b[0] + limit - 2.0 * f, b[1] + limit - 2.0 * f]),
             },
+        };
+        // De lo que tapa un matte no hace falta nada.
+        let a = match matte.filter(|m| !m.invert) {
+            None => a,
+            Some(m) => {
+                let Some(open) = self.bounds(&m.draws, turn) else { return };
+                let a = overlap(a, open);
+                if a[2] <= a[0] || a[3] <= a[1] {
+                    return;
+                }
+                a
+            }
         };
         let span = |k: usize| {
             let m = reach.min((limit - (a[k + 2] - a[k])) / 2.0 - f).max(0.0);
@@ -1448,13 +1466,31 @@ impl Compositor {
             Content::Alone(d) => self.record_group(rec, d, turn, &inner, depth + 1, true),
         }
 
-        let (src, dims, gain) = self.filtered(rec, &steps, (src, dims), depth, 0);
+        let full = dims;
+        let (mut src, mut dims, gain) = self.filtered(rec, &steps, (src, dims), depth, 0);
+        if let Some(m) = matte {
+            (src, dims) = (self.matted(rec, m, turn, (&src, dims), (inner.area, full), depth), full);
+        }
         let quad = [x0, y0, x1 - x0, y1 - y0];
         let mut u = DrawUniform::new(quad, quad, [0.0; 4], [0.0, 1.0, opacity * gain, 0.0]);
         if let Some(m) = mask {
             u.mask(m, turn);
         }
         self.mix(rec, (&src, dims), u, see, blend, to, depth);
+    }
+
+    /// Una capa, que cubre `area` del lienzo, por lo que deja ver un matte; sale a su tamaño (`full`).
+    fn matted(&self, rec: &mut Recording, matte: &Matte, turn: Turn, src: (&LayerTex, [u32; 2]), (area, full): ([f32; 4], [u32; 2]), depth: usize) -> LayerTex {
+        let shape = self.layer_tex(rec, (depth, 0, MATTE), full);
+        let to = Target { view: shape.view.clone(), canvas: [shape.w as f32, shape.h as f32, area[0], area[1]], area, clip: None, format: self.canvas, sums: false, behind: vec![] };
+        rec.passes.push(Pass { view: shape.view.clone(), clear: Some(wgpu::Color::TRANSPARENT), draws: Vec::new() });
+        self.record(rec, &matte.draws, turn, &to, depth + 1);
+        let dst = self.layer_tex(rec, (depth, 0, MATTED), full);
+        self.effect(rec, "fs_matte", src, (&dst, full), &[(3, wgpu::BindingResource::TextureView(&shape.view))], |u| {
+            u.rect = [0.0, 0.0, full[0] as f32 / shape.w as f32, full[1] as f32 / shape.h as f32];
+            u.params = [f32::from(matte.luma), f32::from(matte.invert), 0.0, 0.0];
+        });
+        dst
     }
 
     /// Una pasada que llena la parte `to.1` de una textura leyendo la parte `from.1` de otra.
@@ -1478,7 +1514,7 @@ impl Compositor {
             use wgpu::TextureFormat as F;
             let limit = self.layer_side();
             let (w, h) = (w.next_multiple_of(256).min(limit).max(old.0), h.next_multiple_of(256).min(limit).max(old.1));
-            let format = if key.1 == 0 && [0, BEFORE, AFTER].contains(&key.2) { self.canvas } else { F::Rgba16Float };
+            let format = if key.1 == 0 && [0, BEFORE, AFTER, MATTE].contains(&key.2) { self.canvas } else { F::Rgba16Float };
             let new = || {
                 let tex = texture(&self.device, w, h, format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
                 LayerTex { w, h, view: tex.create_view(&Default::default()) }
@@ -2399,5 +2435,106 @@ mod tests {
             let want = 0.5 * (1.0 - (y as f32 + 0.5) / 128.0);
             assert!((got[y * N + x] - want).abs() < 0.015, "({x}, {y}): {} en vez de {want}", got[y * N + x]);
         }
+    }
+
+    /// Un cuadro de un color [r, g, b, a].
+    fn tinted(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) -> String {
+        black(x, y, w, h).replace("[0,0,0,1]", &format!("{color:?}"))
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn matte_deja_ver_un_grupo_donde_otros_dibujos_tienen_alfa() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let full = black(0.0, 0.0, 128.0, 128.0);
+        let half = tinted(70.0, 30.0, 20.0, 60.0, [1.0, 0.0, 0.0, 0.5]);
+        let shapes = format!("{},{half}", black(20.0, 30.0, 40.0, 60.0));
+        let mut show = |more: &str| ink(&mut c, &format!(r#"[{{"kind":"group","matte":{{"draws":[{shapes}]{more}}},"draws":[{full}]}}]"#));
+        let got = show("");
+        for (x, y, want) in [(40, 60, 1.0), (21, 31, 1.0), (18, 60, 0.0), (62, 60, 0.0), (80, 60, 0.5), (40, 28, 0.0), (120, 120, 0.0)] {
+            assert!((got[y * N + x] - want).abs() < 0.01, "({x}, {y}): {} en vez de {want}", got[y * N + x]);
+        }
+        assert!((got.iter().sum::<f32>() - 3000.0).abs() < 8.0);
+        let back = show(r#","invert":true"#);
+        for (a, b) in got.iter().zip(&back) {
+            assert!((a + b - 1.0).abs() < 0.01, "al revés: lo que faltaba");
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn matte_con_luma_deja_ver_segun_lo_claro_que_es() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let colors = [([1.0, 1.0, 1.0, 1.0], 1.0), ([0.5, 0.5, 0.5, 1.0], 0.5), ([1.0, 0.0, 0.0, 1.0], 0.2126), ([0.0, 1.0, 0.0, 1.0], 0.7152), ([1.0, 1.0, 1.0, 0.5], 0.5), ([0.0, 0.0, 0.0, 1.0], 0.0)];
+        let strips: Vec<String> = colors.iter().enumerate().map(|(i, (color, _))| tinted(20.0 * i as f32, 0.0, 20.0, 128.0, *color)).collect();
+        for (invert, more) in [(false, ""), (true, r#","invert":true"#)] {
+            let got = ink(&mut c, &format!(r#"[{{"kind":"group","matte":{{"draws":[{}],"luma":true{more}}},"draws":[{}]}}]"#, strips.join(","), black(0.0, 0.0, 128.0, 128.0)));
+            for (i, want) in colors.iter().map(|c| c.1).chain([0.0]).enumerate() {
+                let (seen, want) = (got[64 * N + 20 * i + 4], if invert { 1.0 - want } else { want });
+                assert!((seen - want).abs() < 0.01, "franja {i}, invert {invert}: {seen} en vez de {want}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn matte_corta_lo_ya_difuminado_y_se_junta_con_la_mascara_el_recorte_y_la_opacidad() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let r = [30.0, 30.0, 60.0, 60.0];
+        let matte = |x: f32, w: f32| format!(r#""matte":{{"draws":[{}]}}"#, black(x, 0.0, w, 128.0));
+        for sigma in [5.0, 14.0] {
+            let got = ink(&mut c, &format!(r#"[{{"kind":"group","blur":{sigma},{},"draws":[{}]}}]"#, matte(0.0, 64.0), black(r[0], r[1], r[2], r[3])));
+            for (x, y) in [(30, 60), (20, 60), (50, 30), (62, 60)] {
+                let want = blurred(r, sigma, x, y);
+                assert!((got[y * N + x] - want).abs() < 0.015, "sigma {sigma}, ({x}, {y}): {} en vez de {want}", got[y * N + x]);
+            }
+            assert!(got[60 * N + 65] < 0.01, "el corte es limpio");
+        }
+        let all = r#""opacity":0.5,"clip":{"rect":[0,0,128,64]},"mask":{"kind":"linear","from":[0,0],"to":[128,0],"stops":[[0,1],[1,0]]}"#;
+        let got = ink(&mut c, &format!(r#"[{{"kind":"group",{all},{},"draws":[{}]}}]"#, matte(40.0, 60.0), black(0.0, 0.0, 128.0, 128.0)));
+        for (x, y) in [(30, 30), (50, 30), (90, 30), (102, 30), (50, 70)] {
+            let want = if (40..100).contains(&x) && y < 64 { 0.5 * (1.0 - (x as f32 + 0.5) / 128.0) } else { 0.0 };
+            assert!((got[y * N + x] - want).abs() < 0.015, "({x}, {y}): {} en vez de {want}", got[y * N + x]);
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn matte_se_mueve_con_su_group_tambien_deformado_y_difuminado() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let full = black(0.0, 0.0, 128.0, 128.0);
+        // Un cuarto de vuelta horario en torno al centro: lo de la izquierda pasa a estar arriba.
+        let got = ink(&mut c, &format!(r#"[{{"kind":"group","rotate":[1.5707964,64,64],"matte":{{"draws":[{}]}},"draws":[{full}]}}]"#, black(10.0, 40.0, 20.0, 48.0)));
+        assert!((got.iter().sum::<f32>() - 960.0).abs() < 8.0);
+        assert!(got[20 * N + 64] > 0.99 && got[64 * N + 20] < 0.01);
+        // Con una matriz, y con algo que difuminar, que entonces se pinta sin deformar.
+        for more in ["", r#""blur":3,"#] {
+            let got = ink(&mut c, &format!(r#"[{{"kind":"group",{more}"matrix":[2,0,0,1,10,0],"matte":{{"draws":[{}]}},"draws":[{}]}}]"#, black(10.0, 40.0, 20.0, 48.0), black(-60.0, -60.0, 240.0, 240.0)));
+            for (x, y, want) in [(50, 64, 1.0), (32, 64, 1.0), (28, 64, 0.0), (68, 64, 1.0), (72, 64, 0.0), (50, 38, 0.0), (50, 90, 0.0)] {
+                assert!((got[y * N + x] - want).abs() < 0.02, "{more} ({x}, {y}): {} en vez de {want}", got[y * N + x]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA"]
+    fn matte_vacio_lo_tapa_todo_o_nada_y_vale_dentro_de_otro() {
+        const N: usize = 128;
+        let mut c = Compositor::new(N as u32, N as u32, "#FFFFFF").unwrap();
+        let full = black(0.0, 0.0, 128.0, 128.0);
+        let mut area = |matte: &str| ink(&mut c, &format!(r#"[{{"kind":"group","matte":{matte},"draws":[{full}]}}]"#)).iter().sum::<f32>();
+        assert!(area(r#"{"draws":[]}"#) < 1.0);
+        assert!((area(r#"{"draws":[],"invert":true}"#) - 16384.0).abs() < 1.0);
+        // Lo que tapa puede llevar a su vez una capa y otro matte: aquí, la parte común de dos cuadros.
+        let inner = format!(r#"{{"draws":[{{"kind":"group","opacity":0.5,"matte":{{"draws":[{}]}},"draws":[{}]}}]}}"#, black(40.0, 40.0, 60.0, 60.0), black(10.0, 10.0, 60.0, 60.0));
+        assert!((area(&inner) - 450.0).abs() < 4.0);
+        // Y mezclarse: lo de debajo se ve a través de lo que no deja ver.
+        let blend = format!(r#"[{},{{"kind":"group","blend":"multiply","matte":{{"draws":[{}]}},"draws":[{}]}}]"#, tinted(0.0, 0.0, 128.0, 128.0, [0.5, 0.5, 0.5, 1.0]), black(0.0, 0.0, 64.0, 128.0), tinted(0.0, 0.0, 128.0, 128.0, [0.5, 0.5, 0.5, 1.0]));
+        let got = ink(&mut c, &blend);
+        assert!((got[64 * N + 30] - 0.75).abs() < 0.01 && (got[64 * N + 100] - 0.5).abs() < 0.01, "{} {}", got[64 * N + 30], got[64 * N + 100]);
     }
 }
