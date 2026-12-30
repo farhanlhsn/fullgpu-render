@@ -38,6 +38,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   about a hundred languages and without uploading anything. The JSON is the `Caption[]` of `@remotion/captions`. A voice detector finds where someone speaks, so
   silence and music do not turn into made-up sentences, and it corrects the times of the words at every pause. On an RTX 5060, 8.5 minutes of speech take 18 s. The
   first time it downloads the model (574 MB) and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp), which needs cmake, glslc and a C++ compiler. Tested on Linux.
+- `fullgpu scenes <video> [out.json]` and `detectScenes()`: where a video changes to another scene, by a cut, a dissolve or a fade, as a list of `startFrame` and
+  `durationInFrames` at the fps of a composition (`--fps`). The GPU decodes and shrinks the frames. They are compared following the motion and with the light evened out,
+  and the limits come from the real times of the frames, so no scene shows a frame of its neighbour, not even in files of an uneven frame rate. In a film that was never
+  used to set it up, 177 of 180 cuts with 4 false ones; in two films, 28 of 37 dissolves with 10 false ones (`--no-dissolves` leaves them out). Wipes are hardly ever
+  found. On an RTX 5060, 3 minutes of 1080p take 2.6 to 3 s.
 - `captionPages()` in the SDK groups those words into pages, and `examples/captions.mjs` lights up each one as it is said.
 - `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.

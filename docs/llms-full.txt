@@ -41,6 +41,7 @@ Usage:
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
   fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
                                                            the words that are said and when, on the GPU (transcribe --help)
+  fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -104,6 +105,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
   short or shown with wrong colors. It reads the files but does not decode them, so damage in the middle of one is only seen by `render` and the Studio. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `transcribe`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
+- `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
 Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments, 130 cancelled (Ctrl-C leaves no half-written file).
@@ -207,6 +209,64 @@ there is such a silence. [`examples/captions.mjs`](https://github.com/WassimAara
 
 From a program: `const { captions, language, durationSeconds, warnings } = await transcribe({ input: "voice.mp4" })`, with the options `language`, `prompt`, `model`, `signal`,
 `onLog` and `onProgress({ stage, progress })` (`"download"`, `"build"`, `"listen"`, `"transcribe"`).
+
+## Scenes of a video
+
+```bash
+npx fullgpu scenes film.mp4 scenes.json --fps 30
+```
+
+It finds where a finished video or a long recording changes to another scene, to use its pieces in a composition. The GPU decodes and shrinks the frames, and nothing is
+downloaded or uploaded. Without `scenes.json` it prints the list. The file is `{ fps, durationSeconds, scenes }`, and each scene:
+
+`{ "startFrame": 150, "durationInFrames": 62, "startSeconds": 5.005, "endSeconds": 7.0737, "transition": "cut" }`
+
+- `startFrame` and `durationInFrames` are counted in `--fps`: pass the fps **of the composition**. Without it, they are those of the video.
+- `transition` is how the scene begins: `"cut"`, `"dissolve"`, `"fade"` (through black or another flat color), or `null` for the first one. The frames of a dissolve or a fade
+  belong to no scene, so no scene shows a trace of its neighbours.
+- `--no-dissolves` counts only cuts and fades, and leaves inside its scene what looks like a dissolve. Use it with footage that has none.
+
+In React, `trimBefore` and `trimAfter` take those frames:
+
+```tsx
+import film from "./scenes.json"; // made with --fps 30, the fps of this composition
+
+export const Shot = ({ scene }) => (
+  <OffthreadVideo src={staticFile("film.mp4")} trimBefore={scene.startFrame} trimAfter={scene.startFrame + scene.durationInFrames}
+    style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+);
+export const Film = () => (
+  <Series>
+    {film.scenes.filter((s) => s.durationInFrames >= 45).map((s) => (
+      <Series.Sequence key={s.startFrame} durationInFrames={45}><Shot scene={s} /></Series.Sequence>
+    ))}
+  </Series>
+);
+```
+
+In the SDK, `startFrom` takes seconds:
+
+```js
+import { composition, sequence, video } from "fullgpu-render";
+import film from "./scenes.json" with { type: "json" };
+
+const shots = film.scenes.filter((s) => s.durationInFrames >= 45);
+export default composition({ width: 1920, height: 1080, fps: film.fps, durationInFrames: shots.length * 45 }, () =>
+  shots.map((s, i) => sequence({ from: i * 45, durationInFrames: 45 }, () => [
+    video({ src: "film.mp4", x: 0, y: 0, width: 1920, height: 1080, startFrom: s.startFrame / film.fps }),
+  ])));
+```
+
+What to expect, checked against films marked by hand:
+
+- Cuts: in an animated film of 15 minutes that was never used to set it up, 177 of 180, all on the exact frame, and 4 that are not cuts. In one of 1951, which led to two
+  corrections, 94 of 97 and 3 that are not. Camera movement, flashes and changes of light do not count as cuts.
+- Fades: the 11 of both films. Dissolves: 28 of 37, and 10 that are not dissolves, mostly slow camera moves over fog or sky. Look at them, or use `--no-dissolves`.
+- Wipes (one picture pushing or uncovering another) are hardly ever found.
+- Three minutes of 1080p H.264 take about 3 s on an RTX 5060. Codecs that the GPU cannot decode are slower, with a warning.
+
+From a program, `detectScenes()` does the same: `const { scenes, fps, durationSeconds, warnings } = await detectScenes({ input: "film.mp4", fps: 30 })`, with the options
+`dissolves` (`true`), `signal` and `onProgress({ progress })`.
 
 ## Color and green screen
 

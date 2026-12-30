@@ -24,6 +24,7 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON. Helpers: `paint.mjs` (backgrounds, borders, shadows), `color.mjs`, `filters.mjs`, `matrix.mjs` and `extent.mjs` (3D, what a layer covers), `bitmap.mjs` (pixels made in JS), `sound.mjs` (sound effects and ducking: options and defaults), `grade.mjs` (color grading and chroma key: options and the numbers for the shader) |
 | `sdk/chrome.mjs`, `pages.mjs` | An installed browser over a DevTools pipe, and the pictures it takes of the pages of `<iframe>` (`react/iframe.mjs`). Loaded only when a frame has one |
 | `sdk/transcribe.mjs`, `whisper.mjs`, `captions.mjs` | `fullgpu transcribe`: speech to words with their times (voice detector + whisper.cpp in its own process), where whisper.cpp and the models come from, and pages, SRT and VTT |
+| `sdk/scenes.mjs` | `fullgpu scenes`: from the changes of scene that the engine finds to a list of scenes in frames of a composition |
 | `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
 | `sdk/fonts.mjs`, `media-cache.mjs`, `media-size.mjs` | Project fonts, downloads and their cache in the user's folder, natural sizes |
@@ -35,7 +36,7 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/studio/` | `fullgpu studio`: server, project thread (`worker.mjs`), props form, timeline, and the page in `ui/` |
 | `native/src/` | Engine: `main.rs` (scheduling, `--measure`), `serve.rs` (`--serve`, the Studio), `layout.rs` (JSON schema), `feed.rs` (layout from a file or, in parts, from stdin) |
 | `native/src/`, pictures | `gpu.rs` (wgpu compositor), `paint.rs` (CSS boxes), `matrix.rs`, `text.rs` (cosmic-text), `fonts.rs`, `fontconfig.rs`, `emoji.rs`, `svg.rs` (resvg), `sharp.rs` (raster sizes), `cube.rs` (`.cube` LUTs), `rasters.rs` (which textures each frame needs) |
-| `native/src/`, media | `source.rs` (what an input video is), `develop.rs` (color, rotation, HDR), `ffmpeg.rs`, `zerocopy.rs` (feature), `moments.rs` (which frames of the source each output frame needs), `smooth.rs` (the frames in between of a slowed video), `audio.rs` (sound mixing), `dsp.rs` (its effects and loudness), `export.rs` + `pixels.rs` (output formats) |
+| `native/src/`, media | `source.rs` (what an input video is), `develop.rs` (color, rotation, HDR), `ffmpeg.rs`, `zerocopy.rs` (feature), `moments.rs` (which frames of the source each output frame needs), `smooth.rs` (the frames in between of a slowed video), `scenes.rs` (`--scenes`, where a video changes to another scene), `audio.rs` (sound mixing), `dsp.rs` (its effects and loudness), `export.rs` + `pixels.rs` (output formats) |
 | `shaders/` | WGSL, used by the engine and the player. `compose.wgsl` is the compositor, `paint.wgsl` the CSS boxes, `effects.wgsl` filters and blends, `grade.wgsl` color grading and chroma key, `smooth.wgsl` the optical flow of slow motion, `transitions.wgsl` the shader transitions |
 | `browser/render.mjs`, `server.mjs` | WebGPU + WebCodecs engine of the benchmark (same shaders) and its local server |
 | `scene/`, `tools/bench.mjs` | Benchmark scene and measurement tooling |

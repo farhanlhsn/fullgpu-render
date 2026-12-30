@@ -113,6 +113,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Captions of a voice or a video: run `npx fullgpu transcribe voice.mp3 public/captions.json --language id --json` and draw them from that file; never write the times by
   hand. In React use `createTikTokStyleCaptions()` of `@remotion/captions`, in the SDK `captionPages()`. Read the text before rendering: names are often misspelled, so
   pass them with `--prompt "Name, Other name"` or correct the JSON. The first run takes minutes (574 MB of model, and a build). Details in "Captions from a voice" of the reference.
+- Pieces of a long or finished video: run `npx fullgpu scenes film.mp4 scenes.json --fps 30 --json` (the fps of the composition) and take the scenes from that file; do not
+  look for the cuts by eye. In React, `trimBefore={s.startFrame} trimAfter={s.startFrame + s.durationInFrames}`; in the SDK, `startFrom: s.startFrame / fps`. It does not say
+  what is in each one: look at a still of its middle before choosing. Add `--no-dissolves` if the footage has none. Details in "Scenes of a video" of the reference.
 - Slow motion: `<Video smooth playbackRate={0.25}>` (`smooth: true` in the SDK's `video()`) makes the frames that are missing by following the motion, instead of repeating
   frames. Use it whenever a clip plays slower than it was shot, and look at a still in the middle of the fastest motion: what is very fast or blurred can come out
   deformed, and then a speed closer to 1 looks better. Details in "Smooth slow motion" of the reference.

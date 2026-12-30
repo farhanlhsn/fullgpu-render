@@ -178,6 +178,17 @@ Whisper runs on the same GPU, on your computer: 8.5 minutes of speech take 18 s 
 downloads the model (574 MB) and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp), for which you need cmake, glslc and a C++ compiler. So far it is
 only tested on Linux.
 
+## Scenes of a video
+
+```bash
+npx fullgpu scenes film.mp4 scenes.json --fps 30     # without scenes.json it prints the list
+```
+
+Splits a finished video or a long recording into its scenes, each with the `startFrame` and `durationInFrames` to use in a composition at that fps. It follows the motion
+and evens out the light, so a moving camera or a flash is not taken for a cut, and the frames that mix two scenes belong to neither. Three minutes of 1080p take about 3 s on
+an RTX 5060. In a film of 15 minutes that was never used to set it up, it found 177 of the 180 cuts, with 4 false ones. Dissolves are less certain (28 of 37 in two
+films, with 10 false ones; `--no-dissolves` leaves them out), and wipes are hardly ever found. From a program: `detectScenes()`.
+
 ## What it improves
 
 Remotion and similar tools render each frame in a headless browser, take a screenshot, pipe it to FFmpeg and encode
