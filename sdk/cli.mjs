@@ -349,8 +349,13 @@ async function doctor() {
   add(!!ff?.cuda, "ffmpeg has CUDA decoding", "Use an ffmpeg build with CUDA hwaccel");
   const without = enc ? missingOutputs(enc) : [];
   if (ff) add(!without.length, without.length ? `ffmpeg cannot write: ${without.join(", ")}` : "ffmpeg has the encoders of every output format", "Only needed for those formats: use a full ffmpeg build", true);
-  const bin = await findBinary({ download: false });
-  add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
+  try {
+    const bin = await findBinary({ download: false });
+    add(!!bin, bin ? `Engine: ${bin}` : "Engine not downloaded yet", "It downloads on the first render (or build it: npm run build)", true);
+  } catch (e) {
+    if (!e.olderEngine) throw e;
+    add(false, `Engine: ${e.olderEngine} is too old`, e.message);
+  }
   const { glMissing, glName, hasGl } = await import("./react/gl.mjs");
   if (hasGl()) {
     const why = glMissing();

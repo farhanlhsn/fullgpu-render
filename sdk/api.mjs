@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { parseColor } from "./animation.mjs";
 import { bitmapStore } from "./bitmap.mjs";
-import { startEngine } from "./engine.mjs";
+import { isOlder, startEngine } from "./engine.mjs";
 import { mediaPath } from "./media-cache.mjs";
 import { videoOutput, withDefaults, partOf, stillOutput, parseFrames, frameList, sequenceFiles, outputSize } from "./output.mjs";
 import { describeFields, reviveDates } from "./studio/fields.mjs";
@@ -43,12 +43,25 @@ export function engineMissingMessage(version, status) {
   return `Could not download the engine for v${version} (HTTP ${status}): that release may not have binaries yet, or there is no network. Set FULLGPU_BIN to an engine binary, or build one from a checkout of the repository (npm run build)`;
 }
 
+/** Error cuando el motor no entiende a este código. `downloaded`: es el que se descarga con la versión `version`. */
+export function olderEngine(exe, { downloaded, version }) {
+  const what = `The engine ${exe} is older than this copy of fullgpu-render, which needs things that it does not have`;
+  if (!downloaded) return `${what}. Build it again (npm run build)`;
+  return `${what}: it is the one released with v${version}, and this copy has changes that are not released yet. Build the engine from a checkout of the repository (npm run build) and set FULLGPU_BIN to it, or use the released version: npm install github:${REPO}#v${version}`;
+}
+
+/** El motor, que se descarga si no está. Con uno más viejo que este código, falla. */
 export async function findBinary({ download = true } = {}) {
   const cache = cacheDir({ platform: process.platform, env: process.env, home: homedir(), version: version() });
   const candidates = binaryCandidates({ env: process.env, root: ROOT, cache, platform: process.platform, arch: process.arch });
   const found = candidates.find((p) => existsSync(p));
-  if (found || !download) return found;
   const target = candidates.at(-1);
+  const check = async (exe) => {
+    if (await isOlder(exe)) throw Object.assign(new Error(olderEngine(exe, { downloaded: exe === target, version: version() })), { olderEngine: exe });
+    return exe;
+  };
+  if (found) return check(found);
+  if (!download) return undefined;
   const url = releaseUrl(version(), basename(target));
   console.error(`Downloading the engine (${basename(target)}) from ${url}`);
   const res = await fetch(url);
@@ -56,7 +69,7 @@ export async function findBinary({ download = true } = {}) {
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, Buffer.from(await res.arrayBuffer()));
   if (process.platform !== "win32") chmodSync(target, 0o755);
-  return target;
+  return check(target);
 }
 
 /** Carpeta desde la que se resuelven los medios: la indicada, public/ en proyectos React (como Remotion) o la actual. */

@@ -58,11 +58,16 @@ use export::{Export, Temps};
 use feed::{Cancel, Feed};
 use layout::Stream;
 
+/// Lo que entiende este motor, para que el SDK no use uno más viejo que él. Sube, aquí y en sdk/engine.mjs, cuando el SDK empieza a usar
+/// algo nuevo de él: otro modo, otro campo del layout.
+const SPEAKS: u32 = 1;
+
 fn main() -> anyhow::Result<()> {
     crash::install();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--measure") => Ok(text::serve_measure(&mut text::TextRasterizer::new(), std::io::stdin().lock(), std::io::stdout().lock())?),
+        Some("--version") => Ok(println!("{}", serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "speaks": SPEAKS }))),
         Some("--stream") => cancellable(stream()),
         Some("--audio") => cancellable(audio_only()),
         Some("--serve") if args.len() == 3 => serve::serve(&args[2], std::io::BufReader::new(std::io::stdin()), std::io::stdout()),
@@ -77,7 +82,8 @@ fn main() -> anyhow::Result<()> {
        fullgpu-render --scenes <video>
        fullgpu-render --motion <video>
        fullgpu-render --subjects <video> <faces.onnx> <things.onnx>
-       fullgpu-render --measure  (TextSpec JSON lines on stdin)");
+       fullgpu-render --measure  (TextSpec JSON lines on stdin)
+       fullgpu-render --version");
             let t = Instant::now();
             let mut layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;
             let export = std::mem::take(&mut layout.output);

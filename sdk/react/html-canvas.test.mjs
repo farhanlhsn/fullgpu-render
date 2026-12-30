@@ -315,7 +315,7 @@ test("la captura abre un motor en modo servidor por carpeta, que se vuelve a abr
     assert.deepEqual([a.data.length, a.data[0], b.data.length, b.data[0]], [8 * 4 * 4, 8, 5 * 3 * 4, 6], "los tamaños impares se recortan");
     await assert.rejects(shot(13, 4), /the engine stopped \(code 3\): se cae/);
     assert.equal((await shot(8, 4)).data[0], 8);
-    assert.deepEqual(readFileSync(join(dir, "log"), "utf8").trim().split("\n"), ["--serve", "--serve"]);
+    assert.deepEqual(readFileSync(join(dir, "log"), "utf8").trim().split("\n"), ["--version", "--serve", "--serve"], "la versión se pregunta una vez");
   } finally {
     process.env.FULLGPU_BIN = before ?? "";
     if (before == null) delete process.env.FULLGPU_BIN;

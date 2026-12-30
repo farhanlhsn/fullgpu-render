@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { join, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
 
 test("parseArgs: render con composición, salida y carpeta de medios opcional", () => {
@@ -210,6 +211,18 @@ test("la CLI arranca también a través de un enlace simbólico (npm link, insta
   symlinkSync(fileURLToPath(new URL(".", import.meta.url)), link, "junction");
   const r = spawnSync(process.execPath, [join(link, "cli.mjs"), "--version"], { encoding: "utf8" });
   assert.match(r.stdout, /^\d+\.\d+\.\d+/, `stdout: ${JSON.stringify(r.stdout)} stderr: ${r.stderr}`);
+});
+
+test("doctor avisa de un motor más viejo que la CLI", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async () => {
+  const { mkdtempSync, writeFileSync, chmodSync } = await import("node:fs");
+  const file = join(mkdtempSync(join((await import("node:os")).tmpdir(), "fullgpu-doctor-")), "engine");
+  writeFileSync(file, "#!/bin/sh\necho 'Error: usage: fullgpu-render <layout.json> <media root> <out.mp4>' >&2\nexit 1\n");
+  chmodSync(file, 0o755);
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./cli.mjs", import.meta.url)), "doctor", "--json"], { encoding: "utf8", env: { ...process.env, FULLGPU_BIN: file } });
+  const check = JSON.parse(r.stdout).checks.find((c) => /^Engine/.test(c.label));
+  assert.deepEqual([check.ok, check.optional, check.label], [false, false, `Engine: ${file} is too old`]);
+  assert.match(check.fix, /is older than this copy of fullgpu-render/);
+  assert.equal(r.status, 1);
 });
 
 test("engineMissingMessage explica cómo seguir cuando no hay binario para la versión", () => {

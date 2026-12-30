@@ -1,10 +1,11 @@
 // Tests del motor abierto por stdin, con un motor de mentira (un script de node) que cuenta lo que recibe.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync, mkdtempSync, chmodSync, rmSync } from "node:fs";
+import { writeFileSync, mkdtempSync, chmodSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startEngine } from "./engine.mjs";
+import { SPEAKS, startEngine } from "./engine.mjs";
+import { findBinary, olderEngine } from "./api.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fullgpu-engine-"));
 const fake = (name, body) => {
@@ -74,4 +75,36 @@ test("onLog recibe lo que dice el motor, y el error lleva sus últimas líneas",
 test("mode elige lo que hace el motor", posix, async () => {
   const e = startEngine(fake("mode.cjs", "console.log(JSON.stringify(process.argv.slice(2)))"), { mode: "--audio" });
   assert.deepEqual(await e.finish(), ["--audio"]);
+});
+
+/** Un motor que contesta `line` a lo que sea y acaba con `code`. */
+function answers(line, code) {
+  const file = join(mkdtempSync(join(tmpdir(), "fullgpu-old-")), "engine");
+  writeFileSync(file, `#!/bin/sh\necho '${line}' >&${code ? 2 : 1}\nexit ${code}\n`);
+  chmodSync(file, 0o755);
+  return file;
+}
+
+test("findBinary: un motor más viejo que este código no se usa, y se dice qué hacer", posix, async (t) => {
+  const { FULLGPU_BIN } = process.env;
+  t.after(() => (FULLGPU_BIN == null ? delete process.env.FULLGPU_BIN : (process.env.FULLGPU_BIN = FULLGPU_BIN)));
+  const find = (file) => ((process.env.FULLGPU_BIN = file), findBinary());
+  const old = answers("Error: usage: fullgpu-render <layout.json> <media root> <out.mp4>", 1); // el de v0.5.0
+  await assert.rejects(find(old), (e) => e.message.startsWith(`The engine ${old} is older than this copy of fullgpu-render`) && /npm run build/.test(e.message));
+  await assert.rejects(find(answers(`{"version":"0.5.0","speaks":${SPEAKS - 1}}`, 0)), /is older than/);
+  for (const speaks of [SPEAKS, SPEAKS + 1]) {
+    const file = answers(`{"version":"9.0.0","speaks":${speaks}}`, 0);
+    assert.equal(await find(file), file);
+  }
+  const mine = answers("lo que sea", 1); // un programa propio que envuelve al motor
+  assert.equal(await find(mine), mine);
+});
+
+test("olderEngine: el que se ha descargado es el de la versión publicada", () => {
+  assert.match(olderEngine("/cache/engine", { downloaded: true, version: "0.5.0" }), /released with v0\.5\.0.*not released yet.*FULLGPU_BIN.*#v0\.5\.0/s);
+});
+
+test("el motor y este código dicen el mismo número", () => {
+  const rust = readFileSync(new URL("../native/src/main.rs", import.meta.url), "utf8");
+  assert.equal(Number(/const SPEAKS: u32 = (\d+);/.exec(rust)?.[1]), SPEAKS);
 });

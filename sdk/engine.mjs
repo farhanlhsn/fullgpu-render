@@ -1,8 +1,29 @@
 // Motor abierto mientras se calcula el layout (`fullgpu-render --stream`): recibe una línea JSON por parte (ver
 // native/src/feed.rs) y va renderizando lo que llega, así que calcular y pintar se solapan.
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
+
+/** Lo que hace falta que entienda el motor. Sube, aquí y en native/src/main.rs, cuando el SDK empieza a usar algo nuevo de él. */
+export const SPEAKS = 1;
+
+const asked = new Map();
+/** Si el motor `exe` es más viejo que este código. Los de antes de `--version` contestan con cómo se usan. */
+export function isOlder(exe) {
+  if (!asked.has(exe)) {
+    const answer = new Promise((ok) => {
+      execFile(exe, ["--version"], { timeout: 10000 }, (_, out, err) => {
+        try {
+          ok(JSON.parse(out).speaks < SPEAKS);
+        } catch {
+          ok(/usage: fullgpu-render/.test(err)); // otra cosa puede ser un programa propio que envuelve al motor
+        }
+      }).stdin?.end();
+    });
+    asked.set(exe, answer);
+  }
+  return asked.get(exe);
+}
 
 /**
  * `mode`: "--stream", o "--audio" para sacar solo el sonido. Con `attended` (y lo mismo en la cabecera), stdin sigue abierto hasta
