@@ -7,7 +7,7 @@ use std::io::{BufRead, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::feed::{Aborted, Cancel};
 use crate::layout::{rational, Stream};
@@ -324,14 +324,15 @@ pub struct Frames {
     fps: f64,
     gpu: bool,
     dec: Decoder,
-    /// Veces que se ha esperado a que la GPU tenga memoria.
-    waited: usize,
     got: usize,
     done: bool,
 }
 
-/// Lo que se espera (ms) antes de cada nuevo intento con la GPU llena. Suele ser cosa de un momento: otro render que está acabando.
-const WAITS: [u64; 4] = [250, 500, 1000, 2000];
+/// Lo que se espera a que se vacíe una GPU llena, entre todos los planos: suele ser cosa de un momento, otro render que está acabando.
+const PATIENCE: Duration = Duration::from_secs(4);
+const AGAIN: Duration = Duration::from_millis(300);
+/// Desde cuándo está llena.
+static FULL: Mutex<Option<Instant>> = Mutex::new(None);
 
 impl Frames {
     pub fn open(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
@@ -341,24 +342,27 @@ impl Frames {
             on_cpu(path, stream);
         }
         let dec = Decoder::spawn(&decode_args(path, stream, fps, gpu), frame_bytes(stream, gpu))?;
-        Ok(Self { path: path.into(), stream: stream.clone(), fps, gpu, dec, waited: 0, got: 0, done: false })
+        Ok(Self { path: path.into(), stream: stream.clone(), fps, gpu, dec, got: 0, done: false })
     }
 
     /// Un solo fotograma, sin arrancar CUDA (por CPU tarda la cuarta parte): para buscar en un vídeo arrastrando el cursor.
     pub fn quick(path: &str, stream: &Stream, fps: f64) -> anyhow::Result<Self> {
         let stream = Stream { frames: 1, ..stream.clone() };
         let dec = Decoder::spawn(&decode_args(path, &stream, fps, false), frame_bytes(&stream, false))?;
-        Ok(Self { path: path.into(), stream, fps, gpu: false, dec, waited: 0, got: 0, done: false })
+        Ok(Self { path: path.into(), stream, fps, gpu: false, dec, got: 0, done: false })
     }
 
     fn pull(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         loop {
             if let Some(frame) = self.dec.next_frame()? {
+                if self.got == 0 && self.gpu {
+                    *FULL.lock().unwrap() = None;
+                }
                 self.got += 1;
                 return Ok(Some(frame));
             }
             let (ok, said) = self.dec.finish()?;
-            let Self { path, stream: s, fps, gpu, waited, .. } = self;
+            let Self { path, stream: s, fps, gpu, .. } = self;
             if self.got > 0 {
                 cut_short(path, s, *fps, self.got);
                 damaged(path, s, &said);
@@ -369,9 +373,8 @@ impl Frames {
                 if let Some(last) = ending(path, s, *fps, *gpu) {
                     return Ok(Some(last));
                 }
-            } else if *gpu && full(&said) && *waited < WAITS.len() {
-                thread::sleep(Duration::from_millis(WAITS[*waited]));
-                *waited += 1;
+            } else if *gpu && full(&said) && FULL.lock().unwrap().get_or_insert_with(Instant::now).elapsed() < PATIENCE {
+                thread::sleep(AGAIN);
                 self.dec = Decoder::spawn(&decode_args(path, s, *fps, true), frame_bytes(s, true))?;
                 continue;
             } else if *gpu {
