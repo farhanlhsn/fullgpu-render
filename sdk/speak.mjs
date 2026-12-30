@@ -7,7 +7,7 @@ import { endsSentence } from "./captions.mjs";
 import { getVoice, startVoice } from "./llama.mjs";
 import { probeLater } from "./probe.mjs";
 import { badFps, FPS, writeScenes } from "./scenes.mjs";
-import { checkLanguage, hear, pcmOf, run, spread, wav, WRITE } from "./transcribe.mjs";
+import { checkLanguage, hear, pcmOf, run, spread, sccWarnings, wav, WRITE } from "./transcribe.mjs";
 
 // ---------- El guion ----------
 
@@ -419,7 +419,7 @@ The script is plain text, in Indonesian, English, Spanish and 27 other languages
 
 Outputs, by extension:
   .wav .mp3 .m4a .flac .ogg .opus     the sound (48 kHz, mono)
-  .json .srt .vtt .txt                the words and when they are said, as in \`fullgpu transcribe\`, but spelled as in the
+  .json .srt .vtt .scc .txt           the words and when they are said, as in \`fullgpu transcribe\`, but spelled as in the
                                       script (none, one or more)
 
 Options:
@@ -457,7 +457,7 @@ export function parseSpeakArgs(argv) {
   const [input, out, ...outputs] = files;
   if (!input || !out) throw new Error("speak needs a script and a sound file to write");
   checkOptions({ ...args, out });
-  for (const o of outputs) if (!WRITE[extname(o).toLowerCase()]) throw new Error(`${o}: the captions must end in .json, .srt, .vtt or .txt`);
+  for (const o of outputs) if (!WRITE[extname(o).toLowerCase()]) throw new Error(`${o}: the captions must end in .json, .srt, .vtt, .scc or .txt`);
   if (args.scenes != null && extname(args.scenes).toLowerCase() !== ".json") throw new Error(`${args.scenes}: the scenes must end in .json`);
   const all = [input, out, ...outputs, ...(args.scenes != null ? [args.scenes] : [])].map((f) => resolve(f));
   const twice = all.find((f, i) => all.indexOf(f) !== i);
@@ -496,6 +496,7 @@ export async function main(argv) {
       onLog: (line) => console.error(`${clear}${line}`),
       ...(live && { onProgress: (p) => process.stderr.write(`${clear}${progressText(p)}`) }),
     });
+    warnings.push(...sccWarnings(captions, outputs));
     const texts = outputs.map((o) => [o, WRITE[extname(o).toLowerCase()](captions)]);
     if (list != null) texts.push([list, writeScenes({ fps, durationSeconds, scenes })]);
     for (const [o, text] of texts) {

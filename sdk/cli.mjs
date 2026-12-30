@@ -27,9 +27,11 @@ export const USAGE = `Usage:
                                                            features, missing media
   fullgpu bundle <entry> [CompositionId...] --out <dir>    make a web player of the composition (bundle --help)
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
-  fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
+  fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.scc|.txt>
                                                            the words that are said and when, on the GPU (transcribe --help)
-  fullgpu speak <script.txt> <out.wav> [captions.json|.srt|.vtt|.txt]
+  fullgpu captions <captions> <out.srt|.vtt|.scc...>       captions from one format to another, or into a video for television
+                                                           with --video: CEA-608 and teletext (captions --help)
+  fullgpu speak <script.txt> <out.wav> [captions.json|.srt|.vtt|.scc|.txt]
                                                            a voice that reads a script, on the GPU, and when it says each word
                                                            (speak --help)
   fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
@@ -91,6 +93,9 @@ Options of render:
   --number-of-gif-loops <n>   0 plays once; default: forever
   --sequence            write one image per frame into the output folder; --image-sequence-pattern "element-[frame].[ext]"
   --metadata <key=value>      repeatable
+  --captions <file>     captions for television, that the viewer can turn on (.json of \`transcribe\`, .srt, .vtt or .scc): CEA-608
+                        in .mp4, .mov, .mkv, .ts and .mxf, or DVB Teletext in .ts with --teletext <page> (888 in many countries)
+                        and --captions-language <eng>
 
 Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
@@ -112,7 +117,8 @@ const VALUES = {
   "--codec": "codec", "--crf": "crf", "--video-bitrate": "videoBitrate", "--max-rate": "maxRate", "--buffer-size": "bufferSize",
   "--preset": "preset", "--x264-preset": "x264Preset", "--gop": "gop", "--gop-size": "gop", "--pixel-format": "pixelFormat",
   "--color-space": "colorSpace", "--hdr": "hdr", "--hdr-peak": "hdrPeak", "--prores-profile": "proResProfile", "--dnxhr-profile": "dnxhrProfile", "--audio-codec": "audioCodec", "--audio-bitrate": "audioBitrate",
-  "--sample-rate": "sampleRate", "--loudness": "loudness", "--separate-audio-to": "separateAudioTo", "--every-nth-frame": "everyNthFrame",
+  "--sample-rate": "sampleRate", "--loudness": "loudness", "--separate-audio-to": "separateAudioTo", "--captions": "captions", "--teletext": "teletext", "--captions-language": "captionsLanguage",
+  "--every-nth-frame": "everyNthFrame",
   "--number-of-gif-loops": "numberOfGifLoops", "--frames": "frames", "--image-format": "imageFormat", "--jpeg-quality": "jpegQuality",
   "--image-sequence-pattern": "imageSequencePattern", "--scale": "scale", "--width": "width", "--height": "height", "--fps": "fps",
   "--duration": "duration", "--log": "log",
@@ -378,7 +384,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", match: "./match.mjs", reframe: "./reframe.mjs", scenes: "./scenes.mjs", scopes: "./scopes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", stabilize: "./stabilize.mjs", timeline: "./timeline.mjs", track: "./track.mjs", transcribe: "./transcribe.mjs" };
+const OWN = { bundle: "./bundle.mjs", captions: "./subtitles.mjs", match: "./match.mjs", reframe: "./reframe.mjs", scenes: "./scenes.mjs", scopes: "./scopes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", stabilize: "./stabilize.mjs", timeline: "./timeline.mjs", track: "./track.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {

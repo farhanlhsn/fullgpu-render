@@ -397,7 +397,7 @@ async function run(options, plan, out, choose) {
     const stats = silent ? {} : await engine.finish();
     for (const w of stats.warnings ?? []) p.warnings.add(w);
     told.done();
-    return { p, plan, config, compileMs, stats, silent, totalMs: performance.now() - t0 };
+    return { p, plan, config, spans, compileMs, stats, silent, totalMs: performance.now() - t0 };
   } catch (e) {
     await engine.abort();
     signal?.throwIfAborted();
@@ -418,7 +418,8 @@ const numbers = (o) => ({ ...o, scale: o.scale == null ? 1 : Number(o.scale), ev
  *
  * `entry` (o `composition`, una del SDK), `id`, `out`, `props`, `publicDir`, `frames`, `scale`, `width`, `height`, `fps`, `duration`,
  * `overwrite` y las opciones de salida de la CLI en camelCase, con los nombres de renderMedia() de Remotion (`codec`, `crf`,
- * `videoBitrate`, `pixelFormat`, `proResProfile`, `audioCodec`, `loudness`, `muted`, `everyNthFrame`, `metadata`...). `onProgress` recibe
+ * `videoBitrate`, `pixelFormat`, `proResProfile`, `audioCodec`, `loudness`, `muted`, `everyNthFrame`, `metadata`...). `captions` (un archivo o
+ * un Caption[]) mete en él subtítulos de televisión, con `teletext` y `captionsLanguage`: ver subtitles.mjs. `onProgress` recibe
  * { stage, renderedFrames, totalFrames, progress, fps, etaSeconds }; con `signal` (AbortSignal) se cancela sin dejar nada a
  * medias. `onLog(línea)` recibe lo que dice el motor. Devuelve lo mismo que `fullgpu render --json`.
  *
@@ -429,6 +430,8 @@ export async function render(options) {
   const o = numbers({ ...options, compositionId: options.id ?? options.compositionId, mediaRoot: options.publicDir ?? options.mediaRoot });
   if (!o.out) throw new Error("render needs `out`, the output file");
   let plan = videoOutput(o, o.out);
+  const wanted = o.captions ?? o.teletext ?? o.captionsLanguage;
+  const putCaptions = wanted == null ? null : await (await import("./subtitles.mjs")).captioner(o, { kind: plan.kind, codec: plan.codec, out: o.out });
   if (plan.kind !== "frames") guard([o.out, o.separateAudioTo].filter(Boolean), o.overwrite);
   let files;
   const ran = await run(o, plan, o.out, ({ comp }) => {
@@ -442,8 +445,17 @@ export async function render(options) {
     }
     return { spans, every, files };
   });
-  const { p, config, compileMs, stats, silent, totalMs } = ran;
+  const { p, config, compileMs, stats, silent } = ran;
+  let { totalMs } = ran;
   plan = ran.plan;
+  let captions;
+  if (putCaptions) {
+    const t0 = performance.now();
+    const { warnings, ...made } = await putCaptions({ spans: ran.spans, fps: p.comp.fps });
+    captions = made;
+    for (const w of warnings) p.warnings.add(w);
+    totalMs += performance.now() - t0;
+  }
   return {
     out: o.out,
     composition: p.info.id,
@@ -454,6 +466,7 @@ export async function render(options) {
     ...config.size,
     fps: config.fps,
     ...(files && { files }),
+    ...(captions && { captions }),
     ...(o.part && { part: o.part, container: silent ? null : plan.container }),
     ...(stats.loudness && { loudness: stats.loudness }),
     compileSeconds: seconds(compileMs),
@@ -492,6 +505,7 @@ export async function still(options) {
 }
 
 export { render as renderVideo, still as renderStill };
+export { convertCaptions } from "./subtitles.mjs";
 export { matchColor } from "./match.mjs";
 export { scopes } from "./scopes.mjs";
 export { detectScenes } from "./scenes.mjs";

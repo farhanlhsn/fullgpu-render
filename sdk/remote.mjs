@@ -250,9 +250,11 @@ const extension = (out) => extname(out).slice(1).toLowerCase();
  * `parts`: en cuántos trozos se parte (por defecto uno por servidor; con más, un servidor rápido hace más trozos); solo con h264, h265
  * y av1: lo demás lo hace entero un servidor. `onProgress({ progress, frames, total, parts })`; `signal`: un AbortSignal que lo cancela.
  */
-export async function renderOnServer({ url, token, entry, bundle, composition, props, out, parts, onProgress = () => {}, signal, fetch, ...output }) {
+export async function renderOnServer({ url, token, entry, bundle, composition, props, out, parts, onProgress = () => {}, signal, fetch, captions, teletext, captionsLanguage, ...output }) {
   const options = defined(output);
   let plan = out ? videoOutput(options, out) : null; // lo imposible se sabe sin preguntar a nadie
+  // Los subtítulos se meten aquí al final: no hace falta la GPU ni que el servidor tenga el archivo.
+  const putCaptions = out && (captions ?? teletext ?? captionsLanguage) != null ? await (await import("./subtitles.mjs")).captioner({ captions, teletext, captionsLanguage, signal }, { kind: plan.kind, codec: plan.codec, out }) : null;
   const farm = workersFor({ url, token, entry, bundle, out, signal, fetch }, "renderOnServer");
   try {
     const { width, height, fps, duration } = options;
@@ -289,7 +291,8 @@ export async function renderOnServer({ url, token, entry, bundle, composition, p
     else await joinParts({ parts: videos.map((d) => ({ file: d.file, frames: d.frames })), fps: info.fps / every, audio: done[chunks.length]?.file, out: target, codec: plan.codec, metadata: options.metadata, signal: farm.signal });
     const { file, url: _, part, container, bytes, warnings, compileSeconds, renderFps, totalSeconds, ...result } = done[0];
     const { loudness } = done[chunks.length] ?? done[0]; // la del sonido, que va aparte
-    return { ...result, ...(loudness && { loudness }), out, frames: total, ...(result.durationSeconds != null && { durationSeconds: total / result.fps }), parts: done.map((d) => ({ url: d.url, frames: d.frames, totalSeconds: d.totalSeconds })), warnings: [...new Set(done.flatMap((d) => d.warnings ?? []))] };
+    const { warnings: said = [], ...put } = putCaptions ? await putCaptions({ spans, fps: info.fps }) : {};
+    return { ...result, ...(putCaptions && { captions: put }), ...(loudness && { loudness }), out, frames: total, ...(result.durationSeconds != null && { durationSeconds: total / result.fps }), parts: done.map((d) => ({ url: d.url, frames: d.frames, totalSeconds: d.totalSeconds })), warnings: [...new Set([...done.flatMap((d) => d.warnings ?? []), ...said])] };
   } catch (e) {
     await farm.abandon();
     throw e;

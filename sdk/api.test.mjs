@@ -151,6 +151,19 @@ test("un proyecto sin <iframe> no busca ningún navegador; con uno, y sin él, s
   });
 });
 
+test("captions: lo que no puede ser se dice antes de abrir el motor", posix, async () => {
+  const comp = composition({ width: 64, height: 36, fps: 30, durationInFrames: 3 }, () => [rect({ width: 9, height: 9 })]);
+  const captions = [{ text: "Hi", startMs: 0, endMs: 100 }];
+  rmSync(seen, { force: true });
+  await assert.rejects(render({ composition: comp, out: join(dir, "c.webm"), captions }), /cannot carry/);
+  await assert.rejects(render({ composition: comp, out: join(dir, "c.mp4"), captions, teletext: 888 }), /\.ts/);
+  await assert.rejects(render({ composition: comp, out: join(dir, "c.wav"), captions }), /needs a video/);
+  await assert.rejects(render({ composition: comp, out: join(dir, "c.mp4"), captions: "no.srt" }), /no\.srt not found/);
+  await assert.rejects(render({ composition: comp, out: join(dir, "c.ts"), teletext: 888 }), /--teletext needs --captions/);
+  await assert.rejects(still({ composition: comp, out: join(dir, "c.png"), captions }), /needs a video/);
+  assert.ok(!existsSync(seen));
+});
+
 test("un <iframe> que cambia con el fotograma: una foto por cada uno, y el navegador se cierra al acabar", { skip: posix.skip || (!process.env.FULLGPU_CHROME && "falta FULLGPU_CHROME"), timeout: 60_000 }, async () => {
   const profiles = () => readdirSync(tmpdir()).filter((n) => n.startsWith(`fullgpu-browser-${process.pid}-`));
   const r = await render({ entry: react("framed", FRAME), id: "C", out: out("f.mp4") });

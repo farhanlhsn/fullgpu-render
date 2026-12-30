@@ -356,6 +356,7 @@ const imageFormat = (format) => {
 /** Una carpeta con una imagen por fotograma. */
 function sequenceOutput(o) {
   if (o.codec != null) throw new Error("--sequence writes images: it cannot be used with --codec");
+  if (o.captions != null) throw new Error("--captions needs a video, and this is a set of images");
   if (o.hdr) throw new Error(`images cannot store HDR here: render a video with ${HDR.join(", ")}`);
   const format = imageFormat(o.imageFormat ?? "jpeg");
   const spec = imageSpec(format, o.jpegQuality);

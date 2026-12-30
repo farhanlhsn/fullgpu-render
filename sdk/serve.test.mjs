@@ -1,11 +1,13 @@
 // Tests del servidor de render y de su cliente con renders de mentira: escriben un archivo y avisan de su progreso.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundleId, createRenderServer, parseServeArgs, readRequest, safeJoin } from "./serve.mjs";
+import { readCaptions } from "./subtitles.mjs";
 import { connect, listBundle, readEvents, renderOnServer, ServerError, shareOut, stillOnServer } from "./remote.mjs";
 
 const TOKEN = "0123456789abcdef0123";
@@ -230,6 +232,27 @@ test("renderOnServer deja el vídeo, cuenta el progreso y no deja nada en el ser
   await assert.rejects(renderOnServer({ url: "http://127.0.0.1:1", entry: "promo", out: "x.mp4", crf: 90 }), /--crf for h264/, "sin preguntar a nadie");
   await assert.rejects(renderOnServer({ url, entry: "promo", out, sequence: false }), /unknown field: sequence/);
   await assert.rejects(renderOnServer({ url, entry: "nope", out }), (e) => e instanceof ServerError && e.status === 404);
+});
+
+test("los subtítulos los pone el cliente al final, y el servidor ni se entera", async (t) => {
+  if (!/ libx264 /.test(spawnSync("ffmpeg", ["-hide_banner", "-encoders"], { encoding: "utf8" }).stdout ?? "")) return t.skip("necesita ffmpeg con libx264");
+  const at = folder(t);
+  execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=256x144:r=30:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", join(at, "real.mp4")]);
+  const seen = [];
+  const run = (spec) => {
+    seen.push(spec);
+    if (spec.task !== "info") copyFileSync(join(at, "real.mp4"), spec.out);
+    return { done: Promise.resolve(spec.task === "info" ? INFO : { ...INFO, codec: "h264", frames: 100, warnings: [] }), cancel() {} };
+  };
+  const { url } = await serving(t, { run });
+  const out = join(at, "v.mp4");
+  const captions = [{ text: "Hello there", startMs: 1000, endMs: 2000, pageBreakAfter: true }];
+  const r = await renderOnServer({ url, entry: "promo", out, captions });
+  assert.deepEqual(r.captions, { count: 1, kind: "cea608" });
+  assert.ok(seen.every((s) => !("captions" in (s.options ?? {}))));
+  const [back] = await readCaptions(out);
+  assert.equal(back.text, "Hello there");
+  await assert.rejects(renderOnServer({ url, entry: "promo", out: join(at, "v.webm"), captions }), /cannot carry/);
 });
 
 test("un fotograma suelto, con el formato de su extensión", async (t) => {

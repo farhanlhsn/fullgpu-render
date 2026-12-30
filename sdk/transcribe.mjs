@@ -7,6 +7,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { toSrt, toVtt } from "./captions.mjs";
+import { complaints, ON_AIR, toScc } from "./cea608.mjs";
+import { toCues } from "./cues.mjs";
 import { probeLater } from "./probe.mjs";
 import { dtwPreset, getModel, getWhisper, MODEL, VOICES } from "./whisper.mjs";
 
@@ -18,6 +20,7 @@ Outputs, by extension (one or more):
   .json                 one entry per word: { text, startMs, endMs, timestampMs, confidence, pageBreakAfter }, the
                         Caption[] of @remotion/captions
   .srt, .vtt            subtitles, in lines of up to 42 letters
+  .scc                  captions for television in the United States (CEA-608), in two lines of up to 32 letters
   .txt                  the text alone, one phrase per line
 
 Options:
@@ -284,10 +287,14 @@ export function checkLanguage(language) {
   if (language != null && !/^[a-z]{2,3}$/.test(language)) throw new Error(`language must be a code like id, en or es, not ${language}`);
 }
 
+const scc = (captions) => toScc(toCues(captions, ON_AIR));
+/** Lo que hay que saber de los archivos que se van a escribir: en un .scc no cabe todo. */
+export const sccWarnings = (captions, files) => (files.some((f) => /\.scc$/i.test(f)) ? complaints(scc(captions)) : []);
 export const WRITE = {
   ".json": (c) => `[${c.map((x) => `\n  ${JSON.stringify(x)}`).join(",")}${c.length ? "\n" : ""}]\n`,
   ".srt": toSrt,
   ".vtt": toVtt,
+  ".scc": (c) => scc(c).text,
   ".txt": (c) => c.map((x, i) => (i && !c[i - 1].pageBreakAfter ? x.text : x.text.trimStart()) + (x.pageBreakAfter || i === c.length - 1 ? "\n" : "")).join(""),
 };
 const VALUES = { "--language": "language", "--prompt": "prompt", "--model": "model" };
@@ -309,7 +316,7 @@ export function parseTranscribeArgs(argv) {
   const [input, ...outputs] = files;
   if (!input || !outputs.length) throw new Error("transcribe needs an audio or video file and an output file");
   for (const o of outputs) {
-    if (!WRITE[extname(o).toLowerCase()]) throw new Error(`${o}: the output must end in .json, .srt, .vtt or .txt`);
+    if (!WRITE[extname(o).toLowerCase()]) throw new Error(`${o}: the output must end in .json, .srt, .vtt, .scc or .txt`);
     if (resolve(o) === resolve(input)) throw new Error(`${o}: the input and the output are the same file`);
   }
   return { input, outputs, ...args };
@@ -345,6 +352,7 @@ export async function main(argv) {
       onLog: (line) => console.error(`${clear}${line}`),
       ...(live && { onProgress: (p) => process.stderr.write(`${clear}${progressText(p)}`) }),
     });
+    rest.warnings.push(...sccWarnings(captions, outputs));
     for (const o of outputs) {
       mkdirSync(dirname(resolve(o)), { recursive: true });
       const part = `${resolve(o)}.${process.pid}.part`;

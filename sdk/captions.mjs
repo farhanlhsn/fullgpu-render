@@ -62,8 +62,8 @@ function clock(ms, comma) {
   return `${part(ms / 36e5)}:${part((ms / 6e4) % 60)}:${part((ms / 1000) % 60)}${comma}${part(ms % 1000, 3)}`;
 }
 
-/** Una línea de hasta 42 letras cada vez, que es lo que se lee cómodo. */
-const lines = (captions) => captionPages(captions, { maxWords: Infinity });
+/** Una línea de hasta 42 letras cada vez, que es lo que se lee cómodo; los que vienen de un archivo (cues.mjs) se quedan como estaban. */
+const lines = (captions) => (captions.every((c) => c.pageBreakAfter) ? captions : captionPages(captions, { maxWords: Infinity }));
 
 export const toSrt = (captions) =>
   lines(captions).map((p, i) => `${i + 1}\n${clock(p.startMs, ",")} --> ${clock(p.endMs, ",")}\n${p.text}\n`).join("\n");
