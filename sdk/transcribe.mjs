@@ -123,7 +123,7 @@ export function timeWords(words, speech) {
 }
 
 /** Las palabras sin tiempo propio (o que se pisan) se reparten el de sus vecinas, según sus letras. */
-function spread(w, from, to) {
+export function spread(w, from, to) {
   const ok = (i, j) => w[j].end - w[i].start >= SHORTEST * (j - i + 1);
   for (let i = 0; i < w.length; i++) {
     w[i].start = Math.max(w[i].start, i ? w[i - 1].end : from);
@@ -161,7 +161,7 @@ function reason(said) {
 }
 
 /** Ejecuta un programa: { out, err }. `raw`: la salida como Buffer. */
-function run(cmd, args, { signal, cwd, raw = false } = {}) {
+export function run(cmd, args, { signal, cwd, raw = false } = {}) {
   return new Promise((ok, bad) => {
     signal?.throwIfAborted();
     const p = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
@@ -181,7 +181,8 @@ function run(cmd, args, { signal, cwd, raw = false } = {}) {
   });
 }
 
-function wav(pcm) {
+/** Un WAV de un canal y 16 bits. */
+export function wav(pcm, rate = RATE) {
   const h = Buffer.alloc(44);
   h.write("RIFF", 0);
   h.writeUInt32LE(36 + pcm.length, 4);
@@ -189,8 +190,8 @@ function wav(pcm) {
   h.writeUInt32LE(16, 16);
   h.writeUInt16LE(1, 20);
   h.writeUInt16LE(1, 22);
-  h.writeUInt32LE(RATE, 24);
-  h.writeUInt32LE(RATE * 2, 28);
+  h.writeUInt32LE(rate, 24);
+  h.writeUInt32LE(rate * 2, 28);
   h.writeUInt16LE(2, 32);
   h.writeUInt16LE(16, 34);
   h.write("data", 36);
@@ -198,39 +199,29 @@ function wav(pcm) {
   return Buffer.concat([h, pcm]);
 }
 
+/** El sonido de un archivo, como lo oye hear(): a 16 kHz, mono y de 16 bits. */
+export async function pcmOf(file, { signal } = {}) {
+  // first_pts=0: si el sonido de un vídeo empieza más tarde que la imagen, ese hueco cuenta.
+  return (await run("ffmpeg", ["-v", "error", "-i", resolve(file), "-map", "0:a:0", "-af", `aresample=${RATE}:async=1:first_pts=0`, "-ac", "1", "-f", "s16le", "-"], { signal, raw: true })).out;
+}
+
 /**
- * Las palabras de un sonido o un vídeo: { captions, language, durationSeconds, seconds, warnings }. `captions` es el Caption[] de
- * @remotion/captions. onProgress recibe { stage: "download" | "build" | "listen" | "transcribe", progress }.
+ * Lo que se dice en el sonido `pcm` (ver pcmOf): { parts, language }. Cada trozo: { start, end, speech, captions }. `split`: de los tramos
+ * con voz a los trozos que oye Whisper. `warnings`: donde se apunta lo que haya que avisar.
  */
-export async function transcribe({ input, language, prompt, model, signal, onProgress, onLog = (line) => console.error(line) } = {}) {
-  signal?.throwIfAborted();
-  const began = performance.now();
-  if (!input) throw new Error("transcribe() needs an input: the path of an audio or video file");
-  if (language != null && !/^[a-z]{2,3}$/.test(language)) throw new Error(`language must be a code like id, en or es, not ${language}`);
-  for (const f of [input, model]) if (f != null && !existsSync(f)) throw new Error(`${f} not found`);
-  const { streams } = await probeLater(resolve(input)).catch((e) => Promise.reject(new Error(`could not read ${input}: ${e.why ?? e.message}`)));
-  if (!streams.some((s) => s.codec_type === "audio")) throw new Error(`${input} has no sound`);
+export async function hear(pcm, { split = chunks, language, prompt, model, warnings, signal, onProgress, onLog }) {
   const ready = { signal, onLog, onProgress };
   const programs = await getWhisper(ready);
   const voices = await getModel(VOICES, ready);
   const file = model ? resolve(model) : await getModel(MODEL, ready);
-  const warnings = [];
-  const done = (captions, spoken) => ({ captions, language: spoken, durationSeconds: Math.round(duration * 1000) / 1000, seconds: Math.round(performance.now() - began) / 1000, warnings });
-
-  onProgress?.({ stage: "listen", progress: 0 });
-  // first_pts=0: si el sonido de un vídeo empieza más tarde que la imagen, ese hueco cuenta.
-  const { out: pcm } = await run("ffmpeg", ["-v", "error", "-i", resolve(input), "-map", "0:a:0", "-af", `aresample=${RATE}:async=1:first_pts=0`, "-ac", "1", "-f", "s16le", "-"], { signal, raw: true });
-  const duration = pcm.length / 2 / RATE;
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-transcribe-"));
   let watcher;
   try {
+    onProgress?.({ stage: "listen", progress: 0 });
     writeFileSync(join(dir, "all.wav"), wav(pcm));
     const heard = await run(programs.voices, ["-vm", voices, "-vp", "0", "-np", "-f", "all.wav"], { signal, cwd: dir });
-    const parts = chunks(parseSpeech(heard.out), duration);
-    if (!parts.length) {
-      warnings.push(`no speech found in ${input}`);
-      return done([], language ?? null);
-    }
+    const parts = split(parseSpeech(heard.out), pcm.length / 2 / RATE);
+    if (!parts.length) return { parts, language: language ?? null };
     for (const [i, c] of parts.entries()) writeFileSync(join(dir, `${i}.wav`), wav(pcm.subarray(Math.round(c.start * RATE) * 2, Math.round(c.end * RATE) * 2)));
     const preset = dtwPreset(file);
     if (!preset) warnings.push(`${model}: the times of the words are less exact with a model that is not named like the ones of whisper.cpp (ggml-small.bin, ggml-large-v3.bin...)`);
@@ -252,24 +243,48 @@ export async function transcribe({ input, language, prompt, model, signal, onPro
     const files = parts.flatMap((_, i) => ["-f", `${i}.wav`, "-of", String(i)]);
     const { err } = await run(programs.cli, [...base, "-l", spoken, "-ojf", "-sns", ...(prompt ? ["--prompt", prompt] : []), ...files], { signal, cwd: dir });
     if (/no GPU found/i.test(err)) warnings.push("no GPU found for whisper.cpp (Vulkan): it ran on the CPU, which is much slower");
-    const captions = [];
     let found = null;
     for (const [i, c] of parts.entries()) {
       const json = join(dir, `${i}.json`);
       if (!existsSync(json)) throw new Error(`whisper-cli did not transcribe the part from ${c.start.toFixed(1)} to ${c.end.toFixed(1)} s: ${reason(err)}`);
       const said = JSON.parse(readFileSync(json, "utf8"));
       found ??= said.result?.language ?? null;
-      captions.push(...timeWords(wordsOf(said, c.start), c.speech));
+      c.captions = timeWords(wordsOf(said, c.start), c.speech);
     }
-    if (captions.length) captions[0].text = captions[0].text.trimStart();
-    return done(captions, found);
+    return { parts, language: found };
   } finally {
     watcher?.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-const WRITE = {
+/**
+ * Las palabras de un sonido o un vídeo: { captions, language, durationSeconds, seconds, warnings }. `captions` es el Caption[] de
+ * @remotion/captions. onProgress recibe { stage: "download" | "build" | "listen" | "transcribe", progress }.
+ */
+export async function transcribe({ input, language, prompt, model, signal, onProgress, onLog = (line) => console.error(line) } = {}) {
+  signal?.throwIfAborted();
+  const began = performance.now();
+  if (!input) throw new Error("transcribe() needs an input: the path of an audio or video file");
+  checkLanguage(language);
+  for (const f of [input, model]) if (f != null && !existsSync(f)) throw new Error(`${f} not found`);
+  const { streams } = await probeLater(resolve(input)).catch((e) => Promise.reject(new Error(`could not read ${input}: ${e.why ?? e.message}`)));
+  if (!streams.some((s) => s.codec_type === "audio")) throw new Error(`${input} has no sound`);
+  const warnings = [];
+  const pcm = await pcmOf(input, { signal });
+  const heard = await hear(pcm, { language, prompt, model, warnings, signal, onProgress, onLog });
+  if (!heard.parts.length) warnings.push(`no speech found in ${input}`);
+  const captions = heard.parts.flatMap((c) => c.captions);
+  if (captions.length) captions[0].text = captions[0].text.trimStart();
+  const thousandths = (n) => Math.round(n * 1000) / 1000;
+  return { captions, language: heard.language, durationSeconds: thousandths(pcm.length / 2 / RATE), seconds: thousandths((performance.now() - began) / 1000), warnings };
+}
+
+export function checkLanguage(language) {
+  if (language != null && !/^[a-z]{2,3}$/.test(language)) throw new Error(`language must be a code like id, en or es, not ${language}`);
+}
+
+export const WRITE = {
   ".json": (c) => `[${c.map((x) => `\n  ${JSON.stringify(x)}`).join(",")}${c.length ? "\n" : ""}]\n`,
   ".srt": toSrt,
   ".vtt": toVtt,

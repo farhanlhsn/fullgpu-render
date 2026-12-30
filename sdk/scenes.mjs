@@ -43,8 +43,8 @@ export function scenesOf({ fps: own, start, end, changes }, fps = own, { dissolv
   return scenes;
 }
 
-const badFps = (fps) => !(Number.isFinite(fps) && fps > 0);
-const FPS = "fps must be a number above 0";
+export const badFps = (fps) => !(Number.isFinite(fps) && fps > 0);
+export const FPS = "fps must be a number above 0";
 
 /** Lo que imprime el motor al mirar `file`. */
 async function look(file, { signal, onProgress }) {
@@ -92,6 +92,12 @@ export async function detectScenes({ input, fps, dissolves = true, signal, onPro
     seconds: Math.round(performance.now() - began) / 1000,
     warnings: found.warnings,
   };
+}
+
+/** El .json de una lista de escenas, con una en cada línea. */
+export function writeScenes({ fps, durationSeconds, scenes }) {
+  const list = scenes.map((s) => `\n  ${JSON.stringify(s)}`).join(",");
+  return `{ "fps": ${fps}, "durationSeconds": ${durationSeconds}, "scenes": [${list}${list ? "\n" : ""}] }\n`;
 }
 
 export function parseScenesArgs(argv) {
@@ -147,9 +153,7 @@ export async function main(argv) {
     if (output) {
       mkdirSync(dirname(resolve(output)), { recursive: true });
       const part = `${resolve(output)}.${process.pid}.part`;
-      const { fps: at, durationSeconds } = rest;
-      const list = scenes.map((s) => `\n  ${JSON.stringify(s)}`).join(",");
-      writeFileSync(part, `{ "fps": ${at}, "durationSeconds": ${durationSeconds}, "scenes": [${list}${list ? "\n" : ""}] }\n`);
+      writeFileSync(part, writeScenes({ ...rest, scenes }));
       renameSync(part, resolve(output));
     }
     if (json) {

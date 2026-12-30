@@ -26,9 +26,12 @@ export const VOICES = { url: huggingFace("ggml-org/whisper-vad", "ggml-silero-v6
 const PROGRAMS = ["whisper-cli", "whisper-vad-speech-segments"];
 const exe = process.platform === "win32" ? ".exe" : "";
 
-export function whisperFolder({ env = process.env, platform = process.platform, home = homedir() } = {}) {
-  const base = `${platform === "win32" ? (env.LOCALAPPDATA ?? `${home}/AppData/Local`) : (env.XDG_CACHE_HOME ?? `${home}/.cache`)}/fullgpu-render`;
-  return { programs: env.FULLGPU_WHISPER ?? `${base}/whisper/${VERSION}`, models: `${base}/models` };
+export const cacheFolder = ({ env = process.env, platform = process.platform, home = homedir() } = {}) =>
+  `${platform === "win32" ? (env.LOCALAPPDATA ?? `${home}/AppData/Local`) : (env.XDG_CACHE_HOME ?? `${home}/.cache`)}/fullgpu-render`;
+
+export function whisperFolder(where = {}) {
+  const base = cacheFolder(where);
+  return { programs: (where.env ?? process.env).FULLGPU_WHISPER ?? `${base}/whisper/${VERSION}`, models: `${base}/models` };
 }
 
 /** Descarga `source` ({ url, bytes, sha256 }) en `file`, que solo aparece si está entero y es el que se esperaba. */
@@ -62,7 +65,7 @@ export async function fetchChecked({ url, bytes, sha256 }, file, { signal, onPro
   return file;
 }
 
-const megabytes = (n) => `${n < 1e7 ? (n / 1e6).toFixed(1) : Math.round(n / 1e6)} MB`;
+export const megabytes = (n) => `${n < 1e7 ? (n / 1e6).toFixed(1) : Math.round(n / 1e6)} MB`;
 
 /** Un modelo de la caché, descargado si falta. */
 export async function getModel(source, { onLog, ...options } = {}) {
