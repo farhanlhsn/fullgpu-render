@@ -121,6 +121,7 @@ function check(o) {
   }
   if (has("gop")) c.gop = number(c.gop, "--gop", { min: 1, integer: true });
   if (has("sampleRate")) c.sampleRate = number(c.sampleRate, "--sample-rate", { min: 8000, max: 192000, integer: true });
+  if (has("loudness")) c.loudness = number(c.loudness, "--loudness", { min: -70, max: -5 });
   if (has("jpegQuality")) c.jpegQuality = number(c.jpegQuality, "--jpeg-quality", { min: 0, max: 100 });
   if (has("everyNthFrame")) c.everyNthFrame = number(c.everyNthFrame, "--every-nth-frame", { min: 1, integer: true });
   if (has("scale")) {
@@ -274,6 +275,7 @@ function soundOutput(o, codec, container) {
   const only = SOUND_ONLY[codec];
   const silent = codec === "gif" || o.muted;
   if (only && o.muted) throw new Error(`--muted leaves nothing in a ${codec} file`);
+  if (o.loudness != null && silent) throw new Error(`--loudness needs sound (this one is ${codec === "gif" ? "a GIF" : "muted"})`);
   if (o.separateAudioTo && (only || silent)) throw new Error(`--separate-audio-to needs a video with sound (this one is ${only ? "only audio" : codec === "gif" ? "a GIF" : "muted"})`);
   const own = { mp3: "mp3", aac: "aac", wav: "pcm-16" }[codec];
   const target = o.separateAudioTo ? extension(o.separateAudioTo) : container;
@@ -289,7 +291,7 @@ function soundOutput(o, codec, container) {
   if (o.audioBitrate && !a.bitrate) throw new Error(`--audio-bitrate does not apply to ${name}, which is not compressed`);
   const sampleRate = o.sampleRate ?? 48000;
   if (name === "opus" && ![48000, 24000, 16000, 12000, 8000].includes(sampleRate)) throw new Error(`opus only works at 48000, 24000, 16000, 12000 or 8000 Hz (got --sample-rate ${sampleRate})`);
-  const spec = { encoder: a.encoder, options: a.bitrate ? [["b", o.audioBitrate ?? "192K"]] : [], rate: sampleRate, container: fromFile ? target : a.temp };
+  const spec = { encoder: a.encoder, options: a.bitrate ? [["b", o.audioBitrate ?? "192K"]] : [], rate: sampleRate, container: fromFile ? target : a.temp, ...(o.loudness != null && { loudness: o.loudness }) };
   return {
     any: !silent,
     spec,

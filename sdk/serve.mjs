@@ -40,7 +40,7 @@ const TYPES = {
 /** Opciones de render() y still() que puede traer un encargo. Las que dicen dónde escribir o qué leer no están. */
 const OUTPUT = new Set([
   "codec", "crf", "videoBitrate", "maxRate", "bufferSize", "preset", "x264Preset", "gop", "pixelFormat", "colorSpace", "proResProfile",
-  "audioCodec", "audioBitrate", "sampleRate", "muted", "enforceAudioTrack", "everyNthFrame", "numberOfGifLoops", "imageFormat",
+  "audioCodec", "audioBitrate", "sampleRate", "loudness", "muted", "enforceAudioTrack", "everyNthFrame", "numberOfGifLoops", "imageFormat",
   "jpegQuality", "scale", "width", "height", "fps", "duration", "frames", "metadata",
 ]);
 

@@ -11,6 +11,7 @@ import { extentOf, overlaps, turnAbout } from "./extent.mjs";
 import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
 import * as mat from "./matrix.mjs";
 import { shownSize } from "./natural-size.mjs";
+import { soundOptions, tail as ringing } from "./sound.mjs";
 import { FontBook } from "./fonts.mjs";
 import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
@@ -80,6 +81,13 @@ export const transition = (props, before, after) => ({ type: "transition", ...pr
  * Audio: { src, from, startFrom (s), durationInSeconds, volume, playbackRate, preservePitch }. volume (1 = el del archivo) se lee
  * en cada fotograma: interpolate(frame, ...) hace un fundido. preservePitch: false cambia el tono con la velocidad, como una cinta.
  * at: segundo de la fuente que suena en este fotograma, como en video.
+ * Antes del volumen, y siempre en este orden (ver sound.mjs; también en un video() con volume):
+ *   denoise: true, o los dB que baja como mucho el ruido de fondo (12).
+ *   loudness: LUFS a los que se pone el archivo entero, para que unas voces y otras suenen igual de fuertes.
+ *   audioEffects: [{ type: "highpass" | "lowpass", frequency, q }, { type: "lowshelf" | "highshelf" | "peak", frequency, gain, q },
+ *   { type: "compressor", threshold, ratio, attack, release, knee, makeup }, { type: "limiter", ceiling, release },
+ *   { type: "reverb", decay, mix, damping, preDelay }], en Hz, dB y segundos. No cambian mientras suena.
+ * duck: true, o { amount (12 dB), threshold, attack, hold, release, under: src | [src] }: baja mientras suenan los demás, o solo `under`.
  */
 export const audio = (props) => ({ type: "audio", ...props });
 /**
@@ -430,9 +438,10 @@ function simplify(points, eps = 5e-4) {
 
 /**
  * Un sonido que cambia de velocidad llega como un tramo por fotograma: une los seguidos de la misma fuente en uno con `times`, los
- * puntos [fotograma, segundo de la fuente] por los que pasa. `step`: de cuántos en cuántos fotogramas se ha mirado.
+ * puntos [fotograma, segundo de la fuente] por los que pasa. `step`: de cuántos en cuántos fotogramas se ha mirado. `changed(src)`: sus
+ * efectos han cambiado por el camino.
  */
-function ramps(clips, fps, step) {
+function ramps(clips, fps, step, changed) {
   const out = [];
   for (const c of clips) {
     const [f] = c.levels.keys();
@@ -443,11 +452,12 @@ function ramps(clips, fps, step) {
     // El inicio de una <Sequence> que empieza en cada fotograma está redondeado a fotogramas: si cuadra, vale lo que da la velocidad.
     const rounded = c.at == null && Math.abs(c.from - f) < 1e-6;
     const at = c.at ?? c.startFrom + ((f - c.from) / fps) * c.rate;
-    const [ahead] = out.filter((r) => r.ramp && r.next === f && r.span === c.span && r.src === c.src && r.preservePitch === c.preservePitch).sort((a, b) => Math.abs(a.due - at) - Math.abs(b.due - at));
+    const [ahead] = out.filter((r) => r.ramp && r.next === f && r.span === c.span && r.src === c.src && r.preservePitch === c.preservePitch).sort((a, b) => (b.treated === c.treated) - (a.treated === c.treated) || Math.abs(a.due - at) - Math.abs(b.due - at));
     const joins = ahead && Math.abs(ahead.due - at) < RAMP.gap * step;
     const due = joins && rounded && Math.abs(ahead.due - at) <= step / fps + 1e-9 ? ahead.due : at;
     const next = { next: f + step, due: due + (c.rate * step) / fps };
     if (joins) {
+      if (ahead.treated !== c.treated) changed(c.src);
       Object.assign(ahead, next).ramp.push([f, due]);
       for (const [k, v] of c.levels) ahead.levels.set(k, v);
     } else out.push({ ...c, ...next, levels: new Map(c.levels), ramp: [[f, at]], alone: c });
@@ -466,7 +476,7 @@ function ramps(clips, fps, step) {
  * `first` es el fotograma que será el 0 de la salida, `step`, de cuántos en cuántos se han mirado, y `limit`, los segundos que
  * se oyen como mucho desde `first`.
  */
-function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels, times }, { first, fps, step = 1, limit = Infinity }) {
+function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileShown, levels, times, treated }, { first, fps, step = 1, limit = Infinity }) {
   let [fromSec, srcStartSec, durationSec] = [from / fps, startFrom, seconds];
   const shown = [...levels.keys()];
   if (whileShown) {
@@ -501,7 +511,7 @@ function soundClip({ src, from, startFrom, seconds, rate, preservePitch, whileSh
   if ((rate !== 1 || times) && !preservePitch) clip.preservePitch = false;
   if (!fixed) clip.volume = simplify(points);
   else if (level !== 1) clip.volume = level;
-  return clip;
+  return Object.assign(clip, treated);
 }
 
 const even = (v) => Math.max(2, Math.ceil(v / 2) * 2);
@@ -754,15 +764,36 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     return [node.radius > 0 || sticksOut ? { kind: "group", clip: { rect: q, radius: corners.radius }, draws: [d] } : d];
   };
 
+  /** Ruta desde la carpeta de los medios de lo que hay que descargar o decodificar; lo demás, como está. */
+  const localSrc = async (src) => (isRemote(src) || isData(src) ? fromRoot(mediaRoot, isData(src) ? dataFile(src) : await download(src)) : src);
+
+  const treatments = new Map(); // las opciones de cada sonido ya revisadas: las iguales son el mismo objeto
+  const treatment = (node) => {
+    const { denoise, loudness, audioEffects, duck } = node;
+    if (denoise == null && loudness == null && audioEffects == null && duck == null) return undefined;
+    const key = JSON.stringify([node.src, denoise, loudness, audioEffects, duck]);
+    if (!treatments.has(key)) treatments.set(key, soundOptions(node));
+    return treatments.get(key);
+  };
+  const changing = new Set();
+  const steady = (src) => changing.has(src) || (changing.add(src), warn(`the effects, loudness, denoise and duck of ${src} cannot change while it plays: the first ones are used`));
+
   /** Anota que un sonido está en este fotograma y con qué volumen. */
   const hear = (key, node, ctx, props) => {
     const volume = node.volume ?? 1;
-    if (!Number.isFinite(volume)) throw new Error(`the volume of ${node.src} must be a number (got ${volume} in frame ${ctx.start + ctx.frame})`);
+    const frame = ctx.start + ctx.frame;
+    if (!Number.isFinite(volume)) throw new Error(`the volume of ${node.src} must be a number (got ${volume} in frame ${frame})`);
+    const treated = treatment(node);
+    if (clips.has(key) && clips.get(key).treated !== treated) {
+      // El mismo sonido dos veces a la vez, con otros efectos, es otro; si no, es que han cambiado.
+      if (clips.get(key).levels.has(frame)) key += `|${JSON.stringify(treated)}`;
+      else steady(node.src);
+    }
     if (!clips.has(key)) {
       const { src, preservePitch = true, whileShown = false } = node;
-      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, at: node.at, levels: new Map(), span, ...props });
+      clips.set(key, { src, preservePitch, whileShown, rate: node.playbackRate ?? 1, startFrom: node.startFrom ?? 0, at: node.at, treated, levels: new Map(), span, ...props });
     }
-    clips.get(key).levels.set(ctx.start + ctx.frame, Math.max(0, volume));
+    clips.get(key).levels.set(frame, Math.max(0, volume));
   };
 
   let drawn; // el fotograma que se está compilando
@@ -1000,7 +1031,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   async function walk(node, ctx, draws) {
     if (!node) return; // como React: "", 0, false, null y undefined no pintan nada
     // Una URL se descarga (una vez) y una data: URL se escribe: el motor lee archivos.
-    if (isRemote(node.src) || isData(node.src)) node = { ...node, src: fromRoot(mediaRoot, isData(node.src) ? dataFile(node.src) : await download(node.src)) };
+    if (isRemote(node.src) || isData(node.src)) node = { ...node, src: await localSrc(node.src) };
+    if (node.duck?.under) node = { ...node, duck: { ...node.duck, under: await Promise.all([node.duck.under].flat().map(localSrc)) } };
     if (Array.isArray(node)) {
       for (const n of node) await walk(n, ctx, draws);
       return;
@@ -1352,13 +1384,14 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     else planes.push({ m, node: group({}, [n]), ctx, backface, shared: true });
   }
 
-  const sounds = ramps([...clips.values()], fps, every).flatMap(({ span: { first, last, at }, ...c }) => {
+  const sounds = ramps([...clips.values()], fps, every, steady).flatMap(({ span: { first, last, at }, ...c }) => {
     const clip = soundClip(c, { first, fps, step: every, limit: spans ? (Math.min(last, durationInFrames) - first) / fps : Infinity });
     if (clip && at) clip.fromSec = round5(clip.fromSec + (at * every) / fps);
     return clip ?? [];
   });
   const file = sounds[0]?.src;
   const audio = file ? { file, clips: sounds.map(({ src, ...c }) => (src === file ? c : { file: src, ...c })) } : null;
+  if (sounds.some(ringing)) audio.endSec = round5((frameCount * every) / fps);
   await book.report([...texts, ...svgs], measure);
   if (sink) {
     await deliver(Infinity);

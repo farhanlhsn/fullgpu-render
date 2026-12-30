@@ -4,6 +4,7 @@
 import { activeEffects, EffectImage, EffectVideo } from "./effect-chain.mjs";
 import { createElement as h, Fragment, passThrough } from "./runtime.mjs";
 import { media, tapped, timed, timeline } from "./remotion.mjs";
+import { soundProps } from "../sound.mjs";
 
 const OWN = ["trimBefore", "playbackRate", "loop", "loopBehavior"]; // los entiende media()
 const Media = ({ tag, effects, effectsOutputSize, ...props }) => {
@@ -14,7 +15,7 @@ const Media = ({ tag, effects, effectsOutputSize, ...props }) => {
   const { __media, src, ...rest } = el.props;
   const { now, config } = timeline();
   const shown = h(EffectVideo, { ...rest, src, media: __media, now, fps: config.fps, effects, effectsOutputSize });
-  return h(Fragment, null, h("audio", { src, __media }), tapped(shown));
+  return h(Fragment, null, h("audio", { ...soundProps(rest), src, __media }), tapped(shown));
 };
 const component = (tag) => (props) =>
   timed(

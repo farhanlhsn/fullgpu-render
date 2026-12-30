@@ -288,7 +288,8 @@ export async function renderOnServer({ url, token, entry, bundle, composition, p
     if (whole) await move(done[0].file, target);
     else await joinParts({ parts: videos.map((d) => ({ file: d.file, frames: d.frames })), fps: info.fps / every, audio: done[chunks.length]?.file, out: target, codec: plan.codec, metadata: options.metadata, signal: farm.signal });
     const { file, url: _, part, container, bytes, warnings, compileSeconds, renderFps, totalSeconds, ...result } = done[0];
-    return { ...result, out, frames: total, ...(result.durationSeconds != null && { durationSeconds: total / result.fps }), parts: done.map((d) => ({ url: d.url, frames: d.frames, totalSeconds: d.totalSeconds })), warnings: [...new Set(done.flatMap((d) => d.warnings ?? []))] };
+    const { loudness } = done[chunks.length] ?? done[0]; // la del sonido, que va aparte
+    return { ...result, ...(loudness && { loudness }), out, frames: total, ...(result.durationSeconds != null && { durationSeconds: total / result.fps }), parts: done.map((d) => ({ url: d.url, frames: d.frames, totalSeconds: d.totalSeconds })), warnings: [...new Set(done.flatMap((d) => d.warnings ?? []))] };
   } catch (e) {
     await farm.abandon();
     throw e;

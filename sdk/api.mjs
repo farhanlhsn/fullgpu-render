@@ -416,7 +416,7 @@ const numbers = (o) => ({ ...o, scale: o.scale == null ? 1 : Number(o.scale), ev
  *
  * `entry` (o `composition`, una del SDK), `id`, `out`, `props`, `publicDir`, `frames`, `scale`, `width`, `height`, `fps`, `duration`,
  * `overwrite` y las opciones de salida de la CLI en camelCase, con los nombres de renderMedia() de Remotion (`codec`, `crf`,
- * `videoBitrate`, `pixelFormat`, `proResProfile`, `audioCodec`, `muted`, `everyNthFrame`, `metadata`...). `onProgress` recibe
+ * `videoBitrate`, `pixelFormat`, `proResProfile`, `audioCodec`, `loudness`, `muted`, `everyNthFrame`, `metadata`...). `onProgress` recibe
  * { stage, renderedFrames, totalFrames, progress, fps, etaSeconds }; con `signal` (AbortSignal) se cancela sin dejar nada a
  * medias. `onLog(línea)` recibe lo que dice el motor. Devuelve lo mismo que `fullgpu render --json`.
  *
@@ -453,6 +453,7 @@ export async function render(options) {
     fps: config.fps,
     ...(files && { files }),
     ...(o.part && { part: o.part, container: silent ? null : plan.container }),
+    ...(stats.loudness && { loudness: stats.loudness }),
     compileSeconds: seconds(compileMs),
     renderFps: Math.round(stats.fps ?? 0),
     totalSeconds: seconds(totalMs),

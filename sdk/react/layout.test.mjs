@@ -376,6 +376,17 @@ test("<Audio> y <Video> con sonido se mezclan con su volumen y su velocidad", as
   assert.deepEqual(warnings, []);
 });
 
+test("los efectos, la sonoridad, el ruido y el duck de <Audio> y <Video> llegan al motor", async () => {
+  const warnings = [];
+  const { clips } = await mix(() => [
+    h(Video, { key: 1, src: "charla.mp4", denoise: true, loudness: -16, audioEffects: [{ type: "highpass", frequency: 80 }], ...box }),
+    h(Audio, { key: 2, src: "/musica.mp3", loop: true, duck: { amount: 9, under: "/charla.mp4" } }),
+  ], warnings);
+  assert.deepEqual([clips[0].denoise, clips[0].loudness, clips[0].effects], [12, -16, [{ type: "highpass", frequency: 80, q: 0.707 }]]);
+  assert.deepEqual(clips.slice(1).map((c) => [c.file, c.duck.amount, c.duck.under]), Array(3).fill(["musica.mp3", 9, ["charla.mp4"]]), "cada vuelta, con el archivo que se busca escrito como en su tramo");
+  assert.deepEqual(warnings, []);
+});
+
 test("un <Audio> que solo está en algunos fotogramas suena solo en ellos, y uno que se silencia calla", async () => {
   const some = await mix((f) => f >= 90 && f < 120 && h(Audio, { src: "a.mp3" }));
   assert.deepEqual(some.clips, [{ fromSec: 3, srcStartSec: 3, durationSec: 1 }]);

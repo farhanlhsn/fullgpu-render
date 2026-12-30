@@ -298,6 +298,7 @@ export function media(tag, props) {
   const name = tag === "video" ? "Video" : "Audio";
   if (src == null) throw new Error(`<${name}> needs a src`);
   const file = localMedia(src);
+  if (rest.duck?.under) rest.duck = { ...rest.duck, under: [rest.duck.under].flat().map(localMedia) };
   const before = trimBefore ?? startFrom ?? 0;
   const after = trimAfter ?? endAt;
   const outer = t.rate ?? 1;

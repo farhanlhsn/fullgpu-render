@@ -60,6 +60,8 @@ Options of render:
   --color-space <s>     bt709 (default) or bt2020-ncl
   --prores-profile <p>  proxy, light, standard, hq (default), 4444, 4444-xq (these two keep transparency)
   --audio-codec <c>, --audio-bitrate <192K>, --sample-rate <48000>   aac, mp3, opus or pcm-16
+  --loudness <LUFS>     how loud the whole mix is, with true peaks up to -1 dBTP: -14 for YouTube or Spotify, -16 for
+                        podcasts, -23 for European broadcast (default: as mixed)
   --muted, --enforce-audio-track, --separate-audio-to <file>
   --frames <range>      5, 0-59, 100- or 0-29,60-89 (inclusive)
   --every-nth-frame <n> render one of every n frames (a GIF at 30 fps with 2 plays at 15)
@@ -85,7 +87,7 @@ const VALUES = {
   "--codec": "codec", "--crf": "crf", "--video-bitrate": "videoBitrate", "--max-rate": "maxRate", "--buffer-size": "bufferSize",
   "--preset": "preset", "--x264-preset": "x264Preset", "--gop": "gop", "--gop-size": "gop", "--pixel-format": "pixelFormat",
   "--color-space": "colorSpace", "--prores-profile": "proResProfile", "--audio-codec": "audioCodec", "--audio-bitrate": "audioBitrate",
-  "--sample-rate": "sampleRate", "--separate-audio-to": "separateAudioTo", "--every-nth-frame": "everyNthFrame",
+  "--sample-rate": "sampleRate", "--loudness": "loudness", "--separate-audio-to": "separateAudioTo", "--every-nth-frame": "everyNthFrame",
   "--number-of-gif-loops": "numberOfGifLoops", "--frames": "frames", "--image-format": "imageFormat", "--jpeg-quality": "jpegQuality",
   "--image-sequence-pattern": "imageSequencePattern", "--scale": "scale", "--width": "width", "--height": "height", "--fps": "fps",
   "--duration": "duration", "--log": "log",
@@ -242,7 +244,9 @@ function hooks(args, signal) {
 async function render(args, signal) {
   const { files, ...result } = await api.render(hooks(args, signal));
   const timing = `compiled in ${result.compileSeconds.toFixed(1)} s, rendered at ${result.renderFps} fps (total ${result.totalSeconds.toFixed(1)} s)`;
-  return { result: files ? { ...result, files } : result, text: `${args.out}: ${result.frames} frames, ${result.renderFps ? timing : `total ${result.totalSeconds.toFixed(1)} s`}` };
+  const { loudness: l } = result;
+  const level = l ? `\nloudness: ${l.input} LUFS mixed, ${l.output} LUFS in the file (true peak ${l.peak} dBTP)` : "";
+  return { result: files ? { ...result, files } : result, text: `${args.out}: ${result.frames} frames, ${result.renderFps ? timing : `total ${result.totalSeconds.toFixed(1)} s`}${level}` };
 }
 
 async function still(args, signal) {

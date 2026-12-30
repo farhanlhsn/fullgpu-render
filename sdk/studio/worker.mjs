@@ -431,7 +431,8 @@ async function sound({ sel, from, seconds }) {
   const comp = { ...p.full, render: async (ctx) => (await breathe(), p.full.render(ctx)) };
   const { audio } = await compile(comp, { mediaRoot, probe, sizeOf, bitmaps: null, range: [first, Math.min(durationInFrames, Math.ceil((from + seconds) * fps))] });
   if (!audio) return null;
-  return soundWindow({ ...audio, clips: audio.clips.map((c) => ({ ...c, fromSec: c.fromSec + first / fps })) }, from, from + seconds);
+  const whole = { ...audio, ...(audio.endSec != null && { endSec: durationInFrames / fps }), clips: audio.clips.map((c) => ({ ...c, fromSec: c.fromSec + first / fps })) };
+  return soundWindow(whole, from, from + seconds);
 }
 
 // ---------- Turnos: primero lo que se ha pedido, luego los fotogramas siguientes y, cuando no hay nada, el repaso ----------

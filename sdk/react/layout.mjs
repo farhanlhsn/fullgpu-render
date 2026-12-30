@@ -13,6 +13,7 @@ import { share } from "./flex.mjs";
 import { SVG_STYLE, svgMarkup, svgNatural, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
+import { soundProps } from "../sound.mjs";
 import { Cells } from "./cells.mjs";
 import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } from "./effects.mjs";
 import { expand, GRID_PROPS, isGrid } from "./grid.mjs";
@@ -2542,7 +2543,7 @@ function sound(b, warn) {
   if (media.muted) return null;
   if ((props.toneFrequency ?? 1) !== 1) warn(`<${tag} toneFrequency> is not supported yet: the pitch does not change`);
   if (props.audioStreamIndex) warn(`<${tag} audioStreamIndex> is not supported yet: the first audio track plays`);
-  return { volume: media.volume, preservePitch: media.preservePitch, whileShown: true };
+  return { volume: media.volume, preservePitch: media.preservePitch, whileShown: true, ...soundProps(props) };
 }
 
 function audioNode(b, { fps, warn }) {

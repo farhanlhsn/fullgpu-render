@@ -121,6 +121,17 @@ test("soundWindow deja los tramos que suenan entre dos instantes, empezando cerc
   assert.equal(soundWindow(null, 0, 2), null);
 });
 
+test("soundWindow: con efectos va el tramo entero, y con duck, también lo que suena un poco antes y un poco después", () => {
+  const reverb = { fromSec: 0, srcStartSec: 0, durationSec: 3, effects: [{ type: "reverb", decay: 1.5, preDelay: 0.5, mix: 1, damping: 0 }] };
+  const audio = { file: "a.mp3", endSec: 30, clips: [reverb] };
+  assert.deepEqual(soundWindow(audio, 4, 6), audio, "aún resuena");
+  assert.equal(soundWindow(audio, 5, 7), null);
+  const duck = { amount: 12, threshold: -40, attack: 0.5, hold: 0.5, release: 1 };
+  const voice = (fromSec) => ({ file: "voz.mp3", fromSec, srcStartSec: 0, durationSec: 1 });
+  const { clips } = soundWindow({ file: "a.mp3", clips: [{ fromSec: 0, srcStartSec: 0, durationSec: 60, duck }, voice(6.4), voice(7.5), voice(12.4), voice(13)] }, 10, 12);
+  assert.deepEqual(clips.slice(1).map((c) => c.fromSec), [7.98, 12.4], "la voz que acabó hace menos de 1,5 s y la que empieza en menos de 0,5");
+});
+
 test("describeError da el archivo y la línea del proyecto, con el código de alrededor", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fullgpu-studio-"));
   const file = join(dir, "roto.mjs");

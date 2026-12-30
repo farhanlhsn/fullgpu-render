@@ -1,6 +1,7 @@
 // Lo que el Studio manda al motor (`--serve`, ver native/src/serve.rs): layouts de un solo fotograma cuyos ids dependen del
 // contenido, así que un texto, una imagen o un vídeo que ya está en la GPU no se vuelve a preparar, y tramos del sonido.
 import { createHash } from "node:crypto";
+import { tail, treated } from "../sound.mjs";
 
 const hash = (...parts) => createHash("sha1").update(JSON.stringify(parts)).digest("base64url").slice(0, 16);
 const round = (v) => Math.round(v * 1e4) / 1e4;
@@ -110,7 +111,14 @@ const LEAD = 0.5;
 
 /** Tramos de `audio` que suenan entre los segundos `from` y `to`, para mezclar solo ese trozo; null si no suena nada. */
 export function soundWindow(audio, from, to) {
-  const clips = (audio?.clips ?? []).flatMap((c) => {
+  const all = audio?.clips ?? [];
+  if (!all.some((c) => c.fromSec < to && c.fromSec + c.durationSec + tail(c) > from)) return null;
+  // Lo que baja a los demás cuenta desde un poco antes, y hasta un poco después de lo que se oye.
+  const far = (seconds) => Math.max(0, ...all.map((c) => (c.duck ? seconds(c.duck) + 0.02 : 0)));
+  [from, to] = [from - far((d) => d.hold + d.release), to + far((d) => d.attack)];
+  const clips = all.flatMap((c) => {
+    // Los efectos dependen de lo que ha sonado antes: el motor necesita el tramo entero, y ya decodifica solo lo que hace falta.
+    if (treated(c)) return [c];
     const end = Math.min(c.fromSec + c.durationSec, to);
     if (c.fromSec >= to || end <= from) return [];
     // El motor decodifica desde el principio del tramo: se le acerca. Con otra velocidad, fija o no, no se puede sin que se note la unión.
@@ -120,5 +128,5 @@ export function soundWindow(audio, from, to) {
     if (skip && Array.isArray(c.volume)) out.volume = c.volume.map(([t, v]) => [t - skip, v]);
     return [out];
   });
-  return clips.length ? { ...audio, clips } : null;
+  return { ...audio, clips };
 }

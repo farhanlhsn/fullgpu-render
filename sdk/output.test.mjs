@@ -1,7 +1,7 @@
 // Tests de las opciones de salida: qué se le pide al motor con cada combinación, y qué combinaciones se rechazan.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize, jpegScale, nvencQuality, CODECS } from "./output.mjs";
+import { videoOutput, withDefaults, stillOutput, parseFrames, frameList, sequenceFiles, outputSize, jpegScale, nvencQuality, partOf, CODECS } from "./output.mjs";
 
 const spec = (options, out, ctx = {}) => videoOutput(options, out).engine({ fps: 30, seconds: 2, transparent: "implicit", ...ctx });
 const opts = (s) => Object.fromEntries(s.video.options);
@@ -102,6 +102,16 @@ test("sonido: el códec de cada contenedor, y cuánto dura", () => {
   const apart = sound({ separateAudioTo: "voz.mp3" }, "a.mp4");
   assert.deepEqual([apart.encoder, apart.container, apart.file.endsWith("voz.mp3"), apart.silence], ["libmp3lame", "mp3", true, true]);
   assert.equal(videoOutput({ muted: true }, "a.mp4").sound, false);
+});
+
+test("--loudness va con el sonido, también por partes, y no con una salida sin él", () => {
+  assert.equal(spec({ loudness: "-14" }, "a.mp4").audio.loudness, -14);
+  assert.equal(spec({ loudness: -16 }, "a.mp3").audio.loudness, -16);
+  assert.equal("loudness" in spec({}, "a.mp4").audio, false);
+  assert.equal(partOf(videoOutput({ loudness: -14 }, "a.mp4"), "audio").engine({ fps: 30, seconds: 2 }).audio.loudness, -14);
+  assert.throws(() => videoOutput({ loudness: -14 }, "a.gif"), /--loudness needs sound \(this one is a GIF\)/);
+  assert.throws(() => videoOutput({ loudness: -14, muted: true }, "a.mp4"), /--loudness needs sound \(this one is muted\)/);
+  assert.throws(() => videoOutput({ loudness: 3 }, "a.mp4"), /--loudness must be a number from -70 to -5 \(got 3\)/);
 });
 
 test("gif: se repite sin fin si no se dice nada; 0 es una sola vez", () => {

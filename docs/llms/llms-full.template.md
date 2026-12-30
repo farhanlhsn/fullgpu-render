@@ -68,8 +68,34 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
 - **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
   frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched. In React components texts and boxes
   sit on whole pixels of the output, as in Chrome, so a line height can change slightly between scales.
+- **Loudness.** `--loudness -14` (LUFS, measured as in ITU-R BS.1770) sets how loud the whole mix is, with true peaks up to -1 dBTP: -14 for YouTube or Spotify,
+  -16 for podcasts, -23 for European broadcast. The result says how loud it was and how loud it is now.
 - `calculateMetadata` may return `defaultCodec`, `defaultPixelFormat`, `defaultProResProfile`, `defaultVideoImageFormat` and `defaultSampleRate`.
 - Flags of Remotion that have no meaning here (`--gl`, `--concurrency`...) are accepted, so existing scripts keep working.
+
+## Treating the sound
+
+`audio()` and `video()` in the SDK, and every `<Audio>` and `<Video>` in React components, take these options. They apply in this order, before `volume`:
+
+- `denoise: true` lowers steady background noise (hiss, a fan) by up to 12 dB; a number from 0 to 40 changes how much. It finds the noise in the quietest moments of the file.
+- `loudness: -16` brings the whole file to that many LUFS, so that voices recorded at different levels match.
+- `audioEffects`: a list, applied in order. Frequencies in Hz, gains and levels in dB, times in seconds; these are the defaults, and `frequency` and `gain` have none:
+  - `{ type: "highpass", frequency: 80, q: 0.707 }` and `lowpass`: cut what is below or above.
+  - `{ type: "peak", frequency: 3000, gain: 4, q: 1 }`, `lowshelf` and `highshelf` (`q: 0.707`): equalizer bands.
+  - `{ type: "compressor", threshold: -24, ratio: 3, attack: 0.005, release: 0.15, knee: 6, makeup: 0 }`: evens out loud and quiet parts.
+  - `{ type: "limiter", ceiling: -1, release: 0.1 }`: no true peak goes over the ceiling.
+  - `{ type: "reverb", decay: 1.5, mix: 0.25, damping: 0.5, preDelay: 0.02 }`: a room. It keeps ringing after the clip ends, until the end of the video.
+- `duck: true` lowers this sound while others play, and starts just before they do. `duck: { amount: 12, threshold: -40, attack: 0.2, hold: 0.4, release: 0.6, under: "voice.mp3" }`:
+  `amount` dB while the others are over `threshold` dBFS; `hold` keeps it down in short pauses; `under` (a `src` or a list) says which sounds count,
+  by default all that have no `duck`.
+
+```tsx
+<Audio src={staticFile("voice.mp3")} denoise loudness={-16} audioEffects={[{ type: "highpass", frequency: 80 }, { type: "compressor" }]} />
+<Audio src={staticFile("music.mp3")} loop volume={0.6} duck />
+```
+
+They cannot change while a sound plays (`volume` can): the first values stay, with a warning. The turns of a `loop` go through the effects as one sound. With `--frames`, effects
+start from silence on the first frame.
 
 ## Rendering from JavaScript
 
@@ -183,6 +209,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
   straight line. `playbackRate` keeps the pitch unless `preservePitch: false`.
+  It also takes the treatment of the sound, as `video` with a `volume` does: `denoise`, `loudness`, `audioEffects` and `duck` (see Treating the sound).
 - `group({ x, y, scale, rotate, opacity, blur, clip, mask }, children)`: translates, scales, rotates (degrees, clockwise; both from
   the group origin) and fades a subtree. `blur` is the radius in px of CSS `filter: blur()`: the children are blurred
   together as one layer. `rect`, `image`, `svg`, `video` and `text` also take `rotate` (around their center; `text` around its
@@ -294,6 +321,8 @@ Semantics to keep in mind:
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
   keeps the pitch in `remotion`'s components and changes it in `@remotion/media`'s; set `preservePitch` to choose.
   A sound plays only on the frames where its component is mounted. Mono files play at full level on both channels.
+  They also take `denoise`, `loudness`, `audioEffects` and `duck` (see Treating the sound), which Remotion does not have: it ignores them, and TypeScript only
+  accepts them spread, `{...{ duck: true }}`.
 - `src` of images, videos, sounds, GIFs and Lottie files, and `url()` in a `background`, can be an `https://` or `data:` URL. Downloads are kept for 14 days in the user's cache folder
   (`FULLGPU_MEDIA_CACHE` changes it).
 - `<Sequence>` wraps children in an `AbsoluteFill` unless `layout="none"`, like Remotion, and `useCurrentFrame()`
@@ -444,6 +473,8 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
 - **Videos** are decoded by the browser, with their rotation and transparency, also when their speed changes or they go backwards, and so are their sounds. A file that it cannot decode (ProRes, MPEG-4 Part 2, MJPEG, HEVC in some browsers) is not
   shown, and an `error` event gives its name: H.264, VP9 and AV1 are safe. HDR and BT.2020 videos are shown with the colors of the browser, and a warning says that
   they are not the ones of the render.
+- Sounds have the same effects as in a render, computed in the page. The first time a file with `denoise` or `loudness` plays, it is read whole. After a seek,
+  effects start from silence, so a reverb takes a moment to build up; `duck` may start to lower the music a little later than in a render.
 - Media and fonts from other sites need CORS. If the props choose the media, bundle with `--all-assets`. In browsers without `ImageDecoder` a GIF shows its first
   frame and warns. A composition without a background is shown on black, like in an MP4.
 - What the page cannot show gives a `warning` event and a line in the console, once.
