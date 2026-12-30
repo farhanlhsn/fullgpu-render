@@ -62,7 +62,8 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
 | Output | Codec | Drawn and encoded on |
 |---|---|---|
 | `.mp4`, `.mkv`, `.ts` | `h264` (default), `h265`, `av1` (not in `.ts`) | GPU |
-| `.mov` | `prores` (default, profile `hq`), `h264`, `h265` | ProRes: CPU |
+| `.mov` | `prores` (default, profile `hq`), `dnxhr`, `h264`, `h265` | ProRes, DNxHR: CPU |
+| `.mxf` | `dnxhr` (default, profile `hq`), `prores`, `h264` | DNxHR, ProRes: CPU |
 | `.webm` | `vp8` (default), `vp9`, `av1` | VP8, VP9: CPU, slower |
 | `.gif` | `gif` | CPU |
 | `.mp3`, `.wav`, `.aac`, `.m4a` | only the sound | CPU |
@@ -72,6 +73,14 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
   numbers (18 is close to lossless, 28 is small) and is translated to the NVENC setting that looks the same.
 - **Transparency.** ProRes `4444`, PNG and WebP keep it. VP8, VP9 and GIF keep it if the SDK composition has `background: "transparent"`, or with
   `--pixel-format yuva420p` (`--image-format png` for a GIF). Everything else is painted over the background, or over black.
+- **HDR.** `--hdr pq` (HDR10) or `--hdr hlg` (HLG, the one of phones and television) gives a 10-bit BT.2020 video, with `h265` (default), `av1`, `vp9`, `prores` or
+  `dnxhr`. HDR videos in the composition keep their light and their colors instead of being converted to SDR, also through blurs, `grade`, opacity and transitions.
+  Everything else keeps the brightness it has in SDR: white is at 203 nits (BT.2408). Light above 1000 nits is cut off in HLG. `--hdr-peak 4000` says how bright the
+  screen was on which an HDR10 video was made (default 1000). Its MaxCLL and MaxFALL are left out, which means unknown. Images, GIF and H.264 cannot be HDR, and
+  `mixBlendMode` other than `plus-lighter` and `screen` cuts HDR light off at white. The Studio, `still` and the web player show SDR.
+- **For editing programs and broadcast.** DNxHR: `--dnxhr-profile lb`, `sq`, `hq` (default), `hqx` (10 bits, default with `--hdr`) or `444`; at least 256x120. MXF
+  needs 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 100, 119.88 or 120 fps, and its sound is PCM at 48 kHz. `--audio-codec pcm-24` gives 24-bit sound in `.mov`,
+  `.mkv`, `.mp4` and `.wav`; it is the default of `.mxf` and `dnxhr`.
 - **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
   frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched. In React components texts and boxes
   sit on whole pixels of the output, as in Chrome, so a line height can change slightly between scales.
@@ -741,7 +750,7 @@ color tags of the file are honored.
 - **Transparency** of WebM (VP8, VP9), ProRes 4444, QuickTime Animation, GIF and animated WebP. The SDK keeps it unless `transparent: false`; in React,
   `<OffthreadVideo>` needs `transparent`, as in Remotion, and the other components always keep it. Without it, a WebM is decoded on the GPU.
 - 4:2:2 and 4:4:4 videos keep all their color and, in a 10-bit output, their 10 bits. In 4K they are the slowest ones: a ProRes 422 renders at about 35 fps on an RTX 5060.
-- **HDR** (HLG and PQ) and BT.2020 colors are converted to SDR as Chrome does. `toneMapped: false` (`toneMapped={false}` in React) leaves them as stored.
+- **HDR** (HLG and PQ) and BT.2020 colors are converted to SDR as Chrome does, unless the output is HDR (`--hdr`, see Output formats). `toneMapped: false` (`toneMapped={false}` in React) leaves them as stored.
   Dolby Vision profile 5 and HDR in a video with transparency are not converted: a warning says so.
 - **Problems.** A file that cannot be read stops the render, and is an error of `check`. A damaged file, one that is cut short (its last picture stays on screen) and one
   without a video track give a warning that names the file, and the render goes on.

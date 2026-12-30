@@ -157,11 +157,14 @@ Firefox there needs `dom.webgpu.enabled` in `about:config`.
 ```bash
 npx fullgpu render src/index.tsx Promo promo.mp4 --codec h265 --crf 20     # also av1
 npx fullgpu render src/index.tsx Promo promo.mov --prores-profile 4444     # transparent, for editors
+npx fullgpu render src/index.tsx Promo promo.mp4 --hdr hlg                 # HDR; --hdr pq for HDR10
+npx fullgpu render src/index.tsx Promo promo.mxf                           # DNxHR in MXF, for broadcast
 npx fullgpu render src/index.tsx Promo promo.gif --every-nth-frame 2 --scale 0.5
 npx fullgpu render src/index.tsx Promo part.mp4 --frames 60-119
 ```
 
-H.264, H.265 and AV1 stay on the GPU. VP8, VP9, ProRes, GIF, MP3, WAV and image sequences are encoded on the CPU. The same from JavaScript:
+H.264, H.265 and AV1 stay on the GPU. VP8, VP9, ProRes, DNxHR, GIF, MP3, WAV and image sequences are encoded on the CPU. In an HDR output, HDR footage keeps its light and
+its colors, and titles and graphics stay as bright as in SDR. The same from JavaScript:
 `import { render, still, getCompositions } from "fullgpu-render"`.
 
 `fullgpu serve` turns a machine with a GPU into a render server, and `renderOnServer()` sends it work, or splits a video over several: see
@@ -439,7 +442,8 @@ Early preview: the API may change. It is not a browser: most of the CSS that vid
 - [x] Stylesheets, Tailwind, web fonts, CSS grid
 - [x] 3D transforms, filters, blend modes
 - [x] Live preview with a timeline, and a player for web pages
-- [x] H.265, AV1, ProRes, GIF, WebM, transparency
+- [x] H.265, AV1, ProRes, DNxHR, MXF, GIF, WebM, transparency
+- [x] HDR output (HDR10 and HLG)
 - [x] Render servers, and one video split over several GPUs
 - [x] Zero-copy decode/encode on Linux (CUDA↔Vulkan), opt-in
 - [ ] Zero-copy on Windows (D3D12↔Vulkan)

@@ -79,6 +79,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   the face, with a typical error of 5 to 7 % of its size. It can miss faces.
 - `fullgpu scopes <video | image> [scopes.png]` and `scopes()`: the waveform, RGB parade, vectorscope and histogram of one or more frames (`--at`), as a picture, and as numbers: the
   darkest and the brightest levels of the picture and of each color, how much of it is pure white or pure black, and its saturation. The Studio has them live, in its Scopes tab.
+- HDR output: `--hdr pq` (HDR10) and `--hdr hlg`, in 10-bit BT.2020 with H.265, AV1, VP9, ProRes or DNxHR. HDR videos keep their light and their colors, also through blurs,
+  color grading and transitions, and everything else is as bright as in SDR (white at 203 nits). HDR10 files say on which screen they were made (`--hdr-peak`). An HDR clip
+  that only passes through comes out with an average difference of 0 and an RMS of 0.5 of 1023 levels in ProRes. It stays on the GPU: 129 fps in 1080p and 126 in 4K on an
+  RTX 5060, for 141 and 130 in SDR. Layout JSON: `output.color` also takes `bt2020-pq` and `bt2020-hlg`, with an optional `output.peak`.
+- DNxHR (`--codec dnxhr`, `--dnxhr-profile`), MXF files (`.mxf`) and 24-bit sound (`--audio-codec pcm-24`), for editing programs and broadcast. The Studio offers MXF and both kinds of HDR.
 - `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
   sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
   each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.

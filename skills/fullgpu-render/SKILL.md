@@ -47,9 +47,9 @@ Never render the whole video blind. Work in this order and read every JSON resul
 
 If the user wants to look and adjust things themselves, start `npx fullgpu studio <entry>`: a live preview with a timeline and a form for the props.
 
-The extension of the output chooses the format: `.mp4` (H.264; `--codec h265` or `av1` for smaller files), `.mov` (ProRes, for editors), `.webm`, `.gif`, `.mp3`. Add
+The extension of the output chooses the format: `.mp4` (H.264; `--codec h265` or `av1` for smaller files), `.mov` (ProRes, for editors), `.mxf` (DNxHR, for broadcast), `.webm`, `.gif`, `.mp3`. Add
 `--crf 18` for more quality, `--frames 60-119` for a part, `--scale 0.5` for a quick draft. Transparent video: `--prores-profile 4444` with `.mov`, or `--pixel-format
-yuva420p` with `.webm`.
+yuva420p` with `.webm`. HDR: `--hdr hlg` or `--hdr pq` (HDR10); only useful when the composition has HDR videos.
 
 Media paths and `staticFile()` resolve from `--public-dir` (default `./public` for Remotion entries, else the current
 directory). Pass `--props '<json>'` for Remotion input props.
