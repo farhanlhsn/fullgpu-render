@@ -564,6 +564,11 @@ impl Compositor {
 
     /// Prepara la GPU sin saber aún el tamaño del vídeo, que se pone con `resize`.
     pub fn open() -> anyhow::Result<Self> {
+        // El motor abre uno. Las pruebas, varios a la vez, y la biblioteca de Vulkan se cae si dos cargan el driver al mismo tiempo.
+        #[cfg(test)]
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        #[cfg(test)]
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
