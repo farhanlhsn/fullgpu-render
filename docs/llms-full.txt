@@ -47,6 +47,8 @@ Usage:
   fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
   fullgpu stabilize <video> <out.json|out.mp4>             a shaky handheld video as if it were on a tripod or on rails: data for
                                                            <Video stabilize>, or a new video (stabilize --help)
+  fullgpu reframe <video> <out.json|out.mp4>               a wide video made tall or square, following the person in it: data for
+                                                           <Video reframe>, or a new video (reframe --help)
   fullgpu match <clip> <reference> [grade.json]            the color correction that makes a clip look like another one, shot
                                                            with other camera or light (match --help)
   fullgpu timeline <entry> [CompositionId] <folder>        a project for Premiere Pro or DaVinci Resolve, with the videos as clips
@@ -117,6 +119,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
 - `transcribe` and `speak`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
 - `stabilize`: `{ ok, command, files, zoom, shake: { before, after }, frames, durationSeconds, seconds, warnings }`
+- `reframe`: `{ ok, command, files, aspect, empty, apart, frames, durationSeconds, seconds, warnings }`, and `width` and `height` when it writes a video
 - `timeline`: `{ ok, command, out, composition, width, height, fps, frames, clips: { videos, photos, layers, sounds }, files, seconds, warnings }`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
@@ -428,6 +431,47 @@ With `.mp4`, `.mov`, `.mkv` or `.webm` instead of `.json` it writes the steady v
 From a program, `stabilize()` does the same: `const { steady, zoom, shake, warnings } = await stabilize({ input: "walk.mp4" })`, with the options `maxZoom` (`1.2`), `out` (a video to
 write), `signal` and `onProgress({ progress })`. `steady` is what goes in the `.json`.
 
+## From wide to tall, following the person
+
+`fullgpu reframe` finds who is in a video and writes which part of each frame to show, to turn a wide video into a tall or square one (Reels, TikTok, Shorts) or the other way round:
+
+```bash
+npx fullgpu reframe public/talk.mp4 src/talk.json
+```
+
+```jsx
+import crop from "./talk.json";
+<Video src={staticFile("talk.mp4")} reframe={crop} style={{ width: 1080, height: 1920 }} />
+```
+
+In the SDK, `video({ src: "talk.mp4", width: 1080, height: 1920, reframe: JSON.parse(readFileSync("talk.json", "utf8")) })`. The original file is the one that is used, so nothing is
+encoded twice, and it goes with any trim, `playbackRate`, `at`, `smooth`, `loop`, `stabilize`, `grade` and the rest. It fills the box, so `objectFit` and `objectPosition` do not
+count. The file has to be the same one: after cutting or converting it, run it again. With `.mp4`, `.mov`, `.mkv` or `.webm` instead of `.json` it writes the cropped video, with
+its sound, for other programs. HDR comes out as SDR there.
+
+- `--aspect` is the shape to crop to: `9:16` (the default), `4:5`, `1:1`, `16:9`... Give it that of the box where the video goes. In a box of another shape it still works, but what
+  fits was decided for the first one.
+- The new video has the size of the piece that is cropped: 608x1080 from 1920x1080. `--size 1080x1920` gives another one, instead of `--aspect`. Enlarging adds no detail.
+- In each scene it follows one: the one who is seen the largest, the most centred and for the longest, and a face counts more than a back. Those next to them are seen too if they fit.
+  Without people it follows an animal, a vehicle or a ball. Without any of them it stays in the middle.
+- The picture stays still while the person fits in it, follows them gently if they move away, and changes right at the cuts. If the one it follows goes and another one stays, it
+  moves to that one, or jumps when they are far apart.
+- `empty` is the part of the video, from 0 to 1, where it found nobody, and `apart` the part where somebody else who matters does not fit. There are warnings for both.
+- It looks at the pictures and not at the sound: **it does not know who is speaking**. In a conversation with two people far apart in the same shot, cut the clip into sequences, and
+  give each one its own `objectPosition` instead of `reframe`, or show both, one above the other, with two `<Video>`.
+- Text in the picture (titles, subtitles, slides) gets cut. For those scenes use `objectFit: "contain"`, for example over the same video with `objectFit: "cover"` and a blur.
+- It often misses creatures and drawings, and it can take a dark shape for a person: look at stills of the scenes that matter.
+- A `<Video>` with `effects` ignores it, with a warning: put the effects on a video that `fullgpu reframe` has already written.
+- Measured on 82 frames of three films, live action, animation and the 1930s, in which what had to be seen was marked by hand: it is whole in the picture in 63, against 44 for the
+  middle of the frame. Where a face is seen, 25 of 29. On an RTX 5060, a minute of 1080p takes 4 s, or 8 s with the new video.
+
+The first time it downloads two models that find faces (YuNet, MIT) and things (YOLOX-Nano, Apache 2.0), 4 MB in all, to the same folder as those of `transcribe`. They run on this
+computer.
+
+From a program, `reframe()` does the same: `const { crop, empty, apart, warnings } = await reframe({ input: "talk.mp4", aspect: "9:16" })`, with the options `aspect` (also a number, width
+divided by height), `out` (a video to write), `width` and `height` (its size, instead of `aspect`), `signal`, `onLog(line)` and `onProgress({ progress })`. `crop` is what goes in
+the `.json`.
+
 ## Going on in a video editor
 
 `fullgpu timeline` turns a composition into a project that Adobe Premiere Pro (File > Import) and DaVinci Resolve (File > Import > Timeline) read, for someone who wants to go
@@ -617,7 +661,8 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   For a **speed that changes** pass `at`, the second of the file to show in this frame, instead of `startFrom` and `playbackRate`:
   `video({ src, at: interpolate(frame, [0, 60, 120], [0, 1, 5]), ... })`. It can stop and go backwards, and the sound follows it; `audio` takes it too.
   `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
-  `smooth: true` makes the frames that a slowed clip lacks (see Smooth slow motion), and `stabilize` takes the shake out (see Steadying a shaky video).
+  `smooth: true` makes the frames that a slowed clip lacks (see Smooth slow motion), `stabilize` takes the shake out (see Steadying a shaky video), and `reframe` shows the part
+  where the person is in a box of another shape (see From wide to tall).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
@@ -732,6 +777,7 @@ Semantics to keep in mind:
   sound follows the speed.
 - `smooth` on any of those videos makes the frames that a slowed clip lacks. Remotion does not have it (see Smooth slow motion).
 - `stabilize` on any of those videos takes the shake out of a handheld clip. Remotion does not have it (see Steadying a shaky video).
+- `reframe` on any of those videos fills its box with the part of the picture where the person is, instead of `objectFit`. Remotion does not have it (see From wide to tall).
 - `<Matte by={...}>` of `fullgpu-render/matte` shows its children only through another layer. Remotion does not have it (see Track mattes).
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the

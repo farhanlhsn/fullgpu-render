@@ -129,6 +129,10 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   SDK's `video()`), with the same file and any trim or speed. It enlarges the picture up to 20 %, so check with stills that nothing important is lost at the edges, and lower
   `--max-zoom` if it is. Read `warnings`: they say where it still shakes. Do not use it on footage from a tripod or on a shake that is there on purpose. Details in "Steadying a
   shaky video" of the reference.
+- A wide clip for a tall or square video (Reels, TikTok, Shorts): run `npx fullgpu reframe public/talk.mp4 src/talk.json --aspect 9:16 --json`, import the JSON and pass it as
+  `<Video reframe={crop}>` (`reframe` in the SDK's `video()`), with the same file and any trim or speed. It keeps the main person of each scene in the picture. Read `warnings`: they
+  say how much of the video has nobody to follow, or people too far apart to be seen together. Look at a still of each scene: it does not know who is speaking, it cuts titles that
+  are part of the picture, and it can miss animals and drawings. Details in "From wide to tall, following the person" of the reference.
 - When someone wants to go on in Premiere Pro or DaVinci Resolve: run `npx fullgpu timeline src/index.tsx MyVideo project/ --json` and give them the whole folder. Name every
   `<Sequence>` first, because those names are what they see on the tracks. Read `warnings`: each one is a video that was rendered and cannot be edited there, with the reason. Say
   that texts and effects are rendered layers. It has not been tried inside those editors yet: ask them to check that it opens. Details in "Going on in a video editor" of the reference.

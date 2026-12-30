@@ -79,7 +79,7 @@ them value by value against Remotion's own output. The implementation is written
 | `text` | Shaped text (bidi, Arabic, CJK, your own fonts), weight, wrapping, shadows, outlines, gradients, underlines, pill background |
 | `image` | PNG/JPEG/WebP with rounded corners and `fit` |
 | `svg` | Icons, lines and charts from SVG markup or a file, sharp at any scale |
-| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included. `smooth: true` makes the frames that slow motion lacks, and `stabilize` takes the shake out |
+| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included. `smooth: true` makes the frames that slow motion lacks, `stabilize` takes the shake out, and `reframe` follows the person in a wide video to show it tall or square |
 | `group` | Move, scale, rotate, skew and tilt in 3D, fade, filter, blend, clip and mask a subtree, or show it through another layer (`matte`): a video inside a title |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 | `transition` | From one scene to another with a shader: dissolve, ripple, zoom blur, page flip... |
@@ -118,7 +118,7 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox, grid and tables, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `mask` (images, gradients, several layers).
 - Not in Remotion: `grade` (white balance, wheels, curves, one color at a time, `.cube` LUTs) and `chromaKey` (green screen) on any element, `<Video smooth>`: slow motion with
-  the frames in between made on the GPU by following the motion, `<Video stabilize>`: a handheld clip without its shake, and `<Matte>`: a layer seen only through another, such as a video inside a title.
+  the frames in between made on the GPU by following the motion, `<Video stabilize>`: a handheld clip without its shake, `<Video reframe>`: a wide clip made tall or square, following the person in it, and `<Matte>`: a layer seen only through another, such as a video inside a title.
 - `<svg>`, `<canvas>` (2D, WebGL and WebGPU), GLSL shaders, `<HtmlInCanvas>`, web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
 - `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never
@@ -223,6 +223,23 @@ nothing is encoded twice. What stood still stays still, a pan stays a pan withou
 little as it can to hide the moving edges (20 % at most, `--max-zoom`). A minute of 1080p takes 3 s on an RTX 5060, or 7 s with the new video. On nine shots with a made-up
 shake, an average jolt of 5.9 pixels goes down to 0.5 (at 1280 pixels wide). **Of real handheld footage we only had one short clip**, where 1.9 goes down to 0.8. It does not undo
 the wobble of a rolling shutter or the blur of a shaken frame. From a program: `stabilize()`.
+
+## From wide to tall, following the person
+
+```bash
+npx fullgpu reframe talk.mp4 talk.json                         # for <Video reframe>, 9:16
+npx fullgpu reframe talk.mp4 talk-tall.mp4 --size 1080x1920    # or a new video. --aspect 1:1, 4:5, 16:9...
+```
+
+Finds the faces, people, animals, vehicles and balls of a video, chooses who matters in each scene, and writes which part of each frame to show, ready for
+`<Video reframe={crop} />` or `video({ reframe })`: the original file is the one that is used, so nothing is encoded twice. The picture stays still while the person fits in it,
+follows them gently when they do not, and changes right at the cuts. Two people are both shown if they fit; if not, the one who stands out the most, and a warning says so. A
+minute of 1080p takes 4 s on an RTX 5060, or 8 s with the new video. On 82 frames of three films (live action, animation and the 1930s) in which we marked by hand what had to be
+seen, it is whole in the picture in 63, against 44 for the middle of the frame. **It looks and does not listen**: it does not know who is speaking. It does not look for text
+either, so titles that are part of the picture get cut, and it often misses creatures and drawings. From a program: `reframe()`.
+
+The first time it downloads two small models, 4 MB in all: [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) (MIT) for faces and
+[YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX) (Apache 2.0) for the rest. Nothing of your video leaves your computer.
 
 ## Going on in a video editor
 

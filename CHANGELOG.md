@@ -66,6 +66,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   its own, and it enlarges only what is needed, 20 % at most (`--max-zoom`). Also in the Studio, the web player and `fullgpu timeline`, where a clip that fills the frame can still be
   edited. On nine shots with a made-up shake, an average jolt of 5.9 px (at 1280 px wide) goes down to 0.5. On an RTX 5060, a minute of 1080p takes 3 s. Tried on one real
   handheld clip only.
+- `fullgpu reframe <video> <out.json | out.mp4>` and `reframe()`: a wide video made tall or square (or the other way round), following the person in it. The `.json` is for `reframe`
+  on `video()`, `<Video>` and the other video components, which fills its box with that part of the original file, also at another speed, in slow motion with `smooth`, with
+  `stabilize` and with an uneven frame rate; the `.mp4` is the cropped video with its sound (`--aspect`, `--size`). It finds faces, people, animals, vehicles and balls with two small
+  models (4 MB, downloaded once, run on the CPU by the engine itself), chooses who to follow in each scene, stays still while they fit, and changes right at the cuts. Also in the Studio,
+  the web player and `fullgpu timeline`, where a clip that fills the frame can still be edited. On 82 frames of three films marked by hand, what matters is whole in the picture in 63,
+  against 44 for the middle of the frame. On an RTX 5060, a minute of 1080p takes 4 s. It does not know who is speaking, and it cuts text that is part of the picture.
 - `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
   sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
   each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.
