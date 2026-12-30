@@ -77,6 +77,19 @@ test("un giro alrededor de un punto mueve el centro del plano", async () => {
   near(c.scale, 0.25);
 });
 
+test("un vídeo estabilizado que llena el lienzo sigue siendo un plano, con su corrección en keyframes", async () => {
+  const stabilize = { fps: 30, start: 0, zoom: 1.1, frames: Array.from({ length: 100 }, (_, i) => [0.01 * Math.sin(i), 0, i % 2 ? 1 : -1, 1.1]) };
+  const { video: [[c, ...more]], warnings } = await plan(() => video({ src: "a.mp4", ...full, stabilize }));
+  assert.deepEqual([c.kind, more.length, warnings], ["video", 0, []]);
+  assert.equal(c.crop, null);
+  near(c.scale, 1.65);
+  near(c.rotation.find(([f]) => f === 3)[1], 1);
+  near(c.center.find(([f]) => f === 3)[1][0], 0.01 * Math.sin(3) * W, 0.1);
+  // En una esquina hay que recortarlo sin girar el recorte: eso un editor no lo sabe.
+  const small = await plan(() => video({ src: "a.mp4", x: 100, y: 100, width: 640, height: 360, stabilize }));
+  assert.equal(small.video[0][0].kind, "layer");
+});
+
 test("solo se recorta lo que se vería; lo que cae fuera del lienzo no hace falta", async () => {
   const { video: [[half]] } = await plan(() => video({ src: "a.mp4", x: 0, y: 0, width: 960, height: 1080 }));
   assert.deepEqual(half.crop.map((v) => Math.round(v * 1e4) / 1e4), [0, 0, 0.25, 0]);

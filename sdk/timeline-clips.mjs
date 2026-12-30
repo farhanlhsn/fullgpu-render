@@ -104,7 +104,8 @@ function placeOf({ media: d, plain, turn, clips }, { w, h }, [W, H]) {
   const canvas = [0, 0, W, H];
   for (const clip of clips) {
     const rect = sides(clip.rect);
-    if (clip.turn === turn && !turn && within(canvas, rect)) continue;
+    // Lo que tapa el lienzo entero no recorta nada, gire lo que gire dentro.
+    if (!clip.turn && within(canvas, rect)) continue;
     if (clip.turn !== turn) return { why: "a rotated crop" };
     if (clip.radius > 0.5 || clip.radii) return { why: "rounded corners" };
     seen = cross(seen, rect);
