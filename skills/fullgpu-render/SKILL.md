@@ -110,6 +110,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   with the same file on top. In the SDK, `video()` is silent unless you pass `volume`.
 - Music under a voice: `duck` on the music lowers it while the voice plays; do not write that curve by hand. `loudness={-16}` evens out voices, `denoise` cleans a noisy
   recording, and `audioEffects` has EQ, compressor, limiter and reverb. `--loudness -14` sets the level of the final mix. Details in "Treating the sound" of the reference.
+- Captions of a voice or a video: run `npx fullgpu transcribe voice.mp3 public/captions.json --language id --json` and draw them from that file; never write the times by
+  hand. In React use `createTikTokStyleCaptions()` of `@remotion/captions`, in the SDK `captionPages()`. Read the text before rendering: names are often misspelled, so
+  pass them with `--prompt "Name, Other name"` or correct the JSON. The first run takes minutes (574 MB of model, and a build). Details in "Captions from a voice" of the reference.
 - Green screen and color: `chromaKey` (`true`, or `{ color, tolerance, shrink }` with the color taken from the footage; look at a still with `view: "matte"` to adjust it) and
   `grade={{ exposure: 0.3, temperature: 10, contrast: 1.1, lut: staticFile("film.cube") }}` on any element. Do not imitate them with `filter` or canvas code. Details in
   "Color and green screen" of the reference.

@@ -18,6 +18,7 @@ Remotion API and CSS, and the limits, in one file.
 - [Remotion project rendered as is](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/examples/remotion-project/src/index.tsx): spring title, flex cards, Img, Series captions
 - [App promo (SDK)](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/examples/app-promo.mjs): kinetic headline, phone mockup, glows
 - [Vertical social clip (SDK)](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/examples/social-vertical.mjs): 9:16 with word-by-word captions
+- [Captions of a voice (SDK)](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/examples/captions.mjs): each word lights up as it is said, timed by `fullgpu transcribe`
 - [Animated chart (SDK)](https://raw.githubusercontent.com/WassimAarab08/fullgpu-render/main/examples/benchmark-story.mjs): bar chart with springs
 
 ## Optional

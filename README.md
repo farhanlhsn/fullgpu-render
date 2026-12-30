@@ -166,6 +166,17 @@ H.264, H.265 and AV1 stay on the GPU. VP8, VP9, ProRes, GIF, MP3, WAV and image 
 `fullgpu serve` turns a machine with a GPU into a render server, and `renderOnServer()` sends it work, or splits a video over several: see
 [`examples/cloud`](examples/cloud/README.md).
 
+## Captions from a voice
+
+```bash
+npx fullgpu transcribe voice.mp3 captions.json     # also from a video, and to .srt, .vtt or .txt
+```
+
+Whisper runs on the same GPU, on your computer: 8.5 minutes of speech take 18 s on an RTX 5060. The JSON has every word with its time, ready for
+`@remotion/captions` or for `captionPages()` in the SDK: [`examples/captions.mjs`](examples/captions.mjs) lights up each word as it is said. The first time it
+downloads the model (574 MB) and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp), for which you need cmake, glslc and a C++ compiler. So far it is
+only tested on Linux.
+
 ## What it improves
 
 Remotion and similar tools render each frame in a headless browser, take a screenshot, pipe it to FFmpeg and encode

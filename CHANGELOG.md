@@ -29,6 +29,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `vibrance`, `lift`, `gamma`, `gain`, eight `colors`, `curves` and `.cube` LUTs) and `chromaKey` (`color`, `tolerance`, `softness`, `spill`, `shrink`, and `view: "matte"` to
   see the cutout). Also in the Studio and the web player. No frame goes through the CPU. On an RTX 5060, a 1080p video renders at 283 fps with a key and at 278 with
   everything on, for 284 without, and a 4K one at 73 to 76 for 76. Layout JSON: optional `grade` steps in `filters`, and `.cube` files in `images`.
+- `fullgpu transcribe <audio or video> <out.json|.srt|.vtt|.txt>` and `transcribe()`: the words that are said and when, with Whisper large-v3-turbo on the GPU, in
+  about a hundred languages and without uploading anything. The JSON is the `Caption[]` of `@remotion/captions`. A voice detector finds where someone speaks, so
+  silence and music do not turn into made-up sentences, and it corrects the times of the words at every pause. On an RTX 5060, 8.5 minutes of speech take 18 s. The
+  first time it downloads the model (574 MB) and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp), which needs cmake, glslc and a C++ compiler. Tested on Linux.
+- `captionPages()` in the SDK groups those words into pages, and `examples/captions.mjs` lights up each one as it is said.
 - `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.
 - Layout JSON: new `group` draw (`draws`, `rotate`, `blur`, `opacity`) and optional text fields `italic`,
