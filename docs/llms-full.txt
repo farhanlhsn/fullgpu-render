@@ -41,6 +41,9 @@ Usage:
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
   fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
                                                            the words that are said and when, on the GPU (transcribe --help)
+  fullgpu speak <script.txt> <out.wav> [captions.json|.srt|.vtt|.txt]
+                                                           a voice that reads a script, on the GPU, and when it says each word
+                                                           (speak --help)
   fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
@@ -89,6 +92,7 @@ Environment:
   FULLGPU_CHROME        path to the browser that draws the web pages of <iframe> (default: an installed Chrome,
                         Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)
   FULLGPU_WHISPER       folder with your own build of whisper.cpp for `transcribe` (default: it is built the first time)
+  FULLGPU_LLAMA         folder with your own build of llama.cpp for `speak` (default: it is downloaded the first time)
 ```
 
 ### JSON output (`--json`)
@@ -104,7 +108,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
   render (media that is missing or cannot be read, missing font files); `warnings` are effects that will be skipped and videos that are slow to decode, cut
   short or shown with wrong colors. It reads the files but does not decode them, so damage in the middle of one is only seen by `render` and the Studio. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
-- `transcribe`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
+- `transcribe` and `speak`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
@@ -209,6 +213,56 @@ there is such a silence. [`examples/captions.mjs`](https://github.com/WassimAara
 
 From a program: `const { captions, language, durationSeconds, warnings } = await transcribe({ input: "voice.mp4" })`, with the options `language`, `prompt`, `model`, `signal`,
 `onLog` and `onProgress({ stage, progress })` (`"download"`, `"build"`, `"listen"`, `"transcribe"`).
+
+## A voice from a script
+
+```bash
+npx fullgpu speak script.txt public/voice.wav public/captions.json --scenes public/scenes.json --fps 30 --voice "A warm young woman, lively and clear"
+```
+
+It reads a script aloud with a synthetic voice, on the GPU of this computer; nothing is uploaded. Whisper then listens to every sentence: the ones that came out wrong
+are read again with another seed, up to three times, and the rest tell when each word is said. The script is plain text:
+
+```
+Welcome back. Today we build a video from a text file.
+
+(whispering, slow) Nobody recorded this voice.
+
+It costs {$4,250|four thousand two hundred and fifty dollars} less, says {Nguyen|win}.
+```
+
+- A blank line starts another paragraph, after a longer pause (`--pause`, 0.8 s).
+- `(…)` at the start of a paragraph says how to read it, in English, and is not read. Anywhere else, parentheses are read like the rest.
+- `{written|said}` shows one thing in the captions and says another. Use it for names, acronyms, prices and long numbers: "Rp 1.250.000" is often misread, and the same
+  number in words is not.
+
+Outputs, by extension: the sound first (`.wav`, `.mp3`, `.m4a`, `.flac`, `.ogg` or `.opus`; 48 kHz, mono), and then any number of `.json`, `.srt`, `.vtt` or `.txt`, as in
+`fullgpu transcribe`, but with the words spelled as in the script and `confidence: null`. `--scenes` writes `{ fps, durationSeconds, scenes }` as `fullgpu scenes` does, with
+one scene per paragraph and no gaps: `{ "startFrame": 184, "durationInFrames": 258, "startSeconds": 6.133, "endSeconds": 14.733, "text": "…" }`. Take the length of
+each part of the video from there, never by hand.
+
+Options:
+
+- `--voice <text>`: who reads, described in English: age, gender, tone, pace. Without it, a calm narrator. `--seed <n>` is another person who fits the same description.
+- `--like <file>`: the voice of a file that `fullgpu speak` made. Use it for the next scripts of a series, and after changing the first sentences, because the voice comes
+  from them. It rejects any other recording: it is not for copying the voice of a person.
+- `--language <code>`: the language of the script, which only helps to check it. The voice speaks Arabic, Burmese, Chinese, Danish, Dutch, English, Finnish, French, German,
+  Greek, Hebrew, Hindi, Indonesian, Italian, Japanese, Khmer, Korean, Lao, Malay, Norwegian, Polish, Portuguese, Russian, Spanish, Swahili, Swedish, Tagalog, Thai,
+  Turkish and Vietnamese.
+
+What to expect:
+
+- The first run downloads the voice, [VoxCPM2](https://huggingface.co/ggml-org/VoxCPM2-GGUF) (3.6 GB, Apache 2.0), and [llama.cpp](https://github.com/ggml-org/llama.cpp)
+  (29 MB, already built), and it needs what `fullgpu transcribe` needs. `FULLGPU_LLAMA` is a folder with your own `llama-server`. It is tested on Linux.
+- A minute of voice takes about 25 s on an RTX 5060, and up to 6 GB of GPU memory: close other programs that use the GPU if it runs out.
+- A `listen to "…"` warning says which words still sound wrong after three tries, and when. Rewrite them, or use `{written|said}`. The check does not notice a strange
+  accent or intonation, nor a word that sounds almost like another: listen to it before publishing.
+- The same script, voice and seed give the same voice, but another computer may read it a little differently: keep the sound file with the project.
+- The file says in its metadata that the voice is synthetic. Some platforms ask to declare it.
+
+[`examples/narration.mjs`](https://github.com/WassimAarab08/fullgpu-render/blob/main/examples/narration.mjs) is a complete video made this way. From a program:
+`const { captions, scenes, durationSeconds, language, warnings } = await speak({ script: "Hello.", out: "voice.wav" })`, with the options `voice`, `seed`, `like`, `language`,
+`pause`, `fps`, `signal`, `onLog` and `onProgress({ stage, progress })` (`"download"`, `"build"`, `"load"`, `"speak"`, `"check"`).
 
 ## Scenes of a video
 

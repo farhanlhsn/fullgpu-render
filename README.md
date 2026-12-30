@@ -178,6 +178,18 @@ Whisper runs on the same GPU, on your computer: 8.5 minutes of speech take 18 s 
 downloads the model (574 MB) and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp), for which you need cmake, glslc and a C++ compiler. So far it is
 only tested on Linux.
 
+## A voice from a script
+
+```bash
+npx fullgpu speak script.txt voice.wav captions.json --scenes scenes.json --voice "A warm young woman, lively and clear"
+```
+
+Reads a text aloud on the same GPU, in 30 languages, and writes the time of each word and one scene per paragraph, so the pictures and the captions follow the voice:
+[`examples/narration.mjs`](examples/narration.mjs) is a whole video made from a text file. Whisper listens to every sentence; the ones that came out wrong are read again, and
+if they are still wrong it says which words and when. A minute of voice takes about 25 s on an RTX 5060. The first time it downloads
+[VoxCPM2](https://huggingface.co/ggml-org/VoxCPM2-GGUF) (3.6 GB) and [llama.cpp](https://github.com/ggml-org/llama.cpp), and it needs what `transcribe` needs, plus 6 GB of GPU
+memory. It makes up voices from a description: it does not copy the voice of a person. So far it is only tested on Linux.
+
 ## Scenes of a video
 
 ```bash

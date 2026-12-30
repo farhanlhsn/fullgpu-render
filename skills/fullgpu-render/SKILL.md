@@ -1,6 +1,6 @@
 ---
 name: fullgpu-render
-description: Make, edit and render videos in code with fullgpu-render, which renders entirely on an NVIDIA GPU with no headless browser. Use when the user wants a programmatic video (promo, explainer, social clip, animated chart, captions), wants to render a Remotion project faster or without Chrome, or mentions fullgpu-render or the `fullgpu` CLI.
+description: Make, edit and render videos in code with fullgpu-render, which renders entirely on an NVIDIA GPU with no headless browser. Use when the user wants a programmatic video (promo, explainer, social clip, animated chart, captions, narration from a script), wants to render a Remotion project faster or without Chrome, or mentions fullgpu-render or the `fullgpu` CLI.
 ---
 
 # Making videos with fullgpu-render
@@ -113,6 +113,11 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Captions of a voice or a video: run `npx fullgpu transcribe voice.mp3 public/captions.json --language id --json` and draw them from that file; never write the times by
   hand. In React use `createTikTokStyleCaptions()` of `@remotion/captions`, in the SDK `captionPages()`. Read the text before rendering: names are often misspelled, so
   pass them with `--prompt "Name, Other name"` or correct the JSON. The first run takes minutes (574 MB of model, and a build). Details in "Captions from a voice" of the reference.
+- A narrated video: write the script as plain text, one paragraph per scene, and run `npx fullgpu speak script.txt public/voice.wav public/captions.json --scenes
+  public/scenes.json --fps 30 --voice "A warm young woman, lively and clear" --json` (the fps of the composition) **before** the composition: each scene lasts what that file
+  says. Write prices, long numbers, acronyms and difficult names as `{Rp 1.250.000|satu juta dua ratus lima puluh ribu rupiah}` (shown|said), and put how to read a paragraph at
+  its start: `(cheerful) ...`. Read `warnings`: each one is a place that still sounds wrong; rewrite it and run it again. You cannot hear the result, so ask the user to listen
+  to it. For the next video of a series, `--like` the first voice file. It downloads 3.6 GB the first time: tell the user before. Details in "A voice from a script" of the reference.
 - Pieces of a long or finished video: run `npx fullgpu scenes film.mp4 scenes.json --fps 30 --json` (the fps of the composition) and take the scenes from that file; do not
   look for the cuts by eye. In React, `trimBefore={s.startFrame} trimAfter={s.startFrame + s.durationInFrames}`; in the SDK, `startFrom: s.startFrame / fps`. It does not say
   what is in each one: look at a still of its middle before choosing. Add `--no-dissolves` if the footage has none. Details in "Scenes of a video" of the reference.

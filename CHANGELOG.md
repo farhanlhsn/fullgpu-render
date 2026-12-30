@@ -49,6 +49,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   and the limits come from the real times of the frames, so no scene shows a frame of its neighbour, not even in files of an uneven frame rate. In a film that was never
   used to set it up, 177 of 180 cuts with 4 false ones; in two films, 28 of 37 dissolves with 10 false ones (`--no-dissolves` leaves them out). Wipes are hardly ever
   found. On an RTX 5060, 3 minutes of 1080p take 2.6 to 3 s.
+- `fullgpu speak <script.txt> <out.wav> [captions]` and `speak()`: a synthetic voice that reads a script on the GPU, in 30 languages and without uploading anything, with
+  the time of each word (`.json`, `.srt`, `.vtt`, `.txt`) and one scene per paragraph (`--scenes`). The voice is made from a description (`--voice`, `--seed`), stays the same
+  through the script, and can be used again (`--like`, only with files made by this command). `(whispering)` at the start of a paragraph says how to read it, and
+  `{written|said}` shows one thing and says another. Whisper listens to every sentence: those with a wrong, missing or repeated word or another number are read again, and a
+  warning says what is still wrong. On an RTX 5060, a minute of voice takes about 25 s and up to 6 GB of GPU memory. The first time it downloads VoxCPM2 (3.6 GB) and
+  llama.cpp. `examples/narration.mjs` is a whole video made from a text file. Tested on Linux.
 - `captionPages()` in the SDK groups those words into pages, and `examples/captions.mjs` lights up each one as it is said.
 - `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.

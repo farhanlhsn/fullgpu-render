@@ -24,6 +24,7 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/compose.mjs` | SDK nodes and `compile()` to the engine's layout JSON. Helpers: `paint.mjs` (backgrounds, borders, shadows), `color.mjs`, `filters.mjs`, `matrix.mjs` and `extent.mjs` (3D, what a layer covers), `bitmap.mjs` (pixels made in JS), `sound.mjs` (sound effects and ducking: options and defaults), `grade.mjs` (color grading and chroma key: options and the numbers for the shader) |
 | `sdk/chrome.mjs`, `pages.mjs` | An installed browser over a DevTools pipe, and the pictures it takes of the pages of `<iframe>` (`react/iframe.mjs`). Loaded only when a frame has one |
 | `sdk/transcribe.mjs`, `whisper.mjs`, `captions.mjs` | `fullgpu transcribe`: speech to words with their times (voice detector + whisper.cpp in its own process), where whisper.cpp and the models come from, and pages, SRT and VTT |
+| `sdk/speak.mjs`, `llama.mjs` | `fullgpu speak`: a script read aloud (VoxCPM2 in llama.cpp's own server), checked and timed by listening to it with `transcribe.mjs`; the voice and Whisper take turns, because both do not fit in 8 GB |
 | `sdk/scenes.mjs` | `fullgpu scenes`: from the changes of scene that the engine finds to a list of scenes in frames of a composition |
 | `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
