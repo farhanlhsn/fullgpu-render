@@ -149,6 +149,23 @@ test("un vídeo se decodifica a la resolución que se ve; por debajo de la mitad
   assert.deepEqual(await size(100, 600), [600, 1200, undefined], "manda la vez que se ve más grande");
 });
 
+test("un texto de tamaño 0 (o menos) no se ve, pero el motor tiene que poder con él", async () => {
+  for (const size of [0, -3]) {
+    const [plain, rich] = (await compile(comp(() => [text({ text: "a", x: 0, y: 0, size }), text({ text: ["a", { text: "b", size }], x: 0, y: 0, size })]), { probe })).scene.texts;
+    assert.deepEqual([plain.fontSize, rich.fontSize, rich.spans[1].fontSize], [0.01, 0.01, 0.01]);
+    assert.equal(measureSpec({ text: "a", size }).fontSize, 0.01);
+  }
+});
+
+test("un vídeo o una imagen sin tamaño no se ven, y su recorte es un número", async () => {
+  for (const fit of ["cover", "contain", "fill"]) for (const [width, height] of [[0, 100], [100, 0], [0, 0]]) {
+    const render = () => [video({ src: "v.mp4", x: 0, y: 0, width, height, fit }), image({ src: "i.png", x: 0, y: 0, width, height, fit })];
+    const { streams, frames } = await compile(comp(render), { probe });
+    assert.ok(streams.every((s) => s.w >= 2 && s.h >= 2), fit);
+    assert.doesNotMatch(JSON.stringify(frames), /null/, `${fit} ${width}x${height}`);
+  }
+});
+
 test("video con fit fill no recorta", async () => {
   const [v] = await draws(() => video({ src: "a.mp4", x: 0, y: 0, width: 100, height: 100, fit: "fill" }));
   assert.deepEqual(v.uv, [0, 0, 1, 1]);
@@ -271,6 +288,14 @@ test("ignora hijos falsy como React ('', 0, false, null, undefined)", async () =
 test("text con altura de línea y alineación de líneas partidas pasa al motor", async () => {
   const out = await compile(comp(() => text({ text: "a b c", x: 10, y: 10, size: 20, lineHeight: 30, textAlign: "left", maxWidth: 40 })), { probe });
   assert.deepEqual(out.scene.texts[0], { id: "t0", text: "a b c", fontSize: 20, color: "#ffffff", weight: 600, maxWidth: 40, lineHeight: 30, textAlign: "left" });
+});
+
+test("el peso de la letra llega entero al motor, que no lee otra cosa: uno animado se redondea", async () => {
+  const weigh = async (weight) => (await compile(comp(() => text({ text: ["a", { text: "b", weight }], weight })), { probe })).scene.texts[0];
+  for (const [weight, sent] of [[412.5, 413], [1200, 1000], [-3, 1]]) {
+    const spec = await weigh(weight);
+    assert.deepEqual([spec.weight, spec.spans[1].weight], [sent, sent]);
+  }
 });
 
 test("video con fit contain: encaja la fuente sin recortar, centrada en su caja", async () => {

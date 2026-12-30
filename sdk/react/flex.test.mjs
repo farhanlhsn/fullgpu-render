@@ -23,3 +23,7 @@ test("factores que suman menos de 1 reparten solo esa parte", () => {
   assert.deepEqual(share([item(100, { grow: 0.25 }), item(100, { grow: 0.25 })], 400), [150, 150]);
   assert.deepEqual(share([item(100), item(100)], 400), [100, 100]);
 });
+
+test("el reparto de una línea flex acaba también con un número imposible", () => {
+  assert.equal(share([{ base: NaN, min: 0, max: Infinity, grow: 1, shrink: 1, frame: 0 }], 10).length, 1);
+});

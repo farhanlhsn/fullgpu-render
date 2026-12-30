@@ -369,10 +369,10 @@ function transformStep(name, args, w, h, opts) {
 const WEIGHTS = { normal: 400, bold: 700, lighter: 300, bolder: 700 };
 /** font-weight -> número. `from`: el de la caja de fuera, para bolder y lighter. */
 export function fontWeight(v, from = 400) {
-  if (typeof v === "number") return v;
   if (v === "bolder") return from < 350 ? 400 : from < 550 ? 700 : 900;
   if (v === "lighter") return from < 550 ? 100 : from < 750 ? 400 : 700;
-  return WEIGHTS[v] ?? Number(v);
+  const n = WEIGHTS[v] ?? Number(v);
+  return n >= 1 && n <= 1000 ? n : from; // lo que no vale no cuenta
 }
 
 /** Atajo `font: [style] [weight] size[/line-height] family`. */

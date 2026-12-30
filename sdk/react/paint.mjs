@@ -237,6 +237,7 @@ export function positionOf(v, ts) {
     let next = 0;
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
+      if (!(t in EDGE)) throw new Error(`position "${v}" is not supported`);
       const k = axis(t) ?? next;
       out[k] = tokens[i + 1] != null && !(tokens[i + 1] in EDGE) ? read(tokens[++i], EDGE[t]) : word(t);
       next = 1 - k;

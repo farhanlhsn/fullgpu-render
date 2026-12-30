@@ -139,6 +139,16 @@ const WIDTHS = {
 };
 for (const [as, names] of Object.entries({ sans: "arial,helvetica,liberation sans,sans-serif,arimo", serif: "times new roman,times,liberation serif,serif,tinos", mono: "monospace,courier new,courier,liberation mono,cousine", "noto sans": "system-ui,ui-sans-serif" })) for (const f of names.split(",")) WIDTHS[f] = WIDTHS[as];
 
+/** Padding de un lado, en px; uno en % o que no vale no cuenta (de este ya avisa el layout). */
+function padOf(v, ts) {
+  try {
+    const l = css.length(v, ts);
+    return typeof l === "number" ? l : 0;
+  } catch {
+    return 0;
+  }
+}
+
 const familiesOf = (ts) => css.splitTop(ts.fontFamily).map((f) => f.trim().replace(/^["']|["']$/g, "").toLowerCase());
 
 /** Ancho de `count` letras de un <input> o un <textarea>. */
@@ -631,15 +641,12 @@ export function control(n, style, parent, ts, warn) {
     },
     edgesOf(s) {
       const [top] = bordersOf(s, ts) ?? [];
-      const [t] = css.four(s.padding ?? 0);
-      const pad = css.length(s.paddingTop ?? t, ts);
-      return { top: (top?.width ?? 0) + (typeof pad === "number" ? pad : 0) };
+      return { top: (top?.width ?? 0) + padOf(s.paddingTop ?? css.four(s.padding ?? 0)[0], ts) };
     },
   };
   const sides = bordersOf(style, ts);
   c.edges = [sides?.[1].width, sides?.[2].width]; // derecha y abajo
-  const right = css.length(style.paddingRight ?? css.four(style.padding ?? 0)[1], ts);
-  c.pads = [typeof right === "number" ? right : 0];
+  c.pads = [padOf(style.paddingRight ?? css.four(style.padding ?? 0)[1], ts)];
   if (isDark(ts)) darken(c, kind, said);
   const type = typeOf(n);
   const children = kind === "button" && n.type === "input" ? button(c, [say(String(n.props.value ?? n.props.defaultValue ?? LABELS[type] ?? EMPTY) || EMPTY)]) : make(c);

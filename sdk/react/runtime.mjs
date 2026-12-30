@@ -342,6 +342,13 @@ function guard(fiber, fn) {
   }
 }
 
+/** Un <video> o <audio> de HTML, que nadie pone en marcha: está parado en su primer fotograma, sin sonido. */
+function paused({ props, children }, contexts) {
+  const { now } = contexts.get(Timeline);
+  const src = props.src ?? children.find((c) => c.type === "source" && c.props.src)?.props.src;
+  return { props: { ...props, src }, media: { start: now, end: now + 1, startFromSec: 0, at: 0, rate: 1, muted: true, paused: true } };
+}
+
 function evaluateElement(node, contexts, fiber) {
   const { type, props } = node;
   if (typeof type === "symbol") return inside(fiber, props.children, contexts); // Fragment, y StrictMode o Suspense del React de la página
@@ -349,6 +356,7 @@ function evaluateElement(node, contexts, fiber) {
     const { children, __media, ...rest } = props;
     const host = { type, props: rest, children: inside(fiber, children, contexts) };
     if (__media) host.media = __media;
+    else if (type === "video" || type === "audio") Object.assign(host, paused(host, contexts));
     if (node.owner) host.owner = node.owner;
     if (type === "iframe" && props.onLoad) call(fiber, contexts, node, () => useLoaded(props));
     if (props.ref && (type === "canvas" || type === "video")) fiber.root.elements.push({ fiber, host, contexts, setRef });

@@ -149,15 +149,22 @@ const strokeOf = ({ width, color, under }, opacity = 1) => {
 /** Funciones OpenType -> { etiqueta: valor }. */
 const tagsOf = (v) => (Array.isArray(v) ? Object.fromEntries(v.map((t) => [t, 1])) : v);
 
+/** Tamaño de letra para el motor, que no puede con 0 (un texto que crece desde nada) ni con menos: uno que no se ve. */
+const sizeOfText = (v) => (v < 0.01 ? 0.01 : v);
+
+/** Peso de la letra para el motor, que lo lee como un entero: uno animado tiene decimales. */
+const weightOf = (v) => Math.min(1000, Math.max(1, Math.round(v)));
+
 /** Trozo de un texto con estilos -> tramo del motor, solo con lo que cambia respecto al texto. `stroke`: el trazo del texto. */
 function textSpan(piece, stroke) {
   if (typeof piece !== "object") return { text: String(piece) };
   const span = { text: String(piece.text ?? "") };
-  if (piece.size != null) span.fontSize = piece.size;
+  if (piece.size != null) span.fontSize = sizeOfText(piece.size);
   const alpha = (piece.color == null ? 1 : parseColor(piece.color)[3]) * (piece.opacity ?? 1);
   if (piece.color != null) span.color = hex(piece.color);
   if (alpha !== 1) span.opacity = alpha;
-  for (const k of ["weight", "font", "italic", "letterSpacing", "lang"]) if (piece[k] != null) span[k] = piece[k];
+  if (piece.weight != null) span.weight = weightOf(piece.weight);
+  for (const k of ["font", "italic", "letterSpacing", "lang"]) if (piece[k] != null) span[k] = piece[k];
   if (piece.lineHeight != null && piece.lineHeight !== "normal") span.lineHeight = piece.lineHeight;
   if (piece.box) span.box = piece.box; // hueco [ancho, alto, línea base] para algo que se dibuja aparte
   if (piece.pad) span.pad = piece.pad; // hueco [izquierda, derecha] pegado al trozo (padding de un elemento en línea)
@@ -177,7 +184,7 @@ export function textSpec(node) {
   // En una lista, como React: null, false, true y "" no pintan nada.
   const pieces = Array.isArray(node.text) ? node.text.filter((p) => p != null && typeof p !== "boolean" && p !== "") : [String(node.text)];
   const spans = pieces.map((p) => textSpan(p, node.stroke));
-  const spec = { text: spans.map((s) => s.text).join(""), fontSize: node.size ?? 48, color: hexa(node.color ?? "#ffffff"), weight: node.weight ?? 600 };
+  const spec = { text: spans.map((s) => s.text).join(""), fontSize: sizeOfText(node.size ?? 48), color: hexa(node.color ?? "#ffffff"), weight: weightOf(node.weight ?? 600) };
   if (node.maxWidth) spec.maxWidth = node.maxWidth;
   if (node.font) spec.font = node.font;
   if (node.lang) spec.lang = node.lang;
@@ -801,7 +808,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     // Si nunca llega a la mitad de su tamaño, un navegador leería su mipmap más pequeño que aún tenga un píxel por cada uno del lienzo
     // (ver level en compose.wgsl). Se decodifica al doble de ese, partiéndolo por la mitad, y lo que falta lo junta el shader: el
     // color viene a la mitad que la luz, y así no pierde nada.
-    if (near > 2.002) {
+    if (near > 2.002 && near < Infinity) {
       const halve = Math.floor(Math.log2(near) + 1e-3) - 1;
       [own.w, own.h] = [srcW, srcH].map((v) => Array.from({ length: halve }).reduce((n) => even(n / 2), even(v)));
       if (halve) own.halve = halve;
@@ -1172,7 +1179,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
           const scale = Math.min(r[2] / src.w, r[3] / src.h);
           const [w, h] = [src.w * scale, src.h * scale];
           r = [r[0] + (r[2] - w) / 2, r[1] + (r[3] - h) / 2, w, h];
-        } else if ((node.fit ?? "cover") === "cover") {
+        } else if ((node.fit ?? "cover") === "cover" && (r[2] > 0 || r[3] > 0)) {
           const scale = Math.max(r[2] / src.w, r[3] / src.h);
           visible = [Math.min(1, r[2] / scale / src.w), Math.min(1, r[3] / scale / src.h)];
           uv = [(1 - visible[0]) / 2, (1 - visible[1]) / 2, (1 + visible[0]) / 2, (1 + visible[1]) / 2];

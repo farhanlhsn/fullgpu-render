@@ -154,6 +154,12 @@ export default composition({ width: 64, height: 36, fps: 10, durationInFrames: 5
   const bad = run("roto.mp4", "voz.wav", "no-esta.mp4");
   assert.deepEqual([bad.status, bad.missing, bad.warnings.length], [1, ["no-esta.mp4"], 1]);
   assert.match(bad.errors.join("\n"), /^missing media: no-esta\.mp4 .*\ncould not read roto\.mp4: Invalid data found/);
+  // Uno que falta y no dice su tamaño no mide nada.
+  writeFileSync(join(dir, "v.tsx"), `import { AbsoluteFill, Composition, OffthreadVideo, registerRoot, staticFile } from "remotion";
+const V = () => <AbsoluteFill><OffthreadVideo src={staticFile("no-esta.mp4")} /></AbsoluteFill>;
+registerRoot(() => <Composition id="V" component={V} width={64} height={36} fps={10} durationInFrames={5} />);`);
+  const unsized = spawnSync(process.execPath, [fileURLToPath(new URL("./cli.mjs", import.meta.url)), "check", join(dir, "v.tsx"), "--public-dir", dir, "--json"], { encoding: "utf8" });
+  assert.deepEqual([unsized.status, JSON.parse(unsized.stdout).missing], [1, ["no-esta.mp4"]]);
 });
 
 test("check y doctor: un <iframe> necesita un navegador; no lo lanzan, pero dicen si falta", { skip: process.platform === "win32" && "necesita ejecutar un script" }, async () => {

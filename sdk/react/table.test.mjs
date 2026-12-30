@@ -211,11 +211,11 @@ test("lo que no se sabe hacer avisa", async () => {
 });
 
 test("ningún valor de estilo ni de atributo para el render ni deja números imposibles", async () => {
-  const junk = ["garbage", "none", -5, NaN, Infinity, "10%", "calc(1px + 5%)", "calc(1px +", ",,,", "a b c", "1e999px", true, {}, "table-row", "inherit"];
+  const junk = [0, "garbage", "none", -5, NaN, Infinity, "10%", "calc(1px + 5%)", "calc(1px +", ",,,", "a b c", "1e999px", true, {}, "table-row", "inherit"];
   const check = async (el, what) => {
     const nodes = await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure });
-    const { frames } = await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 1 }, () => nodes), { probe: async () => ({ w: 10, h: 10 }) });
-    assert.ok(!/null/.test(JSON.stringify(frames)), what);
+    const { frames, scene } = await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 1 }, () => nodes), { probe: async () => ({ w: 10, h: 10 }) });
+    assert.ok(!/null/.test(JSON.stringify([frames, scene.texts])), what);
   };
   const page = (parts, attributes) => {
     const at = (type) => ({ ...attributes, style: parts.includes(type) ? attributes.style : {} });

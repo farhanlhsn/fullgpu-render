@@ -632,6 +632,7 @@ test("un <svg> suelto entre texto va en la línea, apoyado en la línea base o c
   assert.deepEqual(at(await line()), [[12, 16]]);
   assert.deepEqual(at(await line({ verticalAlign: "middle" })), [[12, 18]]); // 40 - (24/2 + 0,25 * 40)
   assert.deepEqual(at(await line({ verticalAlign: -4 })), [[12, 20]]);
+  assert.deepEqual(at(await line({ verticalAlign: "50%", lineHeight: "20px" })), [[12, 6]], "el % es de su altura de línea");
 });
 
 test("varios <svg> junto a un bloque van en su propia línea", async () => {
@@ -960,21 +961,71 @@ test("un <svg> se recorta con un radio por esquina", async () => {
 });
 
 test("ningún valor de estilo para el render ni deja números imposibles", async () => {
-  const junk = ["garbage", "none", -5, NaN, Infinity, "10%", "calc(1px +", "url(", "linear-gradient(red)", "rgb(", "var(--x)", ",,,", "a b c d e f", "1e999px", true, {}];
+  const junk = [0, "garbage", "none", -5, NaN, Infinity, "10%", "calc(1px +", "url(", "linear-gradient(red)", "rgb(", "var(--x)", ",,,", "a b c d e f", "1e999px", true, {}];
   for (const k of SUPPORTED_STYLE) {
     for (const v of junk) {
       const style = { [k]: v };
       const el = h("div", { style: { width: 100, height: 50, ...style } }, h("ul", null, h("li", { style }, "a ", h("b", { style }, "x"))));
       const nodes = await layoutFrame(renderFrame(el, { ...CONFIG, frame: 0 }), { ...CONFIG, measure: fakeMeasure });
-      const { frames } = await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 1 }, () => nodes), { probe: async () => ({ w: 10, h: 10 }) });
-      assert.ok(!/null/.test(JSON.stringify(frames)), `${k}: ${v}`);
+      const { frames, scene } = await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 1 }, () => nodes), { probe: async () => ({ w: 10, h: 10 }) });
+      assert.ok(!/null/.test(JSON.stringify([frames, scene.texts])), `${k}: ${v}`);
     }
   }
+});
+
+test("tampoco en los formularios, los medios y las demás cajas en línea", async () => {
+  const junk = [0, "garbage", "auto", -5, "10%", "-10%", "calc(1px +", "0 0 0 0", 1e6, {}, []];
+  const keys = SUPPORTED_STYLE.filter((k) => /^(padding|font|verticalAlign|transformOrigin|backgroundPosition|lineHeight|border$|borderWidth|width|height)/.test(k));
+  const measure = async (specs) => (await fakeMeasure(specs)).map((m, i) => ({ ...m, height: m.lines * m.normalLineHeight, baseline: specs[i].fontSize, boxes: (specs[i].spans ?? []).filter((s) => s.box).map(() => [0, 0]) }));
+  const made = {
+    button: (style) => h("button", { style }, "ok"), input: (style) => h("input", { style, defaultValue: "a" }), color: (style) => h("input", { type: "color", style }), checkbox: (style) => h("input", { type: "checkbox", style }),
+    select: (style) => h("select", { style }, h("option", null, "a")), textarea: (style) => h("textarea", { style }), svg: (style) => h("svg", { style }), video: (style) => h("video", { src: "a.mp4", style }), q: (style) => h("q", { style }, "a"),
+  };
+  for (const tag in made) {
+    for (const k of keys) {
+      for (const v of junk) {
+        const nodes = await layoutFrame(renderFrame(h("div", null, "a ", made[tag]({ [k]: v }), " b"), { ...CONFIG, frame: 0 }), { ...CONFIG, measure });
+        const { frames, scene } = await compile(composition({ width: 640, height: 360, fps: 30, durationInFrames: 1 }, () => nodes), { probe: async () => ({ w: 10, h: 10 }) });
+        assert.ok(!/null/.test(JSON.stringify([frames, scene.texts])), `${tag} ${k}: ${JSON.stringify(v)}`);
+      }
+    }
+  }
+});
+
+test("un fontWeight que no vale deja el de fuera; uno animado vale con decimales", async () => {
+  const of = async (fontWeight) => (await draw(h("div", { style: { fontWeight: 300 } }, h("div", { style: { fontWeight } }, "a"))))[0].weight;
+  assert.deepEqual([await of("garbage"), await of("10%"), await of(0), await of(-5), await of(1001), await of("350")], [300, 300, 300, 300, 300, 350]);
+  assert.equal(await of(412.5), 412.5);
+});
+
+test("un fontFamily que no es un texto no cuenta", async () => {
+  const [t] = await draw(h("div", { style: { fontFamily: "Arial" } }, h("div", { style: { fontFamily: -5 } }, "a")));
+  assert.equal(t.font, "Arial");
+});
+
+test("una posición de fondo que no existe avisa", async () => {
+  const warnings = [];
+  await draw(h("div", { style: { width: 10, height: 10, backgroundImage: "linear-gradient(red, blue)", backgroundPosition: "0 0 0 0" } }), { warnings });
+  assert.match(warnings.join(), /position "0 0 0 0" is not supported/);
+});
+
+test("un <video> de HTML está parado en su primer fotograma y un <audio> no suena, como en Remotion", async () => {
+  const warnings = [];
+  const box = { width: 160, height: 90 };
+  const scene = (frame) => draw(h(Sequence, { from: 10 }, h("video", { src: "a.mp4", autoPlay: true, style: box }), h("video", { style: box }, h("source", { src: "b.webm" })), h("audio", { src: "a.mp3" })), { frame, warnings });
+  for (const frame of [10, 25]) {
+    const out = await scene(frame);
+    assert.deepEqual(out.map((n) => [n.type, n.src, n.at, n.from, n.durationInFrames, n.volume]), [["video", "a.mp4", 0, frame, 1, undefined], ["video", "b.webm", 0, frame, 1, undefined]]);
+  }
+  assert.match(warnings.join("\n"), /<video> is drawn paused on its first frame: use <Video> from @remotion\/media/);
+  assert.match(warnings.join("\n"), /<audio> is not heard: use <Audio> from @remotion\/media/);
 });
 
 test("un tamaño negativo no cuenta, como en CSS", async () => {
   const [r] = await draw(h("div", { style: { width: 100 } }, h("div", { style: { width: -5, padding: "-3px", height: 10, background: "red" } })));
   assert.deepEqual([r.width, r.height], [100, 10]);
+  const [t] = await draw(h("div", { style: { fontSize: 30 } }, h("span", { style: { fontSize: -5 } }, "a")));
+  assert.equal(t.size, 30);
 });
 
 test("opacity en %, y fuera de 0..1 se ajusta; un color de sombra que no existe avisa", async () => {

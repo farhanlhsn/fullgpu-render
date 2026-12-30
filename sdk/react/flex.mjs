@@ -27,7 +27,7 @@ export function share(items, room) {
       it.off = it.size - want;
       over += it.off;
     }
-    for (const it of free) it.frozen = Math.abs(over) < 1e-6 || (over > 0 ? it.off > 0 : it.off < 0);
+    for (const it of free) it.frozen = !(Math.abs(over) >= 1e-6) || (over > 0 ? it.off > 0 : it.off < 0);
   }
   return items.map((it) => it.size);
 }

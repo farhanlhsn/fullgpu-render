@@ -264,7 +264,8 @@ function normalize(style = {}, ua, parent = {}, warn = () => {}) {
   for (const k in style) {
     const v = style[k];
     // Como React: un booleano no es nada, y un número imposible se avisa.
-    if (v == null || v === "" || typeof v === "boolean") continue;
+    if (v == null || v === "" || typeof v === "boolean" || (Array.isArray(v) && !v.length)) continue;
+    if (k === "fontFamily" && typeof v !== "string") continue;
     if (typeof v === "number" && !Number.isFinite(v)) {
       warn(`style.${k}: ${v} is not a valid value`);
       continue;
@@ -351,7 +352,8 @@ function inherit(parentTs, style, warn) {
       }
     } else if (k === "fontSize") {
       try {
-        ts.fontSize = FONT_SIZES[style.fontSize]?.(parentTs.fontSize) ?? css.along(style.fontSize, parentTs.fontSize, { fontSize: parentTs.fontSize });
+        const size = FONT_SIZES[style.fontSize]?.(parentTs.fontSize) ?? css.along(style.fontSize, parentTs.fontSize, { fontSize: parentTs.fontSize });
+        if (!(size < 0)) ts.fontSize = size;
       } catch (e) {
         warn(`fontSize: ${e.message}`);
       }
@@ -632,7 +634,8 @@ function box(n, parent, warn) {
   const tabular = /table/.test(style.display);
   if (tabular) style = tables.blockified(style, isOut(style) || parent.tag === "#root" || (parent.kind != null && (isFlex(parent.style) || isGrid(parent.style))));
   if (UNDRAWN.has(n.type)) warn(EMPTY.has(n.type) ? `<${n.type}> is not drawn yet: only its box is` : `<${n.type}> is laid out like a plain <div>: its default look is not supported yet`);
-  if (n.type === "audio") return [{ kind: "audio", host: n, style, children: [] }];
+  if (n.media?.paused) warn(n.type === "audio" ? "a plain <audio> is not heard: use <Audio> from @remotion/media" : "a plain <video> is drawn paused on its first frame: use <Video> from @remotion/media");
+  if (n.type === "audio") return n.media?.paused ? [] : [{ kind: "audio", host: n, style, children: [] }];
   const isSvg = n.type === "svg";
   for (const k of Object.keys(style)) if (!LAYOUT_PROPS.has(k) && !PAINT_PROPS.has(k) && !(isSvg && SVG_STYLE.has(k)) && !(k === "colorScheme" && n.type === "iframe")) warn(`style.${k} is not supported yet`);
   if (isSvg) {
@@ -1696,7 +1699,7 @@ function measureText(b, texts, maxWidth) {
   // Sin partirse también puede tener más líneas de la cuenta, por saltos explícitos.
   const cut = !wraps && how?.maxLines < natural.lines;
   const res = wraps ? get({ ...base, maxWidth: round2(maxWidth), ...how }) : cut ? get({ ...base, maxLines: how.maxLines }) : natural;
-  return { width: b.host?.whole ? Math.ceil((res.width * Math.floor(b.ts.fontSize * 64)) / 64 / b.ts.fontSize - 0.01) : res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
+  return { width: b.host?.whole && b.ts.fontSize > 0 ? Math.ceil((res.width * Math.floor(b.ts.fontSize * 64)) / 64 / b.ts.fontSize - 0.01) : res.width, lines: res.lines, lh, height: res.height || res.lines * lh, wraps, extra: wraps ? how : cut ? { maxLines: how.maxLines } : null, baseline: res.baseline ?? b.ts.fontSize, boxes: res.boxes ?? [], parts: res.parts ?? [] };
 }
 
 /** Línea base de una caja en línea de alto `h` según su vertical-align; `base`: la suya. */
@@ -1712,7 +1715,7 @@ function raised(b, h, base, texts) {
   if (v === "super") return base + (b.outer ?? b.ts).fontSize / 3 + 1;
   if (v === "sub") return base - (b.outer ?? b.ts).fontSize / 5 - 1;
   try {
-    return base + css.length(v, { fontSize: b.ts.fontSize });
+    return base + css.along(v, lineHeightPx(b.ts, b.ts.fontSize * 1.2), b.ts);
   } catch {
     texts.warn(`verticalAlign ${v} is not supported yet: the box sits on the baseline`);
     return base;
