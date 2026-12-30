@@ -133,6 +133,10 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   `<Video reframe={crop}>` (`reframe` in the SDK's `video()`), with the same file and any trim or speed. It keeps the main person of each scene in the picture. Read `warnings`: they
   say how much of the video has nobody to follow, or people too far apart to be seen together. Look at a still of each scene: it does not know who is speaking, it cuts titles that
   are part of the picture, and it can miss animals and drawings. Details in "From wide to tall, following the person" of the reference.
+- Hide faces, or make a label, an arrow or a color correction stay on something that moves: run `npx fullgpu track public/talk.mp4 src/faces.json --faces --json`, or with
+  `--box "car=420,180,90,60@12.5"` (pixels of the video and the second when it is there), and put `<Tracked by={faces} {...sameProps}>` of `fullgpu-render/track` over the `<Video>`, with the
+  same `src`, `style` and times (`tracked()` in the SDK). Do not guess positions with keyframes. For just a video with the faces blurred: `npx fullgpu track talk.mp4 safe.mp4 --faces`.
+  It can miss a face: tell the user to watch the whole result before publishing it. Details in "Following faces and things" of the reference.
 - When someone wants to go on in Premiere Pro or DaVinci Resolve: run `npx fullgpu timeline src/index.tsx MyVideo project/ --json` and give them the whole folder. Name every
   `<Sequence>` first, because those names are what they see on the tracks. Read `warnings`: each one is a video that was rendered and cannot be edited there, with the reason. Say
   that texts and effects are rendered layers. It has not been tried inside those editors yet: ask them to check that it opens. Details in "Going on in a video editor" of the reference.

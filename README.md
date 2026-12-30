@@ -118,7 +118,7 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox, grid and tables, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `mask` (images, gradients, several layers).
 - Not in Remotion: `grade` (white balance, wheels, curves, one color at a time, `.cube` LUTs) and `chromaKey` (green screen) on any element, `<Video smooth>`: slow motion with
-  the frames in between made on the GPU by following the motion, `<Video stabilize>`: a handheld clip without its shake, `<Video reframe>`: a wide clip made tall or square, following the person in it, and `<Matte>`: a layer seen only through another, such as a video inside a title.
+  the frames in between made on the GPU by following the motion, `<Video stabilize>`: a handheld clip without its shake, `<Video reframe>`: a wide clip made tall or square, following the person in it, `<Matte>`: a layer seen only through another, such as a video inside a title, and `<Tracked>`: a blur, a label or anything else that stays on a face or on something that moves.
 - `<svg>`, `<canvas>` (2D, WebGL and WebGPU), GLSL shaders, `<HtmlInCanvas>`, web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
 - `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never
@@ -223,6 +223,19 @@ nothing is encoded twice. What stood still stays still, a pan stays a pan withou
 little as it can to hide the moving edges (20 % at most, `--max-zoom`). A minute of 1080p takes 3 s on an RTX 5060, or 7 s with the new video. On nine shots with a made-up
 shake, an average jolt of 5.9 pixels goes down to 0.5 (at 1280 pixels wide). **Of real handheld footage we only had one short clip**, where 1.9 goes down to 0.8. It does not undo
 the wobble of a rolling shutter or the blur of a shaken frame. From a program: `stabilize()`.
+
+## Following faces and things: blur them, or put something on them
+
+```bash
+npx fullgpu track talk.mp4 talk-safe.mp4 --faces                    # every face blurred. --cover "#000" for a solid color
+npx fullgpu track street.mp4 car.json --box "car=420,180,90,60@12.5"   # what is in that box at 12.5 s, for <Tracked>
+```
+
+Finds every face of a video, or follows what is inside a box that you mark in one frame, forwards and backwards until the scene changes. It writes the video with all of it covered,
+or a `.json` with where each thing is in every frame, how much it has grown and turned, for `<Tracked by={car}>` or `tracked({ by })`: a blur, a label, an arrow, or a color
+correction inside a mask, with any trim, speed, `reframe` or `stabilize` of the clip. If something passes in front, it waits and finds it again. On 7881 frames of three films, a
+box around a face stays on the face in 99 %, with a typical error of 5 to 7 % of its size. 100 s of film take 30 s when it looks for faces. **It can miss a face**, above all one turned away,
+very small or very dark: watch the whole video before you publish it if somebody must not be recognized. From a program: `track()`.
 
 ## From wide to tall, following the person
 

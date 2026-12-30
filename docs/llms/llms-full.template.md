@@ -48,6 +48,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
 - `stabilize`: `{ ok, command, files, zoom, shake: { before, after }, frames, durationSeconds, seconds, warnings }`
 - `reframe`: `{ ok, command, files, aspect, empty, apart, frames, durationSeconds, seconds, warnings }`, and `width` and `height` when it writes a video
+- `track`: `{ ok, command, files, faces, boxes: [{ name, start, end }], frames, durationSeconds, seconds, warnings }`: how many faces, and between which seconds each box was followed
 - `timeline`: `{ ok, command, out, composition, width, height, fps, frames, clips: { videos, photos, layers, sounds }, files, seconds, warnings }`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
@@ -400,6 +401,60 @@ From a program, `reframe()` does the same: `const { crop, empty, apart, warnings
 divided by height), `out` (a video to write), `width` and `height` (its size, instead of `aspect`), `signal`, `onLog(line)` and `onProgress({ progress })`. `crop` is what goes in
 the `.json`.
 
+## Following faces and things
+
+`fullgpu track` says where something is in every frame of a video, so that a blur, a label or anything else stays on it:
+
+```bash
+npx fullgpu track public/talk.mp4 src/faces.json --faces
+npx fullgpu track public/street.mp4 src/car.json --box "car=420,180,90,60@12.5"
+```
+
+```jsx
+import { Tracked } from "fullgpu-render/track"; // nothing to install: the renderer provides it
+import faces from "./faces.json";
+
+const clip = { src: staticFile("talk.mp4"), style: { width: "100%", height: "100%" }, trimBefore: 60 };
+<AbsoluteFill>
+  <Video {...clip} />
+  <Tracked {...clip} by={faces}>
+    <div style={{ position: "absolute", inset: "-25%", borderRadius: "50%", backdropFilter: "blur(30px)" }} />
+  </Tracked>
+</AbsoluteFill>
+```
+
+`<Tracked>` draws only what is attached, on top of the video: **give it the same `src`, `style` and times as its `<Video>`** (`trimBefore`, `playbackRate`, `loop`, `smooth`, `stabilize`,
+`reframe`...). It covers the box that holds them both, so put the two in one `<AbsoluteFill>` or in a box with `position: "relative"`. Its children are drawn once for each thing that is seen, in a
+box of the size of that thing, where **1 px is a pixel of the original video**, and they move, grow and turn with it. In the SDK:
+
+```js
+const faces = JSON.parse(readFileSync("faces.json", "utf8"));
+const clip = { src: "talk.mp4", x: 0, y: 0, width: 1920, height: 1080, startFrom: 2 };
+[video(clip), tracked({ ...clip, by: faces }, ({ width, height }) => rect({ width, height, radius: 20, color: "transparent", backdrop: "blur(30px)" }))];
+```
+
+- `--faces` finds every face of the whole video. `--box "[name=]x,y,width,height[@seconds]"`, in pixels of the video, marks one thing in one frame (at 0 s without `@`), and it is followed
+  forwards and backwards until the scene changes; give one `--box` for each thing. Choose a frame where it is seen whole and sharp, and a box with little background. Something plain, such
+  as a clear sky, cannot be followed.
+- `children` may be a function that gets each thing: `{(t) => <Label text={t.name} />}`, with `index`, `kind` (`"face"` or `"box"`), `name`, `width`, `height`, `x`, `y`, `scale` and `turn`.
+  `only` chooses some: a name, `"face"`, `"box"`, an index, or a list of them. Faces have no names: to know which is which, render a video with `--cover outline`, which draws
+  a box and a number on each one; `only={0}` is `face 1`.
+- `resize={false}` keeps the size of what is attached, for a label, and `turn={false}` keeps it upright.
+- With an `.mp4`, `.mov`, `.mkv` or `.webm` instead of the `.json` it writes the video with all of it covered, with its sound. `--cover` is `blur` (the default), a CSS color, or `outline`.
+- To change the colors only there, use it as a mask: `<Matte by={<Tracked {...clip} by={faces}><div style={{ width: "100%", height: "100%", background: "#fff" }} /></Tracked>}>` around
+  another `<Video {...clip} grade={...} />` (see Track mattes).
+- **It can miss a face**: turned away, very small, very dark or half hidden. It also takes some things for faces. When somebody must not be recognized, render the video, watch all of it,
+  and add a `--box` where one is missing. A strong blur hides better than a light one, and a solid color, better than a blur.
+- `<Tracked>` goes with the `<Video>` of `@remotion/media`. With `<OffthreadVideo>` and the `<Video>` of `remotion`, add `slack={0}` if the video has not the frame rate of the
+  composition.
+- Measured on 7881 frames of three films, with boxes marked on faces: 99 % stay on the face, with a typical error of 5 to 7 % of its size. On a Ryzen 5 5600G and an RTX 5060, 100 s of film
+  take 30 s with `--faces`, and a box, about 1 s for each 10 s of its scene.
+
+The model that finds faces is the one of `reframe` (YuNet, MIT, 0.2 MB), downloaded the first time. It runs on this computer.
+
+From a program, `track()` does the same: `const { paths, faces, boxes, warnings } = await track({ input: "talk.mp4", faces: true, boxes: [{ name: "car", x: 420, y: 180, width: 90, height: 60, at: 12.5 }] })`,
+with the options `out` (a video to write), `cover`, `signal`, `onLog(line)` and `onProgress({ progress })`. `paths` is what goes in the `.json`.
+
 ## Going on in a video editor
 
 `fullgpu timeline` turns a composition into a project that Adobe Premiere Pro (File > Import) and DaVinci Resolve (File > Import > Timeline) read, for someone who wants to go
@@ -591,6 +646,8 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
   `smooth: true` makes the frames that a slowed clip lacks (see Smooth slow motion), `stabilize` takes the shake out (see Steadying a shaky video), and `reframe` shows the part
   where the person is in a box of another shape (see From wide to tall).
+- `tracked({ by, only, resize, turn, ...the props of its video }, children)`: what is attached to something that moves in a video, from the data of `fullgpu track` (see Following faces and
+  things).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
@@ -706,6 +763,7 @@ Semantics to keep in mind:
 - `smooth` on any of those videos makes the frames that a slowed clip lacks. Remotion does not have it (see Smooth slow motion).
 - `stabilize` on any of those videos takes the shake out of a handheld clip. Remotion does not have it (see Steadying a shaky video).
 - `reframe` on any of those videos fills its box with the part of the picture where the person is, instead of `objectFit`. Remotion does not have it (see From wide to tall).
+- `<Tracked by={...}>` of `fullgpu-render/track` puts something on a face or on a thing that moves. Remotion does not have it (see Following faces and things).
 - `<Matte by={...}>` of `fullgpu-render/matte` shows its children only through another layer. Remotion does not have it (see Track mattes).
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the
