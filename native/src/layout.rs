@@ -2,13 +2,14 @@
 //! textos a rasterizar, flujos de vídeo (uno por plano), clips de voz y la lista de dibujo de cada fotograma.
 
 use crate::matrix::Matrix;
+use crate::moments::Moment;
 use crate::paint::Paint;
 use std::sync::Arc;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 use crate::export::Export;
-use crate::source::Source;
+use crate::source::{Look, Source};
 
 #[derive(Deserialize)]
 pub struct Layout {
@@ -343,12 +344,25 @@ pub struct Stream {
     /// Si es HDR y se deja tal cual, sin pasarlo a SDR (sale lavado, como en Remotion con toneMapped={false}).
     #[serde(default)]
     pub raw: bool,
+    /// Si lo que cae entre dos fotogramas de la fuente se hace siguiendo el movimiento, en vez de repetir el anterior (cámara lenta).
+    #[serde(default)]
+    pub smooth: bool,
+    /// Lo que se le sumaría a `srcStartSec` si no fuera suave: un fotograma se ve desde un poco antes de empezar.
+    #[serde(default)]
+    pub slack: f64,
+    /// En la vista previa, lo que se ve de un plano suave en este fotograma.
+    #[serde(skip)]
+    pub moment: Option<Moment>,
     /// Lo que hay en el archivo; lo averigua el motor.
     #[serde(skip)]
     pub source: Arc<Source>,
 }
 
 impl Stream {
+    pub fn look(&self) -> Look {
+        Look { opaque: self.opaque, raw: self.raw, smooth: self.smooth }
+    }
+
     /// ¿Va hacia atrás? Entonces se decodifica entero antes de mostrar el primer fotograma.
     pub fn is_backward(&self) -> bool {
         self.times.as_ref().is_some_and(|t| t.last() < t.first())
@@ -357,7 +371,7 @@ impl Stream {
 
 impl Default for Stream {
     fn default() -> Self {
-        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, times: None, step: 1, halve: 0, opaque: false, raw: false, source: Default::default() }
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, times: None, step: 1, halve: 0, opaque: false, raw: false, smooth: false, slack: 0.0, moment: None, source: Default::default() }
     }
 }
 

@@ -9,6 +9,7 @@ use crate::gpu::Compositor;
 use crate::feed::{Aborted, Feed};
 use crate::export::{Export, Kind};
 use crate::layout::{rational, Scene, Stream};
+use crate::moments::{deal, plan, room, Moment, Shown, Turn};
 use crate::pixels::{Color, Pixels};
 use crate::source::Packing;
 use crate::Stats;
@@ -295,17 +296,26 @@ fn buffers(device: &wgpu::Device, cuda: &Arc<Cuda>, pixels: Pixels, w: u32, h: u
 }
 
 /// Un fotograma decodificado: en un buffer compartido o, si NVDEC no pudo abrir el plano aquí, en bytes de la tubería.
-enum Decoded {
-    Shared(usize),
-    Bytes(anyhow::Result<Vec<u8>>),
-    /// El mismo que en el fotograma anterior.
-    Same,
+enum Picture {
+    Shared(Lent),
+    Bytes(Vec<u8>),
+}
+
+/// Un buffer de decodificación en uso: al soltarlo queda libre.
+struct Lent {
+    slot: usize,
+    free: Sender<usize>,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let _ = self.free.send(self.slot); // el plano puede haber terminado ya
+    }
 }
 
 struct Source {
     stream: Stream,
-    frames: Receiver<Decoded>,
-    free: Sender<usize>,
+    frames: Receiver<Shown<Picture>>,
     bufs: Arc<Vec<SharedBuffer>>,
 }
 
@@ -313,88 +323,36 @@ struct Source {
 struct Job {
     submission: wgpu::SubmissionIndex,
     slot: usize,
-    release: Vec<(Sender<usize>, usize)>,
+    release: Vec<Lent>,
 }
 
-fn decode(cuda: Arc<Cuda>, s: Stream, path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, free: Receiver<usize>, tx: SyncSender<Decoded>) {
+fn decode(cuda: Arc<Cuda>, s: Stream, (all, moments): (Stream, Vec<Moment>), path: String, fps: f64, bufs: Arc<Vec<SharedBuffer>>, tx: SyncSender<Shown<Picture>>) {
     let row = stored_row(&s);
-    let backward = s.is_backward();
-    // Lo que se saca de la fuente, y cuál de esos fotogramas va en cada uno de la salida.
-    let (all, picks) = ffmpeg::unroll(&s, fps).unwrap_or_else(|| (s.clone(), (0..s.frames).collect()));
     let mut dec = match Decoder::open(&cuda, &path, &all, fps) {
         Ok(d) => d,
         // Sin NVDEC para este archivo, o el plano empieza cuando ya ha terminado: lo resuelve la tubería.
-        Err(_) => {
-            return ffmpeg::play(&path, &s, fps, |frame| {
-                tx.send(match frame {
-                    Ok(Some(f)) => Decoded::Bytes(Ok(f)),
-                    Ok(None) => Decoded::Same,
-                    Err(e) => Decoded::Bytes(Err(e)),
-                })
-                .is_ok()
-            });
-        }
+        Err(_) => return ffmpeg::play(&path, &s, fps, |turn| tx.send(turn.map(|t| t.map(Picture::Bytes))).is_ok()),
     };
+    let (free, frees) = channel();
+    (0..bufs.len()).for_each(|i| free.send(i).unwrap());
     let mut got = 0;
-    // Escribe en `slot` hasta el fotograma `pick` de los que se sacan, contando los que ya han salido; false si no quedaba ninguno.
-    let mut advance = |slot: usize, pick: usize| -> anyhow::Result<bool> {
-        let before = got;
-        while got <= pick {
-            if !dec.next(&bufs[slot], row)? {
+    let frames = std::iter::from_fn(|| {
+        // Los que ya ha usado la GPU vuelven solos, así que esto siempre acaba.
+        let lent = Lent { slot: frees.recv().ok()?, free: free.clone() };
+        match dec.next(&bufs[lent.slot], row) {
+            Ok(true) => {
+                got += 1;
+                Some(Ok(Picture::Shared(lent)))
+            }
+            Ok(false) => {
                 ffmpeg::cut_short(&path, &all, fps, got);
-                break;
+                None
             }
-            got += 1;
+            Err(e) => Some(Err(e.context(format!("could not decode {path}")))),
         }
-        Ok(got > before)
-    };
-    let played = if backward { rewind(&picks, &mut advance, &tx) } else { follow(&picks, &mut advance, &free, &tx) };
-    if let Err(e) = played {
-        let _ = tx.send(Decoded::Bytes(Err(e.context(format!("could not decode {path}")))));
-    }
+    });
+    deal(&moments, frames, |turn| tx.send(turn).is_ok());
     ffmpeg::damaged(&path, &s, &dec.said());
-}
-
-type Advance<'a> = &'a mut dyn FnMut(usize, usize) -> anyhow::Result<bool>;
-
-/// Manda los fotogramas `picks` según salen, cada uno en un buffer libre; los que se repiten no se copian.
-fn follow(picks: &[usize], advance: Advance, free: &Receiver<usize>, tx: &SyncSender<Decoded>) -> anyhow::Result<()> {
-    let mut last = None;
-    for &pick in picks {
-        let next = if last.replace(pick) == Some(pick) {
-            Decoded::Same
-        } else {
-            let Ok(slot) = free.recv() else { break };
-            if !advance(slot, pick)? {
-                break;
-            }
-            Decoded::Shared(slot)
-        };
-        if tx.send(next).is_err() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Lo mismo hacia atrás: guarda los que hacen falta, del primero de la fuente al último, y luego los manda al revés.
-fn rewind(picks: &[usize], advance: Advance, tx: &SyncSender<Decoded>) -> anyhow::Result<()> {
-    let mut wanted = picks.to_vec();
-    wanted.dedup();
-    let n = wanted.len();
-    let mut kept = 0;
-    while kept < n && advance(kept, wanted[n - 1 - kept])? {
-        kept += 1;
-    }
-    let mut shown = None;
-    for pick in picks.iter().take_while(|_| kept > 0) {
-        let slot = (n - 1 - wanted.iter().position(|w| w == pick).unwrap()).min(kept - 1);
-        let same = shown.replace(slot) == Some(slot);
-        if tx.send(if same { Decoded::Same } else { Decoded::Shared(slot) }).is_err() {
-            break;
-        }
-    }
-    Ok(())
 }
 
 /// Todo lo que puede fallar al preparar la ruta, para poder volver a las tuberías antes de pintar nada.
@@ -427,9 +385,7 @@ impl Session {
         let writer = thread::spawn(move || -> anyhow::Result<()> {
             for job in job_rx {
                 device.poll(wgpu::PollType::Wait { submission_index: Some(job.submission), timeout: None })?;
-                for (free, slot) in job.release {
-                    let _ = free.send(slot); // el plano puede haber terminado ya
-                }
+                drop(job.release);
                 enc.write(&bufs[job.slot])?;
                 let _ = free_tx.send(job.slot);
             }
@@ -445,20 +401,15 @@ impl Session {
             while let Some(step) = feed.next()? {
                 let f = feed.frames - 1;
                 for s in feed.starting(f) {
-                    comp.add_source(&s.id, s.w, s.h, &s.source);
+                    comp.add_stream(&s, feed.scene.fps);
                     let (w, h) = ffmpeg::stored_size(&s);
-                    let slots = match () {
-                        _ if s.source.cpu_only().is_some() => 0,
-                        _ if s.is_backward() => s.frames,
-                        _ => DEC_SLOTS,
-                    };
+                    let planned = plan(&s, feed.scene.fps);
+                    let slots = if s.source.cpu_only().is_some() { 0 } else { room(&planned.1).unwrap_or(DEC_SLOTS) };
                     let bufs = buffers(comp.device(), &cuda, stored_pixels(&s), w, h, slots)?;
-                    let (free, free_rx) = channel();
-                    (0..DEC_SLOTS).for_each(|i| free.send(i).unwrap());
                     let (tx, frames) = sync_channel(DEC_SLOTS);
                     let (cuda, stream, path, fps, b) = (cuda.clone(), s.clone(), crate::ffmpeg::media_path(&feed.root, &s.file), feed.scene.fps, bufs.clone());
-                    workers.push(thread::spawn(move || decode(cuda, stream, path, fps, b, free_rx, tx)));
-                    active.push(Source { stream: s, frames, free, bufs });
+                    workers.push(thread::spawn(move || decode(cuda, stream, planned, path, fps, b, tx)));
+                    active.push(Source { stream: s, frames, bufs });
                 }
                 active.retain(|a| {
                     let s = &a.stream;
@@ -476,14 +427,18 @@ impl Session {
                 for a in active.iter().filter(|a| f >= a.stream.from) {
                     let id = a.stream.id.as_str();
                     // Si un plano da menos fotogramas de los previstos, se queda en el último.
-                    match a.frames.recv() {
-                        Ok(Decoded::Shared(slot)) => {
-                            uploads.push((id, &a.bufs[slot].buf));
-                            release.push((a.free.clone(), slot));
+                    let Ok(turn) = a.frames.recv() else { continue };
+                    let Turn { fresh, lane, show } = turn?;
+                    for (lane, picture) in fresh {
+                        match picture {
+                            Picture::Shared(lent) => {
+                                uploads.push((comp.lane(id, lane), a.bufs[lent.slot].buf.clone()));
+                                release.push(lent);
+                            }
+                            Picture::Bytes(frame) => comp.upload(&comp.lane(id, lane), &frame),
                         }
-                        Ok(Decoded::Bytes(frame)) => comp.upload(id, &frame?),
-                        Ok(Decoded::Same) | Err(_) => {}
                     }
+                    comp.aim(id, lane, show);
                 }
                 decode_wait += t.elapsed();
 
@@ -661,6 +616,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg y una GPU NVIDIA"]
+    fn la_camara_lenta_suave_sale_igual_por_las_dos_rutas() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        let film = format!("{root}/test-lento.mp4");
+        ffmpeg::run(&ffmpeg::strings(&["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-pix_fmt", "yuv420p", &film]), &Default::default()).unwrap();
+        // A un cuarto de su velocidad; hacia atrás, cada vez más despacio; y hasta después del final.
+        let back: Vec<f64> = (0..40).map(|k| 1.5 - 0.03 * k as f64 + 0.0003 * (k * k) as f64).collect();
+        let draw = |id: &str| format!(r#"{{"draws":[{{"kind":"video","source":"{id}","quad":[0,0,640,360],"rect":[0,0,640,360],"radius":0,"softness":0.001,"opacity":1}}]}}"#);
+        let stream = |id: &str, more: String| format!(r#"{{"id":"{id}","file":"test-lento.mp4","frames":40,"w":640,"h":360,"smooth":true,{more}}}"#);
+        let json = format!(
+            r##"{{"scene":{{"width":640,"height":360,"fps":30,"background":"#000000","texts":[]}},"audio":null,"streams":[{},{},{}],"frames":[{}]}}"##,
+            stream("a", r#""srcStartSec":0.5,"rate":0.25,"from":0"#.into()),
+            stream("b", format!(r#""srcStartSec":0,"rate":1,"from":40,"times":{back:?}"#)),
+            stream("c", r#""srcStartSec":1.7,"rate":0.5,"from":80"#.into()),
+            [vec![draw("a"); 40], vec![draw("b"); 40], vec![draw("c"); 40]].concat().join(",")
+        );
+        let md5 = [false, true].map(|zero| {
+            let out = format!("{root}/test-lento-{zero}.mp4");
+            let mut comp = Compositor::new(640, 360, "#000000").unwrap();
+            let mut feed = Feed::whole(Layout::parse(&json).unwrap(), root, comp.max_side(), BUDGET);
+            let stats = crate::render_video(&mut comp, &mut feed, &Export::default(), &temps(&out), zero).unwrap();
+            assert_eq!(stats.zero_copy, zero);
+            frame_md5(&format!("{out}.video.mp4"))
+        });
+        let frames: Vec<&str> = md5[0].lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit(',').next().unwrap()).collect();
+        assert_eq!(frames.len(), 120);
+        assert!(frames[..78].windows(2).all(|f| f[0] != f[1]), "no se repite ni un fotograma");
+        assert!(md5[0] == md5[1], "las dos rutas dan vídeos distintos");
     }
 
     #[test]

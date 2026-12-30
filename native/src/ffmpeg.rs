@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::feed::{Aborted, Cancel};
 use crate::layout::{rational, Stream};
+use crate::moments::{deal, plan, Shown};
 use crate::probe::probe;
 use crate::source::{complaints, reason, Packing, Source};
 use crate::warn::warn;
@@ -46,72 +47,13 @@ pub fn from_frame(s: &Stream, first: usize, frames: usize, fps: f64) -> Stream {
     Stream { src_start_sec: src.start + (first as f64 + 0.5) / src.fps, rate: fps / src.fps, step: 1, frames, times: None, ..s.clone() }
 }
 
-/// Un plano que cambia de velocidad (`times`), como uno que saca todos los fotogramas de la fuente por los que pasa, y cuál de ellos va
-/// en cada uno de la salida. None si su velocidad es fija.
-pub fn unroll(s: &Stream, fps: f64) -> Option<(Stream, Vec<usize>)> {
-    let at: Vec<usize> = s.times.as_ref()?.iter().map(|&t| s.source.frame_at(t)).collect();
-    let (first, last) = (*at.iter().min()?, *at.iter().max()?);
-    Some((from_frame(s, first, last - first + 1, fps), at.iter().map(|k| k - first).collect()))
-}
-
-/// Un fotograma decodificado para uno de la salida; None es el mismo que en el anterior.
-pub type Shown = anyhow::Result<Option<Vec<u8>>>;
-
-/// Reparte unos fotogramas de la fuente entre los de la salida según `picks`. Acaba cuando `send` da false o no queda nada: desde ahí
-/// vale el último.
-fn deal(picks: &[usize], mut frames: impl Iterator<Item = anyhow::Result<Vec<u8>>>, mut send: impl FnMut(Shown) -> bool) {
-    if picks.last() < picks.first() {
-        let mut kept: Vec<_> = match frames.take(picks[0] + 1).collect::<anyhow::Result<Vec<_>>>() {
-            Ok(all) => all.into_iter().map(Some).collect(),
-            Err(e) => {
-                send(Err(e));
-                return;
-            }
-        };
-        let Some(last) = kept.len().checked_sub(1) else { return };
-        let mut shown = None;
-        for pick in picks.iter().map(|&k| k.min(last)) {
-            let same = shown.replace(pick) == Some(pick);
-            if !send(Ok(if same { None } else { kept[pick].take() })) {
-                return;
-            }
-        }
-        return;
-    }
-    let mut out = 0;
-    for &pick in picks {
-        let mut frame = None;
-        while out <= pick {
-            match frames.next().transpose() {
-                Ok(Some(f)) => frame = Some(f),
-                Ok(None) => break,
-                Err(e) => {
-                    send(Err(e));
-                    return;
-                }
-            }
-            out += 1;
-        }
-        if (frame.is_none() && out <= pick) || !send(Ok(frame)) {
-            return;
-        }
-    }
-}
-
-/// Decodifica un plano entero por una tubería y da a `send` lo que va en cada fotograma de la salida, hasta que devuelva false.
-pub fn play(path: &str, s: &Stream, fps: f64, mut send: impl FnMut(Shown) -> bool) {
-    let ramp = unroll(s, fps);
-    let mut frames = match Frames::open(path, ramp.as_ref().map_or(s, |(all, _)| all), fps) {
-        Ok(frames) => frames,
+/// Decodifica un plano entero por una tubería y da a `send` lo que hace falta para cada fotograma de la salida, hasta que devuelva false.
+pub fn play(path: &str, s: &Stream, fps: f64, mut send: impl FnMut(Shown<Vec<u8>>) -> bool) {
+    let (all, moments) = plan(s, fps);
+    match Frames::open(path, &all, fps) {
+        Ok(frames) => deal(&moments, frames, send),
         Err(e) => {
             send(Err(e));
-            return;
-        }
-    };
-    match ramp {
-        Some((_, picks)) => deal(&picks, frames, send),
-        None => {
-            let _ = frames.all(|frame| send(frame.map(Some)));
         }
     }
 }
@@ -817,33 +759,6 @@ mod tests {
     }
 
     #[test]
-    fn reparte_los_fotogramas_de_un_plano_que_cambia_de_velocidad() {
-        let deal = |picks: &[usize], n: u8| {
-            let mut out = Vec::new();
-            super::deal(picks, (0..n).map(|v| Ok(vec![v])), |f| {
-                out.push(f.unwrap().map(|v| v[0]));
-                true
-            });
-            out
-        };
-        assert_eq!(deal(&[0, 1, 2], 9), [Some(0), Some(1), Some(2)]);
-        assert_eq!(deal(&[0, 0, 3, 3, 4], 9), [Some(0), None, Some(3), None, Some(4)], "repite y salta");
-        assert_eq!(deal(&[0, 3, 6, 9], 5), [Some(0), Some(3), Some(4)], "al acabarse la fuente queda el último");
-        assert_eq!(deal(&[4, 4, 2, 0], 9), [Some(4), None, Some(2), Some(0)], "hacia atrás");
-        assert_eq!(deal(&[6, 5, 1], 3), [Some(2), None, Some(1)], "hacia atrás desde después del final");
-        assert_eq!(deal(&[2, 0], 0), []);
-        // Un error llega una vez, y no sigue nada detrás.
-        for picks in [&[0, 1, 2][..], &[2, 1, 0]] {
-            let mut errors = 0;
-            super::deal(picks, [Ok(vec![0]), Err(anyhow::anyhow!("roto")), Ok(vec![2])].into_iter(), |f| {
-                errors += f.is_err() as usize;
-                true
-            });
-            assert_eq!(errors, 1);
-        }
-    }
-
-    #[test]
     #[ignore = "necesita ffmpeg"]
     fn un_plano_con_momentos_ensena_el_fotograma_de_cada_uno() {
         let luma = |r: &str| format!("color=c=black:s=64x64:r={r}:d=3,format=yuv420p,geq=lum='20+N':cb=128:cr=128");
@@ -851,7 +766,7 @@ mod tests {
             let s = Stream { times: Some(times.to_vec()), ..stream(0.0, 1.0, times.len(), 64, 64, Source::probe(path).unwrap()) };
             let mut all: Vec<i32> = vec![];
             play(path, &s, 30.0, |f| {
-                all.push(f.unwrap().map_or(-1, |f| f[2000] as i32 - 20));
+                all.push(f.unwrap().fresh.first().map_or(-1, |(_, f)| f[2000] as i32 - 20));
                 true
             });
             all
@@ -869,6 +784,38 @@ mod tests {
         assert_eq!(shown(&late, &[0.0, 0.4, 0.55, 1.0, 1.5]), [0, -1, 1, 15, 30]);
         let uneven = make("test-ritmo-irregular.mkv", &[&format!("{},select='eq(n,0)+eq(n,40)+eq(n,50)+gte(n,100)'", luma("60")), "-fps_mode", "vfr", "-c:v", "ffv1"]);
         assert_eq!(shown(&uneven, &[0.5, 0.7, 1.0, 1.7]), [0, 40, 50, 102]);
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_plano_suave_da_los_dos_fotogramas_entre_los_que_cae() {
+        let luma = |r: &str| format!("color=c=black:s=64x64:r={r}:d=3,format=yuv420p,geq=lum='20+N':cb=128:cr=128");
+        // Lo que se ve en cada fotograma de la salida, según lo que hay en las dos texturas: el 10,25 es una cuarta parte del 10 al 11.
+        let seen = |path: &str, s: Stream| {
+            let look = crate::source::Look { smooth: true, ..Default::default() };
+            let s = Stream { smooth: true, w: 64, h: 64, source: Arc::new(Source::open(path, look).unwrap()), ..s };
+            let (mut textures, mut all) = ([0i32; 2], vec![]);
+            play(path, &s, 50.0, |t| {
+                let t = t.unwrap();
+                t.fresh.iter().for_each(|(lane, f)| textures[*lane] = f[2000] as i32 - 20);
+                let (a, b) = (textures[t.lane] as f32, textures[1 - t.lane] as f32);
+                all.push(((if t.show.toward > 0.0 { a + (b - a) * t.show.toward } else { a }) * 100.0).round() / 100.0);
+                true
+            });
+            all
+        };
+        let slow = |start: f64, rate: f64, frames: usize| Stream { src_start_sec: start, rate, frames, ..Default::default() };
+        for file in ["test-suave.mkv", "test-suave.avi", "test-suave.mov"] {
+            let path = make(file, &[&luma("25"), "-c:v", "ffv1"]);
+            assert_eq!(seen(&path, slow(1.0, 0.5, 6)), [25.0, 25.25, 25.5, 25.75, 26.0, 26.25], "{file}");
+            assert_eq!(seen(&path, slow(1.0, 1.0, 4)), [25.0, 25.5, 26.0, 26.5], "{file}: 25 fps en un vídeo de 50");
+            assert_eq!(seen(&path, slow(2.94, 0.5, 6)), [73.5, 73.75, 74.0], "{file}: del último no se pasa");
+            assert_eq!(seen(&path, Stream { times: Some(vec![1.3, 1.05, 1.03, 1.0]), ..slow(0.0, 1.0, 4) }), [32.5, 26.25, 25.75, 25.0], "{file} hacia atrás");
+        }
+        // Uno sin un ritmo fijo: de 60 por segundo, se quedan los fotogramas 60, 63, 65, 68, 70...
+        let uneven = make("test-suave-irregular.mkv", &[&format!("{},select='not(mod(n,5))+not(mod(n-3,5))'", luma("60")), "-fps_mode", "vfr", "-c:v", "ffv1"]);
+        let got = seen(&uneven, slow(1.0, 0.5, 7));
+        assert!(got.iter().zip([60.0, 60.6, 61.2, 61.8, 62.4, 63.0, 63.6]).all(|(a, b)| (a - b).abs() < 0.05), "{got:?}");
     }
 
     #[test]

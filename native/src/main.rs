@@ -21,6 +21,7 @@ mod fonts;
 mod gpu;
 mod layout;
 mod matrix;
+mod moments;
 mod p3;
 mod paint;
 mod picture;
@@ -29,6 +30,7 @@ mod probe;
 mod rasters;
 mod serve;
 mod sharp;
+mod smooth;
 mod source;
 mod svg;
 mod text;
@@ -210,7 +212,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
         }
         enc.finish(&cancel)
     });
-    let mut active: Vec<(Stream, Receiver<anyhow::Result<Option<Vec<u8>>>>)> = Vec::new();
+    let mut active: Vec<(Stream, Receiver<moments::Shown<Vec<u8>>>)> = Vec::new();
     let mut max_active = 0;
 
     let (mut decode_wait, mut encode_wait) = (Duration::ZERO, Duration::ZERO);
@@ -226,7 +228,7 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             let f = feed.frames - 1;
             // Lanza los planos que empiezan pronto: un ffmpeg con NVDEC por plano, leído en su propio hilo.
             for s in feed.starting(f) {
-                comp.add_source(&s.id, s.w, s.h, &s.source);
+                comp.add_stream(&s, fps);
                 let (stream, path) = (s.clone(), ffmpeg::media_path(&feed.root, &s.file));
                 let (tx, rx) = sync_channel(4);
                 thread::spawn(move || ffmpeg::play(&path, &stream, fps, |frame| tx.send(frame).is_ok()));
@@ -245,10 +247,10 @@ fn render_pipes(comp: &mut gpu::Compositor, feed: &mut Feed, export: &Export, te
             for (s, rx) in active.iter().filter(|(s, _)| f >= s.from) {
                 let t = Instant::now();
                 // Si un plano da menos fotogramas de los previstos, se queda en el último.
-                if let Ok(frame) = rx.recv() {
-                    if let Some(frame) = frame? {
-                        comp.upload(&s.id, &frame);
-                    }
+                if let Ok(turn) = rx.recv() {
+                    let turn = turn?;
+                    turn.fresh.iter().for_each(|(lane, frame)| comp.upload(&comp.lane(&s.id, *lane), frame));
+                    comp.aim(&s.id, turn.lane, turn.show);
                 }
                 decode_wait += t.elapsed();
             }

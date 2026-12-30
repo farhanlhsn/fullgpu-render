@@ -3,13 +3,15 @@
 
 use crate::develop::{Developer, Print};
 use crate::ffmpeg::{padded_row, strip_rows};
-use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Grading, Mask};
+use crate::layout::{hex_color, Backdrop, Blend, ClipRect, Draw, Effect, Filter, Grading, Mask, Stream};
 use crate::matrix::Matrix;
+use crate::moments::{is_smooth, Moment};
 use crate::paint::{self, Paint, PaintUniform};
 use crate::pixels::{Color, Part, Pixels, Plane};
 use crate::rasters::{Gpu, Key, Raster};
 use crate::picture;
 use crate::sharp;
+use crate::smooth::{Smoother, Tween};
 use crate::source::{Packing, Source};
 use crate::svg;
 use crate::text::TextImage;
@@ -383,6 +385,10 @@ const MAX_SIGMA: f32 = 6.0;
 /// Por debajo de esto el desenfoque no mueve ni un nivel de color.
 const MIN_SIGMA: f32 = 0.05;
 
+fn lane_name(name: &str, lane: usize) -> String {
+    format!("{name}@{lane}")
+}
+
 struct SourceTex {
     /// Tamaño al que se decodifica.
     w: u32,
@@ -428,6 +434,9 @@ pub struct Compositor {
     sampler: wgpu::Sampler,
     frame: Output,
     sources: HashMap<String, SourceTex>,
+    /// De los vídeos suaves, cómo sale lo que se ve (smooth.rs).
+    tweens: HashMap<String, Tween>,
+    smoother: Option<Smoother>,
     /// Se prepara cuando hace falta.
     developer: Option<Developer>,
     /// Ampliación de toda la salida.
@@ -626,6 +635,8 @@ impl Compositor {
             }),
             frame: Output { canvas: texture(&device, 2, 2, F::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING), planes: vec![], ring: vec![] },
             sources: HashMap::new(),
+            tweens: HashMap::new(),
+            smoother: None,
             developer: None,
             scale: 1.0,
             texts: HashMap::new(),
@@ -708,6 +719,11 @@ impl Compositor {
 
     /// `w` y `h`, el tamaño al que se ve; los fotogramas se suben como salen del decodificador (ffmpeg::stored_size).
     pub fn add_source(&mut self, name: &str, w: u32, h: u32, source: &Source) {
+        self.add_frames(name, (w, h), source, source.plain());
+    }
+
+    /// `plain`: la composición lo lee tal como llega.
+    fn add_frames(&mut self, name: &str, (w, h): (u32, u32), source: &Source, plain: bool) {
         use wgpu::TextureFormat as F;
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let size = (w, h);
@@ -719,7 +735,7 @@ impl Compositor {
             Packing::Planes { deep } => (stack(&self.device, [w, h, 3], 1, if deep { F::Rg8Unorm } else { F::R8Unorm }, usage), [1, 1]),
         };
         let uv = texture(&self.device, uv[0], uv[1], F::Rg8Unorm, usage);
-        let print = (!source.plain()).then(|| {
+        let print = (!plain).then(|| {
             let developer = self.developer.get_or_insert_with(|| Developer::new(&self.device));
             developer.print(&self.device, source, size, &y, &uv)
         });
@@ -727,8 +743,47 @@ impl Compositor {
         self.sources.insert(name.into(), SourceTex { w, h, kind, y, uv, print });
     }
 
+    /// Un vídeo suave: sus fotogramas se turnan en dos texturas (`lane`) y lo que se ve sale de las dos (`aim`).
+    pub fn add_smooth(&mut self, name: &str, w: u32, h: u32, source: &Source) {
+        use wgpu::TextureFormat as F;
+        let lanes = [0, 1].map(|lane| {
+            let own = lane_name(name, lane);
+            self.add_frames(&own, (w, h), source, false);
+            self.sources[&own].print.as_ref().expect("siempre se revela").view.clone()
+        });
+        let smoother = self.smoother.get_or_insert_with(|| Smoother::new(&self.device));
+        let tween = smoother.tween(&self.device, (w, h), &lanes);
+        let uv = texture(&self.device, 1, 1, F::Rg8Unorm, wgpu::TextureUsages::TEXTURE_BINDING);
+        self.sources.insert(name.into(), SourceTex { w, h, kind: 2.0, y: tween.out.clone(), uv, print: None });
+        self.tweens.insert(name.into(), tween);
+    }
+
+    pub fn add_stream(&mut self, s: &Stream, fps: f64) {
+        if is_smooth(s, fps) {
+            self.add_smooth(&s.id, s.w, s.h, &s.source);
+        } else {
+            self.add_source(&s.id, s.w, s.h, &s.source);
+        }
+    }
+
     pub fn remove_source(&mut self, name: &str) {
         self.sources.remove(name);
+        if self.tweens.remove(name).is_some() {
+            self.sources.remove(&lane_name(name, 0));
+            self.sources.remove(&lane_name(name, 1));
+        }
+    }
+
+    /// Con qué nombre se sube un fotograma de una fuente a su textura `lane` (Turn::fresh).
+    pub fn lane(&self, name: &str, lane: usize) -> String {
+        if self.tweens.contains_key(name) { lane_name(name, lane) } else { name.into() }
+    }
+
+    /// Lo que se verá de un vídeo suave en el próximo fotograma, con lo que haya en sus texturas. A los demás les da igual.
+    pub fn aim(&mut self, name: &str, lane: usize, show: Moment) {
+        if let Some(tween) = self.tweens.get_mut(name) {
+            tween.aim(lane, show);
+        }
     }
 
     fn rgba_texture(&self, img: &TextImage) -> (u32, u32, wgpu::TextureView) {
@@ -1437,7 +1492,7 @@ impl Compositor {
 
     /// Compone un fotograma y deja sus planos en `dst` (ver Pixels::planes). `uploads` son fotogramas NV12
     /// que ya están en la GPU (mismo formato) y se copian antes a la textura de su fuente.
-    pub fn submit(&mut self, draws: &[Draw], uploads: &[(&str, &wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
+    pub fn submit(&mut self, draws: &[Draw], uploads: &[(String, wgpu::Buffer)], dst: &wgpu::Buffer) -> wgpu::SubmissionIndex {
         let [chunks, paint_chunks] = std::mem::take(&mut self.chunks);
         let canvas_view = self.frame.canvas.create_view(&Default::default());
         let [r, g, b, a] = self.background.map(|v| v as f64);
@@ -1465,6 +1520,9 @@ impl Compositor {
         }
         if let Some(developer) = &self.developer {
             self.sources.values().filter_map(|s| s.print.as_ref()).for_each(|p| developer.run(&mut enc, p));
+        }
+        if let Some(smoother) = &self.smoother {
+            self.tweens.values_mut().for_each(|b| smoother.run(&self.queue, &mut enc, b));
         }
         for p in passes.iter().filter(|p| p.clear.is_some() || !p.draws.is_empty()) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {

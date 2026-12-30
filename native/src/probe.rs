@@ -46,6 +46,22 @@ fn run(path: &str) -> Result<Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
+/// El segundo en el que se ve cada fotograma de una pista, en orden; None si a alguno le falta.
+pub fn beats(path: &str, track: usize) -> Option<Vec<f64>> {
+    let start: f64 = probe(path).ok()?["format"]["start_time"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0);
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", &track.to_string(), "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    // Los marcados con D no se ven: están antes del corte de una edición.
+    let shown = text.lines().filter_map(|l| l.split_once(',')).filter(|(_, flags)| !flags.contains('D'));
+    let mut all: Vec<f64> = shown.map(|(t, _)| t.parse::<f64>().ok().map(|t| t - start)).collect::<Option<_>>()?;
+    all.sort_by(f64::total_cmp);
+    all.dedup();
+    Some(all)
+}
+
 /// Mira a la vez los archivos por los que se va a preguntar uno a uno.
 pub fn ahead(mut paths: Vec<String>) {
     paths.sort();

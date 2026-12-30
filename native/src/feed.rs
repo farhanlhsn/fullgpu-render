@@ -21,7 +21,7 @@ use crate::fonts::{self, FontSpec};
 use crate::layout::{Audio, Frame, ImageSpec, Layout, Scene, Stream, SvgSpec, TextSpec};
 use crate::probe;
 use crate::rasters::{needs, Gpu, Job, Key, Rasters};
-use crate::source::Source;
+use crate::source::{Look, Source};
 
 /// Fotogramas de antelación con que se lanza el ffmpeg de un plano (oculta su arranque, ~0,3 s).
 const LOOKAHEAD: usize = 150;
@@ -156,7 +156,7 @@ struct Outlets {
     parts: Sender<anyhow::Result<Part>>,
     streams: Sender<Stream>,
     audio: Sender<Option<Audio>>,
-    sources: HashMap<(String, bool, bool), Arc<Source>>,
+    sources: HashMap<(String, Look), Arc<Source>>,
 }
 
 impl Outlets {
@@ -168,11 +168,11 @@ impl Outlets {
         let at = |file: &str| ffmpeg::media_path(&self.root, file);
         probe::ahead(part.streams.iter().map(|s| at(&s.file)).collect());
         for mut s in std::mem::take(&mut part.streams) {
-            let key = (s.file.clone(), s.opaque, s.raw);
+            let key = (s.file.clone(), s.look());
             s.source = match self.sources.get(&key) {
                 Some(known) => known.clone(),
                 None => {
-                    let found = Arc::new(Source::open(&at(&s.file), s.opaque, s.raw)?);
+                    let found = Arc::new(Source::open(&at(&s.file), s.look())?);
                     self.sources.insert(key, found.clone());
                     found
                 }

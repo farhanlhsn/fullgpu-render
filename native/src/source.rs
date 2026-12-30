@@ -6,6 +6,7 @@ use crate::warn::warn;
 use crate::{ffmpeg, probe};
 use anyhow::Context;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Matriz YUV -> RGB.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,6 +59,14 @@ pub enum Packing {
     Planes { deep: bool },
 }
 
+/// Lo que un plano pide de su archivo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Look {
+    pub opaque: bool,
+    pub raw: bool,
+    pub smooth: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     /// Índice de la pista en el archivo.
@@ -87,6 +96,12 @@ pub struct Source {
     pub decoder: Option<&'static str>,
     /// Fotogramas por segundo: los que hacen falta para caer en todos los suyos, si no van a un ritmo fijo.
     pub fps: f64,
+    /// Los que tiene de media.
+    pub pace: f64,
+    /// Si el archivo dice que van a un ritmo fijo, y se le puede creer: Matroska y WebM lo dicen siempre.
+    pub steady: bool,
+    /// El segundo de cada fotograma, si no van a un ritmo fijo (`timed`).
+    pub beats: Option<Arc<[f64]>>,
     /// Segundo del archivo en el que empieza la pista.
     pub start: f64,
     /// Segundo del archivo en el que dice acabar la pista.
@@ -124,6 +139,9 @@ impl Default for Source {
             size: (0, 0),
             decoder: None,
             fps: 30.0,
+            pace: 30.0,
+            steady: true,
+            beats: None,
             start: 0.0,
             end: None,
             tick: (1, 90_000),
@@ -139,14 +157,18 @@ impl Default for Source {
 const UPRIGHT: [i8; 4] = [1, 0, 0, 1];
 
 impl Source {
-    /// El vídeo como lo pide un plano, sin su transparencia (`opaque`) o con sus colores tal cual (`raw`). Avisa si van a salir mal.
-    pub fn open(path: &str, opaque: bool, raw: bool) -> anyhow::Result<Self> {
+    /// El vídeo como lo pide un plano: sin su transparencia, con sus colores tal cual o, si va a ir suave, con los tiempos de sus
+    /// fotogramas. Avisa si los colores van a salir mal.
+    pub fn open(path: &str, look: Look) -> anyhow::Result<Self> {
         let mut found = Self::probe(path)?;
-        if opaque {
+        if look.opaque {
             found = found.opaque();
         }
-        if raw {
+        if look.raw {
             found = found.raw();
+        }
+        if look.smooth {
+            found = found.timed(path);
         }
         if let Some(why) = found.untrue() {
             warn(path, wrong_colors(path, why));
@@ -175,6 +197,10 @@ impl Source {
         let start = number(&track["start_time"]).unwrap_or(0.0) - number(&probed["format"]["start_time"]).unwrap_or(0.0);
         // La etiqueta de Matroska dice en qué segundo de su reloj acaba, no cuánto dura.
         let last = clock(tag("duration").unwrap_or("")).map(|end| end - number(&probed["format"]["start_time"]).unwrap_or(0.0));
+        // r_frame_rate es la base de tiempos en algunos archivos: entonces se mira cada poco, y basta.
+        let fps = ratio(text("r_frame_rate")).filter(|fps| *fps <= 480.0).unwrap_or(240.0);
+        let pace = ratio(text("avg_frame_rate")).filter(|avg| *avg > 0.0).unwrap_or(fps);
+        let matroska = probed["format"]["format_name"].as_str().is_some_and(|f| f.starts_with("matroska"));
         Some(Self {
             track: track["index"].as_u64()? as usize,
             format: format!("{codec} {pixels}"),
@@ -200,8 +226,10 @@ impl Source {
             deep: pixels.ends_with("le") || pixels.ends_with("be"),
             size: ["width", "height"].map(|k| track[k].as_u64().unwrap_or(0) as u32).into(),
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
-            // r_frame_rate es la base de tiempos en algunos archivos: entonces se mira cada poco, y basta.
-            fps: ratio(text("r_frame_rate")).filter(|fps| *fps <= 480.0).unwrap_or(240.0),
+            fps,
+            pace,
+            steady: !matroska && (pace / fps - 1.0).abs() < 0.002,
+            beats: None,
             start,
             end: number(&track["duration"]).map(|d| start + d).or(last),
             tick: text("time_base").split_once('/').and_then(|(n, d)| Some((n.parse().ok()?, d.parse().ok()?))).unwrap_or((1, 90_000)),
@@ -220,6 +248,17 @@ impl Source {
     /// Qué fotograma suyo se ve en el segundo `at`: el último que ya ha empezado, como en un reproductor.
     pub fn frame_at(&self, at: f64) -> usize {
         ((at - self.start).max(0.0) * self.fps + 1e-4) as usize
+    }
+
+    /// Con el segundo de cada fotograma, si no van a un ritmo fijo: los móviles los guardan según llegan.
+    fn timed(self, path: &str) -> Self {
+        if self.steady {
+            return self;
+        }
+        let Some(beats) = probe::beats(path, self.track).filter(|b| b.len() > 1) else { return self };
+        let pace = (beats.len() - 1) as f64 / (beats[beats.len() - 1] - beats[0]);
+        let even = beats.iter().enumerate().all(|(i, t)| (t - beats[0] - i as f64 / self.fps).abs() <= self.tick());
+        Self { pace, beats: (!even).then(|| beats.into()), ..self }
     }
 
     /// Sin su transparencia.

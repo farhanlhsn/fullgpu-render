@@ -33,8 +33,10 @@ use crate::feed::{Part, Planner, Step};
 use crate::ffmpeg::{self, padded_row};
 use crate::gpu::Compositor;
 use crate::layout::{Audio, Layout, Scene, Stream};
+use crate::moments::{between, is_smooth, steady, Dealer, Moment, Turn};
 use crate::pixels::{Color, Pixels};
 use crate::rasters::{Rasters, BUDGET};
+use crate::source::Look;
 use crate::{probe, warn};
 #[cfg(feature = "zerocopy")]
 use crate::zerocopy::{self, Cuda, SharedBuffer};
@@ -156,7 +158,7 @@ impl Drop for Litter {
 fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &AtomicU64, shots: &Sender<Shot>, replies: &Sender<Reply>) {
     let mut litter = Litter::default();
     let mut planner = Planner::new(root, 1.0, rasters, Arc::new(AtomicUsize::new(0)));
-    let mut known: HashMap<(String, Option<SystemTime>, bool, bool), Arc<crate::source::Source>> = HashMap::new();
+    let mut known: HashMap<(String, Option<SystemTime>, Look), Arc<crate::source::Source>> = HashMap::new();
     for line in input.lines() {
         let Ok(line) = line else { return };
         let mut ask: Ask = match serde_json::from_str(&line) {
@@ -195,7 +197,7 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
             let key = |s: &Stream| {
                 let path = ffmpeg::media_path(root, &s.file);
                 let changed = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                (path, changed, s.opaque, s.raw)
+                (path, changed, s.look())
             };
             probe::ahead(streams.iter().chain(&ask.ahead).map(key).filter(|k| !known.contains_key(k)).map(|k| k.0).collect());
             for s in streams.iter_mut().chain(&mut ask.ahead) {
@@ -203,13 +205,21 @@ fn read(input: impl BufRead, root: &str, rasters: Arc<Rasters>, cancelled: &Atom
                 s.source = match known.get(&key) {
                     Some(found) => found.clone(),
                     None => {
-                        let found = Arc::new(crate::source::Source::open(&key.0, s.opaque, s.raw)?);
+                        let found = Arc::new(crate::source::Source::open(&key.0, s.look())?);
                         known.insert(key, found.clone());
                         found
                     }
                 };
                 // En una vista previa no se sabe qué viene después: la fuente pasa a su ritmo, y se avanza hasta el que toque.
-                if let Some(&at) = s.times.as_ref().and_then(|t| t.first()) {
+                let at = s.times.as_ref().and_then(|t| t.first()).copied();
+                if is_smooth(s, scene.fps) {
+                    let at = at.unwrap_or(s.src_start_sec);
+                    // Arrastrando el cursor basta con el fotograma que ya hay: el de en medio pide decodificar dos.
+                    let m = if ask.scrub { Moment::whole(s.source.frame_at(at)) } else { between(&s.source, at) };
+                    *s = Stream { moment: Some(m), ..ffmpeg::from_frame(s, m.frame, i32::MAX as usize, scene.fps) };
+                } else if s.smooth {
+                    *s = steady(s);
+                } else if let Some(at) = at {
                     *s = ffmpeg::from_frame(s, s.source.frame_at(at), i32::MAX as usize, scene.fps);
                 }
             }
@@ -397,7 +407,6 @@ impl Painter {
         let uploads = self.videos.show(comp, &streams, &ask, scene.fps, n)?;
         rasters.show(comp, n, &step.needs)?;
         let (_, _, _, whole) = self.size.as_ref().expect("recién puesto");
-        let uploads: Vec<(&str, &wgpu::Buffer)> = uploads.iter().map(|(id, b)| (id.as_str(), b)).collect();
         // Entero sale por el camino de `still`: es el mismo fotograma, bit a bit.
         let done = if divide == 1 {
             comp.submit(&step.frame.draws, &uploads, &buf)
@@ -488,6 +497,8 @@ struct Tape {
     shown: Option<f64>,
     exact: bool,
     used: usize,
+    /// De uno suave, por qué fotograma va y cuáles hay en sus dos texturas.
+    dealer: Option<Dealer<Picture>>,
 }
 
 struct Videos {
@@ -526,6 +537,26 @@ impl Videos {
         for s in streams {
             let tape = self.tapes.get_mut(&s.id).expect("recién abierto");
             tape.used = n;
+            if let (Some(dealer), Some(m)) = (&mut tape.dealer, &s.moment) {
+                let source = &mut tape.source;
+                let mut turn = dealer.turn(m, || source.next())?;
+                if turn.is_none() {
+                    // Un vídeo que ya ha terminado: su último fotograma, que es lo que se ve en el render.
+                    let mut last = ffmpeg::ending(&ffmpeg::media_path(&self.root, &s.file), s, fps, s.source.cpu_only().is_none()).map(Picture::Bytes);
+                    *dealer = Dealer::new(m.frame);
+                    turn = dealer.turn(m, || Ok(last.take()))?;
+                }
+                let Some(Turn { fresh, lane, show }) = turn else { continue };
+                for (lane, picture) in fresh {
+                    match picture {
+                        Picture::Bytes(frame) => comp.upload(&comp.lane(&s.id, lane), &frame),
+                        #[cfg(feature = "zerocopy")]
+                        Picture::Shared(buf) => uploads.push((comp.lane(&s.id, lane), buf)),
+                    }
+                }
+                comp.aim(&s.id, lane, show);
+                continue;
+            }
             let at = s.src_start_sec;
             if tape.shown.is_some_and(|t| (t - at).abs() < tape.step * 0.01) {
                 continue;
@@ -581,8 +612,12 @@ impl Videos {
         let at = s.src_start_sec;
         let source = self.source(comp, s, scrub, fps)?;
         let exact = !(scrub && matches!(source, Source::Pipe(_)));
-        comp.add_source(&s.id, s.w, s.h, &s.source);
-        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, halve: s.halve, step: s.rate / fps, source, next: at, shown: None, exact, used: n });
+        match s.moment {
+            Some(_) => comp.add_smooth(&s.id, s.w, s.h, &s.source),
+            None => comp.add_source(&s.id, s.w, s.h, &s.source),
+        }
+        let dealer = s.moment.map(|m| Dealer::new(m.frame));
+        self.tapes.insert(s.id.clone(), Tape { w: s.w, h: s.h, halve: s.halve, step: s.rate / fps, source, next: at, shown: None, exact, used: n, dealer });
         Ok(())
     }
 
@@ -594,7 +629,9 @@ impl Videos {
                 Ok(dec) => {
                     let (w, h) = ffmpeg::stored_size(s);
                     let (row, size) = (zerocopy::stored_row(s), zerocopy::stored_pixels(s).size(w, h));
-                    let bufs = (0..SHOTS + 1).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
+                    // De uno suave pueden hacer falta dos por fotograma.
+                    let each = if s.moment.is_some() { 2 } else { 1 };
+                    let bufs = (0..SHOTS * each + each).map(|_| SharedBuffer::new(comp.device(), cuda, size)).collect::<Result<_, _>>()?;
                     let health = Health { path, stream: s.clone(), fps, got: 0, hurt: false };
                     return Ok(Source::Shared { dec, bufs, turn: 0, row, health });
                 }
@@ -631,6 +668,12 @@ impl Tape {
         // En reproducción vale otro tamaño parecido: un vídeo que crece poco a poco no se abre en cada fotograma.
         let size = (self.w, self.h, self.halve) == (s.w, s.h, s.halve) || (ask.live && self.w >= s.w && self.w <= s.w * 2);
         if !size || (self.step - s.rate / fps).abs() > 1e-9 || !(self.exact || ask.scrub) {
+            return false;
+        }
+        if let (Some(dealer), Some(m)) = (&self.dealer, &s.moment) {
+            return dealer.reaches(m, if self.exact { REACH as usize } else { 0 });
+        }
+        if self.dealer.is_some() || s.moment.is_some() {
             return false;
         }
         if self.shown.is_some_and(|t| (t - s.src_start_sec).abs() < self.step * 0.01) {
@@ -862,6 +905,45 @@ mod tests {
         assert!(!same(1, 2) && !same(2, 3), "el vídeo avanza");
         assert!(same(3, 4) && same(2, 5) && same(3, 6) && same(2, 7));
         assert!(same(8, 9), "tras el final se queda en el último fotograma");
+    }
+
+    #[test]
+    #[ignore = "necesita una GPU NVIDIA y ffmpeg"]
+    fn la_camara_lenta_suave_da_lo_mismo_buscando_que_reproduciendo() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
+        let line = format!("-v error -y -f lavfi -i testsrc2=s=128x64:r=30:d=2 -pix_fmt yuv420p {root}/test-vista-lenta.mp4");
+        ffmpeg::run(&line.split(' ').map(String::from).collect::<Vec<_>>(), &Default::default()).unwrap();
+        // El fotograma `n` de un plano a un cuarto de su velocidad que empieza en 1 s; `ramp`: dicho por momentos.
+        let at = |id: u64, name: &str, n: usize, more: Value| {
+            let video = json!({ "kind": "video", "source": name, "quad": [0, 0, 64, 32], "rect": [0, 0, 64, 32], "radius": 0, "softness": 0.001, "opacity": 1 });
+            let sec = 1.0 + n as f64 / 120.0;
+            let mut stream = json!({ "id": name, "file": "test-vista-lenta.mp4", "srcStartSec": sec, "rate": 0.25, "from": 0, "frames": 60, "w": 64, "h": 32, "smooth": more["smooth"] != json!(false) });
+            if more["ramp"] == json!(true) {
+                (stream["times"], stream["rate"]) = (json!([sec]), json!(1));
+            }
+            json!({ "id": id, "live": more["live"], "scrub": more["scrub"], "layout": layout(json!([video]), json!([stream])) })
+        };
+        let live = json!({ "live": true, "scrub": false });
+        let mut lines: Vec<Value> = (0..12).map(|n| at(n as u64 + 1, "a", n, live.clone())).collect();
+        let still = json!({ "live": false, "scrub": false });
+        lines.extend([
+            at(21, "b", 5, still.clone()),
+            at(22, "a", 5, still.clone()), // hacia atrás
+            at(23, "c", 5, json!({ "live": false, "scrub": false, "ramp": true })),
+            at(24, "d", 5, json!({ "live": false, "scrub": true })),
+            at(25, "e", 4, json!({ "live": false, "scrub": false, "smooth": false })),
+            at(26, "a", 400, still.clone()), // después del final
+            at(27, "f", 118, still),
+        ]);
+        let r = ask(root, &lines);
+        assert!(r.values().all(|(h, _)| h["error"].is_null()), "{:?}", r.values().map(|(h, _)| h).collect::<Vec<_>>());
+        let same = |a: u64, b: u64| r[&a].1 == r[&b].1;
+        assert!((1..12).all(|id| !same(id, id + 1)), "no se repite ni un fotograma");
+        assert!(same(6, 21) && same(6, 22) && same(6, 23));
+        assert!(!same(24, 6), "arrastrando el cursor, el fotograma que ya hay");
+        assert!(same(26, 27), "tras el final se queda en el último fotograma");
+        let far = r[&5].1.iter().zip(&r[&25].1).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(far <= 2, "los de la fuente salen como siempre: {far}");
     }
 
     #[test]
