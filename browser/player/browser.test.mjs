@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundle } from "../../sdk/bundle.mjs";
@@ -179,3 +179,67 @@ test("sin WebGPU enseña lo que haya dentro del elemento", { skip: !CHROME && "n
     assert.match(error[1], /needs WebGPU/);
     assert.equal(await page.evaluate(`e.querySelector("b").checkVisibility()`), true);
   }));
+
+/** Un WAV mono de 16 bits a 48 kHz con lo que dé `at(segundo)`. */
+function wav(file, seconds, at) {
+  const n = seconds * 48000;
+  const out = Buffer.alloc(44 + 2 * n);
+  out.write("RIFF", 0);
+  out.writeUInt32LE(36 + 2 * n, 4);
+  out.write("WAVEfmt ", 8);
+  [[16, 4], [1, 2], [1, 2], [48000, 4], [96000, 4], [2, 2], [16, 2]].reduce((i, [v, size]) => out.writeUIntLE(v, i, size), 16);
+  out.write("data", 36);
+  out.writeUInt32LE(2 * n, 40);
+  for (let i = 0; i < n; i++) out.writeInt16LE(Math.round(at(i / 48000) * 32767), 44 + 2 * i);
+  writeFileSync(file, out);
+}
+
+// Una música en bucle con sus efectos, que baja mientras suena una voz con los suyos entre 0,5 y 1,2 s.
+const LOUD = `
+const music = (from) => ({ type: "audio", src: "music.wav", from, durationInSeconds: 1, whileShown: true, audioEffects: [{ type: "highpass", frequency: 1000 }], duck: true });
+export default { width: 80, height: 40, fps: 30, durationInFrames: 60, background: "#000000", render: ({ frame }) => [
+  music(frame < 30 ? 0 : 30),
+  { type: "audio", src: "voice.wav", from: 15, durationInSeconds: 0.7, loudness: -20, audioEffects: [{ type: "limiter" }] },
+] };`;
+
+test("los efectos y el duck suenan en directo, sin huecos entre trozos", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () => {
+  const make = (dir) => {
+    for (const to of [dir, join(dir, "web")]) {
+      mkdirSync(to, { recursive: true });
+      wav(join(to, "music.wav"), 1, (t) => 0.2 * Math.sin(2 * Math.PI * 100 * t) + 0.2 * Math.sin(2 * Math.PI * 3000 * t));
+      wav(join(to, "voice.wav"), 1, (t) => 0.05 * Math.sin(2 * Math.PI * 1000 * t));
+    }
+  };
+  return inBrowser({ body: `<fullgpu-player src="player.js" style="width: 80px"></fullgpu-player>`, video: LOUD, make }, async (page) => {
+    await page.evaluate("until(() => window.e && seen.length)");
+    await page.key("Tab"); // sin un gesto no suena nada
+    const got = await page.evaluate(`(async () => {
+      const { mixer } = e.player;
+      const [{ put, frame }, lines, low, ahead] = [mixer, new Map(), [], []];
+      mixer.put = function (voice, buffer, when, more) {
+        if (voice.chain) {
+          const data = buffer.getChannelData(0);
+          lines.set(voice, [...(lines.get(voice) ?? []), [when, buffer.length, Math.max(...data.map(Math.abs))]]);
+        }
+        return put.call(this, voice, buffer, when, more);
+      };
+      mixer.frame = function (clips, at) {
+        ahead.push(at.when - this.context.currentTime);
+        return frame.call(this, clips, at);
+      };
+      seen.length = 0;
+      e.play();
+      await until(() => (low.push(...[...mixer.duckers.values()].map((d) => d.ducker.value)), seen.some(([t]) => t === "ended" || t === "error")));
+      return { seen: seen.filter(([t]) => t === "error"), lines: [...lines.values()], low: Math.min(...low), late: ahead.filter((s) => s < 0).length, running: mixer.running };
+    })()`);
+    assert.deepEqual(got.seen, []);
+    assert.equal(got.running, true);
+    assert.ok(got.late < 6, `${got.late} fotogramas mandan su sonido cuando ya ha pasado`); // también si la salida va con retraso
+    assert.equal(got.lines.length, 2, "las dos vueltas de la música van por la misma línea, y la voz por la suya");
+    for (const chunks of got.lines) chunks.forEach(([when, length], i) => i && assert.ok(Math.abs(when - chunks[i - 1][0] - chunks[i - 1][1] / 48000) < 1e-6, `hueco en ${when}`));
+    const [music, voice] = got.lines.map((chunks) => Math.max(...chunks.slice(2, -2).map((c) => c[2])));
+    assert.ok(Math.abs(music - 0.2) < 0.02, `quedan solo los agudos: ${music}`);
+    assert.ok(Math.abs(voice - 0.1) < 0.01, `la voz, a -20 LUFS: ${voice}`);
+    assert.ok(Math.abs(got.low - 10 ** (-12 / 20)) < 1e-3, `la música baja 12 dB: ${got.low}`);
+  });
+});

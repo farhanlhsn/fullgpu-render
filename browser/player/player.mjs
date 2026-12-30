@@ -209,12 +209,23 @@ export class Player extends EventTarget {
 
   /** Todo lo que hace falta para pintar un fotograma. Hay que pasarlo por present() o por discard(). */
   async prepare(frame, turn = 0) {
-    const { renderer, textures, bitmaps } = await this.openGpu();
+    return this.complete(await this.outline(frame, turn));
+  }
+
+  /** Lo primero de prepare(): su layout y lo que suena, sin cargar aún nada de lo que se ve. */
+  async outline(frame, turn) {
+    const { renderer, bitmaps } = await this.openGpu();
     const size = this.size(renderer.maxSide);
     const painted = bitmaps.frame();
     const layout = await this.compile(frame, size, painted);
     const clips = (layout.audio?.clips ?? []).map((c) => ({ file: layout.audio.file, ...c }));
-    return { frame, turn, size, layout, ...(await this.gather(layout, { frame, turn, scale: size.scale })), clips, painted };
+    return { frame, turn, size, layout, clips, painted };
+  }
+
+  /** Lo que le falta a lo que da outline(). */
+  async complete(packet) {
+    const { layout, frame, turn, size } = packet;
+    return Object.assign(packet, await this.gather(layout, { frame, turn, scale: size.scale }));
   }
 
   /** Los textos, las imágenes y los vídeos de un layout de un fotograma: { textures, videos }. */
@@ -287,8 +298,8 @@ export class Player extends EventTarget {
   painted = 0;
 
   discard(packet) {
-    for (const { frame } of packet.videos.values()) frame.close();
-    packet.videos.clear();
+    for (const { frame } of packet.videos?.values() ?? []) frame.close();
+    packet.videos?.clear();
     packet.painted.release();
   }
 
@@ -367,7 +378,7 @@ export class Player extends EventTarget {
 
   begin(start) {
     if (document.hidden) return; // sigue al volver (ver visibility)
-    const run = { start, queue: [], next: 0, shown: -1, zero: null, audio: null, latency: 0, scheduled: -1, waiting: false, since: performance.now(), cost: 0 };
+    const run = { start, queue: [], coming: [], loading: null, next: 0, shown: -1, zero: null, audio: null, latency: 0, scheduled: -1, waiting: false, since: performance.now(), cost: 0 };
     this.run = run;
     this.fill(run);
     const tick = () => {
@@ -383,7 +394,7 @@ export class Player extends EventTarget {
     const { run } = this;
     this.run = null;
     this.mixer.stop();
-    for (const packet of run?.queue ?? []) this.discard(packet);
+    for (const packet of run ? [...run.queue, ...run.coming] : []) this.discard(packet); // el que se está cargando, al acabar
   }
 
   /** Instante del reloj del reproductor. Con sonido, manda el del sonido. */
@@ -407,30 +418,45 @@ export class Player extends EventTarget {
     return frameAfter(step, { start, first: this.first, last: this.last, loop: this.loop });
   }
 
-  /** Prepara los próximos fotogramas, uno detrás de otro. */
+  /**
+   * Prepara los próximos fotogramas, uno detrás de otro. La imagen se enseña `latency` más tarde de lo que se manda el sonido, para que
+   * coincidan: con unos auriculares inalámbricos son muchos fotogramas, y de los más lejanos solo se calcula lo que suena (`coming`).
+   */
   async fill(run) {
     if (run.filling) return;
     run.filling = true;
+    const rate = this.comp.fps * this.playbackRate;
     try {
-      while (this.run === run && run.queue.length < ahead(this.comp.fps * this.playbackRate)) {
+      while (this.run === run) {
         const due = this.due(run);
+        const t = performance.now();
+        if (run.coming.length && run.queue.length < ahead(rate)) {
+          // De los que ya han pasado solo interesa el último.
+          while (run.coming.length > 1 && run.coming[0].step <= due) this.discard(run.coming.shift());
+          const packet = (run.loading = run.coming.shift());
+          await this.complete(packet);
+          run.loading = null;
+          if (this.run !== run) return this.discard(packet);
+          run.cost = run.cost * 0.7 + (packet.cost + performance.now() - t) * 0.3;
+          run.queue.push(packet);
+          continue;
+        }
+        if (run.queue.length + run.coming.length >= ahead(rate) + Math.ceil(run.latency * rate)) break;
         // Si se ha quedado atrás, sigue por donde calcula que irá el reloj cuando acabe.
-        if (run.next <= due) run.next = due + Math.min(ahead(this.comp.fps), Math.ceil((run.cost / 1000) * this.comp.fps * this.playbackRate));
+        if (run.next <= due) run.next = due + Math.min(ahead(this.comp.fps), Math.ceil((run.cost / 1000) * rate));
         const step = run.next;
         const at = this.where(step, run.start);
         if (!at) break;
-        const t = performance.now();
-        const packet = await this.prepare(at.frame, at.turn);
+        const packet = await this.outline(at.frame, at.turn);
         if (this.mixer.context && packet.clips.length) {
           const loaded = this.mixer.prepare(packet.clips, this.playbackRate);
           // El primero espera a su sonido; los demás lo reciben cuando llegue.
           if (step === 0) await loaded;
         }
         if (this.run !== run) return this.discard(packet);
-        run.cost = run.cost * 0.7 + (performance.now() - t) * 0.3;
-        run.queue.push({ ...packet, step });
+        run.coming.push({ ...packet, step, cost: performance.now() - t });
         run.next = Math.max(run.next, step + 1);
-        if (step % 8 === 0) this.scout(this.where(step + Math.round(SCOUT * this.comp.fps * this.playbackRate), run.start), () => this.run === run);
+        if (step % 8 === 0) this.scout(this.where(step + Math.round(SCOUT * rate), run.start), () => this.run === run);
       }
     } catch (e) {
       if (this.run === run) this.fail(e);
@@ -478,8 +504,8 @@ export class Player extends EventTarget {
     }
     const due = this.due(run);
     if (this.mixer.running) {
-      for (const p of run.queue) {
-        if (p.step <= run.scheduled) continue;
+      for (const p of [...run.queue, run.loading, ...run.coming]) {
+        if (!p || p.step <= run.scheduled) continue;
         run.scheduled = p.step;
         this.mixer.frame(p.clips, { frame: p.frame, fps, turn: p.turn, speed: this.playbackRate, when: run.audio + run.zero + p.step / (fps * this.playbackRate) });
       }
@@ -496,11 +522,12 @@ export class Player extends EventTarget {
       if (this.run !== run) return;
       if (run.shown % 30 === 0) this.tidy();
     }
-    if (!this.where(Math.max(due, run.shown + 1), run.start) && !run.queue.length && due > run.shown) return this.finish();
+    const more = run.loading || run.coming.length;
+    if (!this.where(Math.max(due, run.shown + 1), run.start) && !run.queue.length && !more && due > run.shown) return this.finish();
     if (!run.queue.length && due - run.shown > PATIENCE * fps * this.playbackRate + 1 && run.filling) {
       // No hay nada que enseñar (un vídeo que carga): el tiempo no corre hasta que lo haya.
       run.waiting = true;
-      run.next = Math.min(run.next, run.shown + 1);
+      if (!more) run.next = Math.min(run.next, run.shown + 1);
       this.mixer.stop();
       run.scheduled = -1;
       this.emit("waiting");
