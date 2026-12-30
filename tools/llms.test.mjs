@@ -14,6 +14,14 @@ test("la plantilla documenta cada función del SDK", async () => {
   for (const name of Object.keys(await import("../sdk/index.mjs"))) assert.ok(template.includes(`\`${name}`), `falta ${name}`);
 });
 
+test("todo lo que la plantilla enseña del SDK se puede importar de fullgpu-render", async () => {
+  const sdk = readFileSync(TEMPLATE, "utf8").match(/^## SDK compositions$([^]*?)^## /m)[1];
+  const taught = [...sdk.matchAll(/^- `(\w+)\(/gm)].map((m) => m[1]);
+  assert.ok(taught.length > 10, taught.join());
+  const exported = Object.keys(await import("../sdk/index.mjs"));
+  assert.deepEqual(taught.filter((name) => !exported.includes(name)), []);
+});
+
 test("la referencia incluye la CLI, la API de Remotion y el CSS que se acepta", async () => {
   const full = await buildLlmsFull();
   for (const s of ["fullgpu still", "fullgpu check", "--json", "useCurrentFrame", "AbsoluteFill", "boxShadow", "justifyContent"]) assert.ok(full.includes(s), s);
