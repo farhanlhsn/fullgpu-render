@@ -28,10 +28,10 @@ const STRIDES: [usize; 3] = [8, 16, 32];
 
 /// Algo que se ha visto: la esquina de arriba a la izquierda y la de abajo a la derecha, en píxeles de lo que se mira.
 #[derive(Clone, Copy, Debug)]
-struct Seen {
-    kind: &'static str,
-    score: f32,
-    area: [f32; 4],
+pub struct Seen {
+    pub kind: &'static str,
+    pub score: f32,
+    pub area: [f32; 4],
 }
 
 /// Las 80 clases de COCO de las que puede tratar una escena.
@@ -46,7 +46,7 @@ fn kind(class: usize) -> Option<&'static str> {
 }
 
 /// Una imagen NV12 derecha (ver `Source::turn`), en BGR de 0 a 255 y con lo que le falta para medir múltiplos de 32 a `rest`.
-fn picture(w: usize, h: usize, nv12: &[u8], turn: [i8; 4], rest: f32) -> Tensor {
+pub fn picture(w: usize, h: usize, nv12: &[u8], turn: [i8; 4], rest: f32) -> Tensor {
     let (luma, color) = nv12.split_at(w * h);
     let (wide, tall) = if turn[0] == 0 { (h, w) } else { (w, h) };
     let (to_w, to_h) = (wide.next_multiple_of(32), tall.next_multiple_of(32));
@@ -93,8 +93,8 @@ fn best(mut all: Vec<Seen>, same: f32) -> Vec<Seen> {
     kept
 }
 
-/// Las caras que ve YuNet: para cada celda, si hay algo, si es una cara y dónde.
-fn found_faces(names: &[String], out: &[Tensor], [w, h]: [usize; 2]) -> Result<Vec<Seen>> {
+/// Las caras que ve YuNet: para cada celda, si hay algo, si es una cara y dónde. `least`: lo segura que tiene que estar.
+pub fn found_faces(names: &[String], out: &[Tensor], [w, h]: [usize; 2], least: f32) -> Result<Vec<Seen>> {
     let mut all = Vec::new();
     for stride in STRIDES {
         let (across, cells) = (w / stride, w / stride * (h / stride));
@@ -107,7 +107,7 @@ fn found_faces(names: &[String], out: &[Tensor], [w, h]: [usize; 2]) -> Result<V
         let (sure, there, place) = (get("cls", 1)?, get("obj", 1)?, get("bbox", 4)?);
         for i in 0..cells {
             let score = (sure[i].clamp(0.0, 1.0) * there[i].clamp(0.0, 1.0)).sqrt();
-            if score >= FACE {
+            if score >= least {
                 all.push(Seen { kind: "face", score, area: area(i, across, stride, [0, 1, 2, 3].map(|k| place[4 * i + k])) });
             }
         }
@@ -149,7 +149,7 @@ impl Sight {
         let size = |t: &Tensor| [t.shape[3], t.shape[2]];
         let faces = picture(w, h, nv12, turn, 0.0);
         let at = size(&faces);
-        let mut all = found_faces(&self.faces.outputs, &self.faces.run(faces)?, at)?;
+        let mut all = found_faces(&self.faces.outputs, &self.faces.run(faces)?, at, FACE)?;
         if all.iter().all(|f| f.score < CLEAR) {
             let given = self.things.run(picture(w, h, nv12, turn, 114.0))?; // el gris con el que aprendió
             all.extend(found_things(given.first().context("the model of things gives nothing")?, at)?);
@@ -222,7 +222,7 @@ mod tests {
             set.iter().filter(|s| s.0 == n).for_each(|s| data[s.1] = s.2);
             Tensor { shape: vec![1, cells, each], data }
         });
-        found_faces(&names, &out.collect::<Vec<_>>(), [64, 64]).unwrap()
+        found_faces(&names, &out.collect::<Vec<_>>(), [64, 64], FACE).unwrap()
     }
 
     fn near(a: &Seen, kind: &str, score: f32, area: [f32; 4]) {

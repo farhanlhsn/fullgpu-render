@@ -92,6 +92,8 @@ pub struct Source {
     pub deep: bool,
     /// Ancho y alto guardados.
     pub size: (u32, u32),
+    /// Lo que miden con píxeles cuadrados: los de algunos vídeos (DV, DVD, cine anamórfico) son más anchos o más altos.
+    pub shape: (u32, u32),
     /// Decodificador de la CPU, si no vale el que elige ffmpeg.
     pub decoder: Option<&'static str>,
     /// Fotogramas por segundo: los que hacen falta para caer en todos los suyos, si no van a un ritmo fijo.
@@ -137,6 +139,7 @@ impl Default for Source {
             pairs: false,
             deep: false,
             size: (0, 0),
+            shape: (0, 0),
             decoder: None,
             fps: 30.0,
             pace: 30.0,
@@ -193,6 +196,7 @@ impl Source {
         let rgb = ["rgb", "bgr", "gbr", "pal8"].iter().any(|f| pixels.contains(f));
         let hidden = matches!(codec, "vp8" | "vp9") && tag("alpha_mode") == Some("1");
         let alpha = hidden || ["yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya", "pal8", "ayuv", "vuya"].iter().any(|f| pixels.starts_with(f));
+        let size: (u32, u32) = ["width", "height"].map(|k| track[k].as_u64().unwrap_or(0) as u32).into();
         let loose = matches!(probed["format"]["format_name"].as_str(), Some("mpegts" | "mpeg"));
         let start = number(&track["start_time"]).unwrap_or(0.0) - number(&probed["format"]["start_time"]).unwrap_or(0.0);
         // La etiqueta de Matroska dice en qué segundo de su reloj acaba, no cuánto dura.
@@ -224,7 +228,12 @@ impl Source {
             rich: ["422", "444", "440", "411", "nv16", "nv20", "nv24", "nv42", "p21", "p41", "y21", "v30", "xv", "vuy", "ayuv"].iter().any(|f| pixels.contains(f)),
             pairs: ["422", "nv16", "nv20", "p21", "y21"].iter().any(|f| pixels.contains(f)),
             deep: pixels.ends_with("le") || pixels.ends_with("be"),
-            size: ["width", "height"].map(|k| track[k].as_u64().unwrap_or(0) as u32).into(),
+            size,
+            shape: match text("sample_aspect_ratio").split_once(':').and_then(|(n, d)| ratio(&format!("{n}/{d}"))) {
+                Some(wide) if wide > 1.0 => ((size.0 as f64 * wide).round() as u32, size.1),
+                Some(wide) => (size.0, (size.1 as f64 / wide).round() as u32),
+                None => size,
+            },
             decoder: hidden.then_some(if codec == "vp8" { "libvpx" } else { "libvpx-vp9" }),
             fps,
             pace,
@@ -486,6 +495,13 @@ mod tests {
         assert_eq!(parse(json!({ "height": 360 })).cpu_only(), None);
         assert!(parse(json!({ "height": 361 })).cpu_only().unwrap().contains("odd height"));
         assert!(parse(json!({ "pix_fmt": "gbrp" })).cpu_only().unwrap().contains("RGB"));
+    }
+
+    #[test]
+    fn sabe_la_forma_de_los_pixeles() {
+        let of = |pixel: &str| parse(json!({ "width": 720, "height": 576, "sample_aspect_ratio": pixel })).shape;
+        assert_eq!([of("1:1"), of("16:15"), of("64:45"), of("1:2")], [(720, 576), (768, 576), (1024, 576), (720, 1152)]);
+        assert_eq!([of("0:1"), of("N/A")], [(720, 576); 2], "sin declarar");
     }
 
     #[test]

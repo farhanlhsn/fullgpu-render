@@ -350,6 +350,9 @@ pub struct Stream {
     /// Lo que se le sumaría a `srcStartSec` si no fuera suave: un fotograma se ve desde un poco antes de empezar.
     #[serde(default)]
     pub slack: f64,
+    /// Con `step` 0, si no sale nada de antes de `src_start_sec`: si no, puede salir también lo que se lee de más para llegar ahí.
+    #[serde(skip)]
+    pub sharp: bool,
     /// En la vista previa, lo que se ve de un plano suave en este fotograma.
     #[serde(skip)]
     pub moment: Option<Moment>,
@@ -371,7 +374,7 @@ impl Stream {
 
 impl Default for Stream {
     fn default() -> Self {
-        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, times: None, step: 1, halve: 0, opaque: false, raw: false, smooth: false, slack: 0.0, moment: None, source: Default::default() }
+        Self { id: String::new(), file: String::new(), src_start_sec: 0.0, rate: 1.0, from: 0, frames: 1, w: 2, h: 2, times: None, step: 1, halve: 0, opaque: false, raw: false, smooth: false, slack: 0.0, sharp: false, moment: None, source: Default::default() }
     }
 }
 

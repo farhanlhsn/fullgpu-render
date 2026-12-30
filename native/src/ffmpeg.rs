@@ -151,7 +151,7 @@ fn yuv(s: &Stream, gpu: bool) -> &'static str {
 /// scale_cuda (`gpu`) o en la CPU.
 pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     let (src, (w, h)) = (&s.source, stored_size(s));
-    let timed = if s.step == 0 { timing(s) } else { format!("{},{}", timing(s), sampling(fps, s.step)) };
+    let timed = if s.step == 0 { format!("{}{}", timing(s), if s.sharp { ",trim=start=0" } else { "" }) } else { format!("{},{}", timing(s), sampling(fps, s.step)) };
     let (rich, format) = (matches!(src.packing(), Packing::Planes { .. }), yuv(s, gpu));
     if gpu {
         // Primero, un color para cada píxel: el que guarda para él, sin mezclar, como Chrome con los 4:2:2.

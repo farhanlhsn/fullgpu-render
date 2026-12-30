@@ -274,7 +274,7 @@ impl Net {
             let done = self.step(layer, &mut made).with_context(|| layer.op.clone()).map_err(|e| anyhow!("{e:#}"))?;
             for input in &layer.inputs {
                 if let From::Made(slot, true) = input {
-                    made[*slot] = None;
+                    made[*slot].take().into_iter().for_each(|t| done_with(t.data));
                 }
             }
             made[layer.output] = Some(done);
@@ -345,6 +345,28 @@ impl Net {
 
 // ---- Las capas. ----
 
+thread_local! {
+    /// Memoria que ya no hace falta: se vuelve a usar la última que se dejó, que aún está en la memoria rápida. Con varios núcleos a la vez, lo
+    /// que manda es lo que se trae de la lenta.
+    static SPARE: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `n` números con lo que haya: hay que escribirlos todos.
+fn space(n: usize) -> Vec<f32> {
+    let mut v = SPARE.with_borrow_mut(|all| all.iter().rposition(|v| v.len() >= n && v.len() <= 2 * n).map(|i| all.remove(i))).unwrap_or_else(|| vec![0.0; n]);
+    v.truncate(n);
+    v
+}
+
+fn done_with(v: Vec<f32>) {
+    SPARE.with_borrow_mut(|all| {
+        if all.len() >= 8 {
+            all.remove(0);
+        }
+        all.push(v);
+    });
+}
+
 /// Suma a `sum` cada fila de `terms` por su número. Es donde se va casi todo el tiempo.
 #[inline(always)]
 fn blend(sum: &mut [f32], terms: &[(f32, &[f32])]) {
@@ -379,6 +401,48 @@ macro_rules! wide {
     };
 }
 wide!(mix, blend, sum: &mut [f32], terms: &[(f32, &[f32])]);
+wide!(cross, crossed, out: &mut [f32], size: usize, from: usize, packed: &[f32], weights: &[f32], bias: &[f32], each: usize);
+
+/// Los puntos que `cross` hace a la vez.
+const SIDE: usize = 16;
+
+/// Deja en cada canal de `out` (de `size` puntos), en los `SIDE` puntos que hay desde `from`, su `bias` más los `each` de la entrada por sus pesos. `packed`:
+/// esos puntos de la entrada, un canal tras otro: así todo está junto en la memoria, y lo que se va sumando no sale de los registros.
+#[inline(always)]
+fn crossed(out: &mut [f32], size: usize, from: usize, packed: &[f32], weights: &[f32], bias: &[f32], each: usize) {
+    const AT_ONCE: usize = 4;
+    let (inputs, _) = packed.as_chunks::<SIDE>();
+    for (four, weights) in weights.chunks(AT_ONCE * each).enumerate() {
+        let mut sums = [[0.0f32; SIDE]; AT_ONCE];
+        let many = weights.len() / each;
+        if many == AT_ONCE {
+            let (a, rest) = weights.split_at(each);
+            let (b, rest) = rest.split_at(each);
+            let (c, d) = rest.split_at(each);
+            for ((((x, a), b), c), d) in inputs.iter().zip(a).zip(b).zip(c).zip(d) {
+                for p in 0..SIDE {
+                    sums[0][p] += a * x[p];
+                    sums[1][p] += b * x[p];
+                    sums[2][p] += c * x[p];
+                    sums[3][p] += d * x[p];
+                }
+            }
+        } else {
+            for (sum, weights) in sums.iter_mut().zip(weights.chunks_exact(each)) {
+                for (x, a) in inputs.iter().zip(weights) {
+                    (0..SIDE).for_each(|p| sum[p] += a * x[p]);
+                }
+            }
+        }
+        for (o, sum) in sums.iter().take(many).enumerate() {
+            let channel = four * AT_ONCE + o;
+            let start = channel * size + from;
+            let end = (start + SIDE).min((channel + 1) * size);
+            let more = bias.get(channel).copied().unwrap_or(0.0);
+            out[start..end].iter_mut().zip(sum).for_each(|(v, s)| *v = s + more);
+        }
+    }
+}
 wide!(sigmoid, soft, all: &mut [f32]);
 
 /// 1 / (1 + e⁻ˣ), con e⁻ˣ como 2ⁿ por un polinomio, para que el compilador lo haga de varios en varios.
@@ -417,23 +481,53 @@ fn conv(x: &Tensor, weights: &Tensor, bias: Option<&Tensor>, stride: usize, pads
     ensure!(groups > 0 && c == each * groups && n % groups == 0, "it has weights for {} channels, not {c}", each * groups);
     ensure!(bias.is_none_or(|b| b.data.len() == n), "its bias is wrong");
     let (to_h, to_w) = (fits(h, pads[0], pads[2], kh, stride)?, fits(w, pads[1], pads[3], kw, stride)?);
-    let mut out = vec![0.0; n * to_h * to_w];
-    if let Some(b) = bias {
-        out.chunks_exact_mut(to_h * to_w).zip(&b.data).for_each(|(plane, &b)| plane.fill(b));
-    }
+    let mut out = space(n * to_h * to_w);
+    let bias = bias.map_or(&[][..], |b| &b.data);
+    let base = |o: usize| bias.get(o).copied().unwrap_or(0.0);
     let per = n / groups;
     let kernel = |o: usize| &weights.data[o * each * kh * kw..][..each * kh * kw];
     let mut terms = Vec::with_capacity(each * kh * kw);
 
     if (kh, kw, stride, pads) == (1, 1, 1, [0; 4]) {
         let size = h * w;
+        if groups == 1 {
+            let mut packed = vec![0.0; each * SIDE];
+            for from in (0..size).step_by(SIDE) {
+                let points = SIDE.min(size - from);
+                for (i, to) in packed.chunks_exact_mut(SIDE).enumerate() {
+                    to[..points].copy_from_slice(&x.data[i * size + from..][..points]);
+                }
+                cross(&mut out, size, from, &packed, &weights.data, bias, each);
+            }
+            return Ok(Tensor { shape: vec![1, n, to_h, to_w], data: out });
+        }
         for from in (0..size).step_by(BLOCK) {
             let to = (from + BLOCK).min(size);
             for o in 0..n {
                 let first = o / per * each;
                 terms.clear();
                 terms.extend(kernel(o).iter().enumerate().map(|(i, &k)| (k, &x.data[(first + i) * size..][from..to])));
+                out[o * size..][from..to].fill(base(o));
                 mix(&mut out[o * size..][from..to], &terms);
+            }
+        }
+        return Ok(Tensor { shape: vec![1, n, to_h, to_w], data: out });
+    }
+
+    if (each, per, stride) == (1, 1, 1) {
+        // Cada canal con lo suyo: de uno en uno caben en la memoria rápida, con sus bordes de ceros.
+        let (tall, wide) = (h + pads[0] + pads[2], w + pads[1] + pads[3]);
+        let mut ready = vec![0.0; tall * wide];
+        for (o, plane) in out.chunks_exact_mut(to_h * to_w).enumerate() {
+            for (to, from) in ready.chunks_exact_mut(wide).skip(pads[0]).zip(x.data[o * h * w..][..h * w].chunks_exact(w)) {
+                to[pads[1]..][..w].copy_from_slice(from);
+            }
+            let mut terms = Vec::with_capacity(kh * kw);
+            for (y, row) in plane.chunks_exact_mut(to_w).enumerate() {
+                terms.clear();
+                terms.extend(kernel(o).iter().enumerate().map(|(i, &k)| (k, &ready[(y + i / kw) * wide + i % kw..][..to_w])));
+                row.fill(base(o));
+                mix(row, &terms);
             }
         }
         return Ok(Tensor { shape: vec![1, n, to_h, to_w], data: out });
@@ -468,7 +562,9 @@ fn conv(x: &Tensor, weights: &Tensor, bias: Option<&Tensor>, stride: usize, pads
                 let start = ((channel * tall + y * stride + r) * columns + if stride == 1 { 0 } else { j }) * row;
                 terms.push((k, &ready[start + if stride == 1 { j } else { 0 }..][..to_w]));
             }
-            mix(&mut out[(o * to_h + y) * to_w..][..to_w], &terms);
+            let row = &mut out[(o * to_h + y) * to_w..][..to_w];
+            row.fill(base(o));
+            mix(row, &terms);
         }
     }
     Ok(Tensor { shape: vec![1, n, to_h, to_w], data: out })

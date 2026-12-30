@@ -22,16 +22,16 @@ const WINDOW: usize = SIDE * SIDE;
 /// Lo que se puede apartar una esquina, en píxeles, al seguirla de vuelta.
 const RETURN: f32 = 0.5;
 /// Lo que se puede apartar una esquina del movimiento de la cámara, en píxeles.
-const CLOSE: f64 = 1.0;
+pub const CLOSE: f64 = 1.0;
 /// Con menos esquinas que estas, o si menos de esta parte dice lo mismo, no se sabe cómo se ha movido.
 const FEWEST: usize = 8;
 const AGREE: f64 = 0.2;
 
 /// Un plano de luma, con decimales.
-struct Plane {
-    w: usize,
-    h: usize,
-    px: Vec<f32>,
+pub struct Plane {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<f32>,
 }
 
 impl Plane {
@@ -99,27 +99,28 @@ fn around(a: &[f32], w: usize, h: usize) -> Vec<f32> {
 }
 
 /// Un fotograma listo para compararlo con otro.
-struct View {
+pub struct View {
     /// Cada uno a la mitad que el anterior.
-    levels: Vec<Plane>,
-    corners: Vec<[f32; 2]>,
+    pub levels: Vec<Plane>,
+    pub corners: Vec<[f32; 2]>,
 }
 
 impl View {
-    fn new(w: usize, h: usize, luma: &[u8]) -> Self {
+    /// `cell`: el lado de las celdas en las que se busca una esquina.
+    pub fn new(w: usize, h: usize, luma: &[u8], cell: usize) -> Self {
         let mut levels = vec![Plane { w, h, px: luma[..w * h].iter().map(|v| *v as f32).collect() }];
         while levels.len() < 5 && levels.last().is_some_and(|p| p.w.min(p.h) >= 80) {
             levels.push(levels[levels.len() - 1].half());
         }
         // A la mitad de tamaño se encuentran las mismas en la cuarta parte de tiempo.
-        let corners = corners(&levels[1]).into_iter().map(|[x, y]| [x * 2.0 + 0.5, y * 2.0 + 0.5]).collect();
+        let corners = corners(&levels[1], cell / 2).into_iter().map(|[x, y]| [x * 2.0 + 0.5, y * 2.0 + 0.5]).collect();
         Self { levels, corners }
     }
 }
 
 /// La mejor esquina de cada celda: donde la imagen cambia en todas direcciones (el menor autovalor de su tensor de estructura).
-fn corners(p: &Plane) -> Vec<[f32; 2]> {
-    let (w, h, cell) = (p.w, p.h, CELL / 2);
+fn corners(p: &Plane, cell: usize) -> Vec<[f32; 2]> {
+    let (w, h) = (p.w, p.h);
     let mut tensor = [(); 3].map(|_| vec![0.0; w * h]);
     for y in 1..h - 1 {
         for k in y * w + 1..(y + 1) * w - 1 {
@@ -209,11 +210,11 @@ fn follow(a: &View, b: &View, p: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// Un mismo punto en dos fotogramas, en píxeles desde el centro de lo que se ve.
-type Pair = [[f64; 2]; 2];
+pub type Pair = [[f64; 2]; 2];
 
-/// Las esquinas de `a` que se encuentran en `b` y, al buscarlas de vuelta, siguen en su sitio.
-fn pairs(a: &View, b: &View, place: impl Fn([f32; 2]) -> [f64; 2]) -> Vec<Pair> {
-    let kept = a.corners.iter().filter_map(|&p| {
+/// Las de unas esquinas de `a` que se encuentran en `b` y, al buscarlas de vuelta, siguen en su sitio.
+pub fn pairs(a: &View, b: &View, corners: &[[f32; 2]], place: impl Fn([f32; 2]) -> [f64; 2]) -> Vec<Pair> {
+    let kept = corners.iter().filter_map(|&p| {
         let q = follow(a, b, p)?;
         let back = follow(b, a, q)?;
         ((back[0] - p[0]).hypot(back[1] - p[1]) <= RETURN).then(|| [place(p), place(q)])
@@ -224,9 +225,9 @@ fn pairs(a: &View, b: &View, place: impl Fn([f32; 2]) -> [f64; 2]) -> Vec<Pair> 
 /// Un giro con cambio de tamaño (a, b) y un desplazamiento: x' = a x - b y + move.0, y' = b x + a y + move.1.
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
-    a: f64,
-    b: f64,
-    shift: [f64; 2],
+    pub a: f64,
+    pub b: f64,
+    pub shift: [f64; 2],
 }
 
 impl Motion {
@@ -253,7 +254,7 @@ impl Motion {
     }
 
     /// Lo que se aparta un punto de donde lo pone.
-    fn miss(&self, [[x, y], [u, v]]: &Pair) -> f64 {
+    pub fn miss(&self, [[x, y], [u, v]]: &Pair) -> f64 {
         (self.a * x - self.b * y + self.shift[0] - u).hypot(self.b * x + self.a * y + self.shift[1] - v)
     }
 }
@@ -329,7 +330,7 @@ impl Trust {
 }
 
 /// El movimiento en el que coinciden más puntos, cada uno con lo que vale: se prueba el de muchas parejas al azar, y se afina el mejor.
-fn agree(pairs: &[Pair], worth: &[f64], width: f64) -> Option<Motion> {
+pub fn agree(pairs: &[Pair], worth: &[f64], width: f64) -> Option<Motion> {
     const TRIES: usize = 300;
     let upto: Vec<f64> = worth.iter().scan(0.0, |sum, w| { *sum += w; Some(*sum) }).collect();
     // Al azar, más los que más valen, pero siempre los mismos: el mismo vídeo da siempre lo mismo.
@@ -371,8 +372,8 @@ pub fn measure(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow
     let source = Arc::new(skim::source(path)?);
     let beats = Beats::of(path, &source);
     // Los fotogramas llegan sin enderezar.
-    let (w, h, _) = skim::small(source.size, BY);
-    let stored = [source.size.0 as f64, source.size.1 as f64];
+    let (w, h, _) = skim::small(source.shape, BY);
+    let stored = [source.shape.0 as f64, source.shape.1 as f64];
     let [width, height] = if source.sideways() { [stored[1], stored[0]] } else { stored };
     let scale = if source.sideways() { h } else { w } as f64 / width;
     let turn = source.turn.map(f64::from);
@@ -387,12 +388,12 @@ pub fn measure(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow
     let mut views: Vec<View> = Vec::new();
     let mut motions = Vec::new();
     let mut seen = 0;
-    skim::read(path, &source, BY, beats.uneven(), |_, w, h, nv12| (Thumb::shrunk(w, h, BY as usize, nv12), View::new(w, h, nv12)), |part| {
+    skim::read(path, &source, BY, beats.uneven(), |_, w, h, nv12| (Thumb::shrunk(w, h, BY as usize, nv12), View::new(w, h, nv12, CELL)), |part| {
         seen += part.len();
         let (thumbs, more): (Vec<_>, Vec<_>) = part.into_iter().unzip();
         finder.add(thumbs);
         views.extend(more);
-        let found = many(1..views.len().max(1), |i| (pairs(&views[i - 1], &views[i], place), views[i - 1].corners.len()));
+        let found = many(1..views.len().max(1), |i| (pairs(&views[i - 1], &views[i], &views[i - 1].corners, place), views[i - 1].corners.len()));
         motions.extend(trust.motions(&found).into_iter().map(|m| m.map(|m| m.told(size[0]))));
         views.drain(..views.len().saturating_sub(1));
         told(seen, beats.expected);
@@ -412,6 +413,24 @@ pub fn serve(path: &str, mut out: impl Write) -> anyhow::Result<()> {
     found["warnings"] = crate::warn::all().into();
     writeln!(out, "{found}")?;
     Ok(())
+}
+
+/// Para las pruebas: manchas de dos tamaños que dependen de `seed`, en el punto (x, y) de la escena.
+#[cfg(test)]
+pub fn spots(seed: u32, x: f64, y: f64) -> f64 {
+    let hash = |a: i32, b: i32, k: u32| {
+        let mut h = (a as u32).wrapping_mul(0x9E37_79B1) ^ (b as u32).wrapping_mul(0x85EB_CA77) ^ (seed * 8 + k).wrapping_mul(0xC2B2_AE3D);
+        h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+        h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
+        ((h ^ (h >> 15)) & 0xFFFF) as f64 / 65535.0
+    };
+    let noise = |x: f64, y: f64, k: u32| {
+        let (a, b) = (x.floor(), y.floor());
+        let [u, v] = [x - a, y - b].map(|t| t * t * (3.0 - 2.0 * t));
+        let at = |i: i32, j: i32| hash(a as i32 + i, b as i32 + j, k);
+        (at(0, 0) * (1.0 - u) + at(1, 0) * u) * (1.0 - v) + (at(0, 1) * (1.0 - u) + at(1, 1) * u) * v
+    };
+    20.0 + 200.0 * (0.6 * noise(x / 37.0, y / 37.0, 0) + 0.4 * noise(x / 9.0, y / 9.0, 1))
 }
 
 #[cfg(test)]
@@ -441,23 +460,6 @@ mod tests {
         Camera { x: 5.0 * (t * 0.9).sin() + 7.0 * (t * 0.31).sin(), y: 4.0 * (t * 0.77).cos() + 6.0 * (t * 0.23).sin(), turn: 0.006 * (t * 0.6).sin(), zoom: 1.0 + 0.004 * (t * 0.5).sin() }
     }
 
-    /// Manchas de dos tamaños que dependen de `seed`, en el punto (x, y) de la escena.
-    fn spots(seed: u32, x: f64, y: f64) -> f64 {
-        let hash = |a: i32, b: i32, k: u32| {
-            let mut h = (a as u32).wrapping_mul(0x9E37_79B1) ^ (b as u32).wrapping_mul(0x85EB_CA77) ^ (seed * 8 + k).wrapping_mul(0xC2B2_AE3D);
-            h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
-            h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
-            ((h ^ (h >> 15)) & 0xFFFF) as f64 / 65535.0
-        };
-        let noise = |x: f64, y: f64, k: u32| {
-            let (a, b) = (x.floor(), y.floor());
-            let [u, v] = [x - a, y - b].map(|t| t * t * (3.0 - 2.0 * t));
-            let at = |i: i32, j: i32| hash(a as i32 + i, b as i32 + j, k);
-            (at(0, 0) * (1.0 - u) + at(1, 0) * u) * (1.0 - v) + (at(0, 1) * (1.0 - u) + at(1, 1) * u) * v
-        };
-        20.0 + 200.0 * (0.6 * noise(x / 37.0, y / 37.0, 0) + 0.4 * noise(x / 9.0, y / 9.0, 1))
-    }
-
     /// Lo que ve la cámara, en grises. `front`: el centro y el radio de algo redondo que hay delante, en el cuadro, y su dibujo.
     fn shot(seed: u32, c: Camera, front: Option<([f64; 2], f64, u32)>) -> Vec<u8> {
         let (cos, sin) = (c.turn.cos() / c.zoom, c.turn.sin() / c.zoom);
@@ -474,10 +476,10 @@ mod tests {
     }
 
     fn found(film: &[Vec<u8>]) -> Vec<Option<Motion>> {
-        let views = many(0..film.len(), |i| View::new(W, H, &film[i]));
+        let views = many(0..film.len(), |i| View::new(W, H, &film[i], CELL));
         let mut trust = Trust::new([W as f64, H as f64]);
         let place = |[x, y]: [f32; 2]| [x as f64 + 0.5 - W as f64 / 2.0, y as f64 + 0.5 - H as f64 / 2.0];
-        trust.motions(&views.windows(2).map(|v| (pairs(&v[0], &v[1], place), v[0].corners.len())).collect::<Vec<_>>())
+        trust.motions(&views.windows(2).map(|v| (pairs(&v[0], &v[1], &v[0].corners, place), v[0].corners.len())).collect::<Vec<_>>())
     }
 
     /// Lo que se equivoca en las esquinas del cuadro, en píxeles, al pasar de una cámara a otra.
@@ -611,5 +613,18 @@ mod tests {
             assert!((x + 3.0 * turn[0]).abs() < 0.05 && (y + 3.0 * turn[1]).abs() < 0.05, "{i}: {x} {y}");
         }
         assert!(turn[1].abs() == 1.0);
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn con_pixeles_que_no_son_cuadrados_mide_lo_que_se_ve() {
+        // Lo mismo, guardado con la mitad de ancho: se ve igual que entero.
+        let film: Vec<_> = (0..30).map(|i| shot(6, Camera { x: 2.0 * i as f64, y: -(i as f64), turn: 0.004 * i as f64, zoom: 1.0 }, None)).collect();
+        let [whole, narrow] = [vec![], vec!["-vf", "scale=320:360:flags=area,setsar=2"]].map(|how| measured(&clip(if how.is_empty() { "d.mp4" } else { "e.mp4" }, &film, &[&X264[..], &how].concat())));
+        assert_eq!([&narrow["width"], &narrow["height"]], [640.0, 360.0]);
+        for i in 0..29 {
+            let [a, b] = [&whole, &narrow].map(|f| [0, 1, 2].map(|k| f["motions"][i][k].as_f64().unwrap() * 640.0));
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 0.12), "{i}: {a:?} {b:?}");
+        }
     }
 }
