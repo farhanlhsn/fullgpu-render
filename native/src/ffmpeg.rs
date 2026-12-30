@@ -378,7 +378,7 @@ impl Frames {
                 *gpu = false;
                 if full(&said) {
                     // Solo este plano: al archivo no le pasa nada, y el siguiente puede que ya quepa.
-                    warn(path, slow_because(path, &s.source, "the GPU is out of memory"));
+                    warn(path, slow_because(path, &s.source, "the GPU has no room left for it"));
                 } else {
                     CPU_ONLY.lock().unwrap().get_or_insert_default().insert(path.clone());
                     on_cpu(path, s);
@@ -427,9 +427,9 @@ fn slow_because(path: &str, source: &Source, why: &str) -> String {
     format!("{} ({}) is decoded on the CPU, which is slower: {why}", name(path), source.format)
 }
 
-/// Si ffmpeg ha fallado porque a la GPU no le queda memoria, y no por el archivo.
+/// Si ffmpeg ha fallado porque la GPU está llena, y no por el archivo: no le queda memoria, o no admite a otro programa más.
 fn full(said: &str) -> bool {
-    said.contains("CUDA_ERROR_OUT_OF_MEMORY")
+    ["CUDA_ERROR_OUT_OF_MEMORY", "CUDA_ERROR_ALREADY_ACQUIRED"].iter().any(|e| said.contains(e))
 }
 
 /// El archivo ha cambiado: puede que NVDEC ya pueda con él.
@@ -691,6 +691,10 @@ mod tests {
     #[test]
     fn distingue_una_gpu_llena_de_un_formato_que_no_puede_leer() {
         assert!(full("[h264 @ 0x55] decoder->cvdl->cuvidCreateDecoder(&decoder->decoder, params) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory\n[h264 @ 0x55] Failed setup for format cuda: hwaccel initialisation returned error."));
+        // Con muchos a la vez, ni siquiera le deja empezar.
+        assert!(full("[CUDA @ 0x55] cu->cuCtxCreate(&hwctx->cuda_ctx, desired_flags, hwctx->internal->cuda_device) failed -> CUDA_ERROR_ALREADY_ACQUIRED: resource already acquired"));
+        let broken = "[CUDA @ 0x55] cu->cuCtxCreate(&hwctx->cuda_ctx, desired_flags, hwctx->internal->cuda_device) failed -> CUDA_ERROR_UNKNOWN: unknown error";
+        assert!(!full("[AVHWDeviceContext @ 0x55] Cannot load libcuda.so.1") && !full(broken), "si no funciona, no hay nada que esperar");
         assert!(!full("Impossible to convert between the formats supported by the filter 'graph -1 input from stream 0:0' and the filter 'auto_scale_0'"));
     }
 
@@ -731,7 +735,7 @@ mod tests {
 
         let held = fill_the_gpu([&big, &waits]);
         assert_eq!(frames(&gives_up, 0.0, 5, 1280, 720).len(), 5);
-        assert!(said("test-desiste.mp4").contains("is decoded on the CPU, which is slower: the GPU is out of memory"), "{}", said("test-desiste.mp4"));
+        assert!(said("test-desiste.mp4").contains("is decoded on the CPU, which is slower: the GPU has no room left for it"), "{}", said("test-desiste.mp4"));
         drop(held);
         let s = stream(0.0, 1.0, 5, 1280, 720, Source::probe(&gives_up).unwrap());
         assert!(Frames::open(&gives_up, &s, 30.0).unwrap().gpu, "la próxima vez vuelve a probar con la GPU");
