@@ -17,7 +17,7 @@ beyond the templates below.
 ## 1. Set up and check the machine
 
 ```bash
-npm install --allow-git=root github:WassimAarab08/fullgpu-render#v0.6.0
+npm install --allow-git=root github:farhanlhsn/fullgpu-render#v0.6.0
 npx fullgpu doctor --json
 ```
 

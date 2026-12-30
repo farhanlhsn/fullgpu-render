@@ -3,7 +3,7 @@
   "version": "0.6.0",
   "description": "Programmatic video rendering that stays on the GPU end to end (NVDEC -> wgpu/WebGPU -> NVENC)",
   "license": "MIT OR Apache-2.0",
-  "repository": "github:WassimAarab08/fullgpu-render",
+  "repository": "github:farhanlhsn/fullgpu-render",
   "keywords": [
     "video",
     "gpu",

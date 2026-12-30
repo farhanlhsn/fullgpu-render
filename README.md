@@ -351,7 +351,7 @@ You need an NVIDIA GPU, ffmpeg with `h264_nvenc` and CUDA on the `PATH`, and Nod
 first render downloads the prebuilt engine for your platform (Windows or Linux, x64) from the matching GitHub release.
 
 ```bash
-npm install --allow-git=root github:WassimAarab08/fullgpu-render#v0.6.0
+npm install --allow-git=root github:farhanlhsn/fullgpu-render#v0.6.0
 npx fullgpu doctor                      # checks GPU, ffmpeg (NVENC + CUDA) and the engine
 npx fullgpu render hello.mjs hello.mp4  # in your compositions: import { ... } from "fullgpu-render"
 ```
