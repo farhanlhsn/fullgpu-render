@@ -14,6 +14,7 @@ import * as mat from "./matrix.mjs";
 import { shownSize } from "./natural-size.mjs";
 import { soundOptions, tail as ringing } from "./sound.mjs";
 import { isTweened, steadied, steadyAt } from "./steady.mjs";
+import { reframed, reframedAt } from "./follow.mjs";
 import { FontBook } from "./fonts.mjs";
 import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
@@ -73,6 +74,7 @@ export const bitmap = (props) => ({ type: "bitmap", ...props });
  * el movimiento, en vez de repetir el anterior.
  * at: segundo de la fuente que se ve en este fotograma, para velocidades que cambian (manda sobre startFrom y playbackRate).
  * stabilize: lo que da stabilize() o el .json de `fullgpu stabilize`, para que no tiemble (ver steady.mjs).
+ * reframe: el `crop` que da reframe() o el .json de `fullgpu reframe`: llena la caja con el trozo donde está quien se sigue (follow.mjs).
  */
 export const video = (props) => ({ type: "video", ...props });
 /**
@@ -1226,13 +1228,16 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         const startFrom = node.startFrom ?? 0;
         const rate = node.playbackRate ?? 1;
         const seen = (slack) => node.at ?? startFrom + slack + ((absFrame - from) / fps) * rate;
-        if (node.stabilize) {
-          const { stabilize, ...plain } = node;
+        // Primero qué trozo se ve, y luego lo que se mueve para que no tiemble.
+        const data = node.reframe || node.stabilize;
+        if (data) {
+          const { [node.reframe ? "reframe" : "stabilize"]: _, ...plain } = node;
+          const [pick, apply] = node.reframe ? [reframedAt, reframed] : [steadyAt, steadied];
           const ramp = node.at != null;
-          const smooth = Boolean(node.smooth) && isTweened(stabilize, rate, fps, ramp);
-          const fix = steadyAt(stabilize, seen(smooth ? 0 : (node.slack ?? 0)), { smooth, grid: ramp, step: ramp ? 0 : rate / fps });
+          const smooth = Boolean(node.smooth) && isTweened(data, rate, fps, ramp);
+          const now = pick(data, seen(smooth ? 0 : (node.slack ?? 0)), { smooth, grid: ramp, step: ramp ? 0 : rate / fps });
           const natural = await sizeOfVideo(node.src);
-          return walk(natural ? steadied(plain, natural, fix) : plain, ctx, draws);
+          return walk(natural ? apply(plain, natural, now) : plain, ctx, draws);
         }
         const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }), ...(node.smooth && { smooth: true }) };
         // Con el margen, ningún fotograma de la fuente caería justo encima de uno: en uno suave lo suma el motor si al final no lo es.

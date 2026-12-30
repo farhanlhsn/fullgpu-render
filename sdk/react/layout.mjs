@@ -17,6 +17,7 @@ import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
 import { gradeProps } from "../grade.mjs";
 import { soundProps } from "../sound.mjs";
+import { reframed } from "../follow.mjs";
 import { steadied } from "../steady.mjs";
 import { Cells } from "./cells.mjs";
 import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } from "./effects.mjs";
@@ -2516,16 +2517,16 @@ function inPlace(x, y, w, h) {
 function videoNode(b, [x, y, w, h], radius, { warn }) {
   const { media, props } = b.host;
   if (!w || !h) warn("<Video> needs a width and height (for example style={{ width: '100%', height: '100%' }})");
-  const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }), ...(props.smooth && { smooth: true }), ...(props.stabilize && { stabilize: props.stabilize }) };
+  const kept = { ...(props.transparent === false && { transparent: false }), ...(props.toneMapped === false && { toneMapped: false }), ...(props.smooth && { smooth: true }), ...(props.stabilize && { stabilize: props.stabilize }), ...(props.reframe && { reframe: props.reframe }) };
   return { type: "video", src: props.src, ...inPlace(x, y, w, h), radius, ...fitOf(b, "contain", warn), ...kept, from: media.start, durationInFrames: media.end - media.start, startFrom: media.startFromSec, playbackRate: media.rate, ...(media.at != null && { at: media.at }), ...(media.slack && { slack: media.slack }), ...sound(b, warn) };
 }
 
 function imageNode(b, [x, y, w, h], radius, { warn, sizeOf }) {
   if (!w || !h) warn("<Img> needs a width and height");
-  const { fit, position } = fitOf(b, "fill", warn);
-  const { src, steady } = b.host.props;
+  const { src, steady, centre } = b.host.props; // los de un vídeo congelado con stabilize o con reframe
   const node = { type: "image", src, ...inPlace(x, y, w, h), radius };
-  if (steady && w && h) return steadied({ ...node, fit, position }, sizeOf(src), steady); // un vídeo congelado con stabilize
+  const { fit, position } = centre && w && h ? reframed(node, sizeOf(src), centre) : fitOf(b, "fill", warn);
+  if (steady && w && h) return steadied({ ...node, fit, position }, sizeOf(src), steady);
   if (fit === "fill" || !w || !h) return node;
   const natural = sizeOf(src);
   if (!natural) return { ...node, fit, ...(position && { position }) };

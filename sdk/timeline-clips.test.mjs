@@ -90,6 +90,16 @@ test("un vídeo estabilizado que llena el lienzo sigue siendo un plano, con su c
   assert.equal(small.video[0][0].kind, "layer");
 });
 
+test("un vídeo reencuadrado que llena el lienzo sigue siendo un plano, que se mueve con keyframes", async () => {
+  const reframe = { fps: 30, start: 0, aspect: 9 / 16, frames: Array.from({ length: 100 }, (_, i) => [i < 50 ? 0.4 : 0.4 + (i - 49) / 500, 0.5]) };
+  const { video: [[c, ...more]], warnings } = await plan(() => video({ src: "a.mp4", x: 0, y: 0, width: 1080, height: 1920, reframe }), { width: 1080, height: 1920 });
+  assert.deepEqual([c.kind, more.length, warnings, c.crop], ["video", 0, [], null]);
+  near(c.scale, 1920 / 720);
+  const wide = (1920 / 720) * 1280;
+  near(c.center.find(([f]) => f === 0)[1][0], 0.1 * wide, 0.3);
+  near(c.center.at(-1)[1][0], 0, 0.3);
+});
+
 test("solo se recorta lo que se vería; lo que cae fuera del lienzo no hace falta", async () => {
   const { video: [[half]] } = await plan(() => video({ src: "a.mp4", x: 0, y: 0, width: 960, height: 1080 }));
   assert.deepEqual(half.crop.map((v) => Math.round(v * 1e4) / 1e4), [0, 0, 0.25, 0]);

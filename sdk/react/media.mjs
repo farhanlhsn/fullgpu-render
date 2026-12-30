@@ -8,10 +8,12 @@ import { warn } from "./env.mjs";
 import { soundProps } from "../sound.mjs";
 
 const OWN = ["trimBefore", "playbackRate", "loop", "loopBehavior"]; // los entiende media()
-const Media = ({ tag, effects, effectsOutputSize, stabilize, ...props }) => {
+const Media = ({ tag, effects, effectsOutputSize, stabilize, reframe, ...props }) => {
   const treated = activeEffects(effects).length > 0;
-  if (stabilize && treated) warn("stabilize does nothing in a <Video> with effects: put the effects on a video that fullgpu stabilize has already written");
-  const el = media(tag, { preservePitch: false, slack: 0.001, ...props, ...(stabilize && !treated && { stabilize }) });
+  for (const [name, on] of Object.entries({ stabilize, reframe })) {
+    if (on && treated) warn(`${name} does nothing in a <Video> with effects: put the effects on a video that fullgpu ${name} has already written`);
+  }
+  const el = media(tag, { preservePitch: false, slack: 0.001, ...props, ...(!treated && { ...(stabilize && { stabilize }), ...(reframe && { reframe }) }) });
   if (!treated) return tapped(el);
   if (el?.type !== "video") return el && h(EffectImage, { ...el.props, fit: "contain", effects, effectsOutputSize }); // congelado: es una imagen
   // La imagen pasa por sus efectos y el sonido sigue igual.

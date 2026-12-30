@@ -1070,6 +1070,41 @@ test("video: stabilize se oye una vez, y dice si no son sus datos", async () => 
   await assert.rejects(steadied({ stabilize: true }), /stabilize takes the contents of the \.json that "fullgpu stabilize" writes/);
 });
 
+/** El centro de lo que se ve va de 0,3 en adelante, una centésima por fotograma. */
+const crop = { fps: 25, start: 0, aspect: 0.5, frames: Array.from({ length: 20 }, (_, i) => [0.3 + i / 100, 0.5]) };
+
+test("video: reframe elige qué trozo llena la caja en cada fotograma", async () => {
+  // De 400 x 200 a 100 x 200: se ve la cuarta parte del ancho.
+  const box = { width: 100, height: 200, stabilize: undefined, reframe: crop };
+  const { seen, streams } = await steadied({ ...box, x: 10, radius: 6 });
+  assert.equal(streams.length, 1);
+  assert.deepEqual([seen[0].quad, seen[0].clip, seen[0].draw.radius], [[10, 0, 100, 200], undefined, 6]);
+  nearly(seen[0].uv, [0.175, 0, 0.425, 1]);
+  nearly(seen[2].uv, [0.185, 0, 0.435, 1]);
+  // Manda sobre fit y position, y no se sale del vídeo.
+  nearly((await steadied({ ...box, fit: "contain", position: [0, 0] })).seen[0].uv, [0.175, 0, 0.425, 1]);
+  const last = { ...crop, frames: crop.frames.map(() => [0.95, 0.5]) };
+  nearly((await steadied({ ...box, reframe: last })).seen[0].uv, [0.75, 0, 1, 1]);
+  // A otra velocidad, desde otro sitio y con at: el que se ve.
+  const x = async (props) => (await steadied((ctx) => ({ ...box, ...(typeof props === "function" ? props(ctx) : props) }))).seen.map(({ uv }) => Math.round((uv[0] - 0.175) * 1000) / 10);
+  assert.deepEqual((await x({ playbackRate: 2, startFrom: 0.2 })).slice(0, 4), [5, 6, 8, 10]);
+  assert.deepEqual((await x(({ frame }) => ({ at: frame / 25 }))).slice(0, 4), [0, 1, 2, 3]);
+  const slow = await steadied({ ...box, smooth: true, playbackRate: 0.3 });
+  nearly(slow.seen.slice(0, 3).map(({ uv }) => uv[0]), [0.175, 0.1775, 0.18]);
+});
+
+test("video: reframe junto con stabilize", async () => {
+  const fix = { ...steady, frames: steady.frames.map(() => [0.01, 0, 0, 1.1]) };
+  const { seen } = await steadied({ width: 100, height: 200, stabilize: fix, reframe: crop });
+  assert.match(JSON.stringify(seen[0].clip), /0,0,100,200/);
+  // El vídeo entero mide 400 x 200 y empieza en -70; ampliado, 440 x 220, y movido 4 px.
+  nearly(seen[0].quad, [-70 - 20 + 4, -10, 440, 220]);
+});
+
+test("video: reframe dice si no son sus datos", async () => {
+  for (const reframe of [true, "9:16", steady]) await assert.rejects(steadied({ stabilize: undefined, reframe }), /reframe takes the contents of the \.json that "fullgpu reframe" writes/);
+});
+
 // ---------- Fondos, bordes, sombras y encaje de imágenes (dibujos "paint") ----------
 
 const paintOf = async (nodes, opts = {}) => (await compile(composition({ width: 400, height: 200, durationInFrames: 1 }, () => nodes), opts)).frames[0].draws;

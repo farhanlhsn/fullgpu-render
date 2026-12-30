@@ -46,9 +46,9 @@ export function scenesOf({ fps: own, start, end, changes }, fps = own, { dissolv
 export const badFps = (fps) => !(Number.isFinite(fps) && fps > 0);
 export const FPS = "fps must be a number above 0";
 
-/** Lo que dice el motor al mirar entero el vídeo `file`: `mode` es "--scenes" o "--motion". */
-export async function survey(mode, file, { signal, onProgress }) {
-  const child = spawn(await findBinary(), [mode, file], { stdio: ["ignore", "pipe", "pipe"] });
+/** Lo que dice el motor al mirar entero el vídeo `file`: `mode` es "--scenes", "--motion" o "--subjects", y `args`, lo que va detrás. */
+export async function survey(mode, file, { args = [], signal, onProgress }) {
+  const child = spawn(await findBinary(), [mode, file, ...args], { stdio: ["ignore", "pipe", "pipe"] });
   const stop = () => child.kill();
   signal?.addEventListener("abort", stop);
   try {

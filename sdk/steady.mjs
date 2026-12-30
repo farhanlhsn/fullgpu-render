@@ -57,7 +57,7 @@ function solve([a, b, c, d], f) {
  * El recorrido más tranquilo que no se aparta de `p` más de `room` (uno por fotograma). Antes y después del vídeo sigue por donde iba, como en un
  * espejo: si no, un paneo frenaría de golpe en el último fotograma.
  */
-function calm(p, room, fps) {
+export function calm(p, room, fps) {
   const more = Math.min(p.length - 1, Math.round(PAD * fps));
   if (more < 1) return p;
   const last = p.length - 1;
@@ -292,19 +292,20 @@ const NEAR = 1 / 64;
 const PAUSE = 0.25;
 
 /**
- * Lo que mueve, gira y amplía `stabilize` lo que se ve en el segundo `at` de su archivo: [x, y, giro, escala]. Elige el mismo fotograma
- * que el motor. `smooth`: si el motor hace los que faltan, a medias entre dos (moments.rs). `grid`: si la velocidad cambia, y los saca
- * de una rejilla a los fps del archivo.
+ * Los números de `data.frames` que tocan a lo que se ve en el segundo `at` de su archivo. Elige el mismo fotograma que el motor. `smooth`: si
+ * el motor hace los que faltan, a medias entre dos (moments.rs). `grid`: si la velocidad cambia, y los saca de una rejilla a los fps del
+ * archivo. `numbers` son los números de cada fotograma, y `wrong`, lo que se dice si `data` es otra cosa. Si uno cambia más de `jump` por
+ * segundo es otra escena: ahí el motor no hace nada en medio, y enseña el de antes.
  */
-export function steadyAt(data, at, { smooth = false, grid = false, step = 0 } = {}) {
+export function frameAt(data, at, { smooth = false, grid = false, step = 0 } = {}, { numbers: count, wrong, jump = Infinity }) {
   const { fps, start = 0, slack = 0, times, frames } = data ?? {};
-  if (!(fps > 0) || !Array.isArray(frames) || !frames.length || !numbers(frames[0], 4)) throw new Error('stabilize takes the contents of the .json that "fullgpu stabilize" writes');
+  if (!(fps > 0) || !Array.isArray(frames) || !frames.length || !numbers(frames[0], count)) throw new Error(wrong);
   const last = frames.length - 1;
   // Acabado el archivo, se sigue viendo el último que se enseñó.
   const over = at - (times ? times[last] + 1 / paceOf(data) : start - slack + frames.length / fps);
   if (step > 0 && over > -SLACK / fps) at -= Math.ceil((over + SLACK / fps) / step) * step;
-  const count = Math.max(0, (at - start) * fps);
-  let where = smooth || grid ? count : count + slack * fps;
+  const passed = Math.max(0, (at - start) * fps);
+  let where = smooth || grid ? passed : passed + slack * fps;
   if (times) {
     const t = grid ? start + (Math.floor(where + SLACK) + 0.5) / fps : at;
     let [low, high] = [0, times.length];
@@ -320,8 +321,12 @@ export function steadyAt(data, at, { smooth = false, grid = false, step = 0 } = 
   const part = smooth ? where - Math.floor(where) : 0;
   if (part < NEAR || part > 1 - NEAR) return frames[Math.min(last, smooth ? Math.round(where) : Math.floor(where + SLACK))];
   const [a, b] = [0, 1].map((k) => frames[Math.min(last, Math.floor(where) + k)]);
+  if (a.some((v, k) => Math.abs(b[k] - v) * paceOf(data) > jump)) return a;
   return a.map((v, k) => v + (b[k] - v) * part);
 }
+
+/** Lo que mueve, gira y amplía `stabilize` lo que se ve en el segundo `at` de su archivo: [x, y, giro, escala]. Ver frameAt. */
+export const steadyAt = (data, at, options) => frameAt(data, at, options, { numbers: 4, wrong: 'stabilize takes the contents of the .json that "fullgpu stabilize" writes' });
 
 /** Si el motor hará los fotogramas que faltan en un vídeo `smooth` a esa velocidad (is_smooth en moments.rs). `ramp`: si cambia. */
 export const isTweened = (data, rate, fps, ramp) => ramp || paceOf(data) * rate < fps * 0.97;

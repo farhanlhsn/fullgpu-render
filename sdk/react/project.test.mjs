@@ -132,9 +132,9 @@ const root = (body, more = "") => `import React, { useEffect, useState } from "r
   ${more}
   const Main = (props) => { const frame = useCurrentFrame(); ${body} };
   registerRoot(() => <Composition id="A" component={Main} width={100} height={50} fps={30} durationInFrames={3} />);`;
-const compiled = async ({ comps }, options) => {
+const compiled = async ({ comps }, { size = { w: 10, h: 10 }, ...options } = {}) => {
   const warnings = [];
-  const out = await compile(reactComposition(comps[0], { measure: fakeMeasure, warn: (m) => warnings.push(m), ...options }), { probe: async () => ({ w: 10, h: 10 }) });
+  const out = await compile(reactComposition(comps[0], { measure: fakeMeasure, warn: (m) => warnings.push(m), ...options }), { probe: async () => size });
   return { ...out, warnings };
 };
 
@@ -366,6 +366,34 @@ test("stabilize corrige cualquier vídeo, también congelado, y con efectos dice
   );
   const { warnings: said } = await compiled(await project({ "index.jsx": treated, ...files }));
   assert.ok(said.includes("stabilize does nothing in a <Video> with effects: put the effects on a video that fullgpu stabilize has already written"), said.join());
+});
+
+test("reframe elige el trozo de cualquier vídeo, también congelado, y con efectos dice que no", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "fullgpu-test-")), "v.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=128x64:r=30:d=0.5", "-c:v", "ffv1", file]);
+  const crop = { fps: 30, start: 0, aspect: 1, frames: Array.from({ length: 40 }, (_, i) => [0.3 + i / 100, 0.5]) };
+  const files = { "clip.json": JSON.stringify(crop), "public/v.mkv": readFileSync(file) };
+  const index = root(
+    `const v = { src: staticFile("v.mkv"), reframe: crop, style: { position: "absolute", width: 100, height: 100 } };
+     return <><Media {...v} /><Video {...v} startFrom={3} /><Freeze frame={5}><Video {...v} /></Freeze></>;`,
+    `import { Freeze, Video } from "remotion"; import { Video as Media } from "@remotion/media"; import crop from "./clip.json";`,
+  );
+  const { frames, warnings } = await compiled(await project({ "index.jsx": index, ...files }), { size: { w: 128, h: 64 }, sourceSize: () => ({ w: 128, h: 64, ratio: 2 }) });
+  assert.deepEqual(warnings, []);
+  const shown = (draws) => draws.flatMap((d) => (d.draws ? shown(d.draws) : [d]));
+  // La mitad del ancho, desde un 5 % y una centésima más por fotograma.
+  const [first, second, still] = shown(frames[0].draws);
+  assert.deepEqual([first, second].map((d) => [d.quad, d.uv.map((v) => Math.round(v * 100))]), [0, 3].map((n) => [[0, 0, 100, 100], [5 + n, 0, 55 + n, 100]]));
+  // El congelado es una imagen de 200 x 100 detrás de la misma caja.
+  assert.deepEqual([still.kind, still.rect, still.tile], ["paint", [0, 0, 100, 100], [-20, 0, 200, 100]]);
+
+  const treated = root(
+    `return <Video src={staticFile("v.mkv")} reframe={crop} effects={[invert()]} style={{ position: "absolute", width: 100, height: 100 }} />;`,
+    `import { createEffect } from "remotion"; import { Video } from "@remotion/media"; import crop from "./clip.json";
+     const invert = createEffect({ type: "invert", label: "invert()", backend: "2d", setup: () => null, apply: () => {}, calculateKey: () => "", cleanup() {}, validateParams() {} });`,
+  );
+  const { warnings: said } = await compiled(await project({ "index.jsx": treated, ...files }));
+  assert.ok(said.includes("reframe does nothing in a <Video> with effects: put the effects on a video that fullgpu reframe has already written"), said.join());
 });
 
 test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {
