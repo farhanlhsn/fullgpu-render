@@ -3,16 +3,19 @@
 // (`fullgpu-render --measure`), en rondas: Yoga pide tamaños, los que faltan se miden y se vuelve a calcular.
 // Lo que el motor no sabe pintar se avisa una vez por `warn` y se omite.
 import Yoga, { Align, Direction, Display, Edge, FlexDirection, Gutter, Justify, MeasureMode, Overflow, PositionType, Unit, Wrap } from "yoga-layout";
+import { isData, isRemote } from "#platform";
 import * as css from "./css.mjs";
 import * as forms from "./forms.mjs";
 import * as look from "./paint.mjs";
 import * as lists from "./lists.mjs";
 import * as margins from "./margins.mjs";
+import { localMedia } from "./assets.mjs";
 import { authored } from "./env.mjs";
 import { share } from "./flex.mjs";
 import { SVG_STYLE, svgMarkup, svgNatural, svgSize } from "./svg.mjs";
 import { measureSpec, HOLE } from "../compose.mjs";
 import { fitted } from "../paint.mjs";
+import { gradeProps } from "../grade.mjs";
 import { soundProps } from "../sound.mjs";
 import { Cells } from "./cells.mjs";
 import { EFFECT_PROPS, looks, placement, stacks, TRANSFORMS, unmoved, viewOf } from "./effects.mjs";
@@ -462,6 +465,7 @@ function collectRuns(nodes, ts, opacity, warn, parent, wraps = [], out = []) {
       out.push({ text: HOLE, ts, opacity, box: b, wraps });
       continue;
     }
+    for (const k of Object.keys(gradeProps(n.props ?? {}))) warn(`${k} has no effect on an inline <${n.type}>: add display: "inline-block"`);
     for (const k of Object.keys(style)) {
       if (TRANSFORMS.has(k)) warn(`style.${k} has no effect on an inline <${n.type}>, as in a browser: add display: "inline-block"`);
       else if (isBoxProp(k)) continue;
@@ -652,7 +656,8 @@ function box(n, parent, warn) {
   if (parent.kind && !isGrid(parent.style)) Object.assign(b, { parent, parentFlex: isFlex(parent.style) });
   if (b.ts.rise) b.ts.rise = 0; // sube la caja entera, no lo que lleva dentro
   if (n.off) b.ts.off = true;
-  b.layer = layerOf(style, parent, warn);
+  b.grade = gradingOf(n.props);
+  b.layer = layerOf(style, parent, warn, b.grade);
   if (LISTS.has(n.type)) b.ts.lists = (parent.ts.lists ?? 0) + 1;
   if (n.type === "li" ? style.display == null || style.display === "list-item" : style.display === "list-item") b.marker = markerOf(b, warn);
   if (MEDIA.has(n.type) || EMPTY.has(n.type)) return [b];
@@ -1984,7 +1989,7 @@ function filled(b, { x, y, width, height, radius }, rest) {
     const round = radiusOf(c, width, height, () => {});
     const own = !look.isRound(round) || look.atLeast(round, radius);
     const still = ["transform", "rotate", "scale", "translate", "boxShadow", "outline", "filter", "backdropFilter", "clipPath"].every((k) => s[k] == null || s[k] === "none");
-    return near && own && still && filled(c, { x: 0, y: 0, width: w, height: h, radius }, [rest[0] + left, rest[1] + top]);
+    return near && own && still && !c.grade && filled(c, { x: 0, y: 0, width: w, height: h, radius }, [rest[0] + left, rest[1] + top]);
   });
 }
 
@@ -2012,8 +2017,8 @@ function masked(group, s, W, H, rest, ts, warn) {
   if (mask && cut?.mask) {
     // CSS difumina, recorta y luego enmascara.
     if (group.backdrop) warn("backdropFilter with both a mask and a clipPath that is not a rectangle: the clipPath does not cut the backdrop");
-    const inner = { type: "group", blur: group.blur, ...(group.filter && { filter: group.filter }), ...cut, children: [] };
-    delete group.filter;
+    const inner = { type: "group", blur: group.blur, ...(group.filter && { filter: group.filter }), ...gradeProps(group), ...cut, children: [] };
+    for (const k of ["filter", "grade", "chromaKey"]) delete group[k];
     Object.assign(group, { blur: 0, mask }).children.push(inner);
     return inner.children;
   }
@@ -2025,11 +2030,21 @@ function masked(group, s, W, H, rest, ts, warn) {
 
 const set = (v) => v != null && v !== "none";
 
+/** `grade` y `chromaKey` de un elemento (ver sdk/grade.mjs), con sus LUT desde la carpeta de los medios; o null. */
+function gradingOf(props) {
+  const { grade, ...rest } = gradeProps(props);
+  // Los que hay que descargar o escribir los trae compile().
+  const local = (src) => (typeof src === "string" && !isRemote(src) && !isData(src) ? localMedia(src) : src);
+  const own = (g) => (g?.lut ? { ...g, lut: typeof g.lut === "object" ? { ...g.lut, src: local(g.lut.src) } : local(g.lut) } : g);
+  if (grade) rest.grade = Array.isArray(grade) ? grade.map(own) : own(grade);
+  return grade || rest.chromaKey ? rest : null;
+}
+
 /**
  * Capa de una caja que no se pinta con lo que la rodea: { z, own }, o null. `own`: es un contexto de apilado, y lo que lleva dentro no
  * se mezcla con lo de fuera; si no lo es (`position` sin `zIndex`), las capas que lleve dentro se ordenan con las de fuera.
  */
-function layerOf(s, parent, warn) {
+function layerOf(s, parent, warn, grade) {
   const placed = s.position != null && s.position !== "static";
   let z = null;
   // En una caja que no está colocada ni es hija de un flex, CSS no hace caso de zIndex.
@@ -2040,7 +2055,7 @@ function layerOf(s, parent, warn) {
       z = null;
     }
   }
-  const own = z != null || s.position === "fixed" || s.position === "sticky" || stacks(s);
+  const own = z != null || s.position === "fixed" || s.position === "sticky" || grade != null || stacks(s);
   return own || placed ? { z: z ?? 0, own } : null;
 }
 
@@ -2144,7 +2159,7 @@ function emitBox(b, corners, texts, opts, stack) {
   const [dx, dy] = rest;
   // Lo que miden su fondo, su borde, su sombra y lo que recorta: de píxel a píxel.
   const [[, w], [, h]] = [css.pixelSpan(dx, W), css.pixelSpan(dy, H)];
-  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, w, h, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), children: [] };
+  const group = { type: "group", ...place, ...(has & SEEN ? looks(s, w, h, radius, b.ts, warn, b.layer?.own) : b.layer?.own ? { blur: 0, isolate: "auto" } : { blur: 0 }), opacity: s.opacity == null ? 1 : Number(s.opacity), ...b.grade, children: [] };
   b.page = page;
 
   const kids = has & SEEN ? masked(group, s, W, H, rest, b.ts, warn) : group.children;
@@ -2306,7 +2321,7 @@ function throughText(nodes, fill, dx = 0, dy = 0) {
   return nodes.flatMap((n) => {
     if (n.type === "text") return [seenThrough(n, { ...fill, x: fill.x - dx, y: fill.y - dy })];
     // Lo que se mueve o se funde por su cuenta no cuenta, como en Chrome.
-    const still = n.type === "group" && !["rotate", "matrix", "blur", "filter", "backdrop", "blend", "mask"].some((k) => n[k]) && (n.scale ?? 1) === 1 && (n.opacity ?? 1) === 1;
+    const still = n.type === "group" && !["rotate", "matrix", "blur", "filter", "backdrop", "blend", "mask", "grade", "chromaKey"].some((k) => n[k]) && (n.scale ?? 1) === 1 && (n.opacity ?? 1) === 1;
     if (!still) return [];
     const [x, y] = [n.x ?? 0, n.y ?? 0];
     const children = throughText([].concat(n.children), fill, dx + x, dy + y);

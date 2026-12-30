@@ -114,19 +114,28 @@ const TYPES = {
   "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov", "video/x-matroska": ".mkv",
   "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/ogg": ".ogg", "audio/flac": ".flac",
 };
-const EXTENSIONS = new Set([...Object.values(TYPES), ".jpeg", ".m4v", ".oga", ".opus"]);
+const EXTENSIONS = new Set([...Object.values(TYPES), ".jpeg", ".m4v", ".oga", ".opus", ".cube"]);
 
 export const tooBig = (url, maxBytes) => refused(url, `is larger than ${Math.round(maxBytes / 1e6)} MB`);
 
+const CUBE = /^(TITLE\b|(LUT_[13]D_(SIZE|INPUT_RANGE)|DOMAIN_(MIN|MAX))\s|[-+.\d][-+.\deE\s]*$|#|$)/;
+/** Si un texto es un .cube, y no otra cosa con ese nombre: lo que ffmpeg abriría empieza por #EXTM3U o lleva etiquetas de XML. */
+const isCube = (text) => !/^(\xef\xbb\xbf)?\s*#EXT|<\w*MPD/i.test(text) && text.replace(/^\xef\xbb\xbf/, "").split("\n").every((line) => CUBE.test(line.trim()));
+
 /**
  * Lanza un error con un archivo descargado que haría leer otros: una lista de reproducción, que ffmpeg reconoce por su contenido se llame como se llame, o
- * un SVG con imágenes enlazadas. Las listas son texto y ningún formato de imagen, vídeo o sonido empieza por 32 letras.
+ * un SVG con imágenes enlazadas. Las listas son texto y ningún formato de imagen, vídeo o sonido empieza por 32 letras. Un LUT también es
+ * texto: de él solo vale lo que puede haber en un .cube.
  */
 export function checkContent(file, url) {
   const head = Buffer.alloc(32);
   const fd = openSync(file, "r");
   const start = head.subarray(0, readSync(fd, head));
   closeSync(fd);
+  if (file.endsWith(".cube")) {
+    if (!isCube(readFileSync(file, "latin1"))) throw refused(url, "is not a .cube LUT");
+    return;
+  }
   const letters = start.subarray(start[0] === 0xef ? 3 : 0); // sin la marca de UTF-8
   const text = letters.every((b) => b === 9 || b === 10 || b === 13 || (b >= 32 && b < 127));
   if (!file.endsWith(".svg") && (text || /#EXTM3U|ffconcat/i.test(start.toString("latin1")))) throw refused(url, "is not an image, a video or a sound");

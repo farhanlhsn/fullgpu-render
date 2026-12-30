@@ -117,6 +117,13 @@ export function parseFilter(v, read = {}) {
 /** Pasos que solo difuminan -> una sola sigma (dos seguidos suman varianzas); null si hacen algo más. */
 export const onlyBlur = (steps) => (steps.every((s) => s.kind === "blur") ? Math.hypot(...steps.map((s) => s.sigma)) : null);
 
+/** Un chroma key (ver key en grade.mjs) con lo que encoge y lo que es borde a escala `s`. */
+const scaleKey = ({ values: [tone, [lo, hi, shrink, view], [r, g, b, edge]], ...f }, s) => ({ ...f, values: [tone, [lo, hi, shrink * s, view], [r, g, b, edge * s]] });
+
 /** Los pasos con sus medidas a escala `s`. */
 export const scaleSteps = (steps, s) =>
-  steps.map((f) => (f.kind === "blur" ? { ...f, sigma: f.sigma * s } : f.kind === "shadow" ? { ...f, offset: f.offset.map((v) => v * s), sigma: f.sigma * s } : f));
+  steps.map((f) => {
+    if (f.kind === "blur") return { ...f, sigma: f.sigma * s };
+    if (f.kind === "shadow") return { ...f, offset: f.offset.map((v) => v * s), sigma: f.sigma * s };
+    return f.effect === "key" ? scaleKey(f, s) : f;
+  });

@@ -77,6 +77,10 @@ test("descarga con un tope, y nada que haga leer otros archivos", async (t) => {
     "/page.png": [200, { "Content-Type": "text/html" }, "<!doctype html><title>Entra en tu cuenta</title>"],
     "/dash.mp4": [200, { "Content-Type": "video/mp4" }, '\ufeff<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"/>'],
     "/ok.svg": svg('<rect width="5" height="5"/><use href="#a"/><image href="data:image/png;base64,AA"/>'),
+    "/film.cube": [200, { "Content-Type": "text/plain" }, `\ufeffTITLE "Film <1>"\r\n# note\r\nLUT_3D_SIZE 2\r\nDOMAIN_MIN 0 0 0\r\n\r\n${"-.5 1e-3 +1\r\n".repeat(8)}`],
+    "/list.cube": [200, {}, "#EXTM3U\n#EXTINF:1,\n0 0 0\n"],
+    "/dash.cube": [200, {}, "# <MPD>\nLUT_3D_SIZE 2\n<MPD/>\n"],
+    "/film.mp4": [200, { "Content-Type": "video/mp4" }, "LUT_3D_SIZE 2\n0 0 0\n"],
     "/bad.svg": svg('<image xlink:href="/etc/x.png"/>'),
     "/entity.svg": svg("<!DOCTYPE svg [<!ENTITY a 'b'>]>"),
   });
@@ -87,9 +91,11 @@ test("descarga con un tope, y nada que haga leer otros archivos", async (t) => {
   assert.match(await get("/b.jpg"), /\.jpg$/);
   assert.match(await get("/c.sh"), /\/[0-9a-f]{24}$/, "una extensión que no es de un medio no se conserva");
   assert.match(await get("/ok.svg"), /\.svg$/);
+  assert.match(await get("/film.cube"), /\.cube$/);
   const kept = readdirSync(dir).length;
   await assert.rejects(get("/big.png"), /larger than/);
-  for (const path of ["/list.mp4", "/hidden.mp4", "/concat.mp4", "/dash.mp4", "/page.png"]) await assert.rejects(get(path), /is not an image, a video or a sound/, path);
+  for (const path of ["/list.mp4", "/hidden.mp4", "/concat.mp4", "/dash.mp4", "/page.png", "/film.mp4"]) await assert.rejects(get(path), /is not an image, a video or a sound/, path);
+  for (const path of ["/list.cube", "/dash.cube"]) await assert.rejects(get(path), /is not a \.cube LUT/, path);
   for (const path of ["/bad.svg", "/entity.svg"]) await assert.rejects(get(path), /links to other files/, path);
   assert.equal(readdirSync(dir).length, kept, "lo rechazado no se queda en el disco");
 });

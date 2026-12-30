@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -180,6 +180,25 @@ test("import de un archivo de medios: da su ruta, también fuera de la carpeta d
   const p = await project({ "src/a.png": "", "index.jsx": root(`return <img src={a} style={{ width: 5, height: 5 }} />;`, `import a from "./src/a.png";`) });
   const { images } = await compiled(p);
   assert.deepEqual(images.map((i) => i.file), ["../src/a.png"]);
+});
+
+test("un LUT puede ser un import, un archivo de public o una data: URL", async () => {
+  const cache = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = mkdtempSync(join(tmpdir(), "fullgpu-cache-"));
+  try {
+    const p = await project({
+      "src/a.cube": "",
+      "index.jsx": root(`return [a, staticFile("b c.cube"), { src: "data:text/plain,LUT_1D_SIZE%202", amount: 0.5 }].map((lut, i) => <div key={i} style={{ width: 5, height: 5, background: "red" }} grade={{ lut }} />);`, `import a from "./src/a.cube";`),
+    });
+    const { images, warnings } = await compiled(p);
+    assert.deepEqual(images.slice(0, 2).map((i) => i.file), ["../src/a.cube", "b c.cube"]);
+    assert.equal(images.length, 3);
+    assert.equal(readFileSync(join(p.dir, "public", images[2].file), "utf8"), "LUT_1D_SIZE 2");
+    assert.deepEqual(warnings, []);
+  } finally {
+    if (cache == null) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = cache;
+  }
 });
 
 test("lazyComponent se carga antes del primer fotograma", async () => {

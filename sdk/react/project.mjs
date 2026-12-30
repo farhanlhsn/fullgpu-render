@@ -73,7 +73,7 @@ const HYBRIDS = {
   "@remotion/lottie": { own: "lottie.mjs", needs: "lottie-web", make: (own, real) => `${real ? `import * as player from ${real};` : "const player = null;"} import { usePlayer } from ${own}; usePlayer(player); export { Lottie, getLottieMetadata } from ${own};` },
 };
 
-const ASSETS = /\.(png|jpe?g|gif|webp|avif|bmp|apng|svg|mp4|webm|mov|mkv|mp3|wav|m4a|aac|ogg|opus|flac|woff2?|ttf|otf)$/i;
+const ASSETS = /\.(png|jpe?g|gif|webp|avif|bmp|apng|svg|mp4|webm|mov|mkv|mp3|wav|m4a|aac|ogg|opus|flac|woff2?|ttf|otf|cube)$/i;
 
 /** Con qué se importan los módulos propios desde el código de un proyecto empaquetado para la web (ver webProject). */
 const OWN = "fullgpu-own:";

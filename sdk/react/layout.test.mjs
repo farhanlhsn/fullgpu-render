@@ -376,6 +376,32 @@ test("<Audio> y <Video> con sonido se mezclan con su volumen y su velocidad", as
   assert.deepEqual(warnings, []);
 });
 
+test("grade y chromaKey corrigen cualquier elemento entero, antes que su filter y con sus esquinas", async () => {
+  const warnings = [];
+  const box = { style: { width: 100, height: 50, borderRadius: 10, filter: "blur(2px)" } };
+  const el = [
+    h(Video, { key: 1, src: "charla.mp4", chromaKey: true, grade: { lut: "/cine.cube" }, ...box }),
+    h(AbsoluteFill, { key: 2, grade: { saturation: 0 } }, h("div", { style: { ...box.style, backgroundColor: "red", filter: undefined } })),
+    h("div", { key: 3 }, "a ", h("span", { grade: { saturation: 0 } }, "b")),
+  ];
+  const render = async ({ frame }) => layoutFrame(renderFrame(el, { ...CONFIG, frame }), { ...CONFIG, measure: fakeMeasure, warn: (m) => warnings.push(m) });
+  const { frames, images } = await compile({ ...CONFIG, background: "#000000", render }, { range: [0, 1], probe: async () => ({ w: 640, h: 360 }) });
+  const find = (draws) => draws.flatMap((d) => [d, ...(d.draws ? find(d.draws) : [])]);
+  const filters = find(frames[0].draws).filter((d) => d.filters).map((d) => d.filters.map((f) => f.effect ?? f.kind));
+  assert.deepEqual(filters, [["key", "lut", "blur"], ["balance"]]);
+  assert.deepEqual(images.map((i) => i.file), ["cine.cube"]);
+  assert.deepEqual(warnings, ['grade has no effect on an inline <span>: add display: "inline-block"']);
+});
+
+test("un elemento corregido es su propio contexto de apilado, y con mask se corrige antes de recortar", async () => {
+  const layer = (z, more) => h("div", { key: z, style: { position: "absolute", zIndex: z, width: 10, height: 10, backgroundColor: "red" }, ...more });
+  const [group] = await tree(h("div", { style: { width: 50, height: 50, clipPath: "circle(20px)", maskImage: "linear-gradient(black, transparent)" }, grade: { contrast: 1.2 } }, layer(2), layer(1)));
+  const all = (n) => [n, ...[n.children ?? []].flat().flatMap(all)];
+  const [graded, ...others] = all(group).filter((n) => n.grade);
+  assert.deepEqual([graded.grade, others.length, graded === group], [{ contrast: 1.2 }, 0, false], "va dentro, con el recorte");
+  await assert.rejects(compiled(h("div", { style: { width: 10, height: 10, backgroundColor: "red" }, grade: { contrast: "2" } })), /contrast in grade must be a number/);
+});
+
 test("los efectos, la sonoridad, el ruido y el duck de <Audio> y <Video> llegan al motor", async () => {
   const warnings = [];
   const { clips } = await mix(() => [

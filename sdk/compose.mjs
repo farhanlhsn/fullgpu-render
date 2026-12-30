@@ -9,6 +9,7 @@ import { bitmapStore, dataFile, decodeBase64, download, fromRoot, isData, isRemo
 import { parseColor } from "./color.mjs";
 import { extentOf, overlaps, turnAbout } from "./extent.mjs";
 import { BLEND_MODES, onlyBlur, parseFilter, scaleSteps } from "./filters.mjs";
+import { gradeSteps, lutsOf } from "./grade.mjs";
 import * as mat from "./matrix.mjs";
 import { shownSize } from "./natural-size.mjs";
 import { soundOptions, tail as ringing } from "./sound.mjs";
@@ -96,7 +97,9 @@ export const audio = (props) => ({ type: "audio", ...props });
  * Otras transformaciones: scale: [x, y], skew: [x, y], rotateX, rotateY, z, perspective (grados y px) y matrix (6 o 16 números,
  * como en CSS); preserve3d pone a los hijos en su mismo espacio y backface: "hidden" lo oculta de espaldas.
  * filter: "brightness(1.2) drop-shadow(0 4px 8px #000)"; backdrop: { filter, x, y, width, height, radius } filtra lo que hay
- * detrás; blend: "multiply"...; clip: { x, y, width, height, radius }; mask (ver placeMask). isolate: true lo compone siempre como
+ * detrás; chromaKey: true o "#00b140" o { color, tolerance, softness, spill, shrink, view } quita una pantalla de ese color, y grade:
+ * { exposure, contrast, saturation, curves, lut... } corrige el color, por ese orden y antes de blur y filter (ver grade.mjs);
+ * blend: "multiply"...; clip: { x, y, width, height, radius }; mask (ver placeMask). isolate: true lo compone siempre como
  * una capa: con opacity, lo que se solapa dentro no se transparenta entre sí, y lo que se mezcla no ve lo de fuera.
  * rect, text, image, svg y video también aceptan rotate (en torno a su centro; text, en torno a su punto), blur y todo lo demás
  * menos clip, mask e isolate.
@@ -126,12 +129,13 @@ function svgSource({ svg, src = "" }) {
 }
 
 /** Un group cuyo recorte tiene esquinas distintas: el motor las recorta con una máscara. */
-function boxed({ clip, mask, blur, filter, ...node }) {
+function boxed({ clip, mask, blur, filter, chromaKey, grade, ...node }) {
+  const look = { blur, filter, chromaKey, grade };
   const { x, y, width, height } = clip;
   const { radius, radii } = cornersOf(clip.radius, [0, 0, width ?? 0, height ?? 0]);
-  if (!radii) return { ...node, mask, blur, filter, clip: { ...clip, radius } };
+  if (!radii) return { ...node, mask, ...look, clip: { ...clip, radius } };
   const box = { kind: "box", x, y, width, height, radii };
-  return mask ? { ...node, mask, children: group({ blur, filter, mask: box }, node.children) } : { ...node, blur, filter, mask: box };
+  return mask ? { ...node, mask, children: group({ ...look, mask: box }, node.children) } : { ...node, ...look, mask: box };
 }
 
 const listOf = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
@@ -358,7 +362,7 @@ const isPlain = (n) => !WARPS.some((k) => n[k] != null) && !Array.isArray(n.scal
 const NEARLY_OPAQUE = 0.998;
 
 /** Lo que hace de un group una sola capa, que en CSS aplana lo que lleve dentro en 3D. */
-const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || n.isolate === true;
+const flattens = (n) => (n.opacity ?? 1) < 1 || n.blur > 0 || ["clip", "mask", "filter", "backdrop", "blend"].some((k) => n[k] != null) || Boolean(n.grade || n.chromaKey) || n.isolate === true;
 
 // ---------- Filtros y mezclas de un group ----------
 
@@ -405,7 +409,7 @@ function matrixOf(n) {
 }
 
 /** Un nodo suelto con efectos -> un group con el nodo dentro, en torno a su centro (text, en torno a su punto). */
-const LEAF_FX = ["rotate", "blur", ...WARPS, "backface", "filter", "backdrop", "blend"];
+const LEAF_FX = ["rotate", "blur", ...WARPS, "backface", "chromaKey", "grade", "filter", "backdrop", "blend"];
 function asGroup(node) {
   const array = node.type === "text" ? Array.isArray(node.scale) || node.scale < 0 : node.scale != null && node.scale !== 1;
   if (!["rect", "text", "image", "svg", "video"].includes(node.type) || !(array || LEAF_FX.some((k) => node[k]))) return node;
@@ -613,7 +617,7 @@ const passes = (filters) => {
   return filters.reduce((n, f) => {
     if (f.kind === "color") return n + (colors++ % 5 === 0 ? 1 : 0);
     colors = 0;
-    return n + (f.kind === "blur" ? blurred(f.sigma) : f.kind === "shadow" ? blurred(f.sigma) + 1 : 0);
+    return n + (f.kind === "blur" ? blurred(f.sigma) : f.kind === "shadow" ? blurred(f.sigma) + 1 : f.kind === "grade" ? 1 : 0);
   }, 0);
 };
 
@@ -765,6 +769,8 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
   };
 
   /** Ruta desde la carpeta de los medios de lo que hay que descargar o decodificar; lo demás, como está. */
+  /** Los `lut` que venían de una URL -> su archivo. */
+  const luts = new Map();
   const localSrc = async (src) => (isRemote(src) || isData(src) ? fromRoot(mediaRoot, isData(src) ? dataFile(src) : await download(src)) : src);
 
   const treatments = new Map(); // las opciones de cada sonido ya revisadas: las iguales son el mismo objeto
@@ -1032,6 +1038,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
     if (!node) return; // como React: "", 0, false, null y undefined no pintan nada
     // Una URL se descarga (una vez) y una data: URL se escribe: el motor lee archivos.
     if (isRemote(node.src) || isData(node.src)) node = { ...node, src: await localSrc(node.src) };
+    for (const src of lutsOf(node)) if (!luts.has(src)) luts.set(src, await localSrc(src));
     if (node.duck?.under) node = { ...node, duck: { ...node.duck, under: await Promise.all([node.duck.under].flat().map(localSrc)) } };
     if (Array.isArray(node)) {
       for (const n of node) await walk(n, ctx, draws);
@@ -1265,8 +1272,11 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
       const steps = node.filter == null ? [] : stepsOf(node.filter);
       const only = onlyBlur(steps);
       const blur = Math.hypot(node.blur ?? 0, only ?? 0) * s;
-      if (blur > 0) fx.blur = blur;
-      if (only == null) fx.filters = scaleSteps(steps, s);
+      // El color se corrige antes que nada: `blur` va delante de los filtros, así que con él pasa a ser uno más.
+      const grade = scaleSteps(gradeSteps(node, (src) => imageId(luts.get(src) ?? src)), s);
+      if (blur > 0 && !grade.length) fx.blur = blur;
+      const filters = [...grade, ...(blur > 0 && grade.length ? [{ kind: "blur", sigma: blur }] : []), ...(only == null ? scaleSteps(steps, s) : [])];
+      if (filters.length) fx.filters = filters;
       if (backdrop) fx.backdrop = { filters: scaleSteps(stepsOf(backdrop.filter), s), ...place(backdrop) };
       const blend = blendOf(node.blend);
       if (blend) fx.blend = blend;

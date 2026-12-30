@@ -42,6 +42,19 @@ test("un archivo que cambia en el disco tiene otro id", async () => {
   assert.deepEqual(a.files.sort(), ["a.mp4", "logo.png"]);
 });
 
+test("un LUT que cambia en el disco es otro para el motor, y el filtro que lo usa apunta al nuevo", async () => {
+  const one = composition({ width: 64, height: 36, fps: 30, durationInFrames: 9 }, () => [image({ src: "a.png", x: 0, y: 0, width: 9, height: 9, grade: { lut: "cine.cube" } })]);
+  const pack = async (version) => {
+    const { json, files } = packFrame(await compile(one, { probe, range: [0, 1] }), { frame: 0, stamp: (f) => (f === "cine.cube" ? version : "1") });
+    assert.deepEqual(files.sort(), ["a.png", "cine.cube"]);
+    const { images, frames } = JSON.parse(`{${json}}`);
+    const used = frames[0].draws[0].filters[0].image;
+    assert.equal(used, images.find((i) => i.file === "cine.cube").id);
+    return used;
+  };
+  assert.notEqual(await pack("1"), await pack("2"));
+});
+
 test("los píxeles de un lienzo se conocen por su archivo, que no es de los que hay que vigilar ni buscar", async () => {
   let made = 0;
   const bitmaps = { begin() {}, find: () => undefined, put: async () => ({ id: "bmp0", file: `/dev/shm/x/${made++}` }), spec: ({ id, file }) => ({ id, file, raw: { width: 1, height: 1 } }) };
