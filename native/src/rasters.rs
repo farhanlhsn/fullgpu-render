@@ -518,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "necesita ffmpeg"]
     fn una_imagen_que_no_se_puede_leer_es_un_error_de_su_fotograma() {
         let (gpu, painted) = run(vec![vec![text("a")], vec![Key::Image("/no/existe.png".into())], vec![text("b")]], BUDGET);
         assert!(painted.unwrap_err().to_string().contains("/no/existe.png"));

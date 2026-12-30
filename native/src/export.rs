@@ -367,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "necesita ffmpeg"]
     fn el_hdr_dice_su_curva_y_pq_tambien_para_que_pantalla_se_hizo() {
         let hdr = |color: &str| args(&export(&format!(r#"{{ "pixels": "p010le", "color": "{color}", "peak": 4000, "video": {{ "encoder": "hevc_nvenc", "container": "mp4" }} }}"#)), "o");
         let pq = hdr("bt2020-pq");

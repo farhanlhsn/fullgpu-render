@@ -181,7 +181,8 @@ test("check y doctor: un <iframe> necesita un navegador; no lo lanzan, pero dice
   const check = (src, chrome) => {
     writeFileSync(join(dir, "v.jsx"), `import { Composition, registerRoot, IFrame, staticFile } from "remotion";
 registerRoot(() => <Composition id="C" component={() => <IFrame src={staticFile("${src}")} />} width={100} height={50} fps={30} durationInFrames={2} />);`);
-    return run(chrome, "check", join(dir, "v.jsx"), "--public-dir", dir).warnings;
+    // Sin motor (el de una versión que aún no se ha publicado) hay otro aviso, que no es de esto.
+    return run(chrome, "check", join(dir, "v.jsx"), "--public-dir", dir).warnings.filter((w) => !w.startsWith("text sizes are estimated"));
   };
   assert.deepEqual(check("page.html", browser), []);
   assert.match(check("nada.html", browser).join("\n"), /^<iframe>: nada\.html is not found in the media folder [^\n]*$/);

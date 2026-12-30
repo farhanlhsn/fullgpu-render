@@ -1920,7 +1920,8 @@ ii", 32.0) };
                 let (bx, by) = (ink_columns(&base, 0..base.h), ink_rows(&base));
                 let (gx, gy) = (ink_columns(&big, 0..big.h), ink_rows(&big));
                 for (b, g) in [(bx.0, gx.0), (bx.1 + 1, gx.1 + 1), (by.0, gy.0), (by.1 + 1, gy.1 + 1)] {
-                    assert!((b as f32 - g as f32 / k).abs() <= 1.1, "{name} x{k}: tinta en {:?} {:?}, ampliada en {:?} {:?}", bx, by, gx, gy);
+                    // Medio píxel de colocarlo y medio de su borde, en cada uno de los dos tamaños.
+                    assert!((b as f32 - g as f32 / k).abs() <= 1.0 + 1.0 / k, "{name} x{k}: tinta en {:?} {:?}, ampliada en {:?} {:?}", bx, by, gx, gy);
                 }
             }
         }
@@ -2112,7 +2113,8 @@ ii", 32.0) };
         let has_color = |img: &TextImage| img.rgba.chunks(4).any(|p| p[0].max(p[1]).max(p[2]) > 8);
         if has_color(&t.raster_spec(&emoji)) {
             let flat = t.raster_spec(&TextSpec { flat: true, ..emoji });
-            assert!(!has_color(&flat) && flat.rgba.chunks(4).any(|p| p[3] == 255));
+            let most = |c: usize| flat.rgba.chunks(4).map(|p| p[c]).max().unwrap();
+            assert_eq!([0, 1, 2, 3].map(most), [0, 0, 0, 255]);
         }
     }
 
