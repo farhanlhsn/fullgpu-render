@@ -57,7 +57,7 @@ test("inspectFfmpeg detecta NVENC y CUDA en la salida de ffmpeg", () => {
 });
 
 test("missingOutputs: los formatos que ese ffmpeg no puede hacer", () => {
-  const all = ["hevc_nvenc", "av1_nvenc", "libvpx", "libvpx-vp9", "prores_ks", "libmp3lame", "libopus", "libwebp"].map((e) => ` V....D ${e}   x`);
+  const all = ["hevc_nvenc", "av1_nvenc", "libvpx", "libvpx-vp9", "prores_ks", "dnxhd", "libmp3lame", "libopus", "libwebp"].map((e) => ` V....D ${e}   x`);
   assert.deepEqual(missingOutputs(all.join("\n")), []);
   assert.deepEqual(missingOutputs(all.filter((l) => !/libvpx |av1/.test(l)).join("\n")), ["av1 (av1_nvenc)", "vp8 (libvpx)"]);
 });

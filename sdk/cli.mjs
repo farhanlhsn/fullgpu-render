@@ -68,16 +68,21 @@ Options of render and still (named as in Remotion; --name value or --name=value)
   --progress            print the progress to stderr also without a terminal (with --json, one JSON object per line)
 
 Options of render:
-  --codec <name>        h264, h265, av1 (NVENC); vp8, vp9, prores (CPU); gif; mp3, aac, wav (only sound).
-                        Default, from the extension: .mp4 .mkv .ts h264, .mov prores, .webm vp8, .gif, .mp3, .wav, .aac .m4a
+  --codec <name>        h264, h265, av1 (NVENC); vp8, vp9, prores, dnxhr (CPU); gif; mp3, aac, wav (only sound).
+                        Default, from the extension: .mp4 .mkv .ts h264, .mov prores, .mxf dnxhr, .webm vp8, .gif, .mp3,
+                        .wav, .aac .m4a
   --crf <n>             constant quality, lower is better; or --video-bitrate <8M> (default for NVENC: 8M),
                         with --max-rate and --buffer-size
   --preset <p1..p7>     speed (p1) or quality (p7) of NVENC, default p4; --x264-preset names also work
   --gop <n>             frames between keyframes (default: 2 seconds)
   --pixel-format <f>    yuv420p, yuv444p, yuv420p10le, yuv422p10le, yuv444p10le, yuva420p, yuva444p10le (depends on the codec)
   --color-space <s>     bt709 (default) or bt2020-ncl
+  --hdr <pq|hlg>        HDR in 10 bits: pq is HDR10 and hlg the one of phones and television. HDR videos keep their light and
+                        white stays at 203 nits. Default codec: h265, .webm vp9. --hdr-peak <nits>: brightest light of the
+                        screen it was made on, for HDR10 (default 1000)
   --prores-profile <p>  proxy, light, standard, hq (default), 4444, 4444-xq (these two keep transparency)
-  --audio-codec <c>, --audio-bitrate <192K>, --sample-rate <48000>   aac, mp3, opus or pcm-16
+  --dnxhr-profile <p>   lb, sq, hq (default), hqx (10 bits), 444
+  --audio-codec <c>, --audio-bitrate <192K>, --sample-rate <48000>   aac, mp3, opus, pcm-16 or pcm-24
   --loudness <LUFS>     how loud the whole mix is, with true peaks up to -1 dBTP: -14 for YouTube or Spotify, -16 for
                         podcasts, -23 for European broadcast (default: as mixed)
   --muted, --enforce-audio-track, --separate-audio-to <file>
@@ -106,7 +111,7 @@ const LOG_LEVELS = ["error", "warn", "info", "verbose", "trace"];
 const VALUES = {
   "--codec": "codec", "--crf": "crf", "--video-bitrate": "videoBitrate", "--max-rate": "maxRate", "--buffer-size": "bufferSize",
   "--preset": "preset", "--x264-preset": "x264Preset", "--gop": "gop", "--gop-size": "gop", "--pixel-format": "pixelFormat",
-  "--color-space": "colorSpace", "--prores-profile": "proResProfile", "--audio-codec": "audioCodec", "--audio-bitrate": "audioBitrate",
+  "--color-space": "colorSpace", "--hdr": "hdr", "--hdr-peak": "hdrPeak", "--prores-profile": "proResProfile", "--dnxhr-profile": "dnxhrProfile", "--audio-codec": "audioCodec", "--audio-bitrate": "audioBitrate",
   "--sample-rate": "sampleRate", "--loudness": "loudness", "--separate-audio-to": "separateAudioTo", "--every-nth-frame": "everyNthFrame",
   "--number-of-gif-loops": "numberOfGifLoops", "--frames": "frames", "--image-format": "imageFormat", "--jpeg-quality": "jpegQuality",
   "--image-sequence-pattern": "imageSequencePattern", "--scale": "scale", "--width": "width", "--height": "height", "--fps": "fps",
@@ -214,7 +219,7 @@ export function inspectFfmpeg(encoders, hwaccels) {
 
 /** Salidas opcionales que esta versión de ffmpeg no puede hacer. */
 export function missingOutputs(encoders) {
-  const needs = { h265: "hevc_nvenc", av1: "av1_nvenc", vp8: "libvpx", vp9: "libvpx-vp9", prores: "prores_ks", mp3: "libmp3lame", "webm sound": "libopus", webp: "libwebp" };
+  const needs = { h265: "hevc_nvenc", av1: "av1_nvenc", vp8: "libvpx", vp9: "libvpx-vp9", prores: "prores_ks", dnxhr: "dnxhd", mp3: "libmp3lame", "webm sound": "libopus", webp: "libwebp" };
   return Object.entries(needs).filter(([, e]) => !new RegExp(`\\s${e}\\s`).test(encoders)).map(([name, e]) => `${name} (${e})`);
 }
 

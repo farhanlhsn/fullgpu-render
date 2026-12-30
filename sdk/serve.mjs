@@ -33,13 +33,13 @@ import { parseFrames, stillOutput, videoOutput } from "./output.mjs";
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
 const TYPES = {
-  mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", ts: "video/mp2t", webm: "video/webm", gif: "image/gif",
+  mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", ts: "video/mp2t", mxf: "application/mxf", webm: "video/webm", gif: "image/gif",
   mp3: "audio/mpeg", aac: "audio/aac", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg",
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp",
 };
 /** Opciones de render() y still() que puede traer un encargo. Las que dicen dónde escribir o qué leer no están. */
 const OUTPUT = new Set([
-  "codec", "crf", "videoBitrate", "maxRate", "bufferSize", "preset", "x264Preset", "gop", "pixelFormat", "colorSpace", "proResProfile",
+  "codec", "crf", "videoBitrate", "maxRate", "bufferSize", "preset", "x264Preset", "gop", "pixelFormat", "colorSpace", "hdr", "hdrPeak", "proResProfile", "dnxhrProfile",
   "audioCodec", "audioBitrate", "sampleRate", "loudness", "muted", "enforceAudioTrack", "everyNthFrame", "numberOfGifLoops", "imageFormat",
   "jpegQuality", "scale", "width", "height", "fps", "duration", "frames", "metadata",
 ]);

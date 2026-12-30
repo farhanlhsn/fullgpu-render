@@ -64,7 +64,8 @@ test("todo lo que ofrece el cuadro de renderizar lo entiende la CLI", () => {
         const args = parseArgs([still ? "still" : "render", "a.tsx", "A", out, ...options]);
         assert.equal(args.out, out);
         const plan = (still ? stillOutput : videoOutput)(args, out);
-        assert.equal(plan.codec, format);
+        assert.equal(plan.codec, f.codec ?? format);
+        if (f.more) assert.match(plan.engine({ fps: 30, seconds: 1 }).color, /^bt2020-(pq|hlg)$/);
         if (f.alpha) assert.equal(plan.alpha("implicit"), alpha, format);
       }
     }

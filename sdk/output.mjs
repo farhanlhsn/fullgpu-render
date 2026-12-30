@@ -12,28 +12,38 @@ const same = (...names) => Object.fromEntries(names.map((n) => [n, n]));
  * y límites de --crf.
  */
 const VIDEO = {
-  h264: { encoder: "h264_nvenc", containers: ["mp4", "mov", "mkv", "ts"], pixels: NVENC_PIXELS, crf: [1, 51] },
+  h264: { encoder: "h264_nvenc", containers: ["mp4", "mov", "mkv", "ts", "mxf"], pixels: NVENC_PIXELS, crf: [1, 51] },
   h265: { encoder: "hevc_nvenc", containers: ["mp4", "mov", "mkv", "ts"], pixels: NVENC_PIXELS, crf: [0, 51] },
   av1: { encoder: "av1_nvenc", containers: ["mp4", "webm", "mkv"], pixels: { yuv420p: "nv12", yuv420p10le: "p010le" }, crf: [0, 63] },
   vp8: { encoder: "libvpx", containers: ["webm", "mkv"], pixels: { yuv420p: "nv12", yuva420p: "yuva420p" }, crf: [4, 63] },
   vp9: { encoder: "libvpx-vp9", containers: ["webm", "mkv"], pixels: { yuv420p: "nv12", ...same("yuva420p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le") }, crf: [0, 63] },
-  prores: { encoder: "prores_ks", containers: ["mov", "mkv"], pixels: same("yuv422p10le", "yuv444p10le", "yuva444p10le") },
+  prores: { encoder: "prores_ks", containers: ["mov", "mkv", "mxf"], pixels: same("yuv422p10le", "yuv444p10le", "yuva444p10le"), profile: "--prores-profile" },
+  dnxhr: { encoder: "dnxhd", containers: ["mov", "mxf", "mkv"], pixels: same("yuv422p", "yuv422p10le", "yuv444p10le"), profile: "--dnxhr-profile", min: [256, 120] },
 };
+/** Los que guardan HDR de forma que los reproductores lo entiendan: un H.264 de 10 bits casi ninguno lo abre. */
+const HDR = ["h265", "av1", "vp9", "prores", "dnxhr"];
 const SOUND_ONLY = { mp3: ["mp3"], aac: ["aac", "m4a"], wav: ["wav"] };
 export const CODECS = [...Object.keys(VIDEO), "h264-mkv", "h264-ts", "gif", ...Object.keys(SOUND_ONLY)];
 /** Códec de cada extensión cuando no se dice, como en Remotion. */
-const FROM_EXTENSION = { mp4: "h264", mkv: "h264", ts: "h264", mov: "prores", webm: "vp8", gif: "gif", mp3: "mp3", aac: "aac", m4a: "aac", wav: "wav" };
+const FROM_EXTENSION = { mp4: "h264", mkv: "h264", ts: "h264", mov: "prores", webm: "vp8", gif: "gif", mxf: "dnxhr", mp3: "mp3", aac: "aac", m4a: "aac", wav: "wav" };
+const HDR_FROM_EXTENSION = { ...FROM_EXTENSION, mp4: "h265", mkv: "h265", ts: "h265", webm: "vp9" };
 
 /** Códecs de sonido: codificador, si tiene tasa, el archivo en el que se mezcla y en qué contenedores cabe. */
 const AUDIO = {
   aac: { encoder: "aac", bitrate: true, temp: "m4a", containers: ["mp4", "mov", "mkv", "ts"] },
   mp3: { encoder: "libmp3lame", bitrate: true, temp: "mp3", containers: ["mp4", "mov", "mkv", "ts"] },
   opus: { encoder: "libopus", bitrate: true, temp: "ogg", containers: ["mp4", "mkv", "webm"] },
-  "pcm-16": { encoder: "pcm_s16le", temp: "wav", containers: ["mp4", "mov", "mkv"] },
+  "pcm-16": { encoder: "pcm_s16le", temp: "wav", containers: ["mp4", "mov", "mkv", "mxf"] },
+  "pcm-24": { encoder: "pcm_s24le", temp: "wav", containers: ["mp4", "mov", "mkv", "mxf"] },
 };
-const AUDIO_FILES = { mp3: "mp3", aac: "aac", m4a: "aac", wav: "pcm-16", ogg: "opus", opus: "opus" };
+/** Con qué va cada archivo de solo sonido; el primero, si no se dice. */
+const AUDIO_FILES = { mp3: ["mp3"], aac: ["aac"], m4a: ["aac"], wav: ["pcm-16", "pcm-24"], ogg: ["opus"], opus: ["opus"] };
 
 const PRORES = { "4444-xq": "4444xq", 4444: "4444", hq: "hq", standard: "standard", light: "lt", proxy: "proxy" };
+/** Perfiles de DNxHR, de menos a más calidad, y lo que guarda cada uno. */
+const DNXHR = { lb: "yuv422p", sq: "yuv422p", hq: "yuv422p", hqx: "yuv422p10le", 444: "yuv444p10le" };
+/** Fotogramas por segundo que admite un MXF. */
+const MXF_RATES = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 100, 119.88, 120];
 /** Los de x264, para los scripts que ya los usan: de más rápido a mejor. */
 const X264_PRESETS = { ultrafast: "p1", superfast: "p1", veryfast: "p2", faster: "p3", fast: "p3", medium: "p4", slow: "p5", slower: "p6", veryslow: "p7", placebo: "p7" };
 export const IMAGE_FORMATS = { png: "png", jpeg: "jpg", webp: "webp" };
@@ -130,10 +140,17 @@ function check(o) {
   }
   if (has("numberOfGifLoops")) c.numberOfGifLoops = number(c.numberOfGifLoops, "--number-of-gif-loops", { min: 0, max: 65535, integer: true });
   if (has("proResProfile")) c.proResProfile = oneOf(String(c.proResProfile), Object.keys(PRORES), "--prores-profile");
+  if (has("dnxhrProfile")) c.dnxhrProfile = oneOf(String(c.dnxhrProfile), ["lb", "sq", "hq", "hqx", "444"], "--dnxhr-profile");
+  if (has("hdr")) oneOf(c.hdr, ["pq", "hlg"], "--hdr");
+  if (has("hdrPeak")) {
+    if (c.hdr !== "pq") throw new Error("--hdr-peak is only for --hdr pq (HLG adapts to each screen by itself)");
+    c.hdrPeak = number(c.hdrPeak, "--hdr-peak", { min: 203, max: 10000 });
+  }
   if (has("audioCodec")) oneOf(c.audioCodec, Object.keys(AUDIO), "--audio-codec");
   if (has("colorSpace")) {
     if (c.colorSpace === "bt601") throw new Error("--color-space bt601 is not supported: use bt709 (default) or bt2020-ncl");
     c.colorSpace = c.colorSpace === "default" ? "bt709" : oneOf(c.colorSpace, ["bt709", "bt2020-ncl"], "--color-space");
+    if (has("hdr") && c.colorSpace !== "bt2020-ncl") throw new Error("--hdr always uses the colors of BT.2020: drop --color-space");
   }
   c.metadata = metadataPairs(c.metadata);
   return c;
@@ -146,7 +163,7 @@ function codecOf(o, out) {
   const ext = extension(out);
   if (o.codec != null) oneOf(o.codec, CODECS, "--codec");
   const [, base, forced] = /^(h264)-(mkv|ts)$/.exec(o.codec ?? "") ?? [];
-  const codec = base ?? o.codec ?? FROM_EXTENSION[ext] ?? o.defaultCodec;
+  const codec = base ?? o.codec ?? (o.hdr ? HDR_FROM_EXTENSION : FROM_EXTENSION)[ext] ?? o.defaultCodec;
   const known = Object.keys(FROM_EXTENSION).map((e) => `.${e}`);
   if (!ext) throw new Error(`The output needs an extension (${list(known)}) or, for a folder of images, --sequence: ${out}`);
   if (IMAGE_FROM_EXTENSION[ext]) throw new Error(`${out} is an image: use \`fullgpu still\` for one frame or --sequence with a folder for many`);
@@ -174,18 +191,21 @@ export function videoOutput(options, out) {
   const warnings = [];
   const v = VIDEO[codec];
   const nvenc = v?.encoder.endsWith("_nvenc");
+  const steps = v?.profile ? `its quality is ${v.profile}` : "";
   reject(o, codec, [
-    ["crf", "--crf", v?.crf, codec === "prores" ? "its quality is --prores-profile" : ""],
-    ["videoBitrate", "--video-bitrate", v?.crf, codec === "prores" ? "its quality is --prores-profile" : ""],
+    ["crf", "--crf", v?.crf, steps],
+    ["videoBitrate", "--video-bitrate", v?.crf, steps],
     ["maxRate", "--max-rate", v?.crf],
     ["bufferSize", "--buffer-size", v?.crf],
     ["preset", "--preset", nvenc, "it is a preset of NVENC (h264, h265 and av1)"],
     ["x264Preset", "--x264-preset", nvenc, "it is only for h264, h265 and av1"],
     ["gop", "--gop", v?.crf],
     ["proResProfile", "--prores-profile", codec === "prores"],
+    ["dnxhrProfile", "--dnxhr-profile", codec === "dnxhr"],
     ["numberOfGifLoops", "--number-of-gif-loops", codec === "gif"],
     ["pixelFormat", "--pixel-format", v],
   ]);
+  if (o.hdr && !HDR.includes(codec)) throw new Error(`${codec} cannot store HDR: use ${HDR.slice(0, -1).join(", ")} or ${HDR.at(-1)}`);
   if (o.crf != null) o.crf = number(o.crf, `--crf for ${codec}`, { min: v.crf[0], max: v.crf[1] });
   if ((o.maxRate || o.bufferSize) && !nvenc && !o.videoBitrate) throw new Error(`--max-rate and --buffer-size with ${codec} also need --video-bitrate`);
   // En Remotion es el formato de los fotogramas intermedios, que aquí no existen: solo dice si un GIF es transparente.
@@ -203,20 +223,28 @@ export function videoOutput(options, out) {
     return { ...common, kind: "gif", alpha: (transparent) => o.imageFormat === "png" || (transparent === "explicit" && o.imageFormat == null), engine: () => ({ ...shared, kind: "gif", pixels: "rgba", loops }) };
   }
 
-  const profile = o.proResProfile ?? "hq";
+  const profile = codec === "dnxhr" ? (o.dnxhrProfile ?? (o.hdr ? "hqx" : "hq")) : (o.proResProfile ?? "hq");
   const four = profile.startsWith("4444");
   let formats = Object.keys(v.pixels);
   if (codec === "prores") formats = four ? ["yuva444p10le", "yuv444p10le"] : ["yuv422p10le"];
+  if (codec === "dnxhr") formats = [DNXHR[profile]];
   const asked = o.pixelFormat;
+  if (o.hdr) {
+    const deep = formats.filter((f) => f.endsWith("10le"));
+    if (!deep.length) throw new Error(`HDR needs 10 bits, and dnxhr ${profile} has 8: use --dnxhr-profile hqx or 444`);
+    if (asked != null && formats.includes(asked) && !deep.includes(asked)) throw new Error(`HDR needs 10 bits: use --pixel-format ${deep.join(" or ")}`);
+    formats = deep;
+  }
   if (asked != null && !formats.includes(asked)) {
     const hint = codec === "prores" && asked === "yuva444p10le" ? "; transparency needs --prores-profile 4444 or 4444-xq" : asked.startsWith("yuva") && nvenc ? "; for a transparent video use vp8, vp9 or prores with --prores-profile 4444" : "";
-    throw new Error(`${codec}${codec === "prores" ? ` ${profile}` : ""} cannot store ${asked} (it can: ${list(formats)})${hint}`);
+    throw new Error(`${codec}${v.profile ? ` ${profile}` : ""} cannot store ${asked} (it can: ${list(formats)})${hint}`);
   }
   if (codec === "vp8" || codec === "vp9") warnings.push(`${codec} is encoded on the CPU (libvpx), much slower than h264, h265 or av1`);
-  const pixelFormat = (transparent) => asked ?? (codec === "prores" ? formats[0] : transparent === "explicit" && v.pixels.yuva420p ? "yuva420p" : "yuv420p");
+  const pixelFormat = (transparent) => asked ?? (v.profile || o.hdr ? formats[0] : transparent === "explicit" && v.pixels.yuva420p ? "yuva420p" : "yuv420p");
   return {
     ...common,
     kind: "video",
+    ...(v.min && { min: v.min }),
     /** Si el fondo transparente de la composición sale transparente. "explicit": el que se ha pedido, no el de no poner ninguno. */
     alpha: (transparent) => pixelFormat(transparent).startsWith("yuva"),
     pixelFormat,
@@ -224,11 +252,13 @@ export function videoOutput(options, out) {
       const format = pixelFormat(transparent);
       const pixels = v.pixels[format];
       const spec = { encoder: v.encoder, container };
+      if (container === "mxf" && !MXF_RATES.some((r) => Math.abs(r - fps) < 0.002)) throw new Error(`MXF cannot go at ${Number(fps.toFixed(3))} fps: use ${MXF_RATES.slice(0, -1).join(", ")} or ${MXF_RATES.at(-1)}`);
       if (nvenc) spec.options = nvencOptions(codec, o, fps);
       else if (codec === "prores") spec.options = [["profile", PRORES[profile]], ["vendor", "apl0"]];
+      else if (codec === "dnxhr") spec.options = [["profile", `dnxhr_${profile}`]];
       else spec.options = vpxOptions(codec, o, { alpha: format.startsWith("yuva"), pixels });
       if (codec === "h265" && (container === "mp4" || container === "mov")) spec.tag = "hvc1";
-      return { ...shared, kind: "video", pixels, color: o.colorSpace ?? "bt709", video: spec, audio: audio.engine({ seconds, partial }) };
+      return { ...shared, kind: "video", pixels, color: o.hdr ? `bt2020-${o.hdr}` : (o.colorSpace ?? "bt709"), ...(o.hdr === "pq" && { peak: Math.round(o.hdrPeak ?? 1000) }), video: spec, audio: audio.engine({ seconds, partial }) };
     },
   };
 }
@@ -277,19 +307,21 @@ function soundOutput(o, codec, container) {
   if (only && o.muted) throw new Error(`--muted leaves nothing in a ${codec} file`);
   if (o.loudness != null && silent) throw new Error(`--loudness needs sound (this one is ${codec === "gif" ? "a GIF" : "muted"})`);
   if (o.separateAudioTo && (only || silent)) throw new Error(`--separate-audio-to needs a video with sound (this one is ${only ? "only audio" : codec === "gif" ? "a GIF" : "muted"})`);
-  const own = { mp3: "mp3", aac: "aac", wav: "pcm-16" }[codec];
+  const own = only && AUDIO_FILES[codec];
   const target = o.separateAudioTo ? extension(o.separateAudioTo) : container;
   const fromFile = o.separateAudioTo && AUDIO_FILES[target];
   if (o.separateAudioTo && !fromFile) throw new Error(`--separate-audio-to takes an audio file (${Object.keys(AUDIO_FILES).map((e) => `.${e}`).join(", ")})`);
-  const fallback = container === "webm" || codec === "vp8" || codec === "vp9" ? "opus" : codec === "prores" ? "pcm-16" : "aac";
-  const name = o.audioCodec ?? own ?? (fromFile || fallback);
+  const fallback = container === "webm" || codec === "vp8" || codec === "vp9" ? "opus" : container === "mxf" || codec === "dnxhr" ? "pcm-24" : codec === "prores" ? "pcm-16" : "aac";
+  const fits = own || fromFile;
+  const name = o.audioCodec ?? fits?.[0] ?? fallback;
   const a = AUDIO[name];
-  if (own ? name !== own : fromFile ? name !== fromFile : codec !== "gif" && !a.containers.includes(container)) {
-    const ok = own ? [own] : fromFile ? [fromFile] : Object.keys(AUDIO).filter((k) => AUDIO[k].containers.includes(container));
+  if (fits ? !fits.includes(name) : codec !== "gif" && !a.containers.includes(container)) {
+    const ok = fits || Object.keys(AUDIO).filter((k) => AUDIO[k].containers.includes(container));
     throw new Error(`--audio-codec ${name} cannot go in a .${target} file (it can: ${list(ok)})`);
   }
   if (o.audioBitrate && !a.bitrate) throw new Error(`--audio-bitrate does not apply to ${name}, which is not compressed`);
   const sampleRate = o.sampleRate ?? 48000;
+  if (container === "mxf" && !fromFile && sampleRate !== 48000) throw new Error(`the sound of an .mxf file is always at 48000 Hz (got --sample-rate ${sampleRate})`);
   if (name === "opus" && ![48000, 24000, 16000, 12000, 8000].includes(sampleRate)) throw new Error(`opus only works at 48000, 24000, 16000, 12000 or 8000 Hz (got --sample-rate ${sampleRate})`);
   const spec = { encoder: a.encoder, options: a.bitrate ? [["b", o.audioBitrate ?? "192K"]] : [], rate: sampleRate, container: fromFile ? target : a.temp, ...(o.loudness != null && { loudness: o.loudness }) };
   return {
@@ -324,6 +356,7 @@ const imageFormat = (format) => {
 /** Una carpeta con una imagen por fotograma. */
 function sequenceOutput(o) {
   if (o.codec != null) throw new Error("--sequence writes images: it cannot be used with --codec");
+  if (o.hdr) throw new Error(`images cannot store HDR here: render a video with ${HDR.join(", ")}`);
   const format = imageFormat(o.imageFormat ?? "jpeg");
   const spec = imageSpec(format, o.jpegQuality);
   return { kind: "frames", codec: format, container: IMAGE_FORMATS[format], alpha: spec.pixels === "rgba", sound: false, warnings: [], engine: ({ files }) => ({ ...spec, kind: "frames", files }) };

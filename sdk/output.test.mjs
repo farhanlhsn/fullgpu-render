@@ -19,8 +19,8 @@ test("sin opciones, un .mp4 es el de siempre: h264_nvenc p4 a 8 Mbit/s, dos segu
 
 test("el códec sale de la extensión, y --codec manda si cabe en ella", () => {
   const codec = (out, options = {}) => videoOutput(options, out).codec;
-  const found = ["a.mp4", "a.MKV", "a.ts", "a.mov", "a.webm", "a.gif", "a.mp3", "a.wav", "a.aac", "a.m4a"].map((f) => codec(f));
-  assert.deepEqual(found, ["h264", "h264", "h264", "prores", "vp8", "gif", "mp3", "wav", "aac", "aac"]);
+  const found = ["a.mp4", "a.MKV", "a.ts", "a.mov", "a.webm", "a.gif", "a.mp3", "a.wav", "a.aac", "a.m4a", "a.mxf"].map((f) => codec(f));
+  assert.deepEqual(found, ["h264", "h264", "h264", "prores", "vp8", "gif", "mp3", "wav", "aac", "aac", "dnxhr"]);
   assert.equal(codec("a.mov", { codec: "h264" }), "h264");
   assert.equal(codec("a.webm", { codec: "av1" }), "av1");
   assert.equal(codec("a.mkv", { codec: "h264-mkv" }), "h264");
@@ -68,6 +68,70 @@ test("calidad de NVENC: --crf es calidad constante sin tope, y las demás opcion
   assert.deepEqual(o, { preset: "p7", tune: "hq", b: "12M", maxrate: "15M", bufsize: "20M", g: "15" });
   assert.equal(opts(spec({ x264Preset: "veryslow" }, "a.mp4")).preset, "p7");
   assert.equal(opts(spec({ preset: "fast" }, "a.mp4")).preset, "p3");
+});
+
+test("HDR: BT.2020 con la curva pedida, en 10 bits y con un códec que lo sepa guardar", () => {
+  const hdr = (options, out) => {
+    const plan = videoOutput(options, out);
+    const s = plan.engine({ fps: 30, seconds: 2, transparent: "implicit" });
+    return [plan.codec, s.color, s.pixels, s.peak];
+  };
+  assert.deepEqual(hdr({ hdr: "pq" }, "a.mp4"), ["h265", "bt2020-pq", "p010le", 1000]);
+  assert.deepEqual(hdr({ hdr: "hlg" }, "a.mkv"), ["h265", "bt2020-hlg", "p010le", undefined]);
+  assert.deepEqual(hdr({ hdr: "pq", hdrPeak: "4000", codec: "av1" }, "a.mp4"), ["av1", "bt2020-pq", "p010le", 4000]);
+  assert.deepEqual(hdr({ hdr: "pq" }, "a.webm"), ["vp9", "bt2020-pq", "yuv420p10le", 1000]);
+  assert.deepEqual(hdr({ hdr: "hlg", colorSpace: "bt2020-ncl" }, "a.mov"), ["prores", "bt2020-hlg", "yuv422p10le", undefined]);
+  assert.deepEqual(hdr({ hdr: "pq", codec: "h265", pixelFormat: "yuv444p10le" }, "a.mov"), ["h265", "bt2020-pq", "yuv444p16le", 1000]);
+  assert.deepEqual(hdr({ hdr: "hlg" }, "a.mxf"), ["dnxhr", "bt2020-hlg", "yuv422p10le", undefined]);
+  assert.equal("peak" in spec({}, "a.mp4"), false);
+  const fails = (options, out, re) => assert.throws(() => videoOutput({ hdr: "pq", ...options }, out), re);
+  fails({ hdr: "dolby" }, "a.mp4", /--hdr must be one of: pq, hlg \(got dolby\)/);
+  fails({ codec: "h264" }, "a.mp4", /h264 cannot store HDR: use h265, av1, vp9, prores or dnxhr/);
+  fails({}, "a.gif", /gif cannot store HDR/);
+  fails({}, "a.mp3", /mp3 cannot store HDR/);
+  fails({ pixelFormat: "yuv420p" }, "a.mp4", /HDR needs 10 bits.*yuv420p10le/);
+  fails({ colorSpace: "bt709" }, "a.mp4", /--hdr always uses the colors of BT\.2020/);
+  fails({ codec: "dnxhr", dnxhrProfile: "hq" }, "a.mov", /HDR needs 10 bits.*--dnxhr-profile hqx or 444/);
+  fails({ hdr: "hlg", hdrPeak: 1000 }, "a.mp4", /--hdr-peak is only for --hdr pq/);
+  fails({ hdr: undefined, hdrPeak: 1000 }, "a.mp4", /--hdr-peak is only for --hdr pq/);
+  fails({ hdrPeak: 100 }, "a.mp4", /--hdr-peak must be a number from 203 to 10000/);
+  fails({ sequence: true }, "frames", /images cannot store HDR/);
+  assert.throws(() => stillOutput({ hdr: "pq" }, "a.png"), /images cannot store HDR/);
+});
+
+test("DNxHR: su perfil dice los bits y el color que guarda", () => {
+  const dnx = (options, out = "a.mov") => {
+    const s = spec({ codec: "dnxhr", ...options }, out);
+    return [s.video.encoder, opts(s).profile, s.pixels];
+  };
+  assert.deepEqual(dnx({}), ["dnxhd", "dnxhr_hq", "yuv422p"]);
+  assert.deepEqual(["lb", "sq", "hq", "hqx", "444"].map((p) => dnx({ dnxhrProfile: p }).slice(1)), [["dnxhr_lb", "yuv422p"], ["dnxhr_sq", "yuv422p"], ["dnxhr_hq", "yuv422p"], ["dnxhr_hqx", "yuv422p10le"], ["dnxhr_444", "yuv444p10le"]]);
+  assert.deepEqual(videoOutput({ codec: "dnxhr" }, "a.mov").min, [256, 120]);
+  assert.throws(() => videoOutput({ codec: "dnxhr" }, "a.mp4"), /dnxhr cannot go in a \.mp4 file: use \.mov or \.mxf or \.mkv/);
+  assert.throws(() => videoOutput({ codec: "dnxhr", dnxhrProfile: "x" }, "a.mov"), /--dnxhr-profile must be one of: lb, sq, hq, hqx, 444/);
+  assert.throws(() => videoOutput({ codec: "dnxhr", pixelFormat: "yuv422p10le" }, "a.mov"), /dnxhr hq cannot store yuv422p10le \(it can: yuv422p\)/);
+  assert.throws(() => videoOutput({ codec: "dnxhr", crf: 20 }, "a.mov"), /--crf does not apply to dnxhr: its quality is --dnxhr-profile/);
+  assert.throws(() => videoOutput({ dnxhrProfile: "hq" }, "a.mp4"), /--dnxhr-profile does not apply to h264/);
+});
+
+test("MXF: DNxHR si no se dice otra cosa, con sonido sin comprimir a 48 kHz y al ritmo de una televisión o un cine", () => {
+  const plan = videoOutput({}, "a.mxf");
+  const s = plan.engine({ fps: 25, seconds: 2 });
+  assert.deepEqual([plan.codec, s.video.container, s.audio.encoder, s.audio.container, s.audio.rate], ["dnxhr", "mxf", "pcm_s24le", "wav", 48000]);
+  assert.deepEqual(["h264", "prores"].map((codec) => spec({ codec }, "a.mxf").audio.encoder), ["pcm_s24le", "pcm_s24le"]);
+  assert.equal(spec({ audioCodec: "pcm-16" }, "a.mxf").audio.encoder, "pcm_s16le");
+  for (const fps of [23.976, 24000 / 1001, 24, 25, 29.97, 30, 50, 59.94, 60]) assert.doesNotThrow(() => plan.engine({ fps, seconds: 1 }), `${fps}`);
+  assert.throws(() => plan.engine({ fps: 15, seconds: 1 }), /MXF cannot go at 15 fps: use 23\.976, 24, 25, 29\.97, 30, 48, 50, 59\.94, 60, 100, 119\.88 or 120/);
+  assert.throws(() => videoOutput({ sampleRate: 44100 }, "a.mxf"), /the sound of an \.mxf file is always at 48000 Hz/);
+  assert.throws(() => videoOutput({ audioCodec: "aac" }, "a.mxf"), /--audio-codec aac cannot go in a \.mxf file \(it can: pcm-16, pcm-24\)/);
+  assert.throws(() => videoOutput({ codec: "h265" }, "a.mxf"), /h265 cannot go in a \.mxf file/);
+});
+
+test("el sonido sin comprimir puede ir a 24 bits", () => {
+  assert.equal(spec({ audioCodec: "pcm-24" }, "a.mov").audio.encoder, "pcm_s24le");
+  assert.equal(spec({ audioCodec: "pcm-24" }, "a.wav").audio.encoder, "pcm_s24le");
+  assert.equal(spec({ audioCodec: "pcm-24", separateAudioTo: "voz.wav" }, "a.mp4").audio.encoder, "pcm_s24le");
+  assert.throws(() => videoOutput({ audioCodec: "pcm-24" }, "a.webm"), /it can: opus/);
 });
 
 test("h265 lleva la marca que pide Apple en mp4 y mov, y sus formatos de píxel son los de NVENC", () => {
@@ -171,6 +235,6 @@ test("withDefaults: lo que diga calculateMetadata vale si cabe en el archivo y n
 });
 
 test("cada códec tiene alguna extensión con la que sale", () => {
-  const by = { h264: "mp4", h265: "mp4", av1: "mp4", vp8: "webm", vp9: "webm", prores: "mov", "h264-mkv": "mkv", "h264-ts": "ts", gif: "gif", mp3: "mp3", aac: "aac", wav: "wav" };
+  const by = { h264: "mp4", h265: "mp4", av1: "mp4", vp8: "webm", vp9: "webm", prores: "mov", dnxhr: "mov", "h264-mkv": "mkv", "h264-ts": "ts", gif: "gif", mp3: "mp3", aac: "aac", wav: "wav" };
   for (const codec of CODECS) assert.ok(spec({ codec }, `a.${by[codec]}`).kind, codec);
 });

@@ -368,6 +368,8 @@ async function run(options, plan, out, choose) {
       const alpha = typeof plan.alpha === "function" ? plan.alpha(transparent) : plan.alpha;
       if (plan.kind === "gif" && fps > 50) p.warnings.add(`GIF players slow down files faster than 50 fps (this one is ${fps}): use --every-nth-frame`);
       config = { count, fps, output, alpha, size: outputSize(p.comp, scale, even), pixelFormat: plan.pixelFormat?.(transparent) };
+      const { width, height } = config.size;
+      if (plan.min && (width < plan.min[0] || height < plan.min[1])) throw new Error(`${plan.codec} needs a video of at least ${plan.min.join("x")} (this one is ${width}x${height})`);
     } catch (e) {
       await p.done();
       throw e;
