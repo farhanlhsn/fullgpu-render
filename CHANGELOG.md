@@ -194,6 +194,16 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- An engine older than the CLI, such as the one downloaded for a version whose code has changed since its release, failed with only its usage. The CLI does not use it, and
+  says what to do; `doctor` reports it too. The engine has `--version`.
+- `fullgpu speak`: words without sense that the voice sometimes says before or after a sentence went unnoticed, because Whisper does not write them down. Speech in which no
+  word is heard now counts as a bad take: the sentence is read again, and a warning says where it is if it does not go away.
+- `transition()` could not be imported from `fullgpu-render`, as its documentation says.
+- With the GPU full, for instance with several renders at once, a clip moved to the CPU for the rest of the process and was said to be impossible to decode. It waits up to
+  4 seconds for room, only that clip moves, and the warning says why.
+- A healthy video at 23.976 fps and similar rates could be called damaged by `stabilize`, `reframe`, `scenes` and `track`.
+- Web player in Firefox: `fontVariantNumeric`, `fontFeatureSettings` and `fontKerning` were lost with the fonts of the project (with an installed font there is a warning), and
+  texts were up to 0.8% wider or narrower, and big ones a few px out of place.
 - React components: a CSS mask also hides what sticks out of its box, as in Chrome.
 - React components: `flexWrap` places its lines as in Chrome, in rows and in columns: `alignContent` (also with a single line), the height of stretched lines, margins and
   `position: relative` inside them, and pictures, which keep their own size.

@@ -86,6 +86,8 @@ The CLI prefers `native/target/release/fullgpu-render` over the downloaded engin
   path changes, and check `nvidia-smi` clocks (the laptop GPU throttles).
 - **New fields are optional.** The layout JSON and SDK options stay backward compatible: new fields get serde defaults
   and SDK defaults that keep the old behavior (see `shadow.clip`).
+- **The SDK does not use an engine older than it.** When the SDK starts to need something new from the engine (a mode, a field of the layout), raise `SPEAKS` in
+  `sdk/engine.mjs` and `native/src/main.rs`: the engine of the last release is what people have downloaded.
 - **Unsupported CSS warns, never crashes.** In `sdk/react/layout.mjs`, anything the engine cannot draw goes through
   `warn()` and is skipped, so `fullgpu check` can report it.
 - **Docs follow the code.** After changing the CLI, exported API or supported CSS, run `npm run llms`; the test in

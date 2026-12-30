@@ -13,7 +13,8 @@ of two ways:
 
 Requirements: an NVIDIA GPU on Windows or Linux x64, `ffmpeg` with `h264_nvenc` and CUDA on the PATH, Node 22+.
 `npx fullgpu doctor` checks all of it. The native engine downloads on first use (no Rust needed). If it cannot be
-downloaded (no network, or a version without published binaries), set `FULLGPU_BIN` to an engine binary.
+downloaded (no network, or a version without published binaries), set `FULLGPU_BIN` to an engine binary. An engine older than
+the CLI is not used, and the error says how to get the right one.
 
 ## Install
 
@@ -336,7 +337,8 @@ What to expect:
 - The first run downloads the voice, [VoxCPM2](https://huggingface.co/ggml-org/VoxCPM2-GGUF) (3.6 GB, Apache 2.0), and [llama.cpp](https://github.com/ggml-org/llama.cpp)
   (29 MB, already built), and it needs what `fullgpu transcribe` needs. `FULLGPU_LLAMA` is a folder with your own `llama-server`. It is tested on Linux.
 - A minute of voice takes about 25 s on an RTX 5060, and up to 6 GB of GPU memory: close other programs that use the GPU if it runs out.
-- A `listen to "…"` warning says which words still sound wrong after three tries, and when. Rewrite them, or use `{written|said}`. The check does not notice a strange
+- A `listen to "…"` warning says which words still sound wrong after three tries, and when. Rewrite them, or use `{written|said}`. With `something is said there that is not in
+  the script`, the voice adds sounds of its own: another `--seed` or other words usually help. The check does not notice a strange
   accent or intonation, nor a word that sounds almost like another: listen to it before publishing.
 - The same script, voice and seed give the same voice, but another computer may read it a little differently: keep the sound file with the project.
 - The file says in its metadata that the voice is synthetic. Some platforms ask to declare it.
@@ -1116,7 +1118,8 @@ and the fonts it uses and an example `index.html`. It needs no GPU. The page dra
 - What the page cannot show gives a `warning` event and a line in the console, once.
 - It needs WebGPU: Chrome and Edge, Safari 26, and Firefox on Windows and Apple silicon; on Linux, recent Chrome with some GPUs, and Firefox with
   `dom.webgpu.enabled` on in `about:config`. Elsewhere it shows the element's own children. Tested in Chrome and Firefox on Linux, not in Safari. Firefox cannot
-  read video frames directly in WebGPU, so they are copied and big videos may skip frames. Serve the page over HTTP, not `file://`.
+  read video frames directly in WebGPU, so they are copied and big videos may skip frames, and it draws `fontVariant*` and `fontFeatureSettings` only with the fonts of the
+  project, not with installed ones. Serve the page over HTTP, not `file://`.
 
 In a React app, `import { Player, Thumbnail } from "fullgpu-render/player"` takes the props and `ref` methods of `@remotion/player` (`component`, `inputProps`,
 `durationInFrames`, `fps`, `compositionWidth`, `compositionHeight`, `controls`...), and `base`, the URL of the media folder. The app's bundler must resolve
@@ -1174,4 +1177,6 @@ await renderOnServer({
 - Intersecting planes in `preserve-3d` are sorted by depth, not cut where they cross.
 - Renders are deterministic: the same code, props and media give the same frames. The page of an `<iframe>` is as deterministic as its own code.
 - When the GPU is missing or busy the engine fails with an error from wgpu or ffmpeg; run `npx fullgpu doctor`.
+- A video that finds the GPU without memory waits for it up to 4 seconds and then is decoded on the CPU, with a warning. It is slower and its pixels differ slightly: run
+  fewer renders at once if they have to be identical.
 - If the engine crashes in the middle of a render, the command ends with exit code 1 and the reason. In the Studio, the frame shows the error and the next one starts the engine again.

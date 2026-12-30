@@ -182,6 +182,8 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 | `... is not supported yet by fullgpu-render` on bundle | That `@remotion/*` package is not available: remove it or replace it. |
 | `frame N is outside the composition` | Frames go from 0 to `durationInFrames - 1`. |
 | `Could not download the engine for vX (HTTP 404)` | No binaries for that version or no network: set `FULLGPU_BIN` to an engine binary. |
+| `The engine ... is older than this copy of fullgpu-render` | Do what it says: install the released version, or build the engine and set `FULLGPU_BIN`. |
+| `... is decoded on the CPU ...: the GPU has no room left for it` | Several renders at once fill the GPU: run fewer. |
 | `text sizes are estimated ...` warning from `check` | The engine was not available; line breaks may differ. Use `still` to confirm. |
 | Centered lines are not centered | Use `<br>` or `whiteSpace: "pre"` for line breaks; a plain `\n` is a space, as in CSS. |
 | `doctor` fails on NVENC or CUDA | Install an ffmpeg build with NVENC and CUDA (on Windows: gyan.dev "full"). |
