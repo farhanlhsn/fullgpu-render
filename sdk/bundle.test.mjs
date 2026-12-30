@@ -53,6 +53,14 @@ test("un proyecto React queda en player.js, sin módulos de Node, con los medios
   assert.match(readFileSync(join(out, "index.html"), "utf8"), /composition="Promo"/);
 });
 
+test("los LUT que usa un proyecto van con sus medios", async (t) => {
+  const dir = folder(t);
+  for (const f of ["public/film.cube", "public/unused.cube", "own.cube"]) writeFileSync(join(dir, f), "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n");
+  writeFileSync(join(dir, "index.tsx"), `import own from "./own.cube";\n${TSX.replace("style={{ width: 20", '{...{ grade: [{ lut: staticFile("film.cube") }, { lut: own }] }} $&')}`);
+  const { result } = await bundle({ entry: join(dir, "index.tsx"), ids: ["Promo"], out: join(dir, "web"), mediaRoot: join(dir, "public"), minify: true });
+  assert.deepEqual([result.assets.map((a) => a.replace(/-[0-9a-f]{8}\./, "-*.")), result.warnings], [["film.cube", "img/logo.png", "imported/own-*.cube"], []]);
+});
+
 test("un paquete se renderiza también desde un proyecto CommonJS, que es lo que deja `npm init`", async (t) => {
   const dir = folder(t);
   writeFileSync(join(dir, "package.json"), '{"type":"commonjs"}');

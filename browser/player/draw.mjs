@@ -70,7 +70,7 @@ const KNOWN_SETS = Object.fromEntries(Object.entries(KNOWN).map(([k, v]) => [k, 
 /** Mezclas que lee fs_blend (el orden de `Blend` en layout.rs); las que faltan las hace la GPU al escribir. */
 const BLENDS = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"];
 const MASKS = { linear: 1, radial: 2, ellipse: 3, polygon: 4, box: 5 };
-const FILTERS = new Set(["blur", "color", "opacity", "shadow"]);
+const FILTERS = new Set(["blur", "color", "opacity", "shadow", "grade balance", "grade curves", "grade key", "grade lut"]);
 
 /** Avisa (una vez por campo, cosa de `warn`) de lo que el layout pide y el reproductor no pinta; false si es todo el dibujo. */
 function understood(d, warn) {
@@ -370,8 +370,9 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
 
   /** Los filtros que se saben hacer; de los demás se avisa. */
   function known(filters = []) {
-    for (const { kind } of filters) if (!FILTERS.has(kind)) warn(`the player does not know the filter "${kind}" yet: it is ignored`);
-    return filters.filter(({ kind }) => FILTERS.has(kind));
+    const name = ({ kind, effect }) => (kind === "grade" ? `grade ${effect}` : kind);
+    for (const f of filters) if (!FILTERS.has(name(f))) warn(`the player does not know the filter "${name(f)}" yet: it is ignored`);
+    return filters.filter((f) => FILTERS.has(name(f)) && (f.effect !== "lut" || textures.lut(f.image))); // de un LUT que no se ha cargado ya se ha avisado
   }
 
   /**
@@ -397,6 +398,12 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
         const dst = next(dims);
         filter("fs_color", tex, dims, dst, dims, { params: [same.length, 0, 0, 0], points: same.flat(2) });
         [tex, i] = [dst, i + same.length - 1];
+      } else if (f.kind === "grade") {
+        const dst = next(dims);
+        // Hasta la última, lo que se pasa de 1 se guarda para la siguiente.
+        const last = steps[i + 1]?.kind === "grade" ? 0 : 1;
+        filter(`gr_${f.effect}`, tex, dims, dst, dims, { params: [last, 0, 0, 0], points: f.values.flat() }, f.effect === "lut" ? { 3: textures.lut(f.image) } : {});
+        tex = dst;
       } else {
         const shadow = blurred(tex, dims, f.sigma, depth, base + 5);
         const dst = next(dims);

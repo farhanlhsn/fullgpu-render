@@ -114,6 +114,30 @@ test("pinta con los shaders del motor: degradados, filtros, mezclas, giros y map
     assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
   }));
 
+// De 20 en 20 px: sin color, un LUT que cambia los canales, a medias, una pantalla verde sobre azul, una curva y un LUT roto.
+const GRADED = `
+const box = (x, color, more) => ({ type: "rect", x, y: 0, width: 20, height: 40, color, ...more });
+export default { width: 160, height: 40, fps: 30, durationInFrames: 60, background: "#0000ff", render: () => [
+  box(0, "#ff0000", { grade: { saturation: 0 } }),
+  box(20, "#ff8000", { grade: { lut: "swap.cube" } }),
+  box(40, "#ff8000", { grade: { lut: { src: "swap.cube", amount: 0.5 } } }),
+  box(60, "#00b140", { chromaKey: true }), box(80, "#e0a080", { chromaKey: true }),
+  box(100, "#808080", { grade: { curves: { red: [[0, 0], [1, 0.5]], rgb: [[0, 1], [1, 0]] } } }),
+  box(120, "#ff8000", { grade: [{ gain: 4 }, { gain: 0.25 }, { lut: "broken.cube" }] }),
+] };`;
+test("la corrección de color y el chroma key pintan lo mismo que en el motor", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () => {
+  const make = (dir) => {
+    writeFileSync(join(dir, "swap.cube"), "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n1 0 0\n1 0 1\n0 1 0\n0 1 1\n1 1 0\n1 1 1\n"); // (r, g, b) -> (g, b, r)
+    writeFileSync(join(dir, "broken.cube"), "LUT_3D_SIZE 2\nhola\n");
+  };
+  return inBrowser({ video: GRADED, make, width: 160, points: [10, 30, 50, 70, 90, 110, 130].map((x) => [x, 20]), body: `<fullgpu-player src="player.js" style="width: 160px"></fullgpu-player>` }, async (page) => {
+    const said = await page.evaluate(`until(() => window.e && seen.some(([t]) => t === "error")).then(() => seen.filter(([t]) => t === "error"))`);
+    assert.deepEqual(said, [["error", "could not read the LUT broken.cube: line 2 is not understood"]]);
+    const got = await page.evaluate("pixels(5)");
+    assert.ok(near(got, [[54, 54, 54], [128, 0, 255], [191, 64, 128], [0, 0, 255], [224, 160, 128], [191, 127, 127], [255, 128, 0]]), JSON.stringify(got));
+  });
+});
+
 test("de cada vídeo se ve el fotograma que ya ha empezado, vaya a la velocidad que vaya", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
   inBrowser({
     video: MOVING, width: 64, points: [6, 18, 30].flatMap((y) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => [i * 8 + 4, y])), body: `<fullgpu-player src="player.js" style="width: 64px"></fullgpu-player>`,

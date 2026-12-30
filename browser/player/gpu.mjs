@@ -12,6 +12,7 @@ const VIDEO_LEVELS = 5;
 const MODULES = [
   { test: /^fs_paint/, files: ["compose", "paint"] },
   { test: /^tr_/, files: ["compose", "transitions"] },
+  { test: /^gr_/, files: ["compose", "grade"] },
   { test: /^fs_(warped|grab|backdrop|color|shadow|blend)$/, files: ["compose", "effects"] },
   { test: /^fs_video$/, files: ["compose", "video_frame", "video_external"] },
   { test: /./, files: ["compose", "video_frame"] },
@@ -96,6 +97,13 @@ export class Renderer {
       this.device.queue.submit([encoder.finish()]);
     }
     return { texture, view: texture.createView(), w, h, bytes: Math.ceil(w * h * 4 * (levels > 1 ? 4 / 3 : 1)) };
+  }
+
+  /** Textura de una tabla de colores (cube.mjs). */
+  table({ w, h, data }) {
+    const texture = this.device.createTexture({ size: [w, h], format: WIDE, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.device.queue.writeTexture({ texture }, data, { bytesPerRow: w * 8 }, [w, h]);
+    return { texture, view: texture.createView(), w, h, bytes: data.byteLength };
   }
 
   /** Escribe una imagen del navegador en una textura. Las que WebGPU no lee en este navegador pasan antes por un lienzo. */

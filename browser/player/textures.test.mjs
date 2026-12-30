@@ -13,7 +13,9 @@ test("los SVG, en escalones de 2^(1/4)", () => {
 
 test("needs recorre también los grupos", () => {
   const draws = [{ kind: "text", id: "a" }, { kind: "group", draws: [{ kind: "image", id: "b" }, { kind: "group", draws: [{ kind: "svg", id: "c", scale: 2 }] }] }, { kind: "shape" }];
-  assert.deepEqual(needs(draws), { texts: [["a", 1]], images: ["b"], svgs: [["c", 2]] });
+  assert.deepEqual(needs(draws), { texts: [["a", 1]], images: ["b"], svgs: [["c", 2]], luts: [] });
+  const lut = { kind: "group", filters: [{ kind: "blur", sigma: 1 }, { kind: "grade", effect: "lut", values: [], image: "l" }], draws };
+  assert.deepEqual(needs([lut]), { texts: [["a", 1]], images: ["b"], svgs: [["c", 2]], luts: ["l"] });
 });
 
 test("un <svg> sin espacio de nombres lo recibe, y solo una vez", () => {

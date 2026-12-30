@@ -155,6 +155,25 @@ test("los filtros van en orden: las matrices seguidas en una pasada y la opacida
   assert.notEqual(r.passes[5].target, r.passes[2].target, "no lee y escribe la misma textura");
 });
 
+test("cada paso de color es una pasada, y solo la última de las seguidas se queda entre 0 y 1", () => {
+  const grade = (effect, values, more) => ({ kind: "grade", effect, values, ...more });
+  const list = [grade("key", [[1, 2, 3, 4]]), grade("lut", [[0.5, 0, 0, 0]], { image: "cine" }), { kind: "opacity", amount: 1 }, grade("balance", [[1, 0, 0, 1], [0, 1, 0, 1]])];
+  const more = { textures: { ...textures, lut: (id) => (id === "cine" ? { view: "tabla" } : null) } };
+  const r = run([{ kind: "group", filters: list, draws: [shape()] }], more);
+  assert.deepEqual(r.passes.map(steps), ["", "fs_shape", "gr_key", "gr_lut", "gr_balance", "fs_layer"]);
+  assert.deepEqual([1, 2, 3].map((i) => field(r, i, "params")[0]), [0, 1, 1]);
+  assert.deepEqual([field(r, 1, "points").slice(0, 5), field(r, 3, "points").slice(0, 8)], [[1, 2, 3, 4, 0], [1, 0, 0, 1, 0, 1, 0, 1]]);
+  assert.deepEqual([r.passes[3].draws[0].bind[3], Object.keys(r.passes[2].draws[0].bind)], [{ view: "tabla" }, ["2"]]);
+  assert.ok(r.passes.slice(2, 5).every((p) => p.target.wide), "en 16 bits");
+
+  // Un LUT que no se ha podido cargar no cuenta, y entonces el último es el de antes.
+  const lost = run([{ kind: "group", filters: [list[0], grade("lut", [[1, 0, 0, 0]], { image: "no" })], draws: [shape()] }], more);
+  assert.deepEqual([lost.passes.map(steps), field(lost, 1, "params")[0]], [["", "fs_shape", "gr_key", "fs_layer"], 1]);
+  const warnings = [];
+  run([{ kind: "group", filters: [grade("sepia", [])], draws: [shape()] }], { warn: (w) => warnings.push(w) });
+  assert.deepEqual(warnings, ['the player does not know the filter "grade sepia" yet: it is ignored']);
+});
+
 test("una mezcla lee una copia de lo de detrás, menos las que sabe hacer la GPU", () => {
   const blended = (blend) => run([shape(), { kind: "group", blend, draws: [shape({ quad: [10.5, 10, 20, 20] })] }]);
   const r = blended("multiply");

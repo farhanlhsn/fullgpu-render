@@ -1,6 +1,7 @@
 // Texturas de textos, imágenes y SVG, hechas cuando un fotograma las pide y soltadas las que llevan más tiempo sin usarse
 // (como native/src/rasters.rs). Todo se identifica por su contenido: los ids del layout cambian de un fotograma a otro, porque
 // el reproductor compila cada uno por separado.
+import { parseCube } from "./cube.mjs";
 import { findPicture } from "./pictures.mjs";
 
 /** Bytes de GPU para texturas. Un fotograma que necesita más los tiene igualmente. */
@@ -16,8 +17,8 @@ export const textStep = (scale) => (scale <= SOFT_FROM ? 1 : 2 ** Math.ceil(Math
 /** Escalón de ampliación de un SVG: cada uno es 2^(1/4) veces el anterior (svg::step). */
 export const svgStep = (scale) => Math.max(-20, Math.min(40, Math.ceil(Math.log2(Math.max(scale, 1e-6)) * 4 - 0.01))) + 0;
 
-/** Lo que usa una lista de dibujo: { texts: [[id, escala]], images: [id], svgs: [[id, escala]] }. */
-export function needs(draws, out = { texts: [], images: [], svgs: [] }) {
+/** Lo que usa una lista de dibujo: { texts: [[id, escala]], images: [id], svgs: [[id, escala]], luts: [id] }. */
+export function needs(draws, out = { texts: [], images: [], svgs: [], luts: [] }) {
   for (const d of draws) {
     if (d.kind === "text") out.texts.push([d.id, d.scale ?? 1]);
     else if (d.kind === "image") out.images.push(d.id);
@@ -27,6 +28,7 @@ export function needs(draws, out = { texts: [], images: [], svgs: [] }) {
       if (d.svg) out.svgs.push([d.svg.id, d.svg.scale ?? 1]);
       if (d.text) needs([d.text], out);
     }
+    for (const f of [...(d.filters ?? []), ...(d.backdrop?.filters ?? [])]) if (f.kind === "grade" && f.image != null) out.luts.push(f.image);
     for (const inside of [d.draws, d.before, d.after]) if (inside) needs(inside, out);
   }
   return out;
@@ -42,7 +44,7 @@ export class Textures {
   }
 
   /**
-   * Prepara lo que usa un fotograma y devuelve { text(id, escala), image(id), svg(id, escala) } para record(). `unit` es la escala
+   * Prepara lo que usa un fotograma y devuelve { text(id, escala), image(id), svg(id, escala), lut(id) } para record(). `unit` es la escala
    * de salida: lo que se dibuja a esa escala es lo que en el motor iría a tamaño natural. `own`: el PageFonts de la composición.
    */
   async prepare({ scene, images = [], svgs = [], fonts = [], frames: [{ draws }] }, unit = 1, own = null) {
@@ -73,6 +75,7 @@ export class Textures {
       want(`text/${id}/${k}`, `text/${k}/${JSON.stringify(spec)}`, async () => this.rasterText(spec, k));
     }
     for (const id of used.images) if (!pictures.get(id).bitmap) want(`image/${id}`, `image/${pictures.get(id).file}`, () => this.loadImage(pictures.get(id).file));
+    for (const id of used.luts) want(`lut/${id}`, `lut/${pictures.get(id).file}`, () => this.loadLut(pictures.get(id).file));
     for (const [id, scale] of used.svgs) {
       const { id: _, ...spec } = drawings.get(id);
       const step = svgStep(scale);
@@ -83,6 +86,7 @@ export class Textures {
     return {
       text: (id, scale) => jobs.get(`text/${id}/${unit * textStep(scale / unit)}`)?.value,
       image: (id) => pictures.get(id).bitmap ?? jobs.get(`image/${id}`)?.value, // lo que pinta el proyecto ya está en la GPU (bitmaps.mjs)
+      lut: (id) => jobs.get(`lut/${id}`)?.value,
       svg: (id, scale) => jobs.get(`svg/${id}/${svgStep(scale)}`)?.value,
     };
   }
@@ -142,6 +146,16 @@ export class Textures {
     const out = this.renderer.upload(bitmap, bitmap.width, bitmap.height, { reduced: true });
     bitmap.close();
     return out;
+  }
+
+  /** La tabla de un .cube. */
+  async loadLut(src) {
+    const text = await (await this.fetch(src, "the LUT")).text();
+    try {
+      return this.renderer.table(parseCube(text));
+    } catch (e) {
+      throw new Error(`could not read the LUT ${src}: ${e.message}`);
+    }
   }
 
   /** Dibuja un SVG `k` veces ampliado, con las fuentes de `sheet`. `rect`: dónde cae la textura en su caja, sin ampliar. */
