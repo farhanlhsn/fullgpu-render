@@ -3,14 +3,11 @@
 //! mueve ni un destello parecen otra escena. Los umbrales salen de dos películas marcadas a mano (una de 2012 y otra de 1935);
 //! lo de los destellos, de una de 1951.
 
-use crate::ffmpeg::{from_frame, Frames};
-use crate::layout::Stream;
+use crate::skim::{self, many};
+use crate::source::Source;
 use crate::probe;
-use crate::source::{Packing, Source};
 use std::io::Write;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -32,7 +29,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Cut => "cut",
             Self::Dissolve => "dissolve",
@@ -88,6 +85,24 @@ impl Thumb {
             }
         }
         Self { w, h, mean, spread, detail, cells, blank: blank(&y), y, uv: uv.to_vec() }
+    }
+
+    /// De una imagen `by` veces más grande, cada píxel la media de los suyos.
+    pub fn shrunk(w: usize, h: usize, by: usize, nv12: &[u8]) -> Self {
+        let (small_w, small_h) = (w / by, h / by);
+        let mut out = Vec::with_capacity(small_w * small_h * 3 / 2);
+        // `each`: los canales que se turnan en cada fila.
+        for (plane, rows, each) in [(&nv12[..w * h], small_h, 1), (&nv12[w * h..], small_h / 2, 2)] {
+            for y in 0..rows {
+                let rows = &plane[y * by * w..][..by * w];
+                for x in 0..small_w {
+                    let from = x / each * each * by + x % each;
+                    let sum: u32 = rows.chunks_exact(w).flat_map(|r| r[from..].iter().step_by(each).take(by)).map(|v| *v as u32).sum();
+                    out.push(((sum + (by * by / 2) as u32) / (by * by) as u32) as u8);
+                }
+            }
+        }
+        Self::new(small_w, small_h, &out)
     }
 }
 
@@ -489,65 +504,6 @@ impl Finder {
     }
 }
 
-/// `work` de cada número, repartido entre los núcleos.
-fn many<T: Send>(range: Range<usize>, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    const EACH: usize = 8;
-    let workers = thread::available_parallelism().map_or(1, |n| n.get()).min(range.len().div_ceil(EACH));
-    if workers < 2 {
-        return range.map(work).collect();
-    }
-    let next = AtomicUsize::new(range.start);
-    let mut parts: Vec<(usize, Vec<T>)> = thread::scope(|s| {
-        let take = || {
-            let mut done = Vec::new();
-            loop {
-                let from = next.fetch_add(EACH, Ordering::Relaxed);
-                if from >= range.end {
-                    return done;
-                }
-                done.push((from, (from..(from + EACH).min(range.end)).map(&work).collect()));
-            }
-        };
-        let all: Vec<_> = (0..workers).map(|_| s.spawn(take)).collect();
-        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
-    });
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
-}
-
-/// Píxeles de una miniatura.
-const AREA: f64 = 6000.0;
-/// Miniaturas que se comparan de una vez.
-const AT_ONCE: usize = 512;
-
-/// Tamaño de las miniaturas de una imagen de `w` x `h`, y cuántas veces hay que partirla por la mitad para llegar.
-fn small((w, h): (u32, u32)) -> (u32, u32, u32) {
-    let shape = (w.max(1) as f64 / h.max(1) as f64).clamp(1.0 / 6.0, 6.0);
-    let side = |v: f64| ((v / 8.0).round() * 8.0) as u32;
-    let (to_w, to_h) = (side((AREA * shape).sqrt()), side((AREA / shape).sqrt()));
-    let times = (w as f64 / to_w as f64).min(h as f64 / to_h as f64);
-    (to_w, to_h, times.log2().ceil().max(0.0) as u32)
-}
-
-/// De RGBA a NV12, sin más exactitud que la que hace falta para comparar.
-fn nv12(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let at = |x: usize, y: usize| {
-        let p = &rgba[(y * w + x) * 4..][..3];
-        [p[0] as f32, p[1] as f32, p[2] as f32]
-    };
-    let luma = (0..w * h).map(|i| {
-        let [r, g, b] = at(i % w, i / w);
-        (0.2126 * r + 0.7152 * g + 0.0722 * b) as u8
-    });
-    let color = (0..w * h / 2).map(|i| {
-        let (x, y) = (i % w / 2 * 2, i / w * 2);
-        let [r, g, b] = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| at(x + i, y + j)).into_iter().reduce(|a, b| [0, 1, 2].map(|k| a[k] + b[k])).unwrap().map(|v| v / 4.0);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        (128.0 + if i % 2 == 0 { (b - luma) / 1.8556 } else { (r - luma) / 1.5748 }).clamp(0.0, 255.0) as u8
-    });
-    luma.chain(color).collect()
-}
-
 /// El segundo del archivo en el que empieza a verse el fotograma `i` de los que se miran, que van a un ritmo fijo. Los del archivo pueden no
 /// ir así (los móviles los guardan según llegan): es el del último que ya ha llegado, de los `beats`.
 fn second(source: &Source, beats: &[f64], i: usize) -> f64 {
@@ -562,40 +518,17 @@ fn second(source: &Source, beats: &[f64], i: usize) -> f64 {
 
 /// Los cambios de escena de un vídeo, en segundos del archivo. `told`: cuántos se han mirado y, si se sabe, cuántos hay.
 pub fn scan(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow::Result<serde_json::Value> {
-    let source = Source::probe(path)?.opaque().raw();
-    // El 4:2:2 y el 4:4:4 también valen con el color a la mitad.
-    let source = Arc::new(Source { rich: false, ..source });
-    let (w, h, halve) = small(source.size);
-    let stream = Stream { file: path.into(), halve, source: source.clone(), ..Default::default() };
-    let stream = if source.sideways() { Stream { w: h, h: w, ..stream } } else { Stream { w, h, ..stream } };
-    let stream = from_frame(&stream, 0, i32::MAX as usize, source.fps);
+    let source = Arc::new(skim::source(path)?);
     let expected = source.end.map(|end| ((end - source.start) * source.fps).round() as usize);
-    let (w, h) = (w as usize, h as usize);
-
-    let mut finder = Finder::new(source.fps);
-    let mut frames = Frames::open(path, &stream, source.fps)?;
     let beats = thread::spawn({
         let (path, track) = (path.to_string(), source.track);
         move || probe::beats(&path, track)
     });
-    let (tx, rx) = sync_channel(2);
-    let reader = thread::spawn(move || loop {
-        let part: anyhow::Result<Vec<_>> = frames.by_ref().take(AT_ONCE).collect();
-        let last = part.as_ref().map_or(true, |p| p.len() < AT_ONCE);
-        if tx.send(part).is_err() || last {
-            break;
-        }
-    });
-    for part in rx {
-        let part = part?;
-        let thumbs = many(0..part.len(), |i| match source.packing() {
-            Packing::Rgba => Thumb::new(w, h, &nv12(&part[i], w, h)),
-            _ => Thumb::new(w, h, &part[i]),
-        });
+    let mut finder = Finder::new(source.fps);
+    skim::read(path, &source, 1, false, Thumb::new, |thumbs| {
         finder.add(thumbs);
         told(finder.end(), expected);
-    }
-    reader.join().map_err(|_| anyhow::anyhow!("the reader of {path} stopped"))?;
+    })?;
     let beats = beats.join().ok().flatten().unwrap_or_default();
     let at = |i| second(&source, &beats, i);
     let total = finder.end();
@@ -805,15 +738,6 @@ mod tests {
         for block in [1, 37, 64, 300] {
             assert_eq!(found_at(&film, 30.0, block), whole, "de {block} en {block}");
         }
-    }
-
-    #[test]
-    fn las_miniaturas_guardan_la_forma() {
-        assert_eq!(small((1920, 1080)), (104, 56, 5));
-        assert_eq!(small((1080, 1920)), (56, 104, 5));
-        assert_eq!(small((640, 480)), (88, 64, 3));
-        assert_eq!(small((64, 64)), (80, 80, 0), "una más pequeña que su miniatura");
-        assert_eq!(small((4000, 10)), (192, 32, 0), "una tira");
     }
 
     /// Un segundo de cada uno de tres dibujos, a 30 fps, codificado como digan `args`.

@@ -99,17 +99,28 @@ pub fn seek(s: &Stream) -> (f64, f64) {
 /// Unidad de tiempo, en segundos, de los contenedores que cuentan fotogramas (AVI, Ogg).
 const COARSE: f64 = 0.002;
 
-/// Pone los fotogramas en el tiempo del plano: el 0 es `src_start_sec`, y antes queda lo que se haya leído de más.
-fn timing(s: &Stream) -> String {
-    let (n, d) = s.source.tick;
-    // En milésimas de la unidad del contenedor: un tiempo dividido por la velocidad no cabe en una entera.
-    let fine = if d <= 2_000_000 { 1000 } else { 1 };
-    // Lo que se desvía un fotograma puntual por el redondeo del contenedor (Matroska, a 1 ms) y del desplazamiento.
-    let slack = match s.source.tick() {
+/// En cuántas partes se divide la unidad del contenedor (un tiempo dividido por la velocidad no cabe en una entera), y cuántas de ellas se
+/// adelanta cada fotograma: lo que se desvía uno puntual por el redondeo del contenedor (Matroska, a 1 ms) y del desplazamiento.
+fn early(source: &Source) -> (u64, u64) {
+    let fine = if source.tick.1 <= 2_000_000 { 1000 } else { 1 };
+    let slack = match source.tick() {
         t if t > COARSE => 0,
         t if t > 0.0005 => fine,
         _ => fine * 6 / 10,
     };
+    (fine, slack)
+}
+
+/// Cuántos segundos antes de lo que dice su archivo se empieza a ver un fotograma.
+pub fn slack(source: &Source) -> f64 {
+    let (fine, slack) = early(source);
+    slack as f64 / fine as f64 * source.tick()
+}
+
+/// Pone los fotogramas en el tiempo del plano: el 0 es `src_start_sec`, y antes queda lo que se haya leído de más.
+fn timing(s: &Stream) -> String {
+    let (n, d) = s.source.tick;
+    let (fine, slack) = early(&s.source);
     let (_, lead) = seek(s);
     let lead = if lead == 0.0 { String::new() } else { format!("{:+}/TB", -lead) };
     format!("settb={n}/{},setpts=(PTS-{slack}{lead})/{}", d * fine, s.rate)
@@ -140,7 +151,7 @@ fn yuv(s: &Stream, gpu: bool) -> &'static str {
 /// scale_cuda (`gpu`) o en la CPU.
 pub fn filters(s: &Stream, fps: f64, gpu: bool) -> String {
     let (src, (w, h)) = (&s.source, stored_size(s));
-    let timed = format!("{},{}", timing(s), sampling(fps, s.step));
+    let timed = if s.step == 0 { timing(s) } else { format!("{},{}", timing(s), sampling(fps, s.step)) };
     let (rich, format) = (matches!(src.packing(), Packing::Planes { .. }), yuv(s, gpu));
     if gpu {
         // Primero, un color para cada píxel: el que guarda para él, sin mezclar, como Chrome con los 4:2:2.
@@ -183,7 +194,11 @@ pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
     }
     let download = if gpu { format!(",hwdownload,format={}", yuv(s, gpu)) } else { String::new() };
     let vf = format!("{}{download}", filters(s, fps, gpu));
-    args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string(), "-f", "rawvideo", "-"]));
+    args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string()]));
+    if s.step == 0 {
+        args.extend(strings(&["-fps_mode", "passthrough"]));
+    }
+    args.extend(strings(&["-f", "rawvideo", "-"]));
     args
 }
 
@@ -390,7 +405,7 @@ pub fn forget(path: &str) {
 
 /// Avisa si un plano se acaba bastante antes de lo que dice durar su archivo.
 pub fn cut_short(path: &str, s: &Stream, fps: f64, got: usize) {
-    let Some(end) = s.source.end else { return };
+    let Some(end) = s.source.end.filter(|_| s.step > 0) else { return };
     let each = s.rate / fps;
     let due = (((end - s.src_start_sec) / each) as usize).min(s.frames);
     if (due.saturating_sub(got)) as f64 * each > 0.25 {

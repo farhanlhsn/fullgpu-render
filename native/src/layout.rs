@@ -332,7 +332,7 @@ pub struct Stream {
     #[serde(default)]
     pub times: Option<Vec<f64>>,
     /// Si solo sale uno de cada `step` fotogramas de la composición: la fuente se muestrea a todos sus fps y se queda uno de
-    /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero.
+    /// cada tantos, para que cada fotograma sea el mismo que en el vídeo entero. 0: todos los de la fuente, vayan al ritmo que vayan.
     #[serde(default = "every_frame")]
     pub step: usize,
     /// Cuántas veces hay que partir la fuente por la mitad para llegar a `w` x `h`; 0: se escala de golpe.
