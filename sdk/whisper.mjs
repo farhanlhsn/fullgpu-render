@@ -67,9 +67,13 @@ export async function fetchChecked({ url, bytes, sha256 }, file, { signal, onPro
 
 export const megabytes = (n) => `${n < 1e7 ? (n / 1e6).toFixed(1) : Math.round(n / 1e6)} MB`;
 
+const modelFile = (source) => join(whisperFolder().models, basename(source.url));
+/** Si ya se ha descargado. */
+export const hasModel = (source) => existsSync(modelFile(source));
+
 /** Un modelo de la caché, descargado si falta. */
 export async function getModel(source, { onLog, ...options } = {}) {
-  const file = join(whisperFolder().models, basename(source.url));
+  const file = modelFile(source);
   if (existsSync(file)) return file;
   onLog?.(`Downloading ${basename(file)} (${megabytes(source.bytes)}, only once) from ${source.url}`);
   return fetchChecked(source, file, options);

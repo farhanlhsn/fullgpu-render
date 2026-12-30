@@ -186,6 +186,22 @@ registerRoot(() => <Composition id="C" component={() => <IFrame src={staticFile(
   assert.equal(existsSync(launched), false);
 });
 
+test("doctor dice qué modelos faltan por descargar, y cuánto ocupan", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { fileURLToPath } = await import("node:url");
+  const { cacheFolder, whisperFolder } = await import("./whisper.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "fullgpu-models-"));
+  const env = { ...process.env, XDG_CACHE_HOME: dir, LOCALAPPDATA: dir };
+  const doctor = () => JSON.parse(spawnSync(process.execPath, [fileURLToPath(new URL("./cli.mjs", import.meta.url)), "doctor", "--json"], { encoding: "utf8", env }).stdout).checks.find((c) => /models/i.test(c.label));
+  assert.ok(cacheFolder({ env }).startsWith(dir));
+  assert.deepEqual([doctor().ok, doctor().optional, doctor().label], [false, true, "Models to download: transcribe (575 MB), speak (4148 MB), reframe (3.9 MB), track (0.2 MB)"]);
+  const { models } = whisperFolder({ env });
+  mkdirSync(models, { recursive: true });
+  writeFileSync(join(models, "face_detection_yunet_2023mar.onnx"), "x");
+  assert.match(doctor().label, /reframe \(3\.7 MB\)$/);
+});
+
 test("la CLI arranca también a través de un enlace simbólico (npm link, instalación local, pnpm)", async () => {
   const { mkdtempSync, symlinkSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

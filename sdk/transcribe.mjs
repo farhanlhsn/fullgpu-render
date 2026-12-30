@@ -262,6 +262,17 @@ export async function hear(pcm, { split = chunks, language, prompt, model, warni
   }
 }
 
+/** Por debajo de esto, Whisper casi no sabía qué palabra era: 15 de 1680 en nuestras pruebas, y buena parte estaban mal. */
+const UNSURE = 0.3;
+/** El aviso de las palabras que puede haber oído mal, o null. */
+export function doubtful(captions) {
+  const all = captions.filter((c) => c.confidence < UNSURE);
+  if (!all.length) return null;
+  const some = all.slice(0, 8).map((c) => `"${c.text.trim()}" at ${Math.round(c.startMs / 100) / 10} s`).join(", ");
+  const one = all.length === 1;
+  return `${all.length} word${one ? "" : "s"} may be misheard: ${some}${all.length > 8 ? ` and ${all.length - 8} more` : ""}. Check ${one ? "it before you use it" : "them before you use them"}`;
+}
+
 /**
  * Las palabras de un sonido o un vídeo: { captions, language, durationSeconds, seconds, warnings }. `captions` es el Caption[] de
  * @remotion/captions. onProgress recibe { stage: "download" | "build" | "listen" | "transcribe", progress }.
@@ -280,6 +291,8 @@ export async function transcribe({ input, language, prompt, model, signal, onPro
   if (!heard.parts.length) warnings.push(`no speech found in ${input}`);
   const captions = heard.parts.flatMap((c) => c.captions);
   if (captions.length) captions[0].text = captions[0].text.trimStart();
+  const unsure = doubtful(captions);
+  if (unsure) warnings.push(unsure);
   const thousandths = (n) => Math.round(n * 1000) / 1000;
   return { captions, language: heard.language, durationSeconds: thousandths(pcm.length / 2 / RATE), seconds: thousandths((performance.now() - began) / 1000), warnings };
 }

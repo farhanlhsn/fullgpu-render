@@ -354,20 +354,24 @@ async function doctor() {
     const why = glMissing();
     add(!why, why ? `WebGL does not work: @kmamal/gl ${why}` : `WebGL: ${glName()}`, "Only needed by projects that use it: update the GPU driver", true);
   }
-  const { findWhisper, missingTools } = await import("./whisper.mjs");
+  const { findWhisper, missingTools, hasModel, megabytes, MODEL, VOICES } = await import("./whisper.mjs");
   const whisper = findWhisper();
   add(!!whisper, whisper ? `Transcription: ${whisper.cli}` : "Transcription is not set up", `Only needed by \`fullgpu transcribe\`: ${missingTools() ?? "the first time, it downloads the model and builds whisper.cpp"}`, true);
-  const { findLlama } = await import("./llama.mjs");
+  const { findLlama, VOICE } = await import("./llama.mjs");
   add(!!findLlama(), findLlama() ? `Voice: ${findLlama()}` : "Voice is not set up", "Only needed by `fullgpu speak`: the first time, it downloads llama.cpp and the model (3.6 GB)", true);
+  const { MODELS } = await import("./reframe.mjs");
+  const models = Object.entries({ transcribe: [MODEL, VOICES], speak: [...VOICE, MODEL, VOICES], reframe: MODELS, track: MODELS.slice(0, 1) });
+  const absent = models.map(([name, all]) => [name, all.filter((m) => !hasModel(m)).reduce((n, m) => n + m.bytes, 0)]).filter(([, bytes]) => bytes);
+  add(!absent.length, absent.length ? `Models to download: ${absent.map(([name, bytes]) => `${name} (${megabytes(bytes)})`).join(", ")}` : `The models of ${models.map(([name]) => name).join(", ")} are downloaded`, "Each command downloads what it needs the first time that it is used", true);
   const { findChrome, NO_CHROME } = await import("./chrome.mjs");
   let browser = null;
-  let absent = NO_CHROME;
+  let reason = NO_CHROME;
   try {
     browser = findChrome();
   } catch (e) {
-    absent = e.message;
+    reason = e.message;
   }
-  add(!!browser, browser ? `Browser for <iframe>: ${browser}` : "No browser for <iframe>", `Only needed to draw web pages: ${absent}`, true);
+  add(!!browser, browser ? `Browser for <iframe>: ${browser}` : "No browser for <iframe>", `Only needed to draw web pages: ${reason}`, true);
   const ok = checks.every((c) => c.ok || c.optional);
   const text = checks.map((c) => `${c.ok ? "ok  " : c.optional ? "note" : "fail"}  ${c.label}${c.ok ? "" : `\n      ${c.fix}`}`).join("\n");
   return { ok, result: { checks }, text };

@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chunks, parseSpeech, parseTranscribeArgs, timeWords, wordsOf } from "./transcribe.mjs";
+import { doubtful, chunks, parseSpeech, parseTranscribeArgs, timeWords, wordsOf } from "./transcribe.mjs";
 
 const CLI = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 const token = (text, dtw, p = 0.9) => ({ text, id: 1, p, t_dtw: dtw, offsets: { from: 0, to: dtw * 10 } });
@@ -97,6 +97,14 @@ test("timeWords: siempre en orden, sin pisarse y con algo de duración", () => {
       assert.ok(w.startMs >= 0 && w.endMs <= 5000, `${ends}: ${i} acaba en ${w.endMs}`);
     }
   }
+});
+
+test("doubtful: las palabras que Whisper no ha entendido bien, y ninguna más", () => {
+  const word = (text, startMs, confidence) => ({ text, startMs, confidence });
+  assert.equal(doubtful([word("Shouldn't", 0, 0.96), word(" you", 400, 0.31), word(" x", 500, undefined)]), null);
+  assert.equal(doubtful([word(" Can", 58180, 0.187), word(" you", 58250, 0.9)]), '1 word may be misheard: "Can" at 58.2 s. Check it before you use it');
+  const many = doubtful(Array.from({ length: 12 }, (_, i) => word(` w${i}`, i * 1000, 0.1)));
+  assert.match(many, /^12 words may be misheard: "w0" at 0 s, .*"w7" at 7 s and 4 more\. Check them before you use them$/);
 });
 
 test("parseTranscribeArgs: entrada, salidas y opciones", () => {
