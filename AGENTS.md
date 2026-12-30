@@ -26,6 +26,7 @@ Remotion entry (.tsx) ──┘    ▲
 | `sdk/transcribe.mjs`, `whisper.mjs`, `captions.mjs` | `fullgpu transcribe`: speech to words with their times (voice detector + whisper.cpp in its own process), where whisper.cpp and the models come from, and pages, SRT and VTT |
 | `sdk/speak.mjs`, `llama.mjs` | `fullgpu speak`: a script read aloud (VoxCPM2 in llama.cpp's own server), checked and timed by listening to it with `transcribe.mjs`; the voice and Whisper take turns, because both do not fit in 8 GB |
 | `sdk/scenes.mjs` | `fullgpu scenes`: from the changes of scene that the engine finds to a list of scenes in frames of a composition |
+| `sdk/match.mjs`, `match-frames.mjs` | `fullgpu match`: the `grade` that gives a clip the colors of another. The engine takes a few frames of each (`still()`), and `match-frames.mjs` finds the details that both show and fits the color wheels to them |
 | `sdk/engine.mjs` | Starts the engine and hands it the layout in parts while it is compiled (`render`) |
 | `sdk/animation.mjs` | `interpolate`, `spring`, `Easing`, `interpolateColors` (checked against Remotion as an oracle) |
 | `sdk/fonts.mjs`, `media-cache.mjs`, `media-size.mjs` | Project fonts, downloads and their cache in the user's folder, natural sizes |

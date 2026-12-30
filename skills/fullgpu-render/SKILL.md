@@ -121,6 +121,10 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Pieces of a long or finished video: run `npx fullgpu scenes film.mp4 scenes.json --fps 30 --json` (the fps of the composition) and take the scenes from that file; do not
   look for the cuts by eye. In React, `trimBefore={s.startFrame} trimAfter={s.startFrame + s.durationInFrames}`; in the SDK, `startFrom: s.startFrame / fps`. It does not say
   what is in each one: look at a still of its middle before choosing. Add `--no-dissolves` if the footage has none. Details in "Scenes of a video" of the reference.
+- Clips shot with different cameras or light that are cut together: run `npx fullgpu match cam-b.mp4 cam-a.mp4 src/cam-b.json --preview out/match.png --json` for each clip
+  against the best looking one, import the JSON and pass it as `grade={grade}`. Look at the preview. If `by` is `"overall"` they had too little in common and it is only a rough
+  guess: choose with `--at` and `--reference-at` seconds that show the same place or person. Do not guess the numbers of a `grade` by eye when there is a clip to match.
+  Details in "Matching the color of two clips" of the reference.
 - Slow motion: `<Video smooth playbackRate={0.25}>` (`smooth: true` in the SDK's `video()`) makes the frames that are missing by following the motion, instead of repeating
   frames. Use it whenever a clip plays slower than it was shot, and look at a still in the middle of the fastest motion: what is very fast or blurred can come out
   deformed, and then a speed closer to 1 looks better. Details in "Smooth slow motion" of the reference.

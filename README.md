@@ -201,6 +201,17 @@ and evens out the light, so a moving camera or a flash is not taken for a cut, a
 an RTX 5060. In a film of 15 minutes that was never used to set it up, it found 177 of the 180 cuts, with 4 false ones. Dissolves are less certain (28 of 37 in two
 films, with 10 false ones; `--no-dissolves` leaves them out), and wipes are hardly ever found. From a program: `detectScenes()`.
 
+## Matching the color of two clips
+
+```bash
+npx fullgpu match cam-b.mp4 cam-a.mp4 cam-b.json --preview match.png
+```
+
+Finds the color correction that makes a clip look like it was shot with the camera and the light of another, ready for `<Video grade={grade} />` or `video({ grade })`. It
+looks for what both show, even from another angle or closer, and compares those colors, so the rest of the picture can be different; when they have too little in common it
+says so and only brings the overall colors closer. On 64 shots with made-up differences of camera, an average difference of 5.9 goes down to 1.2 (below 2 is hard to see). It
+has not been measured with two real cameras side by side yet. From a program: `matchColor()`.
+
 ## What it improves
 
 Remotion and similar tools render each frame in a headless browser, take a screenshot, pipe it to FFmpeg and encode

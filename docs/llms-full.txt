@@ -45,6 +45,8 @@ Usage:
                                                            a voice that reads a script, on the GPU, and when it says each word
                                                            (speak --help)
   fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
+  fullgpu match <clip> <reference> [grade.json]            the color correction that makes a clip look like another one, shot
+                                                           with other camera or light (match --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -355,6 +357,38 @@ One object is applied as white balance and exposure, wheels, contrast, colors, s
 
 Remotion does not have these props: it ignores them on its components, and TypeScript only accepts them spread, `{...{ grade: { exposure: 0.2 } }}`. An inline element, such as
 a `<span>` in a line of text, needs `display: "inline-block"`; otherwise there is a warning and nothing changes.
+
+## Matching the color of two clips
+
+Two cameras, or the same one in another light, never give the same colors, and it shows at the cut. `fullgpu match` finds the `grade` that makes a clip look like another:
+
+```bash
+npx fullgpu match cam-b.mp4 cam-a.mp4 src/cam-b.json --preview out/match.png
+```
+
+```jsx
+import grade from "./cam-b.json";
+<Video src={staticFile("cam-b.mp4")} grade={grade} />
+```
+
+In the SDK, `video({ src: "cam-b.mp4", grade: JSON.parse(readFileSync("cam-b.json", "utf8")) })`. The file is `{ lift, gamma, gain, saturation }`, plus `curves` when something is
+burnt out in both (a window, the sky), so that it stays white; `{}` means that they already match. Both can be videos or images. To add a look on top, `grade={[grade, look]}`.
+
+- It looks for details that both show (the same room, the same face), from another angle or closer, and compares their colors, so it does not matter that the rest of the
+  picture is different. The result says how far apart those details were and are, `{ before, after }`: below 2 is hard to see.
+- `by: "overall"`, with a warning, means that there was too little in common. It then only brings the overall colors closer, on purpose not all the way, because it cannot tell
+  what is the camera from what is in the picture. Choose better moments, or grade by hand.
+- `--at 12` or `--at 12-18`, in seconds, says what to look at in the clip, and `--reference-at` in the reference: for a file with several shots, or to choose a moment that shows
+  the same as the other one. By default, four frames spread over each file.
+- `--preview` makes a picture with the clip, the clip matched and the reference side by side. Look at it before rendering.
+- With several cameras, choose the one that looks best as the reference and match each of the others to it.
+- One correction for the whole clip: if the light changes in the middle (auto exposure, a cloud), split it in two. It evens out exposure, white balance, contrast and
+  saturation, not a color that only one camera sees differently: use `colors` for that. Log footage and normal footage are too far apart: give the log one its LUT first.
+- Measured on 64 shots of films and videos, with made-up differences of camera: an average difference of 5.9 goes down to 1.2 when both show the same place, and 1.4 when they only
+  share part of it. It gives up, and says so, in 1 of every 7 of the first and 1 of every 3 of the second. It takes about 5 s, and one more for the preview.
+
+From a program, `matchColor()` does the same: `const { grade, by, shared, difference, warnings } = await matchColor({ input: "cam-b.mp4", reference: "cam-a.mp4" })`, with the
+options `at` and `referenceAt` (a second or `[from, to]`), `preview` (a file) and `signal`.
 
 ## Smooth slow motion
 

@@ -55,6 +55,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `{written|said}` shows one thing and says another. Whisper listens to every sentence: those with a wrong, missing or repeated word or another number are read again, and a
   warning says what is still wrong. On an RTX 5060, a minute of voice takes about 25 s and up to 6 GB of GPU memory. The first time it downloads VoxCPM2 (3.6 GB) and
   llama.cpp. `examples/narration.mjs` is a whole video made from a text file. Tested on Linux.
+- `fullgpu match <clip> <reference> [grade.json]` and `matchColor()`: the `grade` that makes a clip look like it was shot with the camera and the light of another, as `lift`,
+  `gamma`, `gain` and `saturation`, plus `curves` that keep white what is burnt out in both. It finds the details that both show, from another angle or closer, and compares their
+  colors; with too little in common it warns and only brings the overall colors closer. `--at` and `--reference-at` choose the moments, and `--preview` makes a picture of the
+  before, the after and the reference. On 64 shots of films and videos with made-up differences of camera, an average difference of 5.9 (OKLab x 100) goes down to 1.2 when both
+  show the same place, and to 1.4 when they share part of it. About 5 s.
 - `captionPages()` in the SDK groups those words into pages, and `examples/captions.mjs` lights up each one as it is said.
 - `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.
