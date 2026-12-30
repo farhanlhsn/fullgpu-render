@@ -181,6 +181,17 @@ Whisper runs on the same GPU, on your computer: 8.5 minutes of speech take 18 s 
 downloads the model (574 MB) and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp), for which you need cmake, glslc and a C++ compiler. So far it is
 only tested on Linux.
 
+## Captions for television
+
+```bash
+npx fullgpu render src/index.tsx Promo promo.mp4 --captions captions.json      # CEA-608, the closed captions of the United States
+npx fullgpu render src/index.tsx Promo promo.ts --captions captions.json --teletext 888 --captions-language ind      # DVB Teletext
+npx fullgpu captions captions.json captions.scc                                # from one format to another
+```
+
+Captions that the viewer turns on, inside the file: in the pictures of H.264 and H.265, as a track in a ProRes or DNxHR `.mov`, as ancillary data in an `.mxf`, or as teletext in a
+`.ts`. `fullgpu captions` also puts them in a video that exists without encoding it again (12 minutes, 370 MB: 2.4 s), and takes CEA-608 out of one.
+
 ## A voice from a script
 
 ```bash
@@ -444,6 +455,7 @@ Early preview: the API may change. It is not a browser: most of the CSS that vid
 - [x] Live preview with a timeline, and a player for web pages
 - [x] H.265, AV1, ProRes, DNxHR, MXF, GIF, WebM, transparency
 - [x] HDR output (HDR10 and HLG)
+- [x] Closed captions for television: SCC, CEA-608 and DVB Teletext
 - [x] Render servers, and one video split over several GPUs
 - [x] Zero-copy decode/encode on Linux (CUDA↔Vulkan), opt-in
 - [ ] Zero-copy on Windows (D3D12↔Vulkan)

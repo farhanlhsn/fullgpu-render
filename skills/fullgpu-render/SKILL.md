@@ -113,6 +113,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Captions of a voice or a video: run `npx fullgpu transcribe voice.mp3 public/captions.json --language id --json` and draw them from that file; never write the times by
   hand. In React use `createTikTokStyleCaptions()` of `@remotion/captions`, in the SDK `captionPages()`. Read the text before rendering: names are often misspelled, so
   pass them with `--prompt "Name, Other name"` or correct the JSON. The first run takes minutes (574 MB of model, and a build). Details in "Captions from a voice" of the reference.
+- Captions that a broadcaster asks for (closed captions, CEA-608, SCC, teletext), which the viewer turns on: `--captions public/captions.json` in `render`, with `--teletext 888
+  --captions-language ind` for teletext in a `.ts`, or `npx fullgpu captions captions.json out.mp4 --video in.mp4 --json` for a video that exists. For social networks they are not
+  what you want: draw the captions in the picture. Details in "Captions for television" of the reference.
 - A narrated video: write the script as plain text, one paragraph per scene, and run `npx fullgpu speak script.txt public/voice.wav public/captions.json --scenes
   public/scenes.json --fps 30 --voice "A warm young woman, lively and clear" --json` (the fps of the composition) **before** the composition: each scene lasts what that file
   says. Write prices, long numbers, acronyms and difficult names as `{Rp 1.250.000|satu juta dua ratus lima puluh ribu rupiah}` (shown|said), and put how to read a paragraph at

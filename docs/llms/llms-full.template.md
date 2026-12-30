@@ -45,6 +45,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
   short or shown with wrong colors. It reads the files but does not decode them, so damage in the middle of one is only seen by `render` and the Studio. `maxDraws` is only informative: there is no limit. If the engine is not
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `transcribe` and `speak`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
+- `captions`: `{ ok, command, files, captions, warnings }`, plus `kind` (`"cea608"` or `"teletext"`) and `page` with `--video`. In `render`, `captions: { count, kind, page }`
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
 - `stabilize`: `{ ok, command, files, zoom, shake: { before, after }, frames, durationSeconds, seconds, warnings }`
 - `reframe`: `{ ok, command, files, aspect, empty, apart, frames, durationSeconds, seconds, warnings }`, and `width` and `height` when it writes a video
@@ -80,7 +81,7 @@ The extension of the output chooses the format, and `--codec` changes it. Imposs
   `mixBlendMode` other than `plus-lighter` and `screen` cuts HDR light off at white. The Studio, `still` and the web player show SDR.
 - **For editing programs and broadcast.** DNxHR: `--dnxhr-profile lb`, `sq`, `hq` (default), `hqx` (10 bits, default with `--hdr`) or `444`; at least 256x120. MXF
   needs 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 100, 119.88 or 120 fps, and its sound is PCM at 48 kHz. `--audio-codec pcm-24` gives 24-bit sound in `.mov`,
-  `.mkv`, `.mp4` and `.wav`; it is the default of `.mxf` and `dnxhr`.
+  `.mkv`, `.mp4` and `.wav`; it is the default of `.mxf` and `dnxhr`. Captions for television go in with `--captions`: see Captions for television.
 - **Parts.** `--frames 60-119` renders those frames with their sound; `--frames 0-29,60-89` joins several. `--every-nth-frame 2` halves the
   frame rate. `--scale 2` doubles the size, with texts and SVG drawn at the larger size, not stretched. In React components texts and boxes
   sit on whole pixels of the output, as in Chrome, so a line height can change slightly between scales.
@@ -124,7 +125,7 @@ uploaded. The extension of each output chooses its format:
 
 - `.json`: `[{ "text": " word", "startMs": 3300, "endMs": 3920, "timestampMs": 3610, "confidence": 0.97 }]`, the `Caption[]` of `@remotion/captions`. `text` keeps the
   space before the word. `timestampMs` is the middle, `confidence` goes from 0 to 1, and `pageBreakAfter: true` marks the end of a phrase.
-- `.srt` and `.vtt`: subtitles in lines of up to 42 characters. `.txt`: the text, one phrase per line.
+- `.srt` and `.vtt`: subtitles in lines of up to 42 characters. `.txt`: the text, one phrase per line. `.scc`: see Captions for television.
 
 Options:
 
@@ -163,6 +164,41 @@ there is such a silence. [`examples/captions.mjs`](https://github.com/WassimAara
 
 From a program: `const { captions, language, durationSeconds, warnings } = await transcribe({ input: "voice.mp4" })`, with the options `language`, `prompt`, `model`, `signal`,
 `onLog` and `onProgress({ stage, progress })` (`"download"`, `"build"`, `"listen"`, `"transcribe"`).
+
+## Captions for television
+
+Captions that the viewer turns on, inside the video file, as broadcasters ask for them. To have them always in the picture, draw them in the composition instead.
+
+```bash
+npx fullgpu render src/index.tsx Promo promo.mp4 --captions captions.json                          # CEA-608
+npx fullgpu render src/index.tsx Promo promo.ts --captions captions.srt --teletext 888 --captions-language ind
+npx fullgpu captions captions.json promo-cc.mp4 --video promo.mp4      # in a video that exists; it is not encoded again
+npx fullgpu captions captions.json captions.scc --start 01:00:00;00    # from one format to another
+npx fullgpu captions broadcast.ts captions.srt                         # out of a video that has CEA-608
+```
+
+`--captions` and the first file of `captions` take what `transcribe` and `speak` write (`.json`), `.srt`, `.vtt` or `.scc`; `captions` also takes a video. It writes `.json`, `.srt`,
+`.vtt`, `.scc`, `.txt`, or a video with `--video`.
+
+| In | What it is | Where |
+|---|---|---|
+| `.mp4`, `.mov`, `.mkv`, `.ts` with `h264` or `h265` | CEA-608 (channel CC1) inside the pictures, as ATSC A/53 | United States, Canada, Mexico... |
+| `.mov` with `prores` or `dnxhr` | a CEA-608 track (`c608`) | delivery to those broadcasters |
+| `.mxf` | CEA-608 as ancillary data (SMPTE 436M) | the same |
+| `.ts` with `--teletext <page>` | DVB Teletext subtitles (EN 300 472); `h264` or `h265` | Europe and others |
+
+- `--teletext` is the page, from 100 to 899: 888 in many countries, 801 in others; ask the broadcaster. `--captions-language` (`--language` in `captions`) is its language, with
+  three letters.
+- `--start` is the timecode of the first frame of the video in an `.scc`, both when writing and reading. With `;` it is drop-frame, as television at 29.97 fps uses.
+- CEA-608 has 32 columns and the letters of English, Spanish, French, Portuguese, German, Italian, Swedish and Indonesian. A letter that it lacks (as in Polish) is replaced by the
+  closest one, or by a `?` if there is none (as in Arabic or Japanese), with a warning. It sends about 60 letters per second, so captions that follow each other very fast come up to a few tenths late, also with a warning. Teletext has 35 columns
+  and every Latin alphabet. Lines are split again to fit, at most two at a time.
+- With `--frames`, only the captions of those frames go in, moved to their place. A video keeps one set of these captions: the ones that it had are replaced.
+- They cannot go in AV1, VP8, VP9, GIF or images. Teletext is written but not read back. CEA-708 captions, colors and positions are not written.
+- In a player: `mpv --sub-create-cc-track=yes promo.mp4`, or the subtitle menu. Players draw CEA-608 with their own letters, so it may look a little to the left of the center.
+
+From a program: `render({ ..., captions: "captions.json", teletext: 888, captionsLanguage: "ind" })` (`captions` can also be the list itself; `renderOnServer()` takes them too), and
+`convertCaptions()`: `await convertCaptions({ input, output, video, teletext, language, start })` gives `{ files, captions, warnings }`.
 
 ## A voice from a script
 

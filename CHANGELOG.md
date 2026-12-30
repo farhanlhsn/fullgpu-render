@@ -84,6 +84,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
   that only passes through comes out with an average difference of 0 and an RMS of 0.5 of 1023 levels in ProRes. It stays on the GPU: 129 fps in 1080p and 126 in 4K on an
   RTX 5060, for 141 and 130 in SDR. Layout JSON: `output.color` also takes `bt2020-pq` and `bt2020-hlg`, with an optional `output.peak`.
 - DNxHR (`--codec dnxhr`, `--dnxhr-profile`), MXF files (`.mxf`) and 24-bit sound (`--audio-codec pcm-24`), for editing programs and broadcast. The Studio offers MXF and both kinds of HDR.
+- Captions for television, that the viewer turns on: `--captions <file>` in `render`, and `fullgpu captions` / `convertCaptions()` for a video that exists (it is not encoded again) and
+  between `.json`, `.srt`, `.vtt`, `.scc` and `.txt`. CEA-608 inside H.264 and H.265 (ATSC A/53), as a `c608` track in ProRes and DNxHR `.mov`, and as SMPTE 436M data in `.mxf`; DVB
+  Teletext in `.ts` with `--teletext <page>`. `captions` also reads CEA-608 from a video, and `transcribe` and `speak` write `.scc`. Read back with ffmpeg, mpv and libzvbi; not tried yet
+  on a television or in the checks of a broadcaster.
 - `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
   sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
   each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.
