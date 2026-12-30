@@ -53,6 +53,8 @@ Usage:
                                                            or to put something on them with <Tracked> (track --help)
   fullgpu match <clip> <reference> [grade.json]            the color correction that makes a clip look like another one, shot
                                                            with other camera or light (match --help)
+  fullgpu scopes <video|image> [scopes.png]                how bright it is and which colors it has, in numbers and in graphs:
+                                                           waveform, parade, vectorscope and histogram (scopes --help)
   fullgpu timeline <entry> [CompositionId] <folder>        a project for Premiere Pro or DaVinci Resolve, with the videos as clips
                                                            that can still be edited (timeline --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
@@ -122,6 +124,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
 - `stabilize`: `{ ok, command, files, zoom, shake: { before, after }, frames, durationSeconds, seconds, warnings }`
 - `reframe`: `{ ok, command, files, aspect, empty, apart, frames, durationSeconds, seconds, warnings }`, and `width` and `height` when it writes a video
+- `scopes`: `{ ok, command, files, looks: [{ at, luma, red, green, blue, clipped, crushed, saturation }], seconds, warnings }`: see Measuring the light and the color
 - `track`: `{ ok, command, files, faces, boxes: [{ name, start, end }], frames, durationSeconds, seconds, warnings }`: how many faces, and between which seconds each box was followed
 - `timeline`: `{ ok, command, out, composition, width, height, fps, frames, clips: { videos, photos, layers, sounds }, files, seconds, warnings }`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
@@ -475,6 +478,29 @@ From a program, `reframe()` does the same: `const { crop, empty, apart, warnings
 divided by height), `out` (a video to write), `width` and `height` (its size, instead of `aspect`), `signal`, `onLog(line)` and `onProgress({ progress })`. `crop` is what goes in
 the `.json`.
 
+## Measuring the light and the color
+
+`fullgpu scopes` measures a frame of a video or an image, to know if it is too dark, burnt or tinted without trusting a screen (or without being able to see one):
+
+```bash
+npx fullgpu scopes public/shot.mp4 --at 2,8,15 --json
+npx fullgpu scopes out/frame.png scopes.png
+```
+
+- Without `--at` it looks at the middle of the video. With a second file (`.png`, `.jpg` or `.webp`) it draws each frame with its waveform (how bright each part is, from left to right), RGB
+  parade (the same for red, green and blue), vectorscope (which colors, and how strong) and histogram.
+- For a composition, take a `still` of the frame and measure that image. The Studio has the graphs live, in its Scopes tab.
+- All the numbers go from 0 to 100. In `luma`, `red`, `green` and `blue`: `black` is the level of the darkest 1 % of the picture, `middle` the one in the middle and `white` the one of the brightest
+  1 %. In the colors, `full` and `empty` are the parts of the picture where that color is at its top or at zero. `clipped` and `crushed` are the parts that are pure white and pure
+  black, where there is no detail left, and `saturation` is the average strength of the color.
+- How to read them, to choose a `grade`: a normal scene goes from about 2-8 to about 85-98, with nothing or almost nothing in `clipped` (a lamp, the sun and a white background are fine). If `white` is
+  60, the picture is flat or dark: raise `gain` or `exposure`. If `black` is 15, the blacks are grey: lower `lift`. If in something that has to be white or grey the three colors do
+  not have the same level, there is a tint: correct it with `temperature` and `tint`. A night scene is dark because it has to be. The black bars of a film count as black.
+- To give two shots the same look, `fullgpu match` does it by itself (see Matching the color of two clips).
+- HDR videos are measured as they are rendered: as SDR.
+
+From a program, `scopes()` does the same: `const { looks, warnings } = await scopes({ input: "shot.mp4", at: [2, 8] })`, with the options `out` (the picture) and `signal`.
+
 ## Following faces and things
 
 `fullgpu track` says where something is in every frame of a video, so that a blur, a label or anything else stays on it:
@@ -639,6 +665,7 @@ Tailwind config, fonts, images and videos. A font installed in the system while 
 
 - Compositions and folders, play, step, seek, loop, speed (0.25x to 4x), volume, in and out points, zoom, transparency grid, and a timeline with the
   nested sequences, videos and sounds.
+- A Scopes tab with the waveform, RGB parade, vectorscope and histogram of the frame, also while it plays (see Measuring the light and the color).
 - A form for the props (from the zod `schema`, or guessed from `defaultProps`) and the same props as JSON.
 - Canvases (Three.js, Skia, Rive, 2D, effects) look as in the final video. The Studio keeps up to 512 MB of their pixels in memory while it is open.
 - Warnings and errors with file and line, or the component they come from (also of damaged or slow video files, until the file is fixed), a **Render** button (format, size, quality, transparency, only the marked range) and **Save frame**.

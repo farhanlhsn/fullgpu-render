@@ -133,6 +133,8 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   `<Video reframe={crop}>` (`reframe` in the SDK's `video()`), with the same file and any trim or speed. It keeps the main person of each scene in the picture. Read `warnings`: they
   say how much of the video has nobody to follow, or people too far apart to be seen together. Look at a still of each scene: it does not know who is speaking, it cuts titles that
   are part of the picture, and it can miss animals and drawings. Details in "From wide to tall, following the person" of the reference.
+- To check a color correction, or whether a shot is too dark, burnt or tinted, measure it instead of guessing: `npx fullgpu scopes public/shot.mp4 --at 2,8 --json`, or on the picture of a `still`.
+  How to read the numbers is in "Measuring the light and the color" of the reference.
 - Hide faces, or make a label, an arrow or a color correction stay on something that moves: run `npx fullgpu track public/talk.mp4 src/faces.json --faces --json`, or with
   `--box "car=420,180,90,60@12.5"` (pixels of the video and the second when it is there), and put `<Tracked by={faces} {...sameProps}>` of `fullgpu-render/track` over the `<Video>`, with the
   same `src`, `style` and times (`tracked()` in the SDK). Do not guess positions with keyframes. For just a video with the faces blurred: `npx fullgpu track talk.mp4 safe.mp4 --faces`.

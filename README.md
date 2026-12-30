@@ -224,6 +224,16 @@ little as it can to hide the moving edges (20 % at most, `--max-zoom`). A minute
 shake, an average jolt of 5.9 pixels goes down to 0.5 (at 1280 pixels wide). **Of real handheld footage we only had one short clip**, where 1.9 goes down to 0.8. It does not undo
 the wobble of a rolling shutter or the blur of a shaken frame. From a program: `stabilize()`.
 
+## Seeing if the light and the color are right
+
+```bash
+npx fullgpu scopes shot.mp4 scopes.png --at 12     # or 2,8,15. Without scopes.png, only the numbers
+```
+
+Measures a frame of a video or an image and draws the four graphs of a grading suite: waveform, RGB parade, vectorscope and histogram. It also prints the numbers: how dark and how
+bright it gets, how much of it is burnt or pure black, and the level of each color, so a program or an AI agent can check a `grade` without looking at it. The Studio has them
+live, in its **Scopes** tab. A frame takes about a second. HDR videos are measured as they are rendered, as SDR. From a program: `scopes()`.
+
 ## Following faces and things: blur them, or put something on them
 
 ```bash

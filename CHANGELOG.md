@@ -77,6 +77,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
   with the trims, speed, `smooth`, `loop`, `reframe` and `stabilize` of its video; the `.mp4` is the video with all of it covered (`--cover`), with its sound. A box is followed
   in both directions until the scene changes, waits while something hides it, and is found again. Also in the Studio and the web player. On 7881 frames of three films, 99 % stay on
   the face, with a typical error of 5 to 7 % of its size. It can miss faces.
+- `fullgpu scopes <video | image> [scopes.png]` and `scopes()`: the waveform, RGB parade, vectorscope and histogram of one or more frames (`--at`), as a picture, and as numbers: the
+  darkest and the brightest levels of the picture and of each color, how much of it is pure white or pure black, and its saturation. The Studio has them live, in its Scopes tab.
 - `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
   sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
   each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.
