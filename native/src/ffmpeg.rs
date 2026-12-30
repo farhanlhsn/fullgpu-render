@@ -198,7 +198,9 @@ pub fn decode_args(path: &str, s: &Stream, fps: f64, gpu: bool) -> Vec<String> {
     let vf = format!("{}{download}", filters(s, fps, gpu));
     args.extend(strings(&["-i", path, "-map", &format!("0:{}", src.track), "-vf", &vf, "-frames:v", &s.frames.to_string()]));
     if s.step == 0 {
-        args.extend(strings(&["-fps_mode", "passthrough"]));
+        // Con la unidad de tiempo de siempre, 1/fps, dos fotogramas seguidos pueden caer en el mismo instante, y ffmpeg se queja de su propia
+        // salida como si el archivo estuviera dañado.
+        args.extend(strings(&["-fps_mode", "passthrough", "-enc_time_base", "1:90000"]));
     }
     args.extend(strings(&["-f", "rawvideo", "-"]));
     args
@@ -733,6 +735,16 @@ mod tests {
         drop(held);
         let s = stream(0.0, 1.0, 5, 1280, 720, Source::probe(&gives_up).unwrap());
         assert!(Frames::open(&gives_up, &s, 30.0).unwrap().gpu, "la próxima vez vuelve a probar con la GPU");
+    }
+
+    #[test]
+    #[ignore = "necesita ffmpeg"]
+    fn un_video_sano_a_23_976_no_esta_danado() {
+        let path = make("test-coverr.mp4", &["testsrc2=s=640x360:r=24000/1001:d=6", "-pix_fmt", "yuv420p", "-video_track_timescale", "15360"]);
+        let source = Source::probe(&path).unwrap();
+        let every = Stream { step: 0, ..from_frame(&stream(0.0, 1.0, 1, 640, 360, source.clone()), 0, i32::MAX as usize, source.fps) }; // como skim.rs
+        assert_eq!(Frames::open(&path, &every, source.fps).unwrap().count(), 144);
+        assert_eq!(said("test-coverr.mp4"), "");
     }
 
     #[test]
