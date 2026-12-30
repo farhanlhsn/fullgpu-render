@@ -3,4 +3,4 @@ const missing = (name) => async () => {
   throw new Error(`${name}() needs Node and the engine: it does not work in a browser`);
 };
 
-export const [render, still, getCompositions, renderVideo, renderStill, transcribe, detectScenes] = ["render", "still", "getCompositions", "renderVideo", "renderStill", "transcribe", "detectScenes"].map(missing);
+export const [render, still, getCompositions, renderVideo, renderStill, transcribe, detectScenes, speak] = ["render", "still", "getCompositions", "renderVideo", "renderStill", "transcribe", "detectScenes", "speak"].map(missing);

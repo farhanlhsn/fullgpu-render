@@ -29,6 +29,9 @@ export const USAGE = `Usage:
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
   fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
                                                            the words that are said and when, on the GPU (transcribe --help)
+  fullgpu speak <script.txt> <out.wav> [captions.json|.srt|.vtt|.txt]
+                                                           a voice that reads a script, on the GPU, and when it says each word
+                                                           (speak --help)
   fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
@@ -76,7 +79,8 @@ Environment:
   FULLGPU_BIN           path to an engine binary to use instead of the downloaded one
   FULLGPU_CHROME        path to the browser that draws the web pages of <iframe> (default: an installed Chrome,
                         Chromium, Edge or Brave; one is never downloaded, nor started without an <iframe>)
-  FULLGPU_WHISPER       folder with your own build of whisper.cpp for \`transcribe\` (default: it is built the first time)`;
+  FULLGPU_WHISPER       folder with your own build of whisper.cpp for \`transcribe\` (default: it is built the first time)
+  FULLGPU_LLAMA         folder with your own build of llama.cpp for \`speak\` (default: it is downloaded the first time)`;
 
 const COMMANDS = {
   render: { positional: [2, 3], out: true },
@@ -330,6 +334,8 @@ async function doctor() {
   const { findWhisper, missingTools } = await import("./whisper.mjs");
   const whisper = findWhisper();
   add(!!whisper, whisper ? `Transcription: ${whisper.cli}` : "Transcription is not set up", `Only needed by \`fullgpu transcribe\`: ${missingTools() ?? "the first time, it downloads the model and builds whisper.cpp"}`, true);
+  const { findLlama } = await import("./llama.mjs");
+  add(!!findLlama(), findLlama() ? `Voice: ${findLlama()}` : "Voice is not set up", "Only needed by `fullgpu speak`: the first time, it downloads llama.cpp and the model (3.6 GB)", true);
   const { findChrome, NO_CHROME } = await import("./chrome.mjs");
   let browser = null;
   let absent = NO_CHROME;
@@ -355,7 +361,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", transcribe: "./transcribe.mjs" };
+const OWN = { bundle: "./bundle.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {
