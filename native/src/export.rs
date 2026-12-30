@@ -77,11 +77,13 @@ pub struct Sound {
     pub silence: bool,
     /// Archivo aparte en vez de ir dentro del vídeo.
     pub file: Option<String>,
+    /// LUFS que tiene que tener la mezcla, con picos reales de -1 dBTP como mucho.
+    pub loudness: Option<f64>,
 }
 
 impl Default for Sound {
     fn default() -> Self {
-        Self { encoder: "aac".into(), options: options(&[("b", "192k")]), rate: 48000, container: "m4a".into(), seconds: None, silence: false, file: None }
+        Self { encoder: "aac".into(), options: options(&[("b", "192k")]), rate: 48000, container: "m4a".into(), seconds: None, silence: false, file: None, loudness: None }
     }
 }
 
@@ -263,8 +265,13 @@ impl Temps {
             let _ = std::fs::remove_dir_all(&temps.frames); // de un render que se cortó
             std::fs::create_dir_all(&temps.frames)?;
         }
-        crate::crash::leaves([&temps.video, &temps.voice, &temps.palette, &temps.part].into_iter().map(PathBuf::from).chain([temps.frames.clone()]).collect());
+        crate::crash::leaves(temps.files().into_iter().map(PathBuf::from).chain([temps.frames.clone()]).collect());
         Ok(temps)
+    }
+
+    fn files(&self) -> Vec<String> {
+        let sound = [&self.voice, &self.part].map(|out| crate::audio::unmixed(out));
+        [&self.video, &self.voice, &self.palette, &self.part].into_iter().cloned().chain(sound).collect()
     }
 
     fn frame_pattern(&self, ext: &str) -> String {
@@ -279,7 +286,7 @@ impl Temps {
 
 impl Drop for Temps {
     fn drop(&mut self) {
-        for file in [&self.video, &self.voice, &self.palette, &self.part] {
+        for file in self.files() {
             let _ = std::fs::remove_file(file); // lo normal es que ya no esté
         }
         let _ = std::fs::remove_dir_all(&self.frames);

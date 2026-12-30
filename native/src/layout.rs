@@ -366,9 +366,12 @@ pub struct Audio {
     /// Archivo de los tramos que no dicen el suyo.
     pub file: String,
     pub clips: Vec<Clip>,
+    /// Segundos que dura el vídeo: lo que sigue sonando de una reverberación no pasa de ahí.
+    #[serde(default, rename = "endSec")]
+    pub end_sec: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
     #[serde(default)]
@@ -387,6 +390,46 @@ pub struct Clip {
     pub times: Option<Vec<[f64; 2]>>,
     #[serde(default)]
     pub volume: Volume,
+    /// Lo que se baja el ruido de fondo del archivo, en dB.
+    #[serde(default)]
+    pub denoise: Option<f64>,
+    /// LUFS a los que se pone el archivo entero antes de sus efectos.
+    #[serde(default)]
+    pub loudness: Option<f64>,
+    /// En orden, y antes del volumen.
+    #[serde(default)]
+    pub effects: Vec<SoundEffect>,
+    /// Baja mientras suenan otros.
+    #[serde(default)]
+    pub duck: Option<Duck>,
+}
+
+/// Efecto de un sonido. Frecuencias en Hz, ganancias en dB y tiempos en segundos.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum SoundEffect {
+    Highpass { frequency: f64, q: f64 },
+    Lowpass { frequency: f64, q: f64 },
+    Lowshelf { frequency: f64, gain: f64, q: f64 },
+    Highshelf { frequency: f64, gain: f64, q: f64 },
+    Peak { frequency: f64, gain: f64, q: f64 },
+    Compressor { threshold: f64, ratio: f64, attack: f64, release: f64, knee: f64, makeup: f64 },
+    Limiter { ceiling: f64, release: f64 },
+    Reverb { decay: f64, mix: f64, damping: f64, pre_delay: f64 },
+}
+
+/// Cuánto baja (`amount`, dB) un sonido mientras los demás pasan de `threshold` (dBFS). Empieza a bajar `attack` segundos antes, aguanta
+/// `hold` en las pausas y tarda `release` en volver.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct Duck {
+    pub amount: f64,
+    pub threshold: f64,
+    pub attack: f64,
+    pub hold: f64,
+    pub release: f64,
+    /// Los archivos que lo bajan; sin ella, todos los tramos sin `duck`.
+    #[serde(default)]
+    pub under: Option<Vec<String>>,
 }
 
 fn normal_rate() -> f64 {
@@ -398,7 +441,7 @@ fn yes() -> bool {
 }
 
 /// Volumen de un tramo (1 = el del archivo): fijo, o puntos [segundos desde el inicio del tramo, volumen] unidos por rectas.
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum Volume {
     Level(f64),

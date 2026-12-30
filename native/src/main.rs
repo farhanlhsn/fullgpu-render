@@ -10,6 +10,7 @@
 mod audio;
 mod crash;
 mod develop;
+mod dsp;
 mod emoji;
 mod export;
 mod feed;
@@ -96,10 +97,10 @@ fn audio_only() -> anyhow::Result<()> {
     let (export, cancel) = (&header.output, Cancel::default());
     let temps = Temps::new(&header.out, export)?;
     let audio = feed::read_audio(input, header.attended, &cancel)?;
-    let audible = audio::mix(&header.root, audio.as_ref(), &temps.part, &export.audio, &export.metadata_args(), &cancel)?;
-    anyhow::ensure!(audible, "the composition has no sound");
+    let mixed = audio::mix(&header.root, audio.as_ref(), &temps.part, &export.audio, &export.metadata_args(), &cancel)?;
+    anyhow::ensure!(mixed.audible, "the composition has no sound");
     export.finish(&temps, &header.out, true, &cancel)?;
-    println!("{}", serde_json::json!({ "audioClips": audio.map_or(0, |a| a.clips.len()), "renderMs": t.elapsed().as_secs_f64() * 1000.0, "warnings": warn::all() }));
+    println!("{}", serde_json::json!({ "audioClips": audio.map_or(0, |a| a.clips.len()), "loudness": mixed.loudness, "renderMs": t.elapsed().as_secs_f64() * 1000.0, "warnings": warn::all() }));
     Ok(())
 }
 
@@ -134,10 +135,10 @@ fn render(mut comp: gpu::Compositor, mut feed: Feed, export: &Export, out: &str,
     // El audio se mezcla en paralelo; el vídeo va a su codificador y al final se unen sin recodificar.
     let (root, audio, voice, sound, cancel) = (feed.root.clone(), feed.take_audio(), temps.voice.clone(), export.audio.clone(), feed.cancel.clone());
     let stop = cancel.clone();
-    let mixer = thread::spawn(move || -> anyhow::Result<(bool, usize)> {
+    let mixer = thread::spawn(move || -> anyhow::Result<(audio::Mixed, usize)> {
         let a = audio();
         if stop.is_set() {
-            return Ok((false, 0));
+            return Ok(Default::default());
         }
         Ok((audio::mix(&root, a.as_ref(), &voice, &sound, &[], &stop)?, a.map_or(0, |a| a.clips.len())))
     });
@@ -146,8 +147,8 @@ fn render(mut comp: gpu::Compositor, mut feed: Feed, export: &Export, out: &str,
         cancel.set(); // nadie va a usar el sonido, pero hay que esperar a que suelte su archivo
     }
     let mixed = mixer.join().expect("hilo de audio");
-    let (stats, (audible, clips)) = (painted?, mixed?);
-    export.finish(&temps, out, audible, &cancel)?;
+    let (stats, (mixed, clips)) = (painted?, mixed?);
+    export.finish(&temps, out, mixed.audible, &cancel)?;
     let render_s = t0.elapsed().as_secs_f64();
 
     println!(
@@ -160,6 +161,7 @@ fn render(mut comp: gpu::Compositor, mut feed: Feed, export: &Export, out: &str,
             "maxConcurrentStreams": stats.max_active,
             "texts": feed.texts(),
             "audioClips": clips,
+            "loudness": mixed.loudness,
             "initMs": init_ms,
             "renderMs": render_s * 1000.0,
             "fps": feed.frames as f64 / render_s,
