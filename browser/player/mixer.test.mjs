@@ -1,14 +1,16 @@
 // Tests del reparto del sonido con un AudioContext de mentira que apunta lo que se le pide.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Chain, loudnessOf } from "./dsp.mjs";
 import { Mixer, voiceKey } from "./mixer.mjs";
+import { Ducker } from "./treatment.mjs";
 
-function fakeContext() {
+function fakeContext(sampleRate = 1000) {
   const [log, played] = [[], []];
   const param = (name) => ({ value: 1, setValueAtTime: (v, t) => log.push([name, "set", v, t]), linearRampToValueAtTime: (v, t) => log.push([name, "ramp", v, t]), setTargetAtTime: (v) => log.push([name, "target", v]) });
   const node = (more) => ({ connect() {}, disconnect() {}, ...more });
   return {
-    log, played, currentTime: 10, state: "running", destination: {}, sampleRate: 1000,
+    log, played, currentTime: 10, state: "running", destination: {}, sampleRate,
     createGain: () => node({ gain: param("gain") }),
     createBuffer: (channels, length, sampleRate) => {
       const data = Array.from({ length: channels }, () => new Float32Array(length));
@@ -141,4 +143,97 @@ test("un archivo que no se puede leer avisa y no para lo demás", async () => {
   mixer.frame([clip()], { frame: 0, fps: 30, when: 11 });
   await settle();
   assert.deepEqual(errors, ["roto", "roto"]);
+});
+
+/** Un reproductor con un archivo mono de 0,5 s que no se parece a sí mismo, y lo que suena, en `rate` muestras por segundo. */
+function treatedSetup(rate = 8000) {
+  const context = fakeContext(rate);
+  const file = Float32Array.from({ length: rate / 2 }, (_, i) => 0.3 * Math.sin(i * 0.31 + i * i * 1e-4));
+  const mixer = new Mixer({ load: async () => { const b = context.createBuffer(1, file.length, rate); b.copyToChannel(file, 0); return b; }, createContext: () => context });
+  mixer.open();
+  const heard = (from, seconds) => {
+    const out = new Float32Array(seconds * rate);
+    for (const { t, data } of context.played) data.forEach((v, i) => {
+      const k = Math.round((t - from) * rate) + i;
+      if (k >= 0 && k < out.length) out[k] += v;
+    });
+    return out;
+  };
+  return { context, mixer, file, heard, rate };
+}
+const REVERB = [{ type: "highpass", frequency: 100, q: 0.707 }, { type: "reverb", decay: 0.8, mix: 0.4, damping: 0.5, preDelay: 0.01 }, { type: "limiter", ceiling: -3, release: 0.1 }];
+
+test("las vueltas de un bucle pasan seguidas por sus efectos, en su sitio, y lo que resuena sigue al acabar", async () => {
+  const { mixer, file, heard, rate } = treatedSetup();
+  // Tres vueltas de medio segundo, a 10 fotogramas por segundo.
+  for (let f = 0; f < 15; f++) {
+    mixer.frame([clip({ srcStartSec: (f % 5) / 10, loudness: -20, effects: REVERB })], { frame: f, fps: 10, when: 11 + f / 10 });
+    if (f === 2) await settle();
+  }
+  await settle();
+  mixer.frame([], { frame: 15, fps: 10, when: 12.5 });
+  const got = heard(11, 3);
+  const gain = -20 - (await loudnessOf([file, file], rate, () => {}));
+  const chain = new Chain({ gain, effects: REVERB, rate });
+  const want = [0, 1].map(() => Float32Array.from({ length: 3 * rate + chain.latency }, (_, i) => (i < 1.5 * rate ? file[i % file.length] : 0)));
+  chain.run(want);
+  const end = Math.floor((1.5 + 0.81) * rate) - 1; // hasta donde llega lo que resuena
+  for (let i = 0; i < got.length; i++) assert.ok(Math.abs(got[i] - (i < end ? want[0][i + chain.latency] : 0)) < (i < end ? 1e-5 : 1e-2), `${i}: ${got[i]} y no ${want[0][i + chain.latency]}`);
+  assert.ok(Math.abs(got[1.7 * rate]) + Math.abs(got[1.7 * rate + 7]) > 1e-4, "resuena");
+  mixer.frame([], { frame: 40, fps: 10, when: 15 });
+  mixer.stop();
+  assert.deepEqual([mixer.lines.size, mixer.voices.size], [0, 0]);
+});
+
+test("al volver a empezar el vídeo no queda nada resonando de la vuelta anterior", async () => {
+  const { mixer, context } = treatedSetup();
+  const say = (frame, when, turn) => mixer.frame([clip({ srcStartSec: frame / 10, effects: REVERB })], { frame, fps: 10, when, turn });
+  say(0, 11, 0);
+  await settle();
+  say(1, 11.1, 0);
+  say(0, 11.2, 1);
+  await settle();
+  assert.ok(context.log.some(([what, t]) => what === "stop" && t === 11.2));
+  assert.equal(mixer.lines.size, 2, "la nueva tiene la suya");
+});
+
+/** Los dB a los que deja la ganancia lo que se le ha pedido a un AudioParam. */
+function automation() {
+  const events = [];
+  return {
+    param: { setValueAtTime: (v, t) => events.push([t, v, false]), linearRampToValueAtTime: (v, t) => events.push([t, v, true]) },
+    at(t) {
+      const i = events.findLastIndex(([when]) => when <= t + 1e-9);
+      const [[t0, v0], next] = [events[i] ?? [0, 1], events[i + 1]];
+      return 20 * Math.log10(next?.[2] ? v0 + ((next[1] - v0) * (t - t0)) / (next[0] - t0) : v0);
+    },
+  };
+}
+
+test("duck: si se ve venir lo que lo baja, lo mismo que en el motor; si no, empieza a bajar con ello", () => {
+  const duck = { amount: 20, threshold: -40, attack: 0.1, hold: 0.3, release: 0.5 };
+  // Suena de 1 a 2 s y de 2,2 a 3 s, como en el test de native/src/audio.rs.
+  const power = (t) => ((t > 0.9999 && t < 1.9999) || (t > 2.1999 && t < 2.9999) ? 0.01 : 1e-6);
+  const run = (ahead) => {
+    const { param, at } = automation();
+    const ducker = new Ducker(duck, param);
+    for (let f = 0; f < 180; f++) ducker.frame(f / 30, (f + 1) / 30, power, { now: (f + 1) / 30 - ahead });
+    return at;
+  };
+  const near = (at, list) => list.forEach(([t, want]) => assert.ok(Math.abs(at(t) - want) < 0.3, `en ${t} s: ${at(t)} dB y no ${want}`));
+  near(run(0.2), [[0.5, 0], [0.89, 0], [0.95, -10], [1, -20], [2.1, -20], [3.3, -20], [3.55, -10], [3.81, 0], [5, 0]]);
+  near(run(0.04), [[0.9, 0], [0.95, 0], [1.1, -20], [2.1, -20], [3.55, -10], [3.81, 0]]);
+});
+
+test("un sonido con duck pasa por la ganancia que lo baja, y la voz no", async () => {
+  const { mixer } = treatedSetup();
+  const duck = { amount: 12, threshold: -40, attack: 0.1, hold: 0.3, release: 0.5 };
+  const say = (f) => mixer.frame([clip({ duck }), clip({ file: "voz.mp3", srcStartSec: f / 10 })], { frame: f, fps: 10, when: 11 + f / 10 });
+  await mixer.prepare([clip({ duck }), clip({ file: "voz.mp3" })]);
+  say(0);
+  const [{ ducker, node }] = mixer.duckers.values();
+  assert.equal(mixer.duckers.size, 1);
+  say(1);
+  assert.ok(Math.abs(ducker.value - 10 ** (-12 / 20)) < 1e-6, "la voz ya suena al empezar");
+  assert.ok(node);
 });
