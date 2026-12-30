@@ -2,9 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, assetName, binaryCandidates, releaseUrl, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
+import { parseArgs, assetName, binaryCandidates, releaseUrl, repoOf, inspectFfmpeg, cacheDir, defaultMediaRoot, stillPath, pickComposition, checkLayout, engineMissingMessage, progressLine, missingOutputs } from "./cli.mjs";
 
 test("parseArgs: render con composición, salida y carpeta de medios opcional", () => {
   assert.deepEqual(parseArgs(["render", "video.mjs", "out.mp4"]), { command: "render", entry: "video.mjs", compositionId: undefined, out: "out.mp4", mediaRoot: undefined, props: undefined, json: false });
@@ -40,8 +41,13 @@ test("binaryCandidates: variable de entorno, compilación local y caché, en ese
 test("releaseUrl apunta al binario de la versión publicada", () => {
   assert.equal(
     releaseUrl("0.3.0", "fullgpu-render-linux-x64"),
-    "https://github.com/WassimAarab08/fullgpu-render/releases/download/v0.3.0/fullgpu-render-linux-x64",
+    `https://github.com/${repoOf(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")))}/releases/download/v0.3.0/fullgpu-render-linux-x64`,
   );
+});
+
+test("repoOf: el motor se descarga del repositorio del que es el paquete, también en un fork", () => {
+  assert.equal(repoOf({ repository: "github:otra/copia" }), "otra/copia");
+  assert.equal(repoOf({ repository: { type: "git", url: "git+https://github.com/otra/copia.git" } }), "otra/copia");
 });
 
 test("cacheDir: LOCALAPPDATA en Windows, XDG_CACHE_HOME o ~/.cache en Linux", () => {

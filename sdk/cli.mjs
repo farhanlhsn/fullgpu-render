@@ -14,7 +14,7 @@ import { mediaPath } from "./media-cache.mjs";
 import * as api from "./api.mjs";
 import { compileWith, findBinary, getCompositions, mediaRootFor, prepare, version } from "./api.mjs";
 
-export { assetName, binaryCandidates, releaseUrl, cacheDir, defaultMediaRoot, stillPath, engineMissingMessage, pickComposition } from "./api.mjs";
+export { assetName, binaryCandidates, releaseUrl, repoOf, cacheDir, defaultMediaRoot, stillPath, engineMissingMessage, pickComposition } from "./api.mjs";
 
 export const USAGE = `Usage:
   fullgpu render <entry> [CompositionId] <out.mp4>         render a video, a GIF, the sound alone (out.mp3) or,

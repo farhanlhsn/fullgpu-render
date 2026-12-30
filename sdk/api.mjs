@@ -12,9 +12,13 @@ import { videoOutput, withDefaults, partOf, stillOutput, parseFrames, frameList,
 import { describeFields, reviveDates } from "./studio/fields.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
-const REPO = "WassimAarab08/fullgpu-render";
+const PACKAGE = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
 
-export const version = () => JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
+export const version = () => PACKAGE.version;
+
+/** El repositorio de GitHub de un package.json, "dueño/nombre": en sus publicaciones está el motor. Un fork publica el suyo. */
+export const repoOf = ({ repository }) => /([\w.-]+\/[\w.-]+?)(\.git)?$/.exec(repository?.url ?? repository)[1];
+const REPO = repoOf(PACKAGE);
 
 export function assetName(platform, arch) {
   if (arch === "x64" && platform === "win32") return "fullgpu-render-windows-x64.exe";
