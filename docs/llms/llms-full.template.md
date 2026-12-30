@@ -261,6 +261,37 @@ finds where everything moves between two frames of the file and draws the moment
   at 302 fps (397 without `smooth`) and normal speed at 179 (398).
 - A `<Video>` with `effects`, or painted in a canvas, shows the frames of its file, with a warning for `effects`. The sound is the one of the clip at that speed.
 
+## Track mattes
+
+A layer that shows only through the shape, or the light, of another: a video inside a title, a wipe with a soft edge, a logo that uncovers a scene. What does the
+uncovering is not drawn, and it can be anything, animated or not: a text, a picture with transparency, an SVG, a video, a group. In the SDK it is `matte` on `group()`:
+
+```js
+group({ matte: text({ text: "BERLIN", x: 960, y: 540, size: 400, weight: 900 }) }, video({ src: "city.mp4", width: 1920, height: 1080 }));
+group({ matte: { by: video({ src: "ink.mp4", width: 1920, height: 1080 }), mode: "luma" } }, image({ src: "photo.jpg", width: 1920, height: 1080 }));
+```
+
+In React, `<Matte>`, which Remotion does not have:
+
+```tsx
+import { Matte } from "fullgpu-render/matte"; // nothing to install: the renderer provides it
+
+<Matte by={<AbsoluteFill style={{ justifyContent: "center", alignItems: "center", fontSize: 400, fontWeight: 900 }}>BERLIN</AbsoluteFill>}>
+  <Video src={staticFile("city.mp4")} muted style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+</Matte>
+```
+
+- `mode`: `"alpha"` (default) lets through where the other layer is opaque; `"luma"`, where it is light: white shows, black hides, and so does what is transparent. Use it
+  for black and white footage without transparency. `invert` swaps both: a hole in the shape of the title.
+- In the SDK, `matte` is a node, a list of nodes or `{ by, mode, invert }`, in the coordinates of the group's children, and it moves and turns with the group. An empty one
+  hides everything.
+- `<Matte>` is an `<AbsoluteFill>`: it takes `style`, and its `background` is cut too. `by` is laid out in the same box, and `<Sequence>` and `useCurrentFrame()` work in it.
+  Sounds inside `by` are heard: use `muted`.
+- For the shape of a picture or a gradient, CSS masks are enough (`maskImage: "url(...)"`, see CSS).
+- Limits: the edges are as soft as what does the uncovering, so blur it (`blur`, `filter: "blur(20px)"`) for a feathered wipe. A component with `<Matte>` no longer
+  renders in Remotion itself.
+- Cost on an RTX 5060 at 1080p: one matte over a video, none that can be measured (168 fps, limited by the video); twenty as large as the frame, 380 fps for 401.
+
 ## Rendering from JavaScript
 
 ```js
@@ -375,14 +406,14 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
   straight line. `playbackRate` keeps the pitch unless `preservePitch: false`.
   It also takes the treatment of the sound, as `video` with a `volume` does: `denoise`, `loudness`, `audioEffects` and `duck` (see Treating the sound).
-- `group({ x, y, scale, rotate, opacity, blur, clip, mask }, children)`: translates, scales, rotates (degrees, clockwise; both from
+- `group({ x, y, scale, rotate, opacity, blur, clip, mask, matte }, children)`: translates, scales, rotates (degrees, clockwise; both from
   the group origin) and fades a subtree. `blur` is the radius in px of CSS `filter: blur()`: the children are blurred
   together as one layer. `rect`, `image`, `svg`, `video` and `text` also take `rotate` (around their center; `text` around its
   `(x, y)`) and `blur`. `clip: { x, y, width, height, radius }` cuts the children to a rounded box. `mask` lets them through
   by opacity: `{ kind: "linear", from: [x, y], to: [x, y], stops: [[0, 1], [1, 0]] }` (`[position, opacity]` pairs),
   `{ kind: "radial", center, radius, stops }`, `{ kind: "ellipse", center, radius }` or `{ kind: "polygon", points }`;
   `radius` is a number or `[rx, ry]`, and stops and points are at most 32. Both are in the children's coordinates and turn
-  with them.
+  with them. `matte` lets them through where other nodes are (see Track mattes); only `group` has it.
   More options of `group`, which `rect`, `image`, `svg`, `video` and `text` take too:
   - Transforms: `scale` (a number or `[sx, sy]`), `skew: [x, y]` or a number (degrees), `rotateX`, `rotateY` (degrees), `z` and `perspective` (px), or `matrix`
     (6 or 16 numbers, as in CSS). `preserve3d: true` puts the children of a group in the same 3D space and paints them from back to front (a cube,
@@ -483,6 +514,7 @@ Semantics to keep in mind:
   `@remotion/media`'s `<Video>` and `<Audio>` and on `<Sequence>`, or a `<Sequence from={frame}>` with another `trimBefore` in every frame. It costs one decoder, and the
   sound follows the speed.
 - `smooth` on any of those videos makes the frames that a slowed clip lacks. Remotion does not have it (see Smooth slow motion).
+- `<Matte by={...}>` of `fullgpu-render/matte` shows its children only through another layer. Remotion does not have it (see Track mattes).
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`
@@ -583,7 +615,8 @@ Style properties the layout reads: {{CSS_PROPS}}.
   "preserve-3d"`, `backfaceVisibility`.
 - **Effects**: `chromaKey` and `grade`, props of any element that Remotion does not have (see Color and green screen); `filter` and `backdropFilter` with every function except `url()`; `mixBlendMode` (all of CSS, and `plus-lighter`), `isolation`.
 - **Clipping and masking**: `overflow: "hidden"` (with the rounded corners); `clipPath` with `inset()` (and `round`), `circle()`, `ellipse()` or `polygon()` (up to 32
-  points); `maskImage` / `WebkitMaskImage` / `mask` with one `linear-gradient(...)` or `radial-gradient(...)`.
+  points); `mask` and `maskImage` (also `WebkitMask...`) with any number of layers, each a gradient or the `url()` of an image, and `maskSize`, `maskPosition`, `maskRepeat`,
+  `maskOrigin`, `maskClip`, `maskMode: "luminance"` and `maskComposite` (`"exclude"` over a `content-box` layer is the usual border with a gradient).
 - **`<svg>`**: icons, lines, charts. Paths and basic shapes, groups, gradients, patterns, `<clipPath>`, `<mask>`, filters, `<text>`,
   `<use>`, `strokeDasharray` / `strokeDashoffset` (lines that draw themselves), `currentColor`, and `transform`, `transformOrigin` and
   `transformBox: "fill-box"` in the `style` of its children. The `<svg>` itself is a box: it takes size, margin, `opacity`,
@@ -610,7 +643,7 @@ Style properties the layout reads: {{CSS_PROPS}}.
   - Each render uses a new temporary profile, so nobody is logged in.
 
 Not supported (reported as warnings by `check` and skipped): `@keyframes`, `transition`, `@container`, `::first-letter`, `subgrid`, `url()` filters,
-`backgroundBlendMode`, `backgroundAttachment: "fixed"`, masks made of an image or of several layers, `clipPath` with `path()` or `url()`,
+`backgroundBlendMode`, `backgroundAttachment: "fixed"`, `mask` with `url(#id)`, `maskBorder`, `clipPath` with `path()` or `url()`,
 `toneFrequency`, `audioStreamIndex`.
 
 ## In a web page

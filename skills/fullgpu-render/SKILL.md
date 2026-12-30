@@ -119,6 +119,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
 - Slow motion: `<Video smooth playbackRate={0.25}>` (`smooth: true` in the SDK's `video()`) makes the frames that are missing by following the motion, instead of repeating
   frames. Use it whenever a clip plays slower than it was shot, and look at a still in the middle of the fastest motion: what is very fast or blurred can come out
   deformed, and then a speed closer to 1 looks better. Details in "Smooth slow motion" of the reference.
+- Something seen only through another layer (a video inside a title, a wipe with a soft edge, black and white footage that uncovers a scene): `<Matte by={<Title />}>` from
+  `fullgpu-render/matte`, with `mode="luma"` to go by the light and `invert` for a hole; in the SDK, `group({ matte: text(...) }, video(...))`. For the shape of an image, a
+  CSS `mask` with `url()` is enough. Details in "Track mattes" of the reference.
 - Green screen and color: `chromaKey` (`true`, or `{ color, tolerance, shrink }` with the color taken from the footage; look at a still with `view: "matte"` to adjust it) and
   `grade={{ exposure: 0.3, temperature: 10, contrast: 1.1, lut: staticFile("film.cube") }}` on any element. Do not imitate them with `filter` or canvas code. Details in
   "Color and green screen" of the reference.

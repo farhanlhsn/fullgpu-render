@@ -34,6 +34,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   transparency and with files of an uneven frame rate, holds the picture at a cut, and also runs in the Studio and the web player. No frame goes through the CPU. On an
   RTX 5060, 1080p footage at 25 fps, slowed to a quarter in a 60 fps video, renders at 302 fps for 397 without it (222 for 248 without the `zerocopy` feature).
   Rebuilding the frames taken out of three real clips gives 25.9 to 31.8 dB (PSNR), for 18.9 to 25.8 when repeating. Layout JSON: optional `smooth` and `slack` on streams.
+- Track mattes on the GPU: a layer that shows only through the shape or the light of another one, such as a video inside a title or a wipe with a soft edge. `matte` on
+  `group()` in the SDK, and `<Matte by={...} mode="luma" invert>` of `fullgpu-render/matte` in React components, also in the Studio and the web player. No frame goes through
+  the CPU. On an RTX 5060 at 1080p, one costs nothing that can be measured, and twenty as large as the frame render at 380 fps for 401 without them. Layout JSON: optional
+  `matte` (`draws`, `luma`, `invert`) on groups.
+- CSS masks made of images and of any number of layers: `mask` and `maskImage` with `url()` and every gradient, `maskSize`, `maskPosition`, `maskRepeat`, `maskOrigin`,
+  `maskClip`, `maskMode` and `maskComposite`, and their `-webkit-` forms. Twenty cases compared with Chrome give SSIM 0.998.
 - `fullgpu transcribe <audio or video> <out.json|.srt|.vtt|.txt>` and `transcribe()`: the words that are said and when, with Whisper large-v3-turbo on the GPU, in
   about a hundred languages and without uploading anything. The JSON is the `Caption[]` of `@remotion/captions`. A voice detector finds where someone speaks, so
   silence and music do not turn into made-up sentences, and it corrects the times of the words at every pause. On an RTX 5060, 8.5 minutes of speech take 18 s. The
@@ -142,6 +148,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - React components: a `lineHeight` in `em` or `%` is inherited as the computed length, like in CSS.
 
 ### Fixed
+- React components: a CSS mask also hides what sticks out of its box, as in Chrome.
 - React components: `flexWrap` places its lines as in Chrome, in rows and in columns: `alignContent` (also with a single line), the height of stretched lines, margins and
   `position: relative` inside them, and pictures, which keep their own size.
 - Texts and pictures more than 8192 px wide or tall, such as a long news ticker or a panorama, stopped the render. They are drawn whole, up to the size that the GPU can
