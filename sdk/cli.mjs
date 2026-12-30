@@ -29,6 +29,7 @@ export const USAGE = `Usage:
   fullgpu serve --entry <id>=<path>                        render on request over HTTP, for other machines (serve --help)
   fullgpu transcribe <audio|video> <out.json|.srt|.vtt|.txt>
                                                            the words that are said and when, on the GPU (transcribe --help)
+  fullgpu scenes <video> [out.json]                        where a video changes to another scene (scenes --help)
   fullgpu doctor                                           check GPU, ffmpeg and the engine
   fullgpu --version
 
@@ -354,7 +355,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", serve: "./serve.mjs", transcribe: "./transcribe.mjs" };
+const OWN = { bundle: "./bundle.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {
