@@ -125,6 +125,9 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   against the best looking one, import the JSON and pass it as `grade={grade}`. Look at the preview. If `by` is `"overall"` they had too little in common and it is only a rough
   guess: choose with `--at` and `--reference-at` seconds that show the same place or person. Do not guess the numbers of a `grade` by eye when there is a clip to match.
   Details in "Matching the color of two clips" of the reference.
+- When someone wants to go on in Premiere Pro or DaVinci Resolve: run `npx fullgpu timeline src/index.tsx MyVideo project/ --json` and give them the whole folder. Name every
+  `<Sequence>` first, because those names are what they see on the tracks. Read `warnings`: each one is a video that was rendered and cannot be edited there, with the reason. Say
+  that texts and effects are rendered layers. It has not been tried inside those editors yet: ask them to check that it opens. Details in "Going on in a video editor" of the reference.
 - Slow motion: `<Video smooth playbackRate={0.25}>` (`smooth: true` in the SDK's `video()`) makes the frames that are missing by following the motion, instead of repeating
   frames. Use it whenever a clip plays slower than it was shot, and look at a still in the middle of the fastest motion: what is very fast or blurred can come out
   deformed, and then a speed closer to 1 looks better. Details in "Smooth slow motion" of the reference.

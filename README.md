@@ -212,6 +212,18 @@ looks for what both show, even from another angle or closer, and compares those 
 says so and only brings the overall colors closer. On 64 shots with made-up differences of camera, an average difference of 5.9 goes down to 1.2 (below 2 is hard to see). It
 has not been measured with two real cameras side by side yet. From a program: `matchColor()`.
 
+## Going on in a video editor
+
+```bash
+npx fullgpu timeline src/index.tsx MyVideo project/
+```
+
+Makes a project for Adobe Premiere Pro (File > Import) or DaVinci Resolve (File > Import > Timeline). Videos, large images and sounds arrive as clips of the original files that
+can still be trimmed and moved, with their position, scale, rotation, crop, opacity and volume, keyframes included; fades between scenes are cross dissolves. What an editor
+does not have (texts, shapes, effects, blend modes) is rendered, each `<Sequence>` as a layer with transparency on its own track, and it says which videos ended up inside one and why.
+Five minutes of 1080p with 25 clips and 400 captions take 3 s. Read back and rendered again, the projects that we tried look like the original (SSIM of 0.996 to 0.999); **they
+have not been opened in Premiere Pro or Resolve themselves yet**. From a program: `exportTimeline()`.
+
 ## What it improves
 
 Remotion and similar tools render each frame in a headless browser, take a screenshot, pipe it to FFmpeg and encode

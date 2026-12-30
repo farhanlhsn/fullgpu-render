@@ -60,6 +60,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
   colors; with too little in common it warns and only brings the overall colors closer. `--at` and `--reference-at` choose the moments, and `--preview` makes a picture of the
   before, the after and the reference. On 64 shots of films and videos with made-up differences of camera, an average difference of 5.9 (OKLab x 100) goes down to 1.2 when both
   show the same place, and to 1.4 when they share part of it. About 5 s.
+- `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
+  sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
+  each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.
 - `captionPages()` in the SDK groups those words into pages, and `examples/captions.mjs` lights up each one as it is said.
 - `--loudness <LUFS>` (`loudness` in `render()`): the level of the whole mix, with true peaks up to -1 dBTP.
 - Layout JSON: optional `file`, `rate`, `preservePitch` and `volume` (a number, or `[second, volume]` points) on audio clips.

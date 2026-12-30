@@ -46,6 +46,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `transcribe` and `speak`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
+- `timeline`: `{ ok, command, out, composition, width, height, fps, frames, clips: { videos, photos, layers, sounds }, files, seconds, warnings }`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
 Exit codes: 0 success, 1 failure (or `check` found errors), 2 wrong arguments, 130 cancelled (Ctrl-C leaves no half-written file).
@@ -323,6 +324,37 @@ burnt out in both (a window, the sky), so that it stays white; `{}` means that t
 
 From a program, `matchColor()` does the same: `const { grade, by, shared, difference, warnings } = await matchColor({ input: "cam-b.mp4", reference: "cam-a.mp4" })`, with the
 options `at` and `referenceAt` (a second or `[from, to]`), `preview` (a file) and `signal`.
+
+## Going on in a video editor
+
+`fullgpu timeline` turns a composition into a project that Adobe Premiere Pro (File > Import) and DaVinci Resolve (File > Import > Timeline) read, for someone who wants to go
+on with it by hand:
+
+```bash
+npx fullgpu timeline src/index.tsx MyVideo project/
+```
+
+It writes `project/MyVideo.xml` (Final Cut Pro 7 XML) and `project/MyVideo media/` with every file it uses. Move or send the whole folder; if the editor does not find the
+files, point it at that media folder.
+
+- **Clips that can still be edited:** videos, images that fill a good part of the frame, and sounds, as the original files. Position, uniform scale, rotation, rectangular crops
+  (`objectFit: "cover"`, `overflow: "hidden"`), opacity, volume and constant speed go with them, with keyframes when they move. A fade between two scenes (`fade()` of
+  `@remotion/transitions`) is a cross dissolve, and the sound of a video is linked to its picture.
+- **Rendered:** everything else. Each outermost `<Sequence>` (`sequence()` in the SDK) that does not last the whole video is one layer with its `name`: a PNG if it does not
+  move, or a ProRes 4444 `.mov` with transparency. What is outside of any goes in a layer called Graphics. Its texts cannot be changed in the editor: change the code and export again.
+- A video is rendered too when an editor could not show it the same: `grade`, `chromaKey`, filters, rounded corners, borders, 3D, `smooth`, a speed that changes, transitions
+  other than a fade, or a format that editors do not open (WebM, MKV, AV1, VP9). The warnings name each one, its frames and the reason. To keep a clip editable, take that off it and
+  do it in the editor.
+- A layer with a blend mode or a `backdropFilter` is rendered together with the picture behind it.
+- Sounds with `playbackRate`, `loudness`, `denoise`, `audioEffects` or `duck` are rendered to a WAV, each on its own.
+- Give a `name` to each `<Sequence>`: it is what the person will see on the tracks. Without one they are all called Sequence.
+- `--no-copy` uses the videos, images and sounds from where they are, instead of copying them. The project then only opens on this computer.
+- Exporting again replaces the project and the files with the same name. An `.xml` that the editor already imported does not change by itself: import the new one.
+- The frame rate has to be a whole number, or 23.976, 29.97 or 59.94 (`30000 / 1001`).
+- It follows what is documented of the format, and it was checked by reading the projects back and rendering them again; it has not been tried inside Premiere Pro or Resolve yet.
+
+From a program, `exportTimeline()` does the same: `const { out, clips, files, warnings } = await exportTimeline({ entry: "src/index.tsx", id: "MyVideo", out: "project" })`, with the options `composition` (instead of
+`entry`), `props`, `publicDir`, `copy`, `overwrite`, `signal`, `onLog` and `onProgress({ stage, progress })` (`"reading"`, `"rendering"`, `"done"`).
 
 ## Smooth slow motion
 
