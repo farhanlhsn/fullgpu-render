@@ -183,6 +183,25 @@ One object is applied as white balance and exposure, wheels, contrast, colors, s
 Remotion does not have these props: it ignores them on its components, and TypeScript only accepts them spread, `{...{ grade: { exposure: 0.2 } }}`. An inline element, such as
 a `<span>` in a line of text, needs `display: "inline-block"`; otherwise there is a warning and nothing changes.
 
+## Smooth slow motion
+
+A clip that plays slower than it was shot repeats frames, and it stutters. `smooth: true` on `video()`, or `<Video smooth>`, makes the frames that are missing: the GPU
+finds where everything moves between two frames of the file and draws the moment in between.
+
+```jsx
+<Video src={staticFile("jump.mp4")} playbackRate={0.25} smooth muted style={{ width: "100%", height: "100%" }} />
+```
+
+- It only works where frames are missing: a clip shot at 120 fps and played at half speed in a 60 fps video already has them all, and stays as it is. At normal speed it
+  also makes the ones that a 24 fps clip lacks in a 60 fps video. A frame of the file is shown untouched when its time comes.
+- The speed can change, stop and go backwards. Files with an uneven frame rate (phones) go by the real time of each frame. At a cut inside the file, and over a pause of
+  more than a quarter of a second, the picture holds instead of morphing.
+- The more frames the file has, the better: film at 60 fps or more if you can. What is very fast or blurred (hands, a ball, spokes) and the edges of what gets covered can
+  come out deformed. Look at a still in the middle of the fastest motion, and if it does not hold, use a speed closer to 1.
+- Each new pair of frames costs GPU time, so it is almost free at low speeds: on an RTX 5060, with 25 fps footage in a 60 fps 1080p video, a quarter of the speed renders
+  at 302 fps (397 without `smooth`) and normal speed at 179 (398).
+- A `<Video>` with `effects`, or painted in a canvas, shows the frames of its file, with a warning for `effects`. The sound is the one of the clip at that speed.
+
 ## Rendering from JavaScript
 
 ```js
@@ -291,6 +310,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   For a **speed that changes** pass `at`, the second of the file to show in this frame, instead of `startFrom` and `playbackRate`:
   `video({ src, at: interpolate(frame, [0, 60, 120], [0, 1, 5]), ... })`. It can stop and go backwards, and the sound follows it; `audio` takes it too.
   `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
+  `smooth: true` makes the frames that a slowed clip lacks (see Smooth slow motion).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
@@ -403,6 +423,7 @@ Semantics to keep in mind:
 - A video shows the same picture of its file as in Remotion, at any frame rate and speed. The speed can change: `playbackRate` as a function on
   `@remotion/media`'s `<Video>` and `<Audio>` and on `<Sequence>`, or a `<Sequence from={frame}>` with another `trimBefore` in every frame. It costs one decoder, and the
   sound follows the speed.
+- `smooth` on any of those videos makes the frames that a slowed clip lacks. Remotion does not have it (see Smooth slow motion).
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the
   first frame the sound is heard; it starts again on every turn of a `loop`). As in Remotion, a different `playbackRate`

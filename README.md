@@ -79,7 +79,7 @@ them value by value against Remotion's own output. The implementation is written
 | `text` | Shaped text (bidi, Arabic, CJK, your own fonts), weight, wrapping, shadows, outlines, gradients, underlines, pill background |
 | `image` | PNG/JPEG/WebP with rounded corners and `fit` |
 | `svg` | Icons, lines and charts from SVG markup or a file, sharp at any scale |
-| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included |
+| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included. `smooth: true` makes the frames that slow motion lacks |
 | `group` | Move, scale, rotate, skew and tilt in 3D, fade, filter, blend, clip and mask a subtree |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 | `transition` | From one scene to another with a shader: dissolve, ripple, zoom blur, page flip... |
@@ -117,7 +117,8 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
   `light-leaks`, `gsap`, `rough-notation`, `three`, `skia`, `rive`, `effects` and more, and icon and chart packages such as lucide-react or d3.
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox, grid and tables, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `maskImage`.
-- Not in Remotion: `grade` (white balance, wheels, curves, one color at a time, `.cube` LUTs) and `chromaKey` (green screen) on any element.
+- Not in Remotion: `grade` (white balance, wheels, curves, one color at a time, `.cube` LUTs) and `chromaKey` (green screen) on any element, and `<Video smooth>`: slow motion with
+  the frames in between made on the GPU by following the motion.
 - `<svg>`, `<canvas>` (2D, WebGL and WebGPU), GLSL shaders, `<HtmlInCanvas>`, web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
 - `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never

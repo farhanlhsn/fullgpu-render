@@ -29,6 +29,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `vibrance`, `lift`, `gamma`, `gain`, eight `colors`, `curves` and `.cube` LUTs) and `chromaKey` (`color`, `tolerance`, `softness`, `spill`, `shrink`, and `view: "matte"` to
   see the cutout). Also in the Studio and the web player. No frame goes through the CPU. On an RTX 5060, a 1080p video renders at 283 fps with a key and at 278 with
   everything on, for 284 without, and a 4K one at 73 to 76 for 76. Layout JSON: optional `grade` steps in `filters`, and `.cube` files in `images`.
+- Smooth slow motion on the GPU: `smooth: true` on `video()` in the SDK and `smooth` on `<Video>` and `<OffthreadVideo>`. The frames that a slowed clip lacks are made by
+  following the motion between two of its frames (optical flow in WGSL), instead of repeating the last one. It works with a speed that changes, backwards, with
+  transparency and with files of an uneven frame rate, holds the picture at a cut, and also runs in the Studio and the web player. No frame goes through the CPU. On an
+  RTX 5060, 1080p footage at 25 fps, slowed to a quarter in a 60 fps video, renders at 302 fps for 397 without it (222 for 248 without the `zerocopy` feature).
+  Rebuilding the frames taken out of three real clips gives 25.9 to 31.8 dB (PSNR), for 18.9 to 25.8 when repeating. Layout JSON: optional `smooth` and `slack` on streams.
 - `fullgpu transcribe <audio or video> <out.json|.srt|.vtt|.txt>` and `transcribe()`: the words that are said and when, with Whisper large-v3-turbo on the GPU, in
   about a hundred languages and without uploading anything. The JSON is the `Caption[]` of `@remotion/captions`. A voice detector finds where someone speaks, so
   silence and music do not turn into made-up sentences, and it corrects the times of the words at every pause. On an RTX 5060, 8.5 minutes of speech take 18 s. The
