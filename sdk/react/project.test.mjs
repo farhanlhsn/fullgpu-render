@@ -193,7 +193,7 @@ test("un LUT puede ser un import, un archivo de public o una data: URL", async (
     const { images, warnings } = await compiled(p);
     assert.deepEqual(images.slice(0, 2).map((i) => i.file), ["../src/a.cube", "b c.cube"]);
     assert.equal(images.length, 3);
-    assert.equal(readFileSync(join(p.dir, "public", images[2].file), "utf8"), "LUT_1D_SIZE 2");
+    assert.equal(readFileSync(images[2].file, "utf8"), "LUT_1D_SIZE 2");
     assert.deepEqual(warnings, []);
   } finally {
     if (cache == null) delete process.env.XDG_CACHE_HOME;
