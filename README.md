@@ -79,7 +79,7 @@ them value by value against Remotion's own output. The implementation is written
 | `text` | Shaped text (bidi, Arabic, CJK, your own fonts), weight, wrapping, shadows, outlines, gradients, underlines, pill background |
 | `image` | PNG/JPEG/WebP with rounded corners and `fit` |
 | `svg` | Icons, lines and charts from SVG markup or a file, sharp at any scale |
-| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included. `smooth: true` makes the frames that slow motion lacks |
+| `video` | Clip with `from`, `durationInFrames`, `startFrom`, `playbackRate` and `fit: "cover"` cropping, decoded by NVDEC. Any file ffmpeg reads, HDR and transparent ones included. `smooth: true` makes the frames that slow motion lacks, and `stabilize` takes the shake out |
 | `group` | Move, scale, rotate, skew and tilt in 3D, fade, filter, blend, clip and mask a subtree, or show it through another layer (`matte`): a video inside a title |
 | `sequence` | Time-shifted subtree, like Remotion's `<Sequence>` |
 | `transition` | From one scene to another with a shader: dissolve, ripple, zoom blur, page flip... |
@@ -118,7 +118,7 @@ Measured on Linux. The remaining differences are the anti-aliasing of the letter
 - CSS: stylesheets, CSS modules, Tailwind 3 and 4, flexbox, grid and tables, gradients, borders, shadows, `calc()`, gradient and outlined text, words that move on their own,
   2D and 3D transforms, filters, `backdropFilter`, blend modes, `clipPath` and `mask` (images, gradients, several layers).
 - Not in Remotion: `grade` (white balance, wheels, curves, one color at a time, `.cube` LUTs) and `chromaKey` (green screen) on any element, `<Video smooth>`: slow motion with
-  the frames in between made on the GPU by following the motion, and `<Matte>`: a layer seen only through another, such as a video inside a title.
+  the frames in between made on the GPU by following the motion, `<Video stabilize>`: a handheld clip without its shake, and `<Matte>`: a layer seen only through another, such as a video inside a title.
 - `<svg>`, `<canvas>` (2D, WebGL and WebGPU), GLSL shaders, `<HtmlInCanvas>`, web fonts, media from URLs.
 - Form elements: `<button>`, `<input>` of every type, `<textarea>`, `<select>`, `<progress>`, `<fieldset>`, `<dialog>` and more, with the look of Chrome or your own.
 - `<iframe>` and `<IFrame>`: a picture of the page, taken with the Chrome, Chromium, Edge or Brave that you have (or the one in `FULLGPU_CHROME`). It is never
@@ -211,6 +211,18 @@ Finds the color correction that makes a clip look like it was shot with the came
 looks for what both show, even from another angle or closer, and compares those colors, so the rest of the picture can be different; when they have too little in common it
 says so and only brings the overall colors closer. On 64 shots with made-up differences of camera, an average difference of 5.9 goes down to 1.2 (below 2 is hard to see). It
 has not been measured with two real cameras side by side yet. From a program: `matchColor()`.
+
+## Steadying a shaky video
+
+```bash
+npx fullgpu stabilize walk.mp4 walk.json     # or walk-steady.mp4, a new video
+```
+
+Finds how the camera moved and writes what to do to each frame, ready for `<Video stabilize={steady} />` or `video({ stabilize })`: the original file is the one that is used, so
+nothing is encoded twice. What stood still stays still, a pan stays a pan without the shake, and somebody who walks by is not taken for the camera. It enlarges the picture as
+little as it can to hide the moving edges (20 % at most, `--max-zoom`). A minute of 1080p takes 3 s on an RTX 5060, or 7 s with the new video. On nine shots with a made-up
+shake, an average jolt of 5.9 pixels goes down to 0.5 (at 1280 pixels wide). **Of real handheld footage we only had one short clip**, where 1.9 goes down to 0.8. It does not undo
+the wobble of a rolling shutter or the blur of a shaken frame. From a program: `stabilize()`.
 
 ## Going on in a video editor
 

@@ -60,6 +60,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   colors; with too little in common it warns and only brings the overall colors closer. `--at` and `--reference-at` choose the moments, and `--preview` makes a picture of the
   before, the after and the reference. On 64 shots of films and videos with made-up differences of camera, an average difference of 5.9 (OKLab x 100) goes down to 1.2 when both
   show the same place, and to 1.4 when they share part of it. About 5 s.
+- `fullgpu stabilize <video> <out.json | out.mp4>` and `stabilize()`: a shaky handheld video that looks as if it had been shot on a tripod or on rails. The `.json` is for
+  `stabilize` on `video()`, `<Video>` and the other video components, which moves, turns and enlarges each frame of the original file, also at another speed, in slow motion with
+  `smooth` and with an uneven frame rate; the `.mp4` is the steady video with its sound. It follows the background and not what passes in front, each scene of the file goes on
+  its own, and it enlarges only what is needed, 20 % at most (`--max-zoom`). Also in the Studio, the web player and `fullgpu timeline`, where a clip that fills the frame can still be
+  edited. On nine shots with a made-up shake, an average jolt of 5.9 px (at 1280 px wide) goes down to 0.5. On an RTX 5060, a minute of 1080p takes 3 s. Tried on one real
+  handheld clip only.
 - `fullgpu timeline <entry> [CompositionId] <folder>` and `exportTimeline()`: a project for Adobe Premiere Pro or DaVinci Resolve (Final Cut Pro 7 XML). Videos, large images and
   sounds are clips of the original files, with their position, scale, rotation, crop, opacity, volume and speed, and fades between scenes are cross dissolves. The rest is rendered,
   each `<Sequence>` as a layer with transparency (PNG or ProRes 4444), with a warning for each video that could not be left as it is. Not tried inside those editors yet.

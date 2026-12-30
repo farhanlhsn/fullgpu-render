@@ -46,6 +46,7 @@ Every command prints exactly one JSON object on stdout. Engine logs go to stderr
   available, `check` still runs with estimated text sizes and says so in a warning: line breaks may then differ.
 - `transcribe` and `speak`: `{ ok, command, files, language, words, durationSeconds, seconds, warnings }`
 - `scenes`: `{ ok, command, files, count, fps, durationSeconds, seconds, warnings }`; without an output file, `scenes` (the list) instead of `files`
+- `stabilize`: `{ ok, command, files, zoom, shake: { before, after }, frames, durationSeconds, seconds, warnings }`
 - `timeline`: `{ ok, command, out, composition, width, height, fps, frames, clips: { videos, photos, layers, sounds }, files, seconds, warnings }`
 - `doctor`: `{ ok, command, checks: [{ ok, label, fix, optional }] }`
 
@@ -325,6 +326,38 @@ burnt out in both (a window, the sky), so that it stays white; `{}` means that t
 From a program, `matchColor()` does the same: `const { grade, by, shared, difference, warnings } = await matchColor({ input: "cam-b.mp4", reference: "cam-a.mp4" })`, with the
 options `at` and `referenceAt` (a second or `[from, to]`), `preview` (a file) and `signal`.
 
+## Steadying a shaky video
+
+`fullgpu stabilize` finds how the camera of a handheld clip moved and writes what to do to each frame so that it looks as if it had been shot on a tripod or on rails:
+
+```bash
+npx fullgpu stabilize public/walk.mp4 src/walk.json
+```
+
+```jsx
+import steady from "./walk.json";
+<Video src={staticFile("walk.mp4")} stabilize={steady} />
+```
+
+In the SDK, `video({ src: "walk.mp4", stabilize: JSON.parse(readFileSync("walk.json", "utf8")) })`. The original file is the one that is used, so nothing is encoded twice, and it
+goes with any trim, `playbackRate`, `at`, `smooth`, `loop`, `objectFit`, `grade` and the rest. The file has to be the same one: after cutting or converting it, run it again.
+With `.mp4`, `.mov`, `.mkv` or `.webm` instead of `.json` it writes the steady video, with its sound, for other programs. HDR comes out as SDR there.
+
+- What stood still stays still. A pan or a walk stays, without the shake. It follows the background, so a person who passes in front is not taken for the camera, unless they
+  cover nearly all of it.
+- To hide the moving edges it enlarges the picture, 20 % at most (`--max-zoom 1.2`), and less when that is enough: `zoom` in the result. What is near the edges can be lost: look at
+  stills, and lower `--max-zoom` if something important is. A higher one hides a stronger shake. There are never black edges.
+- `shake` is what changes the speed of the picture from one frame to the next, on average, in pixels of the file, before and after.
+- A file with several scenes is steadied one scene at a time. Where it could not follow the camera (a plain wall, the dark) it can still shake, and a warning says how much of the
+  video that is. A scene that is nearly all like that is left as it was.
+- It does not undo the wobble of a rolling shutter ("jello"), the blur of a frame that was shaken (it shows more when the picture no longer moves) or changes of perspective.
+- A `<Video>` with `effects` ignores it, with a warning: put the effects on a video that `fullgpu stabilize` has already written.
+- Measured on nine shots with a made-up shake: an average of 5.9 px at 1280 px wide goes down to 0.5. Tried on one real handheld clip only: 1.9 to 0.8. On an RTX 5060, a minute
+  of 1080p takes 3 s, or 7 s with the new video.
+
+From a program, `stabilize()` does the same: `const { steady, zoom, shake, warnings } = await stabilize({ input: "walk.mp4" })`, with the options `maxZoom` (`1.2`), `out` (a video to
+write), `signal` and `onProgress({ progress })`. `steady` is what goes in the `.json`.
+
 ## Going on in a video editor
 
 `fullgpu timeline` turns a composition into a project that Adobe Premiere Pro (File > Import) and DaVinci Resolve (File > Import > Timeline) read, for someone who wants to go
@@ -514,7 +547,7 @@ export default composition({ width: 1920, height: 1080, fps: 30, durationInFrame
   For a **speed that changes** pass `at`, the second of the file to show in this frame, instead of `startFrom` and `playbackRate`:
   `video({ src, at: interpolate(frame, [0, 60, 120], [0, 1, 5]), ... })`. It can stop and go backwards, and the sound follows it; `audio` takes it too.
   `transparent: false` drops the transparency of the file and `toneMapped: false` keeps HDR colors as stored (see Input videos).
-  `smooth: true` makes the frames that a slowed clip lacks (see Smooth slow motion).
+  `smooth: true` makes the frames that a slowed clip lacks (see Smooth slow motion), and `stabilize` takes the shake out (see Steadying a shaky video).
 - `audio({ src, from, startFrom, durationInSeconds, volume, playbackRate, preservePitch })`: `startFrom` in seconds. Any
   number of clips and files play together. `volume` (`1` by default, `0` is silence) is read on every frame, so
   `volume: interpolate(frame, [0, 30], [0, 1], { extrapolateRight: "clamp" })` is a fade; between two frames it moves in a
@@ -628,6 +661,7 @@ Semantics to keep in mind:
   `@remotion/media`'s `<Video>` and `<Audio>` and on `<Sequence>`, or a `<Sequence from={frame}>` with another `trimBefore` in every frame. It costs one decoder, and the
   sound follows the speed.
 - `smooth` on any of those videos makes the frames that a slowed clip lacks. Remotion does not have it (see Smooth slow motion).
+- `stabilize` on any of those videos takes the shake out of a handheld clip. Remotion does not have it (see Steadying a shaky video).
 - `<Matte by={...}>` of `fullgpu-render/matte` shows its children only through another layer. Remotion does not have it (see Track mattes).
 - `<Audio>` / `<Html5Audio>` / `@remotion/media` `<Audio>`, and the sound of the video components: any number of files at once,
   `trimBefore`/`trimAfter`, `playbackRate`, `muted`, `loop`, and `volume` as a number or as a function of the frame (0 is the

@@ -125,6 +125,10 @@ registerRoot(() => <Composition id="Title" component={Title} durationInFrames={1
   against the best looking one, import the JSON and pass it as `grade={grade}`. Look at the preview. If `by` is `"overall"` they had too little in common and it is only a rough
   guess: choose with `--at` and `--reference-at` seconds that show the same place or person. Do not guess the numbers of a `grade` by eye when there is a clip to match.
   Details in "Matching the color of two clips" of the reference.
+- A shaky handheld clip: run `npx fullgpu stabilize public/walk.mp4 src/walk.json --json`, import the JSON and pass it as `<Video stabilize={steady}>` (`stabilize` in the
+  SDK's `video()`), with the same file and any trim or speed. It enlarges the picture up to 20 %, so check with stills that nothing important is lost at the edges, and lower
+  `--max-zoom` if it is. Read `warnings`: they say where it still shakes. Do not use it on footage from a tripod or on a shake that is there on purpose. Details in "Steadying a
+  shaky video" of the reference.
 - When someone wants to go on in Premiere Pro or DaVinci Resolve: run `npx fullgpu timeline src/index.tsx MyVideo project/ --json` and give them the whole folder. Name every
   `<Sequence>` first, because those names are what they see on the tracks. Read `warnings`: each one is a video that was rendered and cannot be edited there, with the reason. Say
   that texts and effects are rendered layers. It has not been tried inside those editors yet: ask them to check that it opens. Details in "Going on in a video editor" of the reference.
