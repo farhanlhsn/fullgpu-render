@@ -29,7 +29,7 @@ export function needs(draws, out = { texts: [], images: [], svgs: [], luts: [] }
       if (d.text) needs([d.text], out);
     }
     for (const f of [...(d.filters ?? []), ...(d.backdrop?.filters ?? [])]) if (f.kind === "grade" && f.image != null) out.luts.push(f.image);
-    for (const inside of [d.draws, d.before, d.after]) if (inside) needs(inside, out);
+    for (const inside of [d.draws, d.before, d.after, d.matte?.draws]) if (inside) needs(inside, out);
   }
   return out;
 }

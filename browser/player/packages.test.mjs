@@ -55,6 +55,7 @@ import { getAudioDurationInSeconds, useAudioData, visualizeAudio } from "@remoti
 import { preloadImage } from "@remotion/preload";
 import { LightLeak } from "@remotion/light-leaks";
 import { blur } from "@remotion/effects/blur";
+import { Matte } from "fullgpu-render/matte";
 import photo from "./photo.png";
 
 preloadImage(photo)();
@@ -135,7 +136,10 @@ const both = (presentation) => () => <TransitionSeries>
 </TransitionSeries>;
 const [Custom, Whip, RippleFx] = [lanes({}), blurSlide(), ripple({ effects: [invert()] })].map(both);
 
-const all = { Gl, HtmlFx, Paint, Custom, Whip, RippleFx, Data, Transitions, Shader, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
+const Matted = () => <><Matte by={<Box width={useCurrentFrame() * 10} color="#ffffff" />} mode="luma" style={{ width: 50, background: "#0000ff" }} />
+  <div style={{ position: "absolute", left: 50, width: 30, height: 40, background: "#ff0000", mask: "url(" + staticFile("dot.png") + ")" }} /></>;
+
+const all = { Matted, Gl, HtmlFx, Paint, Custom, Whip, RippleFx, Data, Transitions, Shader, Blur, Layout, Gifs, Lotties, Sound, Imported, Canvas, Effect, Css, Missing };
 registerRoot(() => <>{Object.entries(all).map(([id, component]) => <Composition key={id} id={id} component={component} width={80} height={40} fps={30} durationInFrames={16} />)}</>);`,
 };
 
@@ -194,6 +198,7 @@ test("cada paquete de Remotion pinta en una página lo mismo que al renderizar, 
       ["Canvas", 4, [36, 44], [RED, BLACK]],
       ["Effect", 0, [40], [BLUE]],
       ["Css", 0, [10, 30, 60], [[128, 128, 0], RED, BLUE]],
+      ["Matted", 3, [20, 36, 60], [BLUE, BLACK, [128, 0, 0]]],
       ["Gl", 4, [20, 60], [BLACK, GREEN]],
       ["HtmlFx", 4, [36, 44], [[255, 255, 0], [0, 255, 255]]],
       ["Paint", 2, [36, 44, 66], [BLACK, BLUE, RED]],

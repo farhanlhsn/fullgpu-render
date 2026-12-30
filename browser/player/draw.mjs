@@ -62,7 +62,7 @@ const KNOWN = {
   image: ["id", "quad", "radius", "opacity"],
   svg: ["id", "x", "y", "scale", "opacity"],
   paint: ["rect", "radii", "opacity", "color", "gradient", "image", "svg", "tile", "step", "border", "under", "shadow", "text"],
-  group: ["draws", "rotate", "matrix", "blur", "opacity", "clip", "mask", "filters", "backdrop", "blend", "isolate"],
+  group: ["draws", "rotate", "matrix", "blur", "opacity", "clip", "mask", "matte", "filters", "backdrop", "blend", "isolate"],
   transition: ["effect", "rect", "progress", "params", "colors", "opacity", "before", "after"],
 };
 const KNOWN_SETS = Object.fromEntries(Object.entries(KNOWN).map(([k, v]) => [k, new Set(["kind", ...v])]));
@@ -93,7 +93,7 @@ const halvings = (sigma) => (sigma > MAX_SIGMA ? Math.ceil(Math.log2(sigma / MAX
 const mostHalvings = (filters) => Math.max(0, ...filters.map((f) => halvings(f.kind === "blur" || f.kind === "shadow" ? f.sigma : 0)));
 
 /** Papeles de las texturas de una capa: los filtros de su contenido usan del 0 al 9 y los de lo que tiene detrás, los diez siguientes. */
-const [BACKDROP, COPY, SUM, BEFORE, AFTER] = [10, 20, 21, 22, 23];
+const [BACKDROP, COPY, SUM, BEFORE, AFTER, MATTE, MATTED] = [10, 20, 21, 22, 23, 24, 25];
 
 // ---------- Grabación ----------
 
@@ -190,6 +190,10 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
           if (b) b = spread(b, m);
         }
         if (d.backdrop) b = b ? union(b, turned(d.backdrop.rect, inner)) : turned(d.backdrop.rect, inner);
+        if (b && d.matte && !d.matte.invert) {
+          const open = bounds(d.matte.draws, inner);
+          b = open && overlap(b, open);
+        }
         if (b && d.clip) b = overlap(b, turnedBox(inner, d.clip.rect));
         if (b && isEmpty(b)) b = null;
       } else if (d.quad ?? d.rect) b = turned(d.quad ?? d.rect);
@@ -284,7 +288,7 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
 
   /** Un grupo; `alone`: sin mezclarlo, que ya lo hará quien pinta la capa en que va. */
   function group(d, turn, to, depth, alone = false) {
-    const { blur = 0, opacity = 1, mask, filters = [], backdrop, isolate } = d;
+    const { blur = 0, opacity = 1, mask, matte, filters = [], backdrop, isolate } = d;
     const blend = alone ? "normal" : (d.blend ?? "normal");
     const inner = place(turn, d);
     let clip = to.clip;
@@ -295,8 +299,8 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
       if (!clip) return layer({ alone: d }, turn, { blend }, to, depth);
     }
     const target = { ...to, clip };
-    if (blur > MIN_SIGMA || opacity < 1 || mask || filters.length || blend !== "normal" || isolate) {
-      return layer({ draws: d.draws }, inner, { sigma: blur, opacity, mask, filters, backdrop, blend }, target, depth);
+    if (blur > MIN_SIGMA || opacity < 1 || mask || matte || filters.length || blend !== "normal" || isolate) {
+      return layer({ draws: d.draws }, inner, { sigma: blur, opacity, mask, matte, filters, backdrop, blend }, target, depth);
     }
     if (backdrop) behind(backdrop, inner, target, target, depth);
     paint(d.draws, inner, target, depth);
@@ -448,7 +452,7 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
    * Todo en px del lienzo, con el giro ya aplicado (una gaussiana es igual en todas las direcciones), salvo que haya que difuminar
    * algo deformado: entonces la capa se pinta sin deformar y se deforma al mezclarla.
    */
-  function layer({ draws: list, alone }, turn, { sigma = 0, opacity = 1, mask, filters = [], backdrop, blend = "normal" }, to, depth) {
+  function layer({ draws: list, alone }, turn, { sigma = 0, opacity = 1, mask, matte, filters = [], backdrop, blend = "normal" }, to, depth) {
     list ??= [alone];
     let steps = [...(sigma > 0 ? [{ kind: "blur", sigma }] : []), ...known(filters)];
     const reach = reachOf(steps);
@@ -474,6 +478,12 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
       if (back && isAffine(back)) a = projected(back, [seen[0], seen[1], seen[2] - seen[0], seen[3] - seen[1]]) ?? b;
       else a = overlap(b, [b[0], b[1], b[0] + maxSide - 2 * f, b[1] + maxSide - 2 * f]);
     }
+    if (matte && !matte.invert) {
+      // De lo que tapa un matte no hace falta nada.
+      const open = bounds(matte.draws, turn);
+      a = open && overlap(a, open);
+      if (!a || isEmpty(a)) return;
+    }
     const span = (k) => {
       const m = Math.max(0, Math.min(reach, (maxSide - (a[k + 2] - a[k])) / 2 - f));
       const lo = Math.max(b[k] - reach, a[k] - m);
@@ -490,9 +500,20 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
     if (alone) group(alone, turn, inner, depth + 1, true);
     else paint(list, turn, inner, depth + 1);
 
-    const { tex, dims, gain } = filtered(steps, src, full, depth, 0);
+    let { tex, dims, gain } = filtered(steps, src, full, depth, 0);
+    if (matte) [tex, dims] = [matted(matte, turn, tex, dims, inner.area, full, depth), full];
     const quad = [x0, y0, ...full];
     mix(tex, dims, { quad, rect: quad, params: [0, 1, opacity * gain, 0], ...maskFields(mask, turn) }, see, blend, to, depth);
+  }
+
+  /** Una capa, que cubre `area` del lienzo, por lo que deja ver un matte; sale a su tamaño (`full`). */
+  function matted({ draws: list, luma, invert }, turn, tex, dims, area, full, depth) {
+    const by = layerTexture(depth, 0, MATTE, full);
+    start(by);
+    paint(list, turn, onLayer(by, area), depth + 1);
+    const dst = layerTexture(depth, 0, MATTED, full);
+    filter("fs_matte", tex, dims, dst, full, { rect: partOf(by, full), params: [luma ? 1 : 0, invert ? 1 : 0, 0, 0] }, { 3: by });
+    return dst;
   }
 
   /** Las dos escenas, cada una en su textura, y de ahí a `to` con el shader del efecto (ver transitions.wgsl). */
@@ -522,7 +543,7 @@ export function record(draws, { width, height, struct, paintStruct, slot, paintS
       return old;
     }
     const size = (v, was = 0) => Math.max(was, Math.min(maxSide, Math.ceil(v / 256) * 256));
-    const next = { layer: key, w: size(w, old?.w), h: size(h, old?.h), wide: !(level === 0 && [0, BEFORE, AFTER].includes(role)), used: true, was: old };
+    const next = { layer: key, w: size(w, old?.w), h: size(h, old?.h), wide: !(level === 0 && [0, BEFORE, AFTER, MATTE].includes(role)), used: true, was: old };
     layers.set(key, next);
     return next;
   }

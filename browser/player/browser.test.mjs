@@ -138,6 +138,24 @@ test("la corrección de color y el chroma key pintan lo mismo que en el motor", 
   });
 });
 
+// De 20 en 20 px, un rojo sobre azul por el que deja ver la mitad de arriba: su alfa, al revés, lo claro que es y con un desenfoque.
+const MATTED = `
+const box = (y, height, color) => ({ type: "rect", x: 0, y, width: 20, height, color });
+const cut = (x, matte, more) => ({ type: "group", x, matte, ...more, children: box(0, 40, "#ff0000") });
+const half = box(0, 20, "#ffffff80");
+export default { width: 160, height: 40, fps: 30, durationInFrames: 60, background: "#0000ff", render: () => [
+  cut(0, box(0, 20, "#000000")), cut(20, half), cut(40, { by: half, invert: true }), cut(60, { by: box(0, 20, "#00ff00"), mode: "luma" }),
+  cut(80, { by: [box(0, 40, "#ffffff"), box(0, 20, "#000000")], mode: "luma" }), cut(100, box(0, 20, "#000000"), { opacity: 0.5, blend: "screen" }), cut(120, []),
+] };`;
+test("un matte deja ver lo mismo que en el motor", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
+  inBrowser({ video: MATTED, width: 160, points: [10, 30, 50, 70, 90, 110, 130].flatMap((x) => [[x, 10], [x, 30]]), body: `<fullgpu-player src="player.js" style="width: 160px"></fullgpu-player>` }, async (page) => {
+    await page.evaluate(`until(() => window.e && seen.length)`);
+    const got = await page.evaluate("pixels(5)");
+    const [red, blue, half] = [[255, 0, 0], [0, 0, 255], [128, 0, 127]];
+    assert.ok(near(got, [red, blue, half, blue, half, red, [182, 0, 73], blue, blue, red, [128, 0, 255], blue, blue, blue]), JSON.stringify(got));
+    assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
+  }));
+
 test("de cada vídeo se ve el fotograma que ya ha empezado, vaya a la velocidad que vaya", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
   inBrowser({
     video: MOVING, width: 64, points: [6, 18, 30].flatMap((y) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => [i * 8 + 4, y])), body: `<fullgpu-player src="player.js" style="width: 64px"></fullgpu-player>`,

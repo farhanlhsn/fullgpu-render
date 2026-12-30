@@ -15,6 +15,8 @@ test("needs recorre también los grupos", () => {
   const draws = [{ kind: "text", id: "a" }, { kind: "group", draws: [{ kind: "image", id: "b" }, { kind: "group", draws: [{ kind: "svg", id: "c", scale: 2 }] }] }, { kind: "shape" }];
   assert.deepEqual(needs(draws), { texts: [["a", 1]], images: ["b"], svgs: [["c", 2]], luts: [] });
   const lut = { kind: "group", filters: [{ kind: "blur", sigma: 1 }, { kind: "grade", effect: "lut", values: [], image: "l" }], draws };
+  const matte = { kind: "group", draws: [{ kind: "image", id: "b" }], matte: { draws: [{ kind: "text", id: "t" }] } };
+  assert.deepEqual(needs([matte]), { texts: [["t", 1]], images: ["b"], svgs: [], luts: [] });
   assert.deepEqual(needs([lut]), { texts: [["a", 1]], images: ["b"], svgs: [["c", 2]], luts: ["l"] });
 });
 

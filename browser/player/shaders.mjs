@@ -447,6 +447,12 @@ let s = textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * d.params.z;\n\
 let a = textureSampleLevel(under, samp, (v.uv - d.rect.xy) * d.rect.zw, 0.0).a * d.params.z * d.color.a;\n\
 return s + vec4f(d.color.rgb * a, a) * (1.0 - s.a);\n\
 }\n\
+@fragment\n\
+fn fs_matte(v: VOut) -> @location(0) vec4f {\n\
+let m = textureSampleLevel(under, samp, v.uv * d.rect.zw, 0.0);\n\
+let open = clamp(select(m.a, dot(m.rgb, vec3f(0.2126, 0.7152, 0.0722)), d.params.x > 0.5), 0.0, 1.0);\n\
+return textureSampleLevel(img, samp, video_uv(v.uv), 0.0) * select(open, 1.0 - open, d.params.y > 0.5);\n\
+}\n\
 fn lum(c: vec3f) -> f32 {\n\
 return dot(c, vec3f(0.3, 0.59, 0.11));\n\
 }\n\

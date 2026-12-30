@@ -103,6 +103,22 @@ test("opacidad y máscara pasan por una capa; el desenfoque grande se hace reduc
   assert.deepEqual(field(blurred, 5, "quad"), [436, 436, 228, 176], "3 sigmas alrededor, en múltiplos de 4");
 });
 
+test("un matte se pinta aparte, solo donde deja ver, y la capa pasa por él antes de mezclarse", () => {
+  const full = shape({ quad: [0, 0, 800, 600], rect: [0, 0, 800, 600] });
+  const by = shape({ quad: [100, 50, 60, 40], rect: [100, 50, 60, 40] });
+  const at = (matte, more) => run([{ kind: "group", matte, draws: [full], ...more }]);
+  const r = at({ draws: [by] });
+  assert.deepEqual(r.passes.map(steps), ["", "fs_shape", "fs_shape", "fs_matte", "fs_layer"]);
+  assert.deepEqual(r.passes.map((p) => p.target.layer), [undefined, "0/0/0", "0/0/24", "0/0/25", undefined]);
+  assert.deepEqual(r.passes.slice(1, 4).map((p) => p.target.wide), [false, false, true]);
+  assert.deepEqual([field(r, 3, "quad"), field(r, 2, "params").slice(0, 2), field(r, 2, "rect")], [[99, 49, 62, 42], [0, 0], [0, 0, 62 / 256, 42 / 256].map(Math.fround)]);
+  assert.deepEqual(field(at({ draws: [by], luma: true, invert: true }), 2, "params").slice(0, 2), [1, 1]);
+  assert.deepEqual(field(at({ draws: [by], invert: true }), 3, "quad"), [0, 0, 801, 601], "al revés hace falta todo");
+  assert.equal(at({ draws: [] }).passes.length, 1);
+  assert.deepEqual(at({ draws: [], invert: true }).passes.map(steps), ["", "fs_shape", "", "fs_matte", "fs_layer"]);
+  assert.deepEqual(field(at({ draws: [by] }, { blur: 5 }), 5, "quad"), [84, 34, 92, 72], "con lo que hace falta alrededor para difuminar");
+});
+
 test("las capas se reutilizan y solo crecen", () => {
   const layers = new Map();
   const at = (w) => run([{ kind: "group", opacity: 0.5, draws: [shape({ quad: [0, 0, w, 50] })] }], { layers }).passes[1].target;

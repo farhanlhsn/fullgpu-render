@@ -14,7 +14,7 @@ const MODULES = [
   { test: /^fs_paint/, files: ["compose", "paint"] },
   { test: /^tr_/, files: ["compose", "transitions"] },
   { test: /^gr_/, files: ["compose", "grade"] },
-  { test: /^fs_(warped|grab|backdrop|color|shadow|blend)$/, files: ["compose", "effects"] },
+  { test: /^fs_(warped|grab|backdrop|color|shadow|matte|blend)$/, files: ["compose", "effects"] },
   { test: /^fs_video$/, files: ["compose", "video_frame", "video_external"] },
   { test: /./, files: ["compose", "video_frame"] },
 ];
