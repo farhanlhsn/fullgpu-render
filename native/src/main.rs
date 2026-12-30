@@ -5,6 +5,8 @@
 //!      fullgpu-render --serve <carpeta raíz de medios>   (fotogramas sueltos bajo demanda, para la vista previa: ver serve.rs)
 //!      fullgpu-render --audio     (como --stream, pero solo saca el sonido y no abre la GPU)
 //!      fullgpu-render --scenes <vídeo>   (dónde cambia de escena: ver scenes.rs)
+//!      fullgpu-render --motion <vídeo>   (cómo se mueve su cámara: ver motion.rs)
+//!      fullgpu-render --subjects <vídeo> <caras.onnx> <cosas.onnx>   (quién sale y dónde: ver subjects.rs)
 //!      fullgpu-render --measure   (mide textos para el layout: una línea JSON por texto)
 //! Imprime en stdout un JSON con las métricas.
 
@@ -24,6 +26,7 @@ mod layout;
 mod matrix;
 mod moments;
 mod motion;
+mod net;
 mod p3;
 mod paint;
 mod picture;
@@ -36,6 +39,7 @@ mod sharp;
 mod skim;
 mod smooth;
 mod source;
+mod subjects;
 mod svg;
 mod text;
 mod warn;
@@ -61,12 +65,14 @@ fn main() -> anyhow::Result<()> {
         Some("--serve") if args.len() == 3 => serve::serve(&args[2], std::io::BufReader::new(std::io::stdin()), std::io::stdout()),
         Some("--scenes") if args.len() == 3 => scenes::serve(&args[2], std::io::stdout()),
         Some("--motion") if args.len() == 3 => motion::serve(&args[2], std::io::stdout()),
+        Some("--subjects") if args.len() == 5 => subjects::serve(&args[2], &args[3], &args[4], std::io::stdout()),
         _ => {
             anyhow::ensure!(args.len() == 4, "usage: fullgpu-render <layout.json> <media root> <out.mp4>
        fullgpu-render --stream   (layout as JSON lines on stdin)
        fullgpu-render --serve <media root>  (requests as JSON lines on stdin)
        fullgpu-render --scenes <video>
        fullgpu-render --motion <video>
+       fullgpu-render --subjects <video> <faces.onnx> <things.onnx>
        fullgpu-render --measure  (TextSpec JSON lines on stdin)");
             let t = Instant::now();
             let mut layout = layout::Layout::parse(&std::fs::read_to_string(&args[1])?)?;

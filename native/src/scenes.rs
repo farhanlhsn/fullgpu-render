@@ -525,7 +525,7 @@ pub fn scan(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow::R
         move || probe::beats(&path, track)
     });
     let mut finder = Finder::new(source.fps);
-    skim::read(path, &source, 1, false, Thumb::new, |thumbs| {
+    skim::read(path, &source, 1, false, |_, w, h, nv12| Thumb::new(w, h, nv12), |thumbs| {
         finder.add(thumbs);
         told(finder.end(), expected);
     })?;

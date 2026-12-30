@@ -1,9 +1,12 @@
-//! Leer un vídeo entero en pequeño, para mirar qué hay en él (scenes.rs, motion.rs): la GPU decodifica y encoge los fotogramas, y los núcleos
+//! Leer un vídeo entero en pequeño, para mirar qué hay en él (scenes.rs, motion.rs, subjects.rs): la GPU decodifica y encoge los fotogramas, y los núcleos
 //! se los reparten según llegan.
 
-use crate::ffmpeg::{from_frame, Frames};
+use crate::ffmpeg::{self, from_frame, Frames};
 use crate::layout::Stream;
+use crate::probe;
+use crate::scenes::Change;
 use crate::source::{Packing, Source};
+use serde_json::{json, Value};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -75,9 +78,9 @@ pub fn source(path: &str) -> anyhow::Result<Source> {
     Ok(Source { rich: false, ..Source::probe(path)?.opaque().raw() })
 }
 
-/// Lee un vídeo entero. `work` hace algo con cada fotograma (ancho, alto y NV12, como está guardado: sin enderezar), y `take` recibe, en
-/// orden, un puñado de lo que sale. `every`: todos los del archivo, vayan al ritmo que vayan; si no, los que se ven a sus fps.
-pub fn read<T: Send>(path: &str, source: &Arc<Source>, by: u32, every: bool, work: impl Fn(usize, usize, &[u8]) -> T + Sync, mut take: impl FnMut(Vec<T>)) -> anyhow::Result<()> {
+/// Lee un vídeo entero. `work` hace algo con cada fotograma (su número, ancho, alto y NV12, como está guardado: sin enderezar), y `take`
+/// recibe, en orden, un puñado de lo que sale. `every`: todos los del archivo, vayan al ritmo que vayan; si no, los que se ven a sus fps.
+pub fn read<T: Send>(path: &str, source: &Arc<Source>, by: u32, every: bool, work: impl Fn(usize, usize, usize, &[u8]) -> T + Sync, mut take: impl FnMut(Vec<T>)) -> anyhow::Result<()> {
     let (w, h, halve) = small(source.size, by);
     let stream = Stream { file: path.into(), halve, source: source.clone(), ..Default::default() };
     let stream = if source.sideways() { Stream { w: h, h: w, ..stream } } else { Stream { w, h, ..stream } };
@@ -95,14 +98,59 @@ pub fn read<T: Send>(path: &str, source: &Arc<Source>, by: u32, every: bool, wor
             break;
         }
     });
+    let mut before = 0;
     for part in rx {
         let part = part?;
         take(many(0..part.len(), |i| match source.packing() {
-            Packing::Rgba => work(w, h, &nv12(&part[i], w, h)),
-            _ => work(w, h, &part[i]),
+            Packing::Rgba => work(before + i, w, h, &nv12(&part[i], w, h)),
+            _ => work(before + i, w, h, &part[i]),
         }));
+        before += part.len();
     }
     reader.join().map_err(|_| anyhow::anyhow!("the reader of {path} stopped"))
+}
+
+/// El ritmo de un vídeo del que hacen falta todos los fotogramas, vayan como vayan.
+pub struct Beats {
+    /// El segundo de cada uno, si se sabe.
+    list: Option<Vec<f64>>,
+    /// Los que tiene de media en un segundo.
+    pub pace: f64,
+    /// Los que se esperan.
+    pub expected: Option<usize>,
+}
+
+impl Beats {
+    pub fn of(path: &str, source: &Source) -> Self {
+        let list = probe::beats(path, source.track).filter(|b| b.len() > 1);
+        let (pace, expected) = match &list {
+            Some(b) => ((b.len() - 1) as f64 / (b[b.len() - 1] - b[0]), Some(b.len())),
+            None => (source.fps, source.end.map(|end| ((end - source.start) * source.fps).round() as usize)),
+        };
+        Self { list, pace, expected }
+    }
+
+    /// Si `read` los tiene que dar todos.
+    pub fn uneven(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// Lo que hace falta para saber qué fotograma se ve en cada momento, el tamaño del vídeo ya derecho y dónde cambia de escena: `seen` son los
+    /// fotogramas que han salido. `times`, si no van a un ritmo fijo, es el segundo en el que se empieza a ver cada uno.
+    pub fn told(self, source: &Source, seen: usize, cuts: &[Change]) -> Value {
+        const EXACT: f64 = 2e-5;
+        let slack = ffmpeg::slack(source);
+        let (w, h) = source.size;
+        let [width, height] = if source.sideways() { [h, w] } else { [w, h] }.map(f64::from);
+        let cuts: Vec<_> = cuts.iter().map(|c| json!({ "from": c.from, "to": c.to, "kind": c.kind.name() })).collect();
+        let mut found = json!({ "fps": source.fps, "start": source.start, "slack": slack, "width": width, "height": height, "frames": seen, "cuts": cuts });
+        // Si no salen tantos como dice el archivo (los hay que guardan cada campo aparte), valen los fps que declara.
+        let even = |(i, t): (usize, &f64)| (t - source.start - i as f64 / source.fps).abs() <= EXACT;
+        if let Some(list) = self.list.filter(|b| (b.len() == seen || !source.steady) && !b.iter().enumerate().all(even)) {
+            found["times"] = list.iter().take(seen).map(|t| ((t - slack) * 1e6).round() / 1e6).collect();
+        }
+        found
+    }
 }
 
 #[cfg(test)]

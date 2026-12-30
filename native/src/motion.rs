@@ -4,9 +4,7 @@
 //! cada zona vale según lo que lleva haciendo lo mismo que la cámara.
 
 use crate::scenes::{Finder, Thumb};
-use crate::skim::{self, many};
-use crate::source::Source;
-use crate::{ffmpeg, probe};
+use crate::skim::{self, many, Beats};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::Arc;
@@ -366,24 +364,12 @@ fn agree(pairs: &[Pair], worth: &[f64], width: f64) -> Option<Motion> {
     Some(found)
 }
 
-/// Los segundos en los que se empieza a ver cada fotograma, si no son los que tocan a un ritmo fijo.
-fn uneven(source: &Source, beats: &[f64]) -> Option<Vec<f64>> {
-    const EXACT: f64 = 2e-5;
-    let slack = ffmpeg::slack(source);
-    let even = |(i, t): (usize, &f64)| (t - source.start - i as f64 / source.fps).abs() <= EXACT;
-    (!beats.iter().enumerate().all(even)).then(|| beats.iter().map(|t| ((t - slack) * 1e6).round() / 1e6).collect())
-}
-
 /// Cómo se mueve la cámara de un vídeo, y dónde cambia de escena. `told`: cuántos fotogramas se han mirado y, si se sabe, cuántos hay.
 /// `motions[i]`: dónde se ve en el fotograma i + 1 el centro del i (en anchos, desde el centro), lo que ha girado la imagen (en radianes) y el
 /// logaritmo de lo que ha crecido; null si no se sabe. `times`, si no van a un ritmo fijo, es el segundo de cada fotograma.
 pub fn measure(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow::Result<Value> {
     let source = Arc::new(skim::source(path)?);
-    let beats = probe::beats(path, source.track).filter(|b| b.len() > 1);
-    let (pace, expected) = match &beats {
-        Some(b) => ((b.len() - 1) as f64 / (b[b.len() - 1] - b[0]), Some(b.len())),
-        None => (source.fps, source.end.map(|end| ((end - source.start) * source.fps).round() as usize)),
-    };
+    let beats = Beats::of(path, &source);
     // Los fotogramas llegan sin enderezar.
     let (w, h, _) = skim::small(source.size, BY);
     let stored = [source.size.0 as f64, source.size.1 as f64];
@@ -396,12 +382,12 @@ pub fn measure(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow
     };
     let size = [width * scale, height * scale];
 
-    let mut finder = Finder::new(pace);
+    let mut finder = Finder::new(beats.pace);
     let mut trust = Trust::new(size);
     let mut views: Vec<View> = Vec::new();
     let mut motions = Vec::new();
     let mut seen = 0;
-    skim::read(path, &source, BY, beats.is_some(), |w, h, nv12| (Thumb::shrunk(w, h, BY as usize, nv12), View::new(w, h, nv12)), |part| {
+    skim::read(path, &source, BY, beats.uneven(), |_, w, h, nv12| (Thumb::shrunk(w, h, BY as usize, nv12), View::new(w, h, nv12)), |part| {
         seen += part.len();
         let (thumbs, more): (Vec<_>, Vec<_>) = part.into_iter().unzip();
         finder.add(thumbs);
@@ -409,16 +395,10 @@ pub fn measure(path: &str, mut told: impl FnMut(usize, Option<usize>)) -> anyhow
         let found = many(1..views.len().max(1), |i| (pairs(&views[i - 1], &views[i], place), views[i - 1].corners.len()));
         motions.extend(trust.motions(&found).into_iter().map(|m| m.map(|m| m.told(size[0]))));
         views.drain(..views.len().saturating_sub(1));
-        told(seen, expected);
+        told(seen, beats.expected);
     })?;
-    // Si no salen tantos como dice el archivo (los hay que guardan cada campo aparte), valen los fps que declara.
-    let times = beats.filter(|b| b.len() == seen || !source.steady).and_then(|b| uneven(&source, &b));
-    let cuts: Vec<_> = finder.finish().iter().map(|c| json!({ "from": c.from, "to": c.to, "kind": c.kind.name() })).collect();
-    let mut found = json!({ "fps": source.fps, "start": source.start, "slack": ffmpeg::slack(&source), "width": width, "height": height, "frames": seen, "motions": motions, "cuts": cuts });
-    if let Some(mut times) = times {
-        times.truncate(seen);
-        found["times"] = times.into();
-    }
+    let mut found = beats.told(&source, seen, &finder.finish());
+    found["motions"] = motions.into();
     Ok(found)
 }
 
@@ -438,6 +418,8 @@ pub fn serve(path: &str, mut out: impl Write) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::feed::Cancel;
+    use crate::ffmpeg;
+    use crate::source::Source;
 
     const W: usize = 640;
     const H: usize = 360;
