@@ -396,6 +396,47 @@ test("reframe elige el trozo de cualquier vídeo, también congelado, y con efec
   assert.ok(said.includes("reframe does nothing in a <Video> with effects: put the effects on a video that fullgpu reframe has already written"), said.join());
 });
 
+test("<Tracked> pega lo suyo a lo que se ha seguido, con el sitio, el tiempo y el trozo de su vídeo", async () => {
+  const file = join(mkdtempSync(join(tmpdir(), "fullgpu-test-")), "v.mkv");
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=128x64:r=30:d=0.5", "-c:v", "ffv1", file]);
+  const paths = { fps: 30, start: 0, width: 128, height: 64, frames: 40, tracks: [
+    { kind: "box", name: "ball", from: 0, size: [32, 16], frames: Array.from({ length: 40 }, (_, i) => [0.5 + i / 128, 0.5, 1, 0]) },
+    { kind: "face", from: 5, size: [8, 8], frames: [[0.25, 0.5, 2, 0]] },
+  ] };
+  const crop = { fps: 30, start: 0, aspect: 1, frames: Array.from({ length: 40 }, () => [0.75, 0.5]) };
+  const files = { "paths.json": JSON.stringify(paths), "crop.json": JSON.stringify(crop), "public/v.mkv": readFileSync(file) };
+  const index = root(
+    `const v = { src: staticFile("v.mkv"), by: paths, style: { position: "absolute", left: 10, top: 20, width: 256, height: 128 } };
+     const dot = <div style={{ position: "absolute", left: "50%", top: 0, width: 4, height: "100%", background: "red" }} />;
+     const full = { src: v.src, style: { width: 64, height: 32, objectFit: "fill" } };
+     return <>
+       <Tracked {...v} only="ball">{dot}</Tracked>
+       <Tracked {...v} trimBefore={5}>{(t) => <div style={{ width: t.width, height: 2, background: t.kind === "face" ? "blue" : "lime" }} />}</Tracked>
+       <Freeze frame={5}><Tracked {...v} only="face">{dot}</Tracked></Freeze>
+       <Sequence from={0} durationInFrames={1}><Tracked {...v} only="ball" playbackRate={(f) => 1 + f} reframe={crop} style={{ position: "absolute", width: 128, height: 128 }}>{dot}</Tracked></Sequence>
+       <Tracked {...v} only="nobody">{dot}</Tracked>
+       <AbsoluteFill><Video {...full} /><Tracked {...full} by={paths} only="ball">{dot}</Tracked></AbsoluteFill>
+     </>;`,
+    `import { AbsoluteFill, Freeze, Sequence, Video } from "remotion"; import { Tracked } from "fullgpu-render/track"; import paths from "./paths.json"; import crop from "./crop.json";`,
+  );
+  const { frames, warnings, streams } = await compiled(await project({ "index.jsx": index, ...files }));
+  assert.deepEqual([warnings, streams.length], [[], 1]);
+  const shown = (draws) => draws.flatMap((d) => (d.draws ? shown(d.draws) : [d]));
+  // El vídeo se ve al doble. La bola va de (48, 24) a (80, 40) del vídeo; su raya empieza en el medio y mide 4 px de los suyos.
+  assert.deepEqual(shown(frames[0].draws).map((d) => d.quad ?? d.rect), [
+    [10 + 128, 20 + 48, 8, 32],
+    [10 + 96 + 10, 20 + 48, 64, 4],
+    [10 + 64 - 16, 20 + 64 - 16, 32, 8],
+    [10 + 64, 20 + 64 - 16, 16, 32],
+    [-128 + 128, 48, 8, 32],
+    // Encima de su vídeo, aunque los dos estén en el flujo.
+    [0, 0, 64, 32],
+    [32, 12, 2, 8],
+  ]);
+  const wrong = root(`return <Tracked src={staticFile("v.mkv")} by="paths.json" style={{ width: 10, height: 10 }}>x</Tracked>;`, `import { Tracked } from "fullgpu-render/track";`);
+  await assert.rejects(async () => compiled(await project({ "index.jsx": wrong, ...files })), /by takes the contents of the \.json that "fullgpu track" writes/);
+});
+
 test("@remotion/media-parser lee del disco lo que da staticFile(), y las URL como siempre", async () => {
   const index = root(`return <p>{typeof other} {seen.join(" | ")}</p>;`, `import { parseMedia, downloadAndParseMedia, other } from "@remotion/media-parser";
     const seen = [];

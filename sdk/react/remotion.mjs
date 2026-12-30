@@ -298,7 +298,7 @@ export function media(tag, props) {
   const { src, trimBefore, trimAfter, startFrom, endAt, playbackRate: own = 1, preservePitch = true, muted = false, volume = 1, slack = 0, loop, loopVolumeCurveBehavior = "repeat", ...rest } = props;
   const t = timeline();
   const { fps } = t.config;
-  const name = tag === "video" ? "Video" : "Audio";
+  const name = { video: "Video", tracked: "Tracked" }[tag] ?? "Audio";
   if (src == null) throw new Error(`<${name}> needs a src`);
   const file = localMedia(src);
   if (rest.duck?.under) rest.duck = { ...rest.duck, under: [rest.duck.under].flat().map(localMedia) };
@@ -308,14 +308,14 @@ export function media(tag, props) {
   // Con loop, cada vuelta es un tramo propio, como con <Loop>; su duración puede no ser un número entero de fotogramas.
   const source = loop ? (after ?? (t.sourceDuration?.(file) ?? NaN) * fps) : after;
   const sourceLength = source == null || Number.isNaN(source) ? Infinity : source - before;
-  t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: t.start, to: loop ? t.end : Math.min(t.end, t.start + lasting(own, sourceLength) / outer), hidden: rest.showInTimeline === false });
+  if (tag !== "tracked") t.track?.({ kind: tag, name: rest.name ?? file.split("/").pop(), src: file, from: t.start, to: loop ? t.end : Math.min(t.end, t.start + lasting(own, sourceLength) / outer), hidden: rest.showInTimeline === false });
   if (typeof own === "function" || t.ramp) {
     // La velocidad cambia: cada fotograma dice qué momento de la fuente le toca (ver `times` en compose.mjs).
     const v = span(t, { durationInFrames: sourceLength, playbackRate: own, loop: loop && sourceLength < Infinity, loopBehavior: rest.loopBehavior });
     if (!v) return null;
     delete rest.loopBehavior;
     const at = (before + v.frame) / fps;
-    if (t.frozen) return tag === "video" ? frozen(file, at, rest) : null;
+    if (t.frozen) return frozen(tag, file, at, rest);
     const since = v.loop && loopVolumeCurveBehavior === "repeat" ? t.frame - v.loop.iteration * lasting(own, sourceLength) : t.frame;
     const __media = { start: t.now, end: t.now + 1, startFromSec: at, at: at + (rest.smooth ? 0 : slack), rate: v.rate, preservePitch, muted, volume: volumeAt(volume, since) };
     if (loop && sourceLength === Infinity) __media.unknownLoop = true;
@@ -325,7 +325,7 @@ export function media(tag, props) {
   const playbackRate = own * outer;
   const began = t.start;
   const length = sourceLength / playbackRate;
-  if (t.frozen) return tag === "video" ? frozen(file, (before + (length < Infinity ? t.frame % (length * playbackRate) : t.frame * (playbackRate / outer))) / fps, rest) : null;
+  if (t.frozen) return frozen(tag, file, (before + (length < Infinity ? t.frame % (length * playbackRate) : t.frame * (playbackRate / outer))) / fps, rest);
   const turn = loop && length > 0 && Number.isFinite(length) ? Math.floor((t.now - began) / length + 1e-9) : 0;
   let start = began + (turn ? turn * length : 0);
   const end = Math.min(t.end, start + length);
@@ -345,7 +345,12 @@ export function media(tag, props) {
 }
 
 /** Un vídeo dentro de un <Freeze> es una imagen fija, y no se oye. */
-function frozen(file, at, { style, transparent, toneMapped, smooth, stabilize, reframe, ...rest }) {
+function frozen(tag, file, at, { style, transparent, toneMapped, smooth, stabilize, reframe, ...rest }) {
+  if (tag === "tracked") {
+    const { now } = timeline();
+    return h(tag, { ...rest, stabilize, reframe, src: file, __media: { start: now, end: now + 1, at, still: true } });
+  }
+  if (tag !== "video") return null;
   const still = once(`still ${env.toFile(file)} ${at.toFixed(4)} ${transparent} ${toneMapped}`, () => videoStill(env.toFile(file), at, { transparent, toneMapped, warn }));
   return h("img", { ...rest, ...(stabilize && { steady: steadyAt(stabilize, at) }), ...(reframe && { centre: reframedAt(reframe, at) }), src: env.fromRoot(still), style: { objectFit: "contain", ...style } });
 }

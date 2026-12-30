@@ -75,7 +75,7 @@ export async function reframe({ input, out, aspect, width, height, signal, onLog
   for (const model of MODELS) models.push(await getModel(model, { signal, onLog }));
   const part = out ? 0.6 : 1; // lo que ocupa mirar de todo el trabajo
   const found = await survey("--subjects", file, { args: models, signal, onProgress: ({ progress }) => progress < 1 && onProgress?.({ progress: progress * part }) });
-  const natural = probeSize(file); // con la forma de sus píxeles, que el motor no mira
+  const natural = probeSize(file);
   if (out && width == null) {
     const [w, h] = [natural.w, natural.h].map((v) => 2 * Math.floor(v / 2));
     width = Math.max(2, Math.min(w, 2 * Math.round((h * ratio) / 2)));

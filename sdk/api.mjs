@@ -496,4 +496,5 @@ export { stabilize } from "./stabilize.mjs";
 export { reframe } from "./reframe.mjs";
 export { speak } from "./speak.mjs";
 export { exportTimeline } from "./timeline.mjs";
+export { track } from "./track.mjs";
 export { transcribe } from "./transcribe.mjs";

@@ -37,6 +37,8 @@ export const USAGE = `Usage:
                                                            <Video stabilize>, or a new video (stabilize --help)
   fullgpu reframe <video> <out.json|out.mp4>               a wide video made tall or square, following the person in it: data for
                                                            <Video reframe>, or a new video (reframe --help)
+  fullgpu track <video> <out.json|out.mp4>                 where the faces, or what is in a box, are in every frame, to cover them
+                                                           or to put something on them with <Tracked> (track --help)
   fullgpu match <clip> <reference> [grade.json]            the color correction that makes a clip look like another one, shot
                                                            with other camera or light (match --help)
   fullgpu timeline <entry> [CompositionId] <folder>        a project for Premiere Pro or DaVinci Resolve, with the videos as clips
@@ -369,7 +371,7 @@ const CANCELLABLE = new Set(["render", "still"]);
 const HANDLERS = { render, still, compositions, check, doctor, studio };
 
 /** Órdenes con su propio archivo: leen sus argumentos y devuelven el código de salida. */
-const OWN = { bundle: "./bundle.mjs", match: "./match.mjs", reframe: "./reframe.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", stabilize: "./stabilize.mjs", timeline: "./timeline.mjs", transcribe: "./transcribe.mjs" };
+const OWN = { bundle: "./bundle.mjs", match: "./match.mjs", reframe: "./reframe.mjs", scenes: "./scenes.mjs", serve: "./serve.mjs", speak: "./speak.mjs", stabilize: "./stabilize.mjs", timeline: "./timeline.mjs", track: "./track.mjs", transcribe: "./transcribe.mjs" };
 
 export async function main(argv = process.argv.slice(2)) {
   if (Object.hasOwn(OWN, argv[0] ?? "")) {

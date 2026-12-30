@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { composition, rect, text, image, svg, video, audio, group, sequence, transition, compile, drawCount, measureSpec, probeSize, shownSize } from "./compose.mjs";
+import { composition, rect, text, image, svg, video, audio, group, sequence, tracked, transition, compile, drawCount, measureSpec, probeSize, shownSize } from "./compose.mjs";
 import * as mat from "./matrix.mjs";
 
 const probe = async () => ({ w: 1000, h: 2000 });
@@ -1283,4 +1283,74 @@ test("painted: sin con qué pintarlo aparte, o si solo se quiere el sonido, es c
     const { frames, images } = await compile(comp(() => node), { probe, range: [0, 1], ...how });
     assert.deepEqual([frames[0].draws[0].kind, images.map((i) => i.file)], ["image", ["a.png"]]);
   }
+});
+
+// ---------- Lo que se pega a algo que se mueve ----------
+
+/** Un coche de 40 x 20 en un vídeo de 400 x 200 a 25 fps: va una centésima a la derecha en cada fotograma, crece y gira. */
+const paths = {
+  fps: 25, start: 0, width: 400, height: 200, frames: 20,
+  tracks: [
+    { kind: "box", name: "car", from: 0, size: [40, 20], frames: Array.from({ length: 20 }, (_, i) => [0.5 + i / 100, 0.5, 1 + i / 10, i ? Math.PI / 2 : 0]) },
+    { kind: "face", from: 2, size: [10, 10], frames: [[0.1, 0.1, 1, 0]] },
+  ],
+};
+/** Dónde sale, en cada fotograma, la caja que se pega a cada cosa: [x, y, ancho, alto, giro en grados]. */
+const attached = async (props, opts, draw = ({ width, height }) => rect({ width, height, color: "#f00" })) => {
+  const { frames } = await compile(comp((ctx) => tracked({ by: paths, src: "v.mp4", x: 0, y: 0, width: 200, height: 100, ...(typeof props === "function" ? props(ctx) : props) }, draw), opts), { probe: async () => ({ w: 400, h: 200 }) });
+  const boxes = (draws, clip, turn) => draws.flatMap((d) => (d.kind === "group" ? boxes(d.draws, [...clip, d.clip?.rect ?? d.mask?.rect].filter(Boolean), d.rotate ?? turn) : [{ clip, box: [...d.quad.map((v) => Math.round(v * 100) / 100), Math.round(((turn?.[0] ?? 0) * 180) / Math.PI)] }]));
+  return frames.map((f) => boxes(f.draws, []));
+};
+
+test("tracked: lo que lleva va con lo que se sigue, a su tamaño y con su giro", async () => {
+  const seen = await attached({ playbackRate: 30 / 25 });
+  // El vídeo se ve a la mitad: 20 x 10 en el centro, y luego 2 px a la derecha, un 10 % más grande y girado.
+  assert.deepEqual(seen[0].map((s) => s.box), [[90, 45, 20, 10, 0]]);
+  assert.deepEqual(seen[1].map((s) => s.box), [[91, 44.5, 22, 11, 90]]);
+  assert.deepEqual(seen[2].map((s) => s.box), [[92, 44, 24, 12, 90], [17.5, 7.5, 5, 5, 0]]);
+  assert.deepEqual(seen[0][0].clip, [[0, 0, 200, 100]]);
+  assert.equal(seen[3].length, 1);
+});
+
+test("tracked: only, resize y turn", async () => {
+  const rate = { playbackRate: 30 / 25 };
+  const at2 = async (props) => (await attached({ ...rate, ...props }))[2].map((s) => s.box);
+  assert.deepEqual(await at2({ only: "car", resize: false }), [[94, 45, 20, 10, 90]]);
+  assert.deepEqual(await at2({ only: ["face"] }), [[17.5, 7.5, 5, 5, 0]]);
+  assert.deepEqual(await at2({ only: 1 }), [[17.5, 7.5, 5, 5, 0]]);
+  assert.deepEqual(await at2({ only: 0, turn: false }), [[92, 44, 24, 12, 0]]);
+  // Los mismos nodos para todo lo que se sigue, o una función que recibe qué es.
+  const told = [];
+  await attached(rate, { durationInFrames: 3 }, (t) => (told.push([t.index, t.kind, t.name, t.width, t.height]), null));
+  assert.deepEqual(told.slice(-2), [[0, "box", "car", 40, 20], [1, "face", undefined, 10, 10]]);
+  assert.equal((await attached(rate, {}, [rect({ width: 1, height: 1, color: "#fff" })]))[2].length, 2);
+});
+
+test("tracked: en el fotograma que se ve, con el fit, el trozo y la velocidad del vídeo", async () => {
+  const x = async (props, opts) => (await attached((ctx) => ({ only: "car", turn: false, resize: false, ...(typeof props === "function" ? props(ctx) : props) }), opts)).map(([s]) => s && s.box[0] - 90);
+  assert.deepEqual(await x({}), [0, 0, 2, 4, 6, 8, 10, 10, 12, 14]);
+  assert.deepEqual((await x({ startFrom: 0.2, playbackRate: 2, slack: 0.001 })).slice(0, 4), [10, 12, 16, 20]);
+  assert.deepEqual((await x(({ frame }) => ({ at: frame / 25 }))).slice(0, 4), [0, 2, 4, 6]);
+  assert.deepEqual(await x({ from: 2, durationInFrames: 2 }), [undefined, undefined, 0, 0, ...Array(6).fill(undefined)]);
+  assert.deepEqual((await x({ smooth: true, playbackRate: 0.3 })).slice(0, 3), [0, 0.5, 1]);
+  // contain en una caja cuadrada: el vídeo ocupa 100 x 50, a 25 px de arriba.
+  const [square] = await attached({ fit: "contain", width: 100, height: 100, x: 10 });
+  assert.deepEqual(square[0].box, [10 + 45, 47.5, 10, 5, 0]);
+  assert.deepEqual(square[0].clip, [[10, 25, 100, 50]]);
+});
+
+test("tracked: con el reframe y el stabilize de su vídeo", async () => {
+  const [cropped] = await attached({ width: 100, height: 200, reframe: crop });
+  // El vídeo entero mide 400 x 200 y empieza en -70.
+  assert.deepEqual(cropped[0].box, [-70 + 180, 90, 40, 20, 0]);
+  const fix = { ...steady, frames: steady.frames.map(() => [0.1, 0, 0, 1.5]) };
+  const [still] = await attached({ stabilize: fix });
+  assert.deepEqual(still[0].box, [100 + 20 - 15, 42.5, 30, 15, 0]);
+  assert.deepEqual(still[0].clip[0], [0, 0, 200, 100]);
+});
+
+test("tracked: su opacidad, y si no son sus datos", async () => {
+  const { frames } = await compile(comp(() => tracked({ by: paths, width: 200, height: 100, opacity: 0.5 }, () => rect({ width: 1, height: 1, color: "#fff" }))), {});
+  assert.match(JSON.stringify(frames[0].draws), /"opacity":0\.5/);
+  await assert.rejects(attached({ by: crop }), /by takes the contents of the \.json that "fullgpu track" writes/);
 });

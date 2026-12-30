@@ -13,8 +13,9 @@ import { gradeSteps, lutsOf } from "./grade.mjs";
 import * as mat from "./matrix.mjs";
 import { shownSize } from "./natural-size.mjs";
 import { soundOptions, tail as ringing } from "./sound.mjs";
-import { isTweened, steadied, steadyAt } from "./steady.mjs";
+import { shownAt, steadied, steadyAt } from "./steady.mjs";
 import { reframed, reframedAt } from "./follow.mjs";
+import { attached, trackedAt, wanted } from "./tracked.mjs";
 import { FontBook } from "./fonts.mjs";
 import { transitionDraw } from "./transitions.mjs";
 import { borderDraw, borderOf, cornersOf, coverOf, fillDraw, fitted, innerShadow, isPlainGradient, outerShadow, pictureDraw, rgba } from "./paint.mjs";
@@ -77,6 +78,14 @@ export const bitmap = (props) => ({ type: "bitmap", ...props });
  * reframe: el `crop` que da reframe() o el .json de `fullgpu reframe`: llena la caja con el trozo donde está quien se sigue (follow.mjs).
  */
 export const video = (props) => ({ type: "video", ...props });
+/**
+ * Lo que se pega a algo que se mueve en un vídeo: { by, only, resize, turn, opacity } y lo que diga su video() del sitio y del tiempo (x, y,
+ * width, height, fit, position, radius, startFrom, playbackRate, at, from, durationInFrames, smooth, stabilize, reframe). `by` es lo que da
+ * `fullgpu track`. `children`: nodos, o una función que recibe cada cosa que se ve, { index, kind, name, width, height, x, y, scale, turn }, y
+ * da los suyos. Se pintan desde la esquina de lo que se sigue, en píxeles del vídeo, y van, crecen y giran con ello (sin crecer con
+ * resize: false, y derechos con turn: false). `only`: a qué se pegan (un nombre, "face", "box", un índice o varios). El vídeo va aparte, debajo.
+ */
+export const tracked = (props, children) => ({ type: "tracked", ...props, children });
 /**
  * Paso de una escena a otra: { effect, progress: 0 a 1, x, y, width, height, opacity } y las opciones del efecto (ver transitions.mjs):
  * "dissolve", "linearBlur", "zoomBlur", "ripple", "crosswarp", "crossZoom", "dreamyZoom", "swap", "bookFlip" o "filmBurn". `before` y
@@ -439,6 +448,8 @@ function asGroup(node) {
 }
 
 const round5 = (v) => Math.round(v * 1e5) / 1e5;
+/** Lo que mide el vídeo de unos datos de `fullgpu track`; si no lo son, lo dice trackedAt. */
+const sizeOfPaths = (by) => ({ w: by?.width, h: by?.height });
 
 /** Quita de una curva [[t, v], ...] los puntos que sobran: uniendo los demás con rectas, ninguno se aleja más de `eps`. */
 function simplify(points, eps = 5e-4) {
@@ -1220,6 +1231,7 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         draws.push(radii ? { kind: "group", mask: { kind: "box", rect: q, radii }, draws: [draw] } : draw);
         return;
       }
+      case "tracked":
       case "video": {
         const from = ctx.start + (node.from ?? 0);
         const frames = node.durationInFrames ?? ctx.end - from;
@@ -1233,11 +1245,13 @@ export async function compile(comp, { mediaRoot = ".", probe = async (src) => pr
         if (data) {
           const { [node.reframe ? "reframe" : "stabilize"]: _, ...plain } = node;
           const [pick, apply] = node.reframe ? [reframedAt, reframed] : [steadyAt, steadied];
-          const ramp = node.at != null;
-          const smooth = Boolean(node.smooth) && isTweened(data, rate, fps, ramp);
-          const now = pick(data, seen(smooth ? 0 : (node.slack ?? 0)), { smooth, grid: ramp, step: ramp ? 0 : rate / fps });
-          const natural = await sizeOfVideo(node.src);
+          const now = pick(data, ...shownAt(node, data, absFrame - from, fps));
+          const natural = node.type === "tracked" ? sizeOfPaths(node.by) : await sizeOfVideo(node.src);
           return walk(natural ? apply(plain, natural, now) : plain, ctx, draws);
+        }
+        if (node.type === "tracked") {
+          const tracks = wanted(trackedAt(node.by, ...shownAt(node, node.by, absFrame - from, fps)), node.only);
+          return tracks.length ? walk(attached(node, sizeOfPaths(node.by), tracks), ctx, draws) : undefined;
         }
         const look = { ...(node.transparent === false && { opaque: true }), ...(node.toneMapped === false && { raw: true }), ...(node.smooth && { smooth: true }) };
         // Con el margen, ningún fotograma de la fuente caería justo encima de uno: en uno suave lo suma el motor si al final no lo es.

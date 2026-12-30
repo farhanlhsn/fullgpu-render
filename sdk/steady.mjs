@@ -292,17 +292,13 @@ const NEAR = 1 / 64;
 const PAUSE = 0.25;
 
 /**
- * Los números de `data.frames` que tocan a lo que se ve en el segundo `at` de su archivo. Elige el mismo fotograma que el motor. `smooth`: si
- * el motor hace los que faltan, a medias entre dos (moments.rs). `grid`: si la velocidad cambia, y los saca de una rejilla a los fps del
- * archivo. `numbers` son los números de cada fotograma, y `wrong`, lo que se dice si `data` es otra cosa. Si uno cambia más de `jump` por
- * segundo es otra escena: ahí el motor no hace nada en medio, y enseña el de antes.
+ * Cuál de los `count` fotogramas de un archivo se ve en su segundo `at`: el mismo que elige el motor. `smooth`: si el motor hace los que faltan,
+ * con decimales entre dos (moments.rs). `grid`: si la velocidad cambia, y los saca de una rejilla a los fps del archivo.
  */
-export function frameAt(data, at, { smooth = false, grid = false, step = 0 } = {}, { numbers: count, wrong, jump = Infinity }) {
-  const { fps, start = 0, slack = 0, times, frames } = data ?? {};
-  if (!(fps > 0) || !Array.isArray(frames) || !frames.length || !numbers(frames[0], count)) throw new Error(wrong);
-  const last = frames.length - 1;
+export function momentAt({ fps, start = 0, slack = 0, times }, count, at, { smooth = false, grid = false, step = 0 } = {}) {
+  const last = count - 1;
   // Acabado el archivo, se sigue viendo el último que se enseñó.
-  const over = at - (times ? times[last] + 1 / paceOf(data) : start - slack + frames.length / fps);
+  const over = at - (times ? times[last] + 1 / paceOf({ fps, times }) : start - slack + count / fps);
   if (step > 0 && over > -SLACK / fps) at -= Math.ceil((over + SLACK / fps) / step) * step;
   const passed = Math.max(0, (at - start) * fps);
   let where = smooth || grid ? passed : passed + slack * fps;
@@ -319,14 +315,40 @@ export function frameAt(data, at, { smooth = false, grid = false, step = 0 } = {
     where = i + (smooth && long <= PAUSE ? Math.min(1, Math.max(0, (at - times[i]) / long)) : 0);
   }
   const part = smooth ? where - Math.floor(where) : 0;
-  if (part < NEAR || part > 1 - NEAR) return frames[Math.min(last, smooth ? Math.round(where) : Math.floor(where + SLACK))];
-  const [a, b] = [0, 1].map((k) => frames[Math.min(last, Math.floor(where) + k)]);
+  return Math.min(last, part < NEAR || part > 1 - NEAR ? (smooth ? Math.round(where) : Math.floor(where + SLACK)) : where);
+}
+
+/**
+ * Los números de `data.frames` que tocan a lo que se ve en el segundo `at` de su archivo (ver momentAt), a medias entre dos donde el motor hace
+ * los que faltan. `numbers` son los números de cada fotograma, y `wrong`, lo que se dice si `data` es otra cosa. Si uno cambia más de `jump`
+ * por segundo es otra escena: ahí el motor no hace nada en medio, y enseña el de antes.
+ */
+export function frameAt(data, at, options, { numbers: count, wrong, jump = Infinity }) {
+  const { fps, frames } = data ?? {};
+  if (!(fps > 0) || !Array.isArray(frames) || !frames.length || !numbers(frames[0], count)) throw new Error(wrong);
+  const where = momentAt(data, frames.length, at, options);
+  const a = frames[Math.floor(where)];
+  const part = where % 1;
+  if (!part) return a;
+  const b = frames[Math.floor(where) + 1];
   if (a.some((v, k) => Math.abs(b[k] - v) * paceOf(data) > jump)) return a;
   return a.map((v, k) => v + (b[k] - v) * part);
 }
 
 /** Lo que mueve, gira y amplía `stabilize` lo que se ve en el segundo `at` de su archivo: [x, y, giro, escala]. Ver frameAt. */
 export const steadyAt = (data, at, options) => frameAt(data, at, options, { numbers: 4, wrong: 'stabilize takes the contents of the .json that "fullgpu stabilize" writes' });
+
+/**
+ * El segundo de su archivo que enseña un nodo de vídeo en su fotograma `frame`, y las opciones para buscar en los datos `data` de ese archivo.
+ * `still`: es una imagen fija de su segundo `at`.
+ */
+export function shownAt(node, data, frame, fps) {
+  const { startFrom = 0, playbackRate: rate = 1, slack = 0, at, still } = node;
+  if (still) return [at, {}];
+  const ramp = at != null;
+  const smooth = Boolean(node.smooth) && isTweened(data, rate, fps, ramp);
+  return [at ?? startFrom + (smooth ? 0 : slack) + (frame / fps) * rate, { smooth, grid: ramp, step: ramp ? 0 : rate / fps }];
+}
 
 /** Si el motor hará los fotogramas que faltan en un vídeo `smooth` a esa velocidad (is_smooth en moments.rs). `ramp`: si cambia. */
 export const isTweened = (data, rate, fps, ramp) => ramp || paceOf(data) * rate < fps * 0.97;

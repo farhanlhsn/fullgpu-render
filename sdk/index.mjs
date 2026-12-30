@@ -1,7 +1,7 @@
 // Punto de entrada del SDK: composición, animación y render.
-export { composition, rect, text, image, svg, bitmap, video, audio, group, sequence, compile } from "./compose.mjs";
+export { composition, rect, text, image, svg, bitmap, video, audio, group, tracked, sequence, compile } from "./compose.mjs";
 export { interpolate, spring, measureSpring, Easing, interpolateColors } from "./animation.mjs";
 // Renderizar desde un programa: lo mismo que la CLI.
-export { render, still, getCompositions, renderVideo, renderStill, transcribe, detectScenes, matchColor, stabilize, reframe, speak, exportTimeline } from "#api";
+export { render, still, getCompositions, renderVideo, renderStill, transcribe, detectScenes, matchColor, stabilize, reframe, track, speak, exportTimeline } from "#api";
 // Lo que da transcribe(), repartido en páginas para dibujarlo.
 export { captionPages } from "./captions.mjs";

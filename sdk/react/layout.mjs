@@ -2222,13 +2222,21 @@ function emitBox(b, corners, texts, opts, stack) {
   const layers = own ? (shuffled(b) ? [] : null) : stack;
   const from = layers?.length;
   if (b.text != null) inner.push(...textNode(b, ...content, texts, opts, undefined, layers));
-  const { matte } = b.host?.props ?? {};
+  const { matte, tracked } = b.host?.props ?? {};
+  // <Tracked> (tracked.mjs): cada hijo va con lo que sigue, así que se pinta como si estuviera solo, desde su esquina.
+  const attached = tracked?.by && new Map();
   const by = matte?.mode && b.children.find((c) => c.host?.props.matte === "by");
   for (const c of b.children) {
     if (c === by) continue;
+    if (attached) {
+      Object.assign(c, { corner: spotOf(c).map((v) => -v), pageAt: [0, 0], view: null });
+      attached.set(c.host.props.tracked, emit(c, 0, texts, opts));
+      continue;
+    }
     const nodes = emit(c, inherits ? (hides ? pad.radius : corners) : 0, texts, opts, layers);
     inner.push(...(legend && c !== b.table.core && nodes.length ? [{ type: "group", clip: legend, children: nodes }] : nodes));
   }
+  if (attached) inner.push({ type: "tracked", ...tracked, ...inPlace(...content), radius: pad.radius, ...fitOf(b, "contain", warn), children: (t) => attached.get(t.index) });
   if (extra) inner.push(...extra.over);
   const clips = hides && !inherits;
   if (own) inner.splice(0, inner.length, ...stacked(layers, inner));

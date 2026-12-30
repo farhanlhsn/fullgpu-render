@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { audio, bitmap, composition, group, image, rect, sequence, text, video } from "./compose.mjs";
+import { audio, bitmap, composition, group, image, rect, sequence, text, tracked, video } from "./compose.mjs";
 import { createElement as h } from "./react/react.mjs";
 import { AbsoluteFill, Loop, Sequence, Video, interpolate, useCurrentFrame } from "./react/remotion.mjs";
 import { reactComposition } from "./react/project.mjs";
@@ -98,6 +98,12 @@ test("un vídeo reencuadrado que llena el lienzo sigue siendo un plano, que se m
   const wide = (1920 / 720) * 1280;
   near(c.center.find(([f]) => f === 0)[1][0], 0.1 * wide, 0.3);
   near(c.center.at(-1)[1][0], 0, 0.3);
+});
+
+test("lo que va pegado a algo que se mueve es otra capa, mientras se ve", async () => {
+  const by = { fps: 30, start: 0, width: 1280, height: 720, frames: 100, tracks: [{ kind: "box", name: "car", from: 20, size: [100, 50], frames: Array.from({ length: 40 }, (_, i) => [0.3 + i / 200, 0.5, 1, 0]) }] };
+  const { video: tracks, warnings } = await plan(() => [video({ src: "a.mp4", ...full }), tracked({ ...full, by }, ({ name }) => title(name, { x: 50, y: 25 }))]);
+  assert.deepEqual([tracks.map((t) => t.map((c) => [c.kind, c.from, c.to])), warnings], [[[["video", 0, 100]], [["layer", 20, 60]]], []]);
 });
 
 test("solo se recorta lo que se vería; lo que cae fuera del lienzo no hace falta", async () => {

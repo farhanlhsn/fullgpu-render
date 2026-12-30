@@ -156,6 +156,22 @@ test("un matte deja ver lo mismo que en el motor", { skip: !CHROME && "necesita 
     assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
   }));
 
+// Un cuadro rojo de 10 px pegado a algo que avanza 2 px por fotograma, se deja de ver en el 30 y luego mide el doble.
+const FOLLOWED = `
+const at = (i) => (i === 30 ? null : [(20 + 2 * i) / 160, 0.5, i > 30 ? 2 : 1, 0]);
+const by = { fps: 30, start: 0, width: 160, height: 40, frames: 60, tracks: [{ kind: "box", from: 0, size: [10, 10], frames: Array.from({ length: 60 }, (_, i) => at(i)) }] };
+export default { width: 160, height: 40, fps: 30, durationInFrames: 60, background: "#0000ff", render: () => [
+  { type: "tracked", by, x: 0, y: 0, width: 160, height: 40, children: ({ width, height }) => ({ type: "rect", width, height, color: "#ff0000" }) },
+] };`;
+test("lo que va pegado a algo que se mueve lo sigue", { skip: !CHROME && "necesita FULLGPU_CHROME", timeout: 60000 }, () =>
+  inBrowser({ video: FOLLOWED, width: 160, points: Array.from({ length: 160 }, (_, x) => [x, 20]), body: `<fullgpu-player src="player.js" style="width: 160px"></fullgpu-player>` }, async (page) => {
+    await page.evaluate(`until(() => window.e && seen.length)`);
+    const red = [];
+    for (const f of [0, 10, 30, 40]) red.push((await page.evaluate(`pixels(${f})`)).flatMap(([r], x) => (r > 128 ? [x] : [])));
+    assert.deepEqual(red.map((x) => [x[0], x.at(-1), x.length]), [[15, 24, 10], [35, 44, 10], [undefined, undefined, 0], [90, 109, 20]]);
+    assert.deepEqual(await page.evaluate(`seen.filter(([t]) => t === "error")`), []);
+  }));
+
 test("de cada vídeo se ve el fotograma que ya ha empezado, vaya a la velocidad que vaya", { skip: !CHROME ? "necesita FULLGPU_CHROME" : spawnSync("ffmpeg", ["-version"]).error ? "sin ffmpeg" : false, timeout: 60000 }, () =>
   inBrowser({
     video: MOVING, width: 64, points: [6, 18, 30].flatMap((y) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => [i * 8 + 4, y])), body: `<fullgpu-player src="player.js" style="width: 64px"></fullgpu-player>`,
